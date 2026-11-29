@@ -25,19 +25,14 @@
 ## Setup
 
 1. **Install or run Tsubasa.**
-   - **Windows desktop app:** Run `Tsubasa~ Cloud Setup.exe` (NSIS installer) or extract the portable `.zip` and launch `Tsubasa~ Cloud.exe`.
-   - **From source:** Requires [Node.js](https://nodejs.org/) with `npm`.
-     ```bash
-     npm install
-     npm run dev        # API on http://localhost:28300, UI on http://localhost:28301
-     ```
-     Or build and serve the static bundle on `http://localhost:28300` with `npm run build && npm start`.
-2. **Set up Google Drive OAuth.** In Google Cloud Console, enable the Google Drive API, create a **Desktop app** OAuth 2.0 Client ID (Web clients are rejected), and publish the consent screen to **In Production** so refresh tokens do not expire after 7 days. See [temp/](temp/) for the full walkthrough, screenshots, and details.
-3. **Add Google accounts.** Use a Desktop OAuth JSON file, or a `.env` file with `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Import it from the sidebar, place it in `.oauths/`, or run:
+   - **Windows desktop app:** Download the [latest release](https://github.com/4163/tsubasa-cloud/releases/latest), then install the app, or choose the portable `.zip` and launch the `.exe`.
+   - **From source:** Run or build Tsubasa locally using [Node.js](https://nodejs.org/) and `npm`. See [Development](#development) for details.
+2. **Set up Google Drive OAuth.** Generate OAuth credentials in Google Cloud Console using the Google Drive API. See [docs/oauth-setup/](docs/oauth-setup/) for the full walkthrough with screenshots.
+3. **Add Google accounts.** Click **Add account** or drag and drop the generated OAuth JSON file onto the sidebar, place it in `.oauths/`, or run:
    ```bash
    npm run tsubasa -- auth add <credentials.json>
    ```
-   Browser sign-in writes `<email>.tokens.json` to `.oauths/` and hydrates the account.
+   Complete [browser sign-in](docs/oauth-setup/README.md#5-sign-in-and-authorize-your-account) to write `<email>.tokens.json` to `.oauths/` and hydrate the account.
 
 ## CLI and extensions
 
@@ -53,6 +48,8 @@ npm run build:cli && npm link   # Install `tsubasa` globally on PATH
 
 ## Development
 
+Requires [Node.js](https://nodejs.org/) with `npm`. Run `npm install` first.
+
 ```bash
 npm run dev          # API (:28300) + Vite UI (:28301) via dev:server and dev:web
 npm run dev:electron # Build web, server, and Electron shell, then launch desktop app
@@ -63,7 +60,8 @@ npm run package:win  # Build all targets (incl. CLI) and package NSIS + portable
 npm run sync:demo    # Build static demo bundle and mirror it into site/public/demo/
 ```
 
-Architecture and styling docs: [docs/roadmap.md](docs/roadmap.md), [docs/styling-guide.md](docs/styling-guide.md), and [.agents/AGENTS.md](.agents/AGENTS.md). Static site and live demo: [tsubasa.moe.page](https://tsubasa.moe.page) ([site/README.md](https://github.com/4163/tsubasa-cloud/blob/site/README.md)).
+- Architecture and styling docs: [docs/roadmap.md](docs/roadmap.md), [docs/styling-guide.md](docs/styling-guide.md).
+- Static site, embedded live demo, and `site` branch docs: [site/README.md](https://github.com/4163/tsubasa-cloud/blob/site/README.md).
 
 ## Data and OAuth locations
 
