@@ -96,7 +96,7 @@ export function useThemeChoice() {
       if (data.theme !== 'light' && data.theme !== 'dark') return;
       cancelScheduledSync();
       pendingSyncedThemeRef.current = null;
-      if (data.theme === effectiveThemeRef.current) return;
+      if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) return;
       themeChoiceRef.current = data.theme;
       effectiveThemeRef.current = data.theme;
       saveThemeChoice(data.theme);
