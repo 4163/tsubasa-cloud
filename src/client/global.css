@@ -124,6 +124,31 @@ dialog:modal::after {
   animation: none !important;
 }
 
+/* Suppress descendant CSS transitions during root ViewTransition theme cross-fade */
+.theme-transitioning,
+.theme-transitioning *,
+.theme-transitioning *::before,
+.theme-transitioning *::after,
+.theme-transitioning dialog::backdrop {
+  transition: none !important;
+}
+
+:root.theme-transitioning::view-transition,
+:root.theme-transitioning::view-transition-group(root),
+:root.theme-transitioning::view-transition-image-pair(root),
+:root.theme-transitioning::view-transition-old(root),
+:root.theme-transitioning::view-transition-new(root) {
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:root.theme-transitioning::view-transition-old(root),
+:root.theme-transitioning::view-transition-new(root) {
+  animation-duration: 280ms;
+  animation-timing-function: ease-in-out;
+}
+
 /* Touch interaction and tap physics (unlayered hover resets omitted so @layer StyleX button backgrounds stay intact) */
 @media (pointer: coarse) {
   body {
@@ -393,6 +418,12 @@ progress[data-loading-spinner='true']:indeterminate {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 
   progress[data-loading-spinner='true']:indeterminate {

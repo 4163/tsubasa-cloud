@@ -3,6 +3,10 @@ export type ThemeChoice = 'auto' | 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = __DEMO_MODE__ ? 'tsubasa-demo-theme-choice' : 'tsubasa-theme-choice';
 
+export function parseThemeChoice(value: string | null | undefined): ThemeChoice {
+  return value === 'light' || value === 'dark' || value === 'auto' ? value : 'auto';
+}
+
 export function readThemeChoice(): ThemeChoice {
   if (typeof window === 'undefined') return 'auto';
   try {
@@ -14,10 +18,7 @@ export function readThemeChoice(): ThemeChoice {
     // Fall through to localStorage if the desktop bridge is unavailable.
   }
   try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark' || saved === 'auto') {
-      return saved;
-    }
+    return parseThemeChoice(window.localStorage.getItem(THEME_STORAGE_KEY));
   } catch {
     // Ignore storage access errors in restricted browser contexts.
   }
@@ -33,13 +34,17 @@ export function saveThemeChoice(choice: ThemeChoice): void {
   }
 }
 
+export function resolveEffectiveTheme(choice: ThemeChoice): EffectiveTheme {
+  if (choice === 'light' || choice === 'dark') {
+    return choice;
+  }
+  if (typeof window === 'undefined') return 'dark';
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
 export function readInitialTheme(): EffectiveTheme {
   if (typeof window === 'undefined') return 'dark';
-  const saved = readThemeChoice();
-  if (saved === 'light' || saved === 'dark') {
-    return saved;
-  }
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  return resolveEffectiveTheme(readThemeChoice());
 }
 
 export function applyDocumentTheme(theme: EffectiveTheme): void {

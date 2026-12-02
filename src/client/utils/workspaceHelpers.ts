@@ -147,17 +147,56 @@ export function safeStorageRemove(storage: Storage | undefined, key: string): vo
   }
 }
 
-export function runWithViewTransition(update: () => void): void {
+const activeViewTransitionClasses = new Map<string, number>();
+
+export function runWithViewTransition(
+  update: () => void,
+  options?: { rootClassName?: string }
+): void {
   if (
     typeof document !== 'undefined' &&
+    document.visibilityState === 'visible' &&
     'startViewTransition' in document &&
     typeof document.startViewTransition === 'function' &&
     window.matchMedia('(prefers-reduced-motion: no-preference)').matches
   ) {
-    document.startViewTransition(update);
-  } else {
-    update();
+    const rootClassName = options?.rootClassName;
+    let cleanedUp = false;
+    const cleanup = () => {
+      if (cleanedUp || !rootClassName) return;
+      cleanedUp = true;
+      const nextCount = (activeViewTransitionClasses.get(rootClassName) ?? 1) - 1;
+      if (nextCount <= 0) {
+        activeViewTransitionClasses.delete(rootClassName);
+        document.documentElement.classList.remove(rootClassName);
+      } else {
+        activeViewTransitionClasses.set(rootClassName, nextCount);
+      }
+    };
+
+    if (rootClassName) {
+      const count = activeViewTransitionClasses.get(rootClassName) ?? 0;
+      activeViewTransitionClasses.set(rootClassName, count + 1);
+      if (count === 0) {
+        document.documentElement.classList.add(rootClassName);
+      }
+    }
+
+    try {
+      const transition = document.startViewTransition(update);
+      transition?.ready?.catch(() => {});
+      if (transition?.finished) {
+        transition.finished.catch(() => {}).finally(cleanup);
+      } else {
+        cleanup();
+      }
+      return;
+    } catch {
+      cleanup();
+      // Fall back to direct update if startViewTransition throws.
+    }
   }
+  update();
 }
 
 export function isModalActive(): boolean {
