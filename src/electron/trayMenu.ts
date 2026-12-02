@@ -140,7 +140,7 @@ body {
   color: var(--primary-text);
   font: inherit;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   outline: none;
 }
 
@@ -150,7 +150,7 @@ body {
   left: 0;
   top: 0;
   bottom: 0;
-  width: 1.5px;
+  width: 1px;
   background: transparent;
 }
 
@@ -166,7 +166,6 @@ body {
 
 .item:disabled {
   color: var(--disabled-text);
-  cursor: default;
 }
 
 .gutter {
