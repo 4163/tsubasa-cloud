@@ -37,16 +37,38 @@ interface SiteThemeContextValue {
 
 const ThemeContext = createContext<SiteThemeContextValue | null>(null);
 
+const RADIAL_TRANSITION_CLASS = 'theme-transitioning';
+const SYNC_TRANSITION_CLASS = 'theme-sync-transitioning';
+
+type DocumentWithViewTransition = Document & {
+  startViewTransition?: (updateCallback: () => void) => {
+    ready?: Promise<void>;
+    finished?: Promise<void>;
+  };
+};
+
+function readSystemTheme(): SiteTheme {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  }
+  return 'light';
+}
+
+function parseStoredTheme(value: string | null | undefined): SiteTheme | null {
+  return value === 'light' || value === 'dark' ? value : null;
+}
+
 function readStoredTheme(): SiteTheme | null {
   try {
-    const stored = localStorage.getItem(SITE_THEME_STORAGE_KEY);
-    if (stored === 'light' || stored === 'dark') {
-      return stored;
-    }
+    return parseStoredTheme(localStorage.getItem(SITE_THEME_STORAGE_KEY));
   } catch {
     // Ignore storage access errors in restricted contexts.
   }
   return null;
+}
+
+function resolveThemeValue(value: string | null | undefined): SiteTheme {
+  return parseStoredTheme(value) ?? readSystemTheme();
 }
 
 export function readInitialSiteTheme(): SiteTheme {
@@ -56,14 +78,22 @@ export function readInitialSiteTheme(): SiteTheme {
       return attr;
     }
   }
-  const stored = readStoredTheme();
-  if (stored) {
-    return stored;
+  return readStoredTheme() ?? readSystemTheme();
+}
+
+function canStartViewTransition(): DocumentWithViewTransition | null {
+  if (typeof document === 'undefined' || document.visibilityState !== 'visible') {
+    return null;
   }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (prefersReducedMotion) {
+    return null;
   }
-  return 'light';
+  const doc = document as DocumentWithViewTransition;
+  return typeof doc.startViewTransition === 'function' ? doc : null;
 }
 
 export function applySiteTheme(theme: SiteTheme, backdrop: SiteCanvasBackdrop = 'home'): void {
@@ -103,7 +133,109 @@ export function ThemeProvider({
   children: React.ReactNode;
 }) {
   const [theme, setTheme] = useState<SiteTheme>(() => readInitialSiteTheme());
-  const activeTransitionsRef = useRef(0);
+  const themeRef = useRef<SiteTheme>(theme);
+  themeRef.current = theme;
+  const backdropRef = useRef<SiteCanvasBackdrop>(backdrop);
+  backdropRef.current = backdrop;
+  const transitionIdRef = useRef(0);
+  const pendingSyncedThemeRef = useRef<SiteTheme | null>(null);
+  const visibilityRaf1Ref = useRef<number | null>(null);
+  const visibilityRaf2Ref = useRef<number | null>(null);
+
+  const cancelScheduledSync = useCallback(() => {
+    if (visibilityRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(visibilityRaf1Ref.current);
+      visibilityRaf1Ref.current = null;
+    }
+    if (visibilityRaf2Ref.current !== null) {
+      window.cancelAnimationFrame(visibilityRaf2Ref.current);
+      visibilityRaf2Ref.current = null;
+    }
+  }, []);
+
+  const clearTransitionClasses = useCallback((id: number) => {
+    if (transitionIdRef.current !== id) return;
+    document.documentElement.classList.remove(RADIAL_TRANSITION_CLASS, SYNC_TRANSITION_CLASS);
+  }, []);
+
+  const commitThemeImmediate = useCallback((next: SiteTheme) => {
+    themeRef.current = next;
+    applySiteTheme(next, backdropRef.current);
+    setTheme(next);
+  }, []);
+
+  const runThemeTransition = useCallback(
+    (
+      next: SiteTheme,
+      transitionClass: typeof RADIAL_TRANSITION_CLASS | typeof SYNC_TRANSITION_CLASS,
+      onReady?: () => void,
+    ) => {
+      const doc = canStartViewTransition();
+      if (!doc || !doc.startViewTransition) {
+        commitThemeImmediate(next);
+        return;
+      }
+
+      const id = ++transitionIdRef.current;
+      const root = document.documentElement;
+      const otherClass =
+        transitionClass === RADIAL_TRANSITION_CLASS
+          ? SYNC_TRANSITION_CLASS
+          : RADIAL_TRANSITION_CLASS;
+      root.classList.remove(otherClass);
+      root.classList.add(transitionClass);
+
+      let transition: { ready?: Promise<void>; finished?: Promise<void> };
+      try {
+        transition = doc.startViewTransition(() => {
+          flushSync(() => {
+            commitThemeImmediate(next);
+          });
+        });
+      } catch {
+        clearTransitionClasses(id);
+        commitThemeImmediate(next);
+        return;
+      }
+
+      if (onReady) {
+        transition?.ready
+          ?.then(() => {
+            if (transitionIdRef.current !== id) return;
+            onReady();
+          })
+          .catch(() => {
+            // Ignore aborted view transitions.
+          });
+      } else {
+        transition?.ready?.catch(() => {
+          // Ignore aborted view transitions.
+        });
+      }
+
+      if (transition?.finished) {
+        transition.finished
+          .catch(() => {
+            // Ignore aborted view transitions.
+          })
+          .finally(() => {
+            clearTransitionClasses(id);
+          });
+      } else {
+        clearTransitionClasses(id);
+      }
+    },
+    [clearTransitionClasses, commitThemeImmediate],
+  );
+
+  const commitSyncedTheme = useCallback(
+    (next: SiteTheme) => {
+      if (next === themeRef.current) return;
+      notifySiteThemeToggle(next);
+      runThemeTransition(next, SYNC_TRANSITION_CLASS);
+    },
+    [runThemeTransition],
+  );
 
   useLayoutEffect(() => {
     applySiteTheme(theme, backdrop);
@@ -114,70 +246,92 @@ export function ThemeProvider({
     const mql = window.matchMedia('(prefers-color-scheme: dark)');
     const onSystemChange = (event: MediaQueryListEvent) => {
       if (readStoredTheme() !== null) return;
+      cancelScheduledSync();
+      pendingSyncedThemeRef.current = null;
       const next: SiteTheme = event.matches ? 'dark' : 'light';
-      applySiteTheme(next, backdrop);
-      setTheme(next);
+      if (next === themeRef.current) return;
+      commitThemeImmediate(next);
     };
     mql.addEventListener('change', onSystemChange);
     return () => mql.removeEventListener('change', onSystemChange);
-  }, [backdrop]);
+  }, [cancelScheduledSync, commitThemeImmediate]);
 
-  const toggleTheme = useCallback((event?: React.MouseEvent<HTMLButtonElement>) => {
-    const next: SiteTheme = theme === 'dark' ? 'light' : 'dark';
-    try {
-      localStorage.setItem(SITE_THEME_STORAGE_KEY, next);
-    } catch {
-      // Best-effort persistence.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const current = resolveThemeValue(readStoredTheme());
+    if (current !== themeRef.current) {
+      notifySiteThemeToggle(current);
+      commitThemeImmediate(current);
     }
-    notifySiteThemeToggle(next);
 
-    const prefersReducedMotion =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    const doc = document as Document & {
-      startViewTransition?: (updateCallback: () => void) => {
-        ready: Promise<void>;
-        finished: Promise<void>;
-      };
+    const onStorage = (event: StorageEvent) => {
+      try {
+        if (event.storageArea && event.storageArea !== window.localStorage) return;
+      } catch {
+        return;
+      }
+      if (event.key !== null && event.key !== SITE_THEME_STORAGE_KEY) return;
+      const next = event.key === null ? readSystemTheme() : resolveThemeValue(event.newValue);
+      if (document.visibilityState !== 'visible') {
+        pendingSyncedThemeRef.current = next === themeRef.current ? null : next;
+        return;
+      }
+      cancelScheduledSync();
+      pendingSyncedThemeRef.current = null;
+      commitSyncedTheme(next);
     };
 
-    if (prefersReducedMotion || typeof doc.startViewTransition !== 'function') {
-      applySiteTheme(next, backdrop);
-      setTheme(next);
-      return;
-    }
-
-    const { x, y } = getTransitionOrigin(event);
-    const maxRadius = Math.hypot(
-      Math.max(x, window.innerWidth - x),
-      Math.max(y, window.innerHeight - y),
-    );
-
-    activeTransitionsRef.current += 1;
-    document.documentElement.classList.add('theme-transitioning');
-
-    let transition: { ready: Promise<void>; finished: Promise<void> };
-    try {
-      transition = doc.startViewTransition(() => {
-        flushSync(() => {
-          applySiteTheme(next, backdrop);
-          setTheme(next);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') {
+        cancelScheduledSync();
+        return;
+      }
+      if (pendingSyncedThemeRef.current === null) return;
+      cancelScheduledSync();
+      visibilityRaf1Ref.current = window.requestAnimationFrame(() => {
+        visibilityRaf1Ref.current = null;
+        if (document.visibilityState !== 'visible' || pendingSyncedThemeRef.current === null) return;
+        visibilityRaf2Ref.current = window.requestAnimationFrame(() => {
+          visibilityRaf2Ref.current = null;
+          if (document.visibilityState !== 'visible') return;
+          const pending = pendingSyncedThemeRef.current;
+          if (pending === null) return;
+          pendingSyncedThemeRef.current = null;
+          commitSyncedTheme(pending);
         });
       });
-    } catch {
-      activeTransitionsRef.current = Math.max(0, activeTransitionsRef.current - 1);
-      if (activeTransitionsRef.current === 0) {
-        document.documentElement.classList.remove('theme-transitioning');
-      }
-      applySiteTheme(next, backdrop);
-      setTheme(next);
-      return;
-    }
+    };
 
-    transition.ready
-      .then(() => {
+    window.addEventListener('storage', onStorage);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelScheduledSync();
+      window.removeEventListener('storage', onStorage);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [cancelScheduledSync, commitSyncedTheme, commitThemeImmediate]);
+
+  const toggleTheme = useCallback(
+    (event?: React.MouseEvent<HTMLButtonElement>) => {
+      cancelScheduledSync();
+      pendingSyncedThemeRef.current = null;
+
+      const next: SiteTheme = themeRef.current === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem(SITE_THEME_STORAGE_KEY, next);
+      } catch {
+        // Best-effort persistence.
+      }
+      notifySiteThemeToggle(next);
+
+      const { x, y } = getTransitionOrigin(event);
+      const maxRadius = Math.hypot(
+        Math.max(x, window.innerWidth - x),
+        Math.max(y, window.innerHeight - y),
+      );
+
+      runThemeTransition(next, RADIAL_TRANSITION_CLASS, () => {
         document.documentElement.animate(
           {
             clipPath: [
@@ -191,22 +345,10 @@ export function ThemeProvider({
             pseudoElement: '::view-transition-new(root)',
           },
         );
-      })
-      .catch(() => {
-        // Ignore aborted view transitions.
       });
-
-    transition.finished
-      .catch(() => {
-        // Ignore aborted view transitions.
-      })
-      .finally(() => {
-        activeTransitionsRef.current = Math.max(0, activeTransitionsRef.current - 1);
-        if (activeTransitionsRef.current === 0) {
-          document.documentElement.classList.remove('theme-transitioning');
-        }
-      });
-  }, [theme, backdrop]);
+    },
+    [cancelScheduledSync, runThemeTransition],
+  );
 
   return React.createElement(
     ThemeContext.Provider,

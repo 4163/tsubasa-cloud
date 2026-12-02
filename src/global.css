@@ -189,7 +189,7 @@ dialog:modal::after {
   opacity: 0.35;
 }
 
-/* View Transitions radial clip-path theme reveal */
+/* View Transitions theme updates: radial clip-path on click, cross-fade on cross-tab sync */
 ::view-transition,
 ::view-transition-group(root),
 ::view-transition-image-pair(root),
@@ -200,24 +200,41 @@ dialog:modal::after {
   user-select: none;
 }
 
-::view-transition-old(root),
-::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
-}
-
 .theme-transitioning,
-.theme-transitioning * {
+.theme-transitioning *,
+.theme-sync-transitioning,
+.theme-sync-transitioning * {
   -webkit-user-select: none !important;
   user-select: none !important;
 }
 
-::view-transition-old(root) {
+:root.theme-transitioning::view-transition-old(root),
+:root.theme-transitioning::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+:root.theme-transitioning::view-transition-old(root) {
   z-index: 1;
 }
 
-::view-transition-new(root) {
+:root.theme-transitioning::view-transition-new(root) {
   z-index: 2;
+}
+
+/* Suppress descendant CSS transitions during cross-tab root cross-fade */
+.theme-sync-transitioning,
+.theme-sync-transitioning *,
+.theme-sync-transitioning *::before,
+.theme-sync-transitioning *::after,
+.theme-sync-transitioning dialog::backdrop {
+  transition: none !important;
+}
+
+:root.theme-sync-transitioning::view-transition-old(root),
+:root.theme-sync-transitioning::view-transition-new(root) {
+  animation-duration: 280ms;
+  animation-timing-function: ease-in-out;
 }
 
 ::-webkit-scrollbar {
@@ -274,6 +291,12 @@ dialog:modal::after {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 }
 
