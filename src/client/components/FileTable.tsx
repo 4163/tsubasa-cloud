@@ -1017,6 +1017,7 @@ export function FileTable({
 
       <div
         ref={parentRef}
+        data-file-table-viewport="true"
         {...stylex.props(styles.scrollViewport)}
         onScroll={(e) => {
           if (headerRef.current) {

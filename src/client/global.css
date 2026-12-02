@@ -114,6 +114,21 @@ dialog:modal::after {
   background-color: var(--scrollbar-thumb-hover);
 }
 
+/* Keep the file table horizontal scrollbar clear of the overlaid 6px desktop dither divider */
+[data-file-table-viewport="true"]::-webkit-scrollbar-button:horizontal:start:decrement {
+  display: block;
+  width: 6px;
+  height: 6px;
+  background: transparent;
+}
+
+@media (max-width: 768px) {
+  [data-file-table-viewport="true"]::-webkit-scrollbar-button:horizontal:start:decrement {
+    display: none;
+    width: 0;
+  }
+}
+
 /* Suppress animations and transitions during window resize */
 .resize-animation-stopper,
 .resize-animation-stopper *,
