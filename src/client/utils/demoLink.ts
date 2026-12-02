@@ -1,5 +1,5 @@
 export const DEMO_EXTERNAL_URL = 'https://tsubasa.moe.page/demo/';
-export const DEMO_EXTERNAL_LABEL = 'Pop out';
+export const DEMO_EXTERNAL_LABEL = 'New tab';
 export const GITHUB_REPO_URL = 'https://github.com/4163/tsubasa-cloud';
 
 const DEMO_PATHNAME_PATTERN = /(?:^|\/)demo(?:\/(?:index\.html)?)?$/i;
