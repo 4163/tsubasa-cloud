@@ -52,12 +52,10 @@ const styles = stylex.create({
     width: '100%',
     height: '100%',
     borderWidth: 0,
-  },
-  iframeLight: {
-    colorScheme: 'light',
-  },
-  iframeDark: {
-    colorScheme: 'dark',
+    // Pin `light dark` to break `color-scheme` inheritance from `/` `<html>` so
+    // `prefers-color-scheme` inside the iframe evaluates against the OS theme
+    // rather than the site's pinned theme.
+    colorScheme: 'light dark',
   },
   cover: {
     position: 'absolute',
@@ -77,7 +75,6 @@ export function DemoWindow() {
   const [demoTheme, setDemoTheme] = useState<SiteTheme>(() => resolveInitialDemoTheme());
   const [isReady, setIsReady] = useState(false);
   const canvasStyle = demoTheme === 'dark' ? styles.canvasDark : styles.canvasLight;
-  const iframeSchemeStyle = demoTheme === 'dark' ? styles.iframeDark : styles.iframeLight;
   const frameProps = stylex.props(styles.frame, canvasStyle);
 
   const revealIframe = () => {
@@ -150,7 +147,7 @@ export function DemoWindow() {
         src={siteUrl('/demo/index.html')}
         title="Tsubasa~ Cloud interactive demo"
         onLoad={handleIframeLoad}
-        {...stylex.props(styles.iframe, canvasStyle, iframeSchemeStyle)}
+        {...stylex.props(styles.iframe, canvasStyle)}
       />
       {!isReady && (
         <div
