@@ -23,10 +23,13 @@ function resolveInitialDemoTheme(): SiteTheme {
 
 const styles = stylex.create({
   frame: {
+    position: 'relative',
     boxSizing: 'border-box',
     width: '1280px',
     maxWidth: '100%',
-    height: '720px',
+    height: 'auto',
+    minHeight: '640px',
+    aspectRatio: '16 / 9',
     marginInline: 'auto',
     borderWidth: '1px',
     borderStyle: 'solid',
@@ -37,6 +40,8 @@ const styles = stylex.create({
     '@media (max-width: 768px)': {
       width: '100%',
       height: '540px',
+      minHeight: 0,
+      aspectRatio: 'auto',
     },
   },
   canvasLight: {
@@ -46,7 +51,8 @@ const styles = stylex.create({
     backgroundColor: '#12211d',
   },
   iframe: {
-    position: 'relative',
+    position: 'absolute',
+    inset: 0,
     zIndex: 1,
     display: 'block',
     width: '100%',
