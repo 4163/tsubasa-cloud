@@ -76,7 +76,7 @@ export function parseConflictMode<T extends string>(
 }
 
 export function checkPoolEtag(c: Context, key: string, poolId: number): boolean {
-  const etag = `W/"${key}-r${getPoolRevision(poolId)}"`;
+  const etag = `W/"${encodeURIComponent(key)}-r${getPoolRevision(poolId)}"`;
   c.header('ETag', etag);
   c.header('Cache-Control', 'no-cache');
   return c.req.header('if-none-match') === etag;
