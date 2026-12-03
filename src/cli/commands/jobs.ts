@@ -5,56 +5,25 @@ import {
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
+import { formatBytes, renderTable } from '../lib/format.js';
 import {
-  formatBytes,
-  formatStderrEvent,
-  renderProgressBar,
-  renderTable,
-} from '../lib/format.js';
+  assertJobSucceeded,
+  emitLocalRunNotice,
+  pollJobUntilTerminal,
+  redactFailedItems,
+  redactTargetAccountSummary,
+  renderFailedItemsTable,
+  renderTargetAccountSummaryTable,
+  type JobDetailResponse,
+  type JobRecord,
+} from '../lib/jobWaiter.js';
 import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
 import { resumeLocalUploadJob } from './upload.js';
 
-type JobRecord = {
-  id: string;
-  kind: string;
-  status: string;
-  source: 'persisted' | 'memory';
-  poolId: number | null;
-  sourcePoolId: number | null;
-  accountId: string | null;
-  conflictPolicy: string | null;
-  mode: string | null;
-  totalItems: number;
-  completedItems: number;
-  failedItems: number;
-  skippedItems: number;
-  totalBytes: number;
-  transferredBytes: number;
-  pauseReason: string | null;
-  lastError: string | null;
-  metadata: Record<string, unknown> | null;
-  createdAt: number;
-  updatedAt: number;
-  completedAt: number | null;
-};
-
-interface JobDetailResponse {
-  job: JobRecord;
-  itemSummary: Record<string, number>;
-  activeShareCount: number;
-  items: Array<Record<string, unknown>>;
-}
-
-const ACTIVE_JOB_STATUSES = new Set(['pending', 'queued', 'running']);
-
-function formatAccount(accountId: string | null, showEmails: boolean): string {
+function formatAccount(accountId: string | null | undefined, showEmails: boolean): string {
   if (!accountId) return '-';
   const ref = toAccountRef(accountId);
   return showEmails ? `${ref} (${accountId})` : `${ref} (${maskEmail(accountId)})`;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function handleJobList(ctx: CliContext, args: string[]): Promise<void> {
@@ -155,11 +124,72 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
 
 export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<void> {
   let follow = false;
+  let itemsLimit: number | undefined;
+  let itemsOffset: number | undefined;
+  let itemStatus: string | undefined;
   const positionals: string[] = [];
 
-  for (const token of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
     if (token === '--follow' || token === '-f') {
       follow = true;
+      continue;
+    }
+    if (token === '--failed') {
+      itemStatus = 'failed';
+      continue;
+    }
+    if (token === '--status') {
+      itemStatus = readFlagValue(args, i, '--status').trim().toLowerCase();
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--status=')) {
+      itemStatus = token.slice('--status='.length).trim().toLowerCase();
+      continue;
+    }
+    if (token === '--limit' || token === '--items-limit') {
+      const parsed = Number(readFlagValue(args, i, token));
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new CliError('VALIDATION_ERROR', `Flag ${token} must be an integer between 1 and 500.`, {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      itemsLimit = parsed;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--limit=') || token.startsWith('--items-limit=')) {
+      const raw = token.slice(token.indexOf('=') + 1);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 500.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      itemsLimit = parsed;
+      continue;
+    }
+    if (token === '--offset' || token === '--items-offset') {
+      const parsed = Number(readFlagValue(args, i, token));
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new CliError('VALIDATION_ERROR', `Flag ${token} must be a non-negative integer.`, {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      itemsOffset = parsed;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--offset=') || token.startsWith('--items-offset=')) {
+      const raw = token.slice(token.indexOf('=') + 1);
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new CliError('VALIDATION_ERROR', 'Flag --offset must be a non-negative integer.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      itemsOffset = parsed;
       continue;
     }
     if (token.startsWith('-')) {
@@ -171,56 +201,47 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
   }
 
   if (positionals.length !== 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job status <job-id> [--follow]', {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-
-  const jobId = positionals[0];
-  let detail = await ctx.transport.requestJson<JobDetailResponse>(
-    `/api/jobs/${encodeURIComponent(jobId)}`
-  );
-
-  while (follow && ACTIVE_JOB_STATUSES.has(detail.job.status)) {
-    if (!ctx.flags.quiet) {
-      if (ctx.flags.json) {
-        ctx.stderr.write(
-          formatStderrEvent({
-            event: 'job_progress',
-            jobId: detail.job.id,
-            kind: detail.job.kind,
-            status: detail.job.status,
-            completedItems: detail.job.completedItems,
-            totalItems: detail.job.totalItems,
-            transferredBytes: detail.job.transferredBytes,
-            totalBytes: detail.job.totalBytes,
-          })
-        );
-      } else if (ctx.stderr.isTTY) {
-        ctx.stderr.write(
-          `\r${renderProgressBar({
-            current: detail.job.transferredBytes,
-            total: detail.job.totalBytes,
-            label: `${detail.job.kind}:${detail.job.status}`,
-          })}`
-        );
-      }
-    }
-
-    await sleep(1000);
-    detail = await ctx.transport.requestJson<JobDetailResponse>(
-      `/api/jobs/${encodeURIComponent(jobId)}`
+    throw new CliError(
+      'USAGE_ERROR',
+      'Usage: tsubasa job status <job-id> [--follow] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
+      { exitCode: EXIT_CODES.USAGE }
     );
   }
 
-  if (follow && !ctx.flags.quiet && !ctx.flags.json && ctx.stderr.isTTY) {
-    ctx.stderr.write('\n');
-  }
+  const jobId = positionals[0];
+  const params = new URLSearchParams();
+  if (itemsLimit !== undefined) params.set('itemsLimit', String(itemsLimit));
+  if (itemsOffset !== undefined) params.set('itemsOffset', String(itemsOffset));
+  if (itemStatus) params.set('itemStatus', itemStatus);
+  const qs = params.toString();
+
+  const detail = follow
+    ? await pollJobUntilTerminal(ctx, jobId, {
+        eventName: 'job_progress',
+        queryString: qs || undefined,
+      })
+    : await ctx.transport.requestJson<JobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ''}`
+      );
 
   const j = detail.job;
+  const redactedTargets = redactTargetAccountSummary(
+    detail.targetAccountSummary,
+    ctx.flags.showEmails
+  );
+  const redactedFailed = redactFailedItems(detail.failedItems, ctx.flags.showEmails);
+  const failedTotal = detail.failedItemsTotal ?? j.failedItems;
+  const pagination = detail.itemsPagination ?? {
+    limit: itemsLimit ?? 100,
+    offset: itemsOffset ?? 0,
+    total: j.totalItems,
+    returned: (detail.items ?? []).length,
+    truncated: (detail.items ?? []).length < j.totalItems,
+  };
+
   const lines = [
     `Job ID:      ${j.id}`,
-    `Kind:        ${j.kind} (${j.source})`,
+    `Kind:        ${j.kind} (${j.source ?? 'persisted'})`,
     `Status:      ${j.status}`,
     `Pool:        ${j.poolId ?? '-'}`,
     `Source Pool: ${j.sourcePoolId ?? '-'}`,
@@ -238,6 +259,18 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
   if (j.lastError) {
     lines.push(
       `Last Error:  ${ctx.flags.showEmails ? j.lastError : scrubEmailsInString(j.lastError)}`
+    );
+  }
+  if (redactedTargets.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  }
+  if (redactedFailed.length > 0) {
+    lines.push('', `Failed Items (${failedTotal}):`, renderFailedItemsTable(redactedFailed, failedTotal));
+  }
+  if (pagination.truncated) {
+    lines.push(
+      '',
+      `Showing ${pagination.returned} of ${pagination.total} matching item(s) (offset=${pagination.offset}, limit=${pagination.limit}). Pass --limit / --offset or --failed to inspect more.`
     );
   }
 
@@ -297,6 +330,10 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     {
       ...detail,
       items: redactedItems,
+      itemsPagination: pagination,
+      targetAccountSummary: redactedTargets,
+      failedItems: redactedFailed,
+      failedItemsTotal: failedTotal,
       job: {
         ...j,
         accountRef: j.accountId ? toAccountRef(j.accountId) : null,
@@ -339,7 +376,7 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
   }
 
   if (positionals.length !== 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job resume <job-id> [--detach]', {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job resume <job-id> [--wait|--detach]', {
       exitCode: EXIT_CODES.USAGE,
     });
   }
@@ -370,29 +407,92 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
     return;
   }
 
+  const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace) {
+    emitLocalRunNotice(ctx, `${detail.job.kind} job resume`);
+  }
+
   const res = await ctx.transport.requestJson<Record<string, unknown>>(
     `/api/jobs/${encodeURIComponent(jobId)}/resume`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wait }),
+      body: JSON.stringify({ wait: waitInPlace }),
     }
   );
 
-  const sanitizedRes: Record<string, unknown> = {
-    ...res,
-    ...(typeof res.sourceAccountId === 'string'
-      ? {
-          accountRef: toAccountRef(res.sourceAccountId),
-          sourceAccountId: ctx.flags.showEmails ? res.sourceAccountId : maskEmail(res.sourceAccountId),
-        }
-      : {}),
-  };
+  if (!wait) {
+    const sanitizedRes: Record<string, unknown> = {
+      ...res,
+      ...(typeof res.sourceAccountId === 'string'
+        ? {
+            accountRef: toAccountRef(res.sourceAccountId),
+            sourceAccountId: ctx.flags.showEmails ? res.sourceAccountId : maskEmail(res.sourceAccountId),
+          }
+        : {}),
+    };
+    emitSuccess(
+      ctx,
+      sanitizedRes,
+      `Job ${jobId} resume: status=${String(res.status ?? 'ok')}${res.queued ? ' (queued)' : ''}`
+    );
+    return;
+  }
+
+  const finalDetail = !waitInPlace
+    ? await pollJobUntilTerminal(ctx, jobId, {
+        eventName: 'job_resume_progress',
+        labelPrefix: `resume:${detail.job.kind}`,
+      })
+    : await ctx.transport.requestJson<JobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}`
+      );
+
+  const fj = finalDetail.job;
+  assertJobSucceeded(ctx, {
+    jobId: fj.id,
+    kind: fj.kind,
+    status: fj.status,
+    totalItems: fj.totalItems,
+    completedItems: fj.completedItems,
+    failedItemsCount: fj.failedItems,
+    skippedItems: fj.skippedItems,
+    totalBytes: fj.totalBytes,
+    transferredBytes: fj.transferredBytes,
+    pauseReason: fj.pauseReason,
+    lastError: fj.lastError,
+    targetAccountSummary: finalDetail.targetAccountSummary,
+    failedItems: finalDetail.failedItems,
+    failedItemsTotal: finalDetail.failedItemsTotal ?? fj.failedItems,
+  });
+
+  const redactedTargets = redactTargetAccountSummary(
+    finalDetail.targetAccountSummary,
+    ctx.flags.showEmails
+  );
+  const lines = [
+    `Job ${fj.id} (${fj.kind}) resumed and finished: status=${fj.status}, ${fj.completedItems}/${fj.totalItems} completed, ${formatBytes(fj.transferredBytes)}.`,
+  ];
+  if (redactedTargets.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  }
 
   emitSuccess(
     ctx,
-    sanitizedRes,
-    `Job ${jobId} resume: status=${String(res.status ?? 'ok')}${res.queued ? ' (queued)' : ''}`
+    {
+      jobId: fj.id,
+      kind: fj.kind,
+      status: fj.status,
+      totalItems: fj.totalItems,
+      completedItems: fj.completedItems,
+      failedItems: fj.failedItems,
+      skippedItems: fj.skippedItems,
+      totalBytes: fj.totalBytes,
+      transferredBytes: fj.transferredBytes,
+      queued: false,
+      targetAccountSummary: redactedTargets,
+    },
+    lines.join('\n')
   );
 }
 

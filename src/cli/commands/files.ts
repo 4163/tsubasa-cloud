@@ -14,6 +14,15 @@ import {
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
+import {
+  assertJobSucceeded,
+  emitLocalRunNotice,
+  pollJobUntilTerminal,
+  redactTargetAccountSummary,
+  renderTargetAccountSummaryTable,
+  type FailedJobItemEntry,
+  type TargetAccountSummaryEntry,
+} from '../lib/jobWaiter.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 import { parseRemoteSelector } from '../lib/selectors.js';
 
@@ -737,18 +746,166 @@ async function resolveBatchTargets(
   return { pool: firstPool, paths: resolved.map((r) => r.path) };
 }
 
+interface PathLimitViolation {
+  virtualPath: string;
+  byteLength: number;
+  maxBytes: number;
+  excessBytes: number;
+}
+
+interface PlanConflictEntry {
+  sourcePath: string;
+  destPath: string;
+  existingKind: 'file' | 'folder';
+}
+
+interface SelfNestingWarningEntry {
+  sourcePath: string;
+  destPath: string;
+  message: string;
+}
+
+interface PlanTargetAccountEntry {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+interface CrossPoolMovePlanResponse {
+  canProceed: boolean;
+  blockedReason: string | null;
+  sourcePoolId: number;
+  destPoolId: number;
+  conflictMode: string;
+  totalFiles: number;
+  totalFolders: number;
+  totalBytes: number;
+  skippedFiles: number;
+  conflicts: PlanConflictEntry[];
+  selfNestingWarnings: SelfNestingWarningEntry[];
+  pathLimitViolations: PathLimitViolation[];
+  targetAccountSummary: PlanTargetAccountEntry[];
+  availablePoolHeadroomBytes: number;
+  availableDailyBudgetBytes: number;
+  hasSufficientHeadroom: boolean;
+  dailyCapPauseExpected: boolean;
+  resolvedItems: Array<{
+    sourcePath: string;
+    destPath: string;
+    sizeBytes: number;
+    action: string;
+    targetAccountId: string | null;
+  }>;
+  resolvedItemsTruncated: boolean;
+}
+
+interface SamePoolMovePlanResponse {
+  canProceed: boolean;
+  blockedReason: string | null;
+  poolId: number;
+  targetFolderPath: string;
+  conflictMode: string;
+  totalFiles: number;
+  totalFolders: number;
+  conflicts: PlanConflictEntry[];
+  selfNestingWarnings: SelfNestingWarningEntry[];
+  pathLimitViolations: PathLimitViolation[];
+  resolvedItems: Array<{
+    kind: 'file' | 'folder';
+    sourcePath: string;
+    destPath: string;
+    action: string;
+  }>;
+  resolvedItemsTruncated: boolean;
+}
+
+interface CrossPoolMoveResponse {
+  jobId: string;
+  status: string;
+  sourcePoolId: number;
+  destPoolId: number;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+  queued: boolean;
+  pauseReason?: string | null;
+  lastError: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItemDetails?: FailedJobItemEntry[];
+  failedItemsList?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
+}
+
+const MAX_VIRTUAL_PATH_UTF8_BYTES = 104;
+
+function renderPlanWarningsAndErrors(
+  lines: string[],
+  data: {
+    blockedReason?: string | null;
+    selfNestingWarnings?: readonly SelfNestingWarningEntry[];
+    conflicts?: readonly PlanConflictEntry[];
+    pathLimitViolations?: readonly PathLimitViolation[];
+  }
+): void {
+  if (data.blockedReason) {
+    lines.push(`Blocked:    ${data.blockedReason}`);
+  }
+  if (data.selfNestingWarnings && data.selfNestingWarnings.length > 0) {
+    lines.push('', 'Self-Nesting Warnings:');
+    for (const warning of data.selfNestingWarnings) {
+      lines.push(`  - ${warning.message} (${warning.sourcePath} -> ${warning.destPath})`);
+    }
+  }
+  if (data.conflicts && data.conflicts.length > 0) {
+    lines.push('', `Conflicts (${data.conflicts.length}):`);
+    lines.push(
+      renderTable(
+        data.conflicts.slice(0, 20).map((c) => ({ ...c })),
+        [
+          { key: 'sourcePath', header: 'SOURCE' },
+          { key: 'destPath', header: 'DEST' },
+          { key: 'existingKind', header: 'EXISTING' },
+        ]
+      )
+    );
+  }
+  if (data.pathLimitViolations && data.pathLimitViolations.length > 0) {
+    lines.push('', `Path Limit Violations (${data.pathLimitViolations.length}, max ${MAX_VIRTUAL_PATH_UTF8_BYTES} UTF-8 bytes):`);
+    lines.push(
+      renderTable(
+        data.pathLimitViolations.slice(0, 20).map((v) => ({ ...v })),
+        [
+          { key: 'virtualPath', header: 'PATH' },
+          { key: 'byteLength', header: 'BYTES', align: 'right' },
+          { key: 'excessBytes', header: 'OVER BY', align: 'right' },
+        ]
+      )
+    );
+  }
+}
+
 export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
   let useStdin = false;
   let conflictMode = 'reject';
   let toPoolSelector: string | undefined;
   let wait = true;
   let explicitDetach = false;
+  let merge = false;
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--stdin') {
       useStdin = true;
+      continue;
+    }
+    if (token === '--merge') {
+      merge = true;
       continue;
     }
     if (token === '--to-pool') {
@@ -855,6 +1012,25 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
   }
 
   const srcStats = await Promise.all(srcPaths.map((p) => statRequired(ctx, pool.id, p)));
+  const destStat = await statOptional(ctx, destPool.id, destPath);
+
+  if (merge) {
+    if (
+      srcStats.length !== 1 ||
+      srcStats[0].kind !== 'folder' ||
+      destPath === '/' ||
+      destStat?.kind !== 'folder'
+    ) {
+      throw new CliError(
+        'USAGE_ERROR',
+        'Flag --merge requires a single source folder and an existing non-root destination folder.',
+        {
+          exitCode: EXIT_CODES.USAGE,
+          hint: 'Example: tsubasa mv poolA:/Photos poolB:/Photos --merge',
+        }
+      );
+    }
+  }
 
   if (destPool.id !== pool.id) {
     if (pool.isSharePool || destPool.isSharePool) {
@@ -871,72 +1047,241 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
       path: srcPaths[idx],
     }));
 
-    const destStat = await statOptional(ctx, destPool.id, destPath);
     const useDestDir =
-      items.length > 1 ||
-      destPath === '/' ||
-      destRaw.endsWith('/') ||
-      destStat?.kind === 'folder';
+      !merge &&
+      (items.length > 1 ||
+        destPath === '/' ||
+        destRaw.endsWith('/') ||
+        destStat?.kind === 'folder');
 
     if (ctx.flags.dryRun) {
+      const plan = await ctx.transport.requestJson<CrossPoolMovePlanResponse>(
+        '/api/transfers/cross-pool-move/plan',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sourcePoolId: pool.id,
+            destPoolId: destPool.id,
+            items,
+            ...(useDestDir ? { destDir: destPath } : { destPath }),
+            conflictMode,
+          }),
+        }
+      );
+
+      const redactedTargets = (plan.targetAccountSummary ?? []).map((t) => ({
+        ...t,
+        accountRef: toAccountRef(t.accountId),
+        accountId: ctx.flags.showEmails ? t.accountId : maskEmail(t.accountId),
+      }));
+      const redactedResolved = (plan.resolvedItems ?? []).map((it) => ({
+        ...it,
+        targetAccountRef: it.targetAccountId ? toAccountRef(it.targetAccountId) : null,
+        targetAccountId:
+          it.targetAccountId && !ctx.flags.showEmails
+            ? maskEmail(it.targetAccountId)
+            : it.targetAccountId,
+      }));
+
+      const lines = [
+        `[dry-run] cross-pool mv (${pool.slug} -> ${destPool.slug}:${destPath}${merge ? ', merge' : ''})`,
+        `Can Proceed: ${plan.canProceed ? 'yes' : 'no'} | Conflict Policy: ${plan.conflictMode}`,
+        `Scope:       ${plan.totalFiles} file(s), ${plan.totalFolders} folder(s), ${formatBytes(plan.totalBytes)} (skipped=${plan.skippedFiles})`,
+        `Headroom:    ${formatBytes(plan.availablePoolHeadroomBytes)} (sufficient=${plan.hasSufficientHeadroom}) | 24h Budget: ${formatBytes(plan.availableDailyBudgetBytes)} (pauseExpected=${plan.dailyCapPauseExpected})`,
+      ];
+
+      renderPlanWarningsAndErrors(lines, plan);
+
+      if (redactedTargets.length > 0) {
+        lines.push('', 'Planned Destination Accounts:');
+        lines.push(
+          renderTable(redactedTargets, [
+            { key: 'accountRef', header: 'REF' },
+            { key: 'accountId', header: 'ACCOUNT' },
+            { key: 'filesCount', header: 'FILES', align: 'right' },
+            { key: 'bytesAllocated', header: 'BYTES', align: 'right', format: (r) => formatBytes(r.bytesAllocated) },
+            { key: 'headroomBeforeBytes', header: 'HEADROOM BEFORE', align: 'right', format: (r) => formatBytes(r.headroomBeforeBytes) },
+            { key: 'headroomAfterBytes', header: 'HEADROOM AFTER', align: 'right', format: (r) => formatBytes(r.headroomAfterBytes) },
+          ])
+        );
+      }
+
+      if (redactedResolved.length > 0) {
+        lines.push('', `Resolved Items (${redactedResolved.length}${plan.resolvedItemsTruncated ? '+' : ''}):`);
+        lines.push(
+          renderTable(
+            redactedResolved.slice(0, 25),
+            [
+              { key: 'action', header: 'ACTION' },
+              { key: 'sourcePath', header: 'SOURCE' },
+              { key: 'destPath', header: 'DEST' },
+              { key: 'sizeBytes', header: 'SIZE', align: 'right', format: (r) => formatBytes(r.sizeBytes) },
+              { key: 'targetAccountRef', header: 'TARGET', format: (r) => r.targetAccountRef ?? '-' },
+            ]
+          )
+        );
+        if (plan.resolvedItemsTruncated || redactedResolved.length > 25) {
+          lines.push(`Showing ${Math.min(25, redactedResolved.length)} of ${plan.totalFiles} planned item(s).`);
+        }
+      }
+
       emitSuccess(
         ctx,
         {
           dryRun: true,
           action: 'cross_pool_move',
-          sourcePoolId: pool.id,
           sourcePoolSlug: pool.slug,
-          destPoolId: destPool.id,
           destPoolSlug: destPool.slug,
-          items,
-          ...(useDestDir ? { destDir: destPath } : { destPath }),
-          conflictMode,
+          merge,
+          ...plan,
+          targetAccountSummary: redactedTargets,
+          resolvedItems: redactedResolved,
         },
-        `[dry-run] cross-pool mv ${items.length} item(s): ${pool.slug} -> ${destPool.slug}:${destPath}`
+        lines.join('\n')
       );
       return;
     }
 
-    const moveRes = await ctx.transport.requestJson<{
-      jobId: string;
-      status: string;
-      sourcePoolId: number;
-      destPoolId: number;
-      totalItems: number;
-      completedItems: number;
-      failedItems: number;
-      skippedItems: number;
-      totalBytes: number;
-      transferredBytes: number;
-      queued: boolean;
-      lastError: string | null;
-    }>('/api/transfers/cross-pool-move', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const waitInPlace = ctx.transport.mode === 'local';
+    if (waitInPlace) {
+      emitLocalRunNotice(ctx, 'cross-pool move');
+    }
+
+    const moveRes = await ctx.transport.requestJson<CrossPoolMoveResponse>(
+      '/api/transfers/cross-pool-move',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourcePoolId: pool.id,
+          destPoolId: destPool.id,
+          items,
+          ...(useDestDir ? { destDir: destPath } : { destPath }),
+          conflictMode,
+          wait: waitInPlace,
+        }),
+      }
+    );
+
+    if (!wait) {
+      emitSuccess(
+        ctx,
+        {
+          action: 'cross_pool_move',
+          sourcePoolSlug: pool.slug,
+          destPoolSlug: destPool.slug,
+          ...moveRes,
+        },
+        `Cross-pool move job ${moveRes.jobId} (${moveRes.status}): ${moveRes.completedItems}/${moveRes.totalItems} item(s), ${formatBytes(moveRes.transferredBytes)}${moveRes.queued ? ' [queued]' : ''}`
+      );
+      return;
+    }
+
+    let finalStatus = moveRes.status;
+    let totalItems = moveRes.totalItems;
+    let completedItems = moveRes.completedItems;
+    let failedItemsCount = typeof moveRes.failedItems === 'number' ? moveRes.failedItems : 0;
+    let skippedItems = moveRes.skippedItems;
+    let totalBytes = moveRes.totalBytes;
+    let transferredBytes = moveRes.transferredBytes;
+    let pauseReason = moveRes.pauseReason ?? null;
+    let lastError = moveRes.lastError;
+    let targetAccountSummary = moveRes.targetAccountSummary;
+    let failedItemsList: FailedJobItemEntry[] | undefined =
+      Array.isArray(moveRes.failedItems)
+        ? (moveRes.failedItems as unknown as FailedJobItemEntry[])
+        : moveRes.failedItemDetails ?? moveRes.failedItemsList;
+    let failedItemsTotal = moveRes.failedItemsTotal ?? failedItemsCount;
+
+    if (!waitInPlace && moveRes.jobId) {
+      const detail = await pollJobUntilTerminal(ctx, moveRes.jobId, {
+        eventName: 'mv_progress',
+        labelPrefix: 'mv',
+      });
+      finalStatus = detail.job.status;
+      totalItems = detail.job.totalItems;
+      completedItems = detail.job.completedItems;
+      failedItemsCount = detail.job.failedItems;
+      skippedItems = detail.job.skippedItems;
+      totalBytes = detail.job.totalBytes;
+      transferredBytes = detail.job.transferredBytes;
+      pauseReason = detail.job.pauseReason;
+      lastError = detail.job.lastError;
+      targetAccountSummary = detail.targetAccountSummary;
+      failedItemsList = detail.failedItems;
+      failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+    } else if (
+      waitInPlace &&
+      moveRes.jobId &&
+      (finalStatus !== 'completed' || failedItemsCount > 0) &&
+      (!failedItemsList || failedItemsList.length === 0)
+    ) {
+      const detail = await ctx.transport.requestJson<{
+        targetAccountSummary?: TargetAccountSummaryEntry[];
+        failedItems?: FailedJobItemEntry[];
+        failedItemsTotal?: number;
+      }>(`/api/jobs/${encodeURIComponent(moveRes.jobId)}`);
+      targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
+      failedItemsList = detail.failedItems;
+      failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
+    }
+
+    assertJobSucceeded(ctx, {
+      jobId: moveRes.jobId,
+      kind: 'cross_pool_move',
+      status: finalStatus,
+      totalItems,
+      completedItems,
+      failedItemsCount,
+      skippedItems,
+      totalBytes,
+      transferredBytes,
+      pauseReason,
+      lastError,
+      targetAccountSummary,
+      failedItems: failedItemsList,
+      failedItemsTotal,
+      extraDetails: {
         sourcePoolId: pool.id,
+        sourcePoolSlug: pool.slug,
         destPoolId: destPool.id,
-        items,
-        ...(useDestDir ? { destDir: destPath } : { destPath }),
-        conflictMode,
-        wait,
-      }),
+        destPoolSlug: destPool.slug,
+      },
     });
+
+    const redactedTargets = redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails);
+    const lines = [
+      `Cross-pool move job ${moveRes.jobId} (${finalStatus}): ${completedItems}/${totalItems} item(s), ${formatBytes(transferredBytes)}`,
+    ];
+    if (redactedTargets.length > 0) {
+      lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+    }
 
     emitSuccess(
       ctx,
       {
         action: 'cross_pool_move',
+        jobId: moveRes.jobId,
+        status: finalStatus,
+        sourcePoolId: pool.id,
         sourcePoolSlug: pool.slug,
+        destPoolId: destPool.id,
         destPoolSlug: destPool.slug,
-        ...moveRes,
+        totalItems,
+        completedItems,
+        failedItems: failedItemsCount,
+        skippedItems,
+        totalBytes,
+        transferredBytes,
+        queued: false,
+        lastError,
+        targetAccountSummary: redactedTargets,
       },
-      `Cross-pool move job ${moveRes.jobId} (${moveRes.status}): ${moveRes.completedItems}/${moveRes.totalItems} item(s), ${formatBytes(moveRes.transferredBytes)}${moveRes.queued ? ' [queued]' : ''}`
+      lines.join('\n')
     );
     return;
   }
-
-  const destStat = await statOptional(ctx, pool.id, destPath);
 
   if (srcStats.length === 1) {
     const srcStat = srcStats[0];
@@ -953,23 +1298,45 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
     const destBasename = path.posix.basename(destPath);
     const srcBasename = path.posix.basename(srcPath);
 
-    const isMoveIntoFolder = destPath === '/' || destStat?.kind === 'folder';
+    const isMoveIntoFolder = merge || destPath === '/' || destStat?.kind === 'folder';
     const isSameParentRename = !isMoveIntoFolder && srcParent === destParent;
 
     if (isSameParentRename) {
       if (ctx.flags.dryRun) {
+        const byteLength = Buffer.byteLength(destPath, 'utf8');
+        const pathLimitViolations: PathLimitViolation[] =
+          byteLength > MAX_VIRTUAL_PATH_UTF8_BYTES
+            ? [
+                {
+                  virtualPath: destPath,
+                  byteLength,
+                  maxBytes: MAX_VIRTUAL_PATH_UTF8_BYTES,
+                  excessBytes: byteLength - MAX_VIRTUAL_PATH_UTF8_BYTES,
+                },
+              ]
+            : [];
+        const conflicts: PlanConflictEntry[] = destStat
+          ? [{ sourcePath: srcPath, destPath, existingKind: destStat.kind }]
+          : [];
+        const canProceed = conflicts.length === 0 && pathLimitViolations.length === 0;
+        const lines = [`[dry-run] rename ${pool.slug}:${srcPath} -> ${destPath}`];
+        lines.push(`Can Proceed: ${canProceed ? 'yes' : 'no'}`);
+        renderPlanWarningsAndErrors(lines, { conflicts, pathLimitViolations });
         emitSuccess(
           ctx,
           {
             dryRun: true,
             action: 'rename',
+            canProceed,
             poolId: pool.id,
             poolSlug: pool.slug,
             kind: srcStat.kind,
             oldPath: srcPath,
             newPath: destPath,
+            conflicts,
+            pathLimitViolations,
           },
-          `[dry-run] rename ${pool.slug}:${srcPath} -> ${destPath}`
+          lines.join('\n')
         );
         return;
       }
@@ -1010,19 +1377,50 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
 
     const needsRenameAfterMove = !isMoveIntoFolder && destBasename !== srcBasename;
     if (ctx.flags.dryRun) {
+      const plan = await ctx.transport.requestJson<SamePoolMovePlanResponse>(
+        '/api/items/move/plan',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: [{ kind: srcStat.kind, id: srcId }],
+            targetFolderPath,
+            poolId: pool.id,
+            conflictMode,
+            ...(merge ? { mergeIntoTarget: true } : {}),
+          }),
+        }
+      );
+
+      const lines = [
+        `[dry-run] mv ${pool.slug}:${srcPath} -> ${destPath}${merge ? ' (merge)' : ''}`,
+        `Can Proceed: ${plan.canProceed ? 'yes' : 'no'} | Scope: ${plan.totalFiles} file(s), ${plan.totalFolders} folder(s)`,
+      ];
+      renderPlanWarningsAndErrors(lines, plan);
+      if (plan.resolvedItems.length > 0) {
+        lines.push('', `Resolved Items (${plan.resolvedItems.length}${plan.resolvedItemsTruncated ? '+' : ''}):`);
+        lines.push(
+          renderTable(plan.resolvedItems.slice(0, 25), [
+            { key: 'action', header: 'ACTION' },
+            { key: 'kind', header: 'KIND' },
+            { key: 'sourcePath', header: 'SOURCE' },
+            { key: 'destPath', header: 'DEST' },
+          ])
+        );
+      }
+
       emitSuccess(
         ctx,
         {
           dryRun: true,
           action: 'move',
-          poolId: pool.id,
           poolSlug: pool.slug,
           sources: srcPaths,
-          targetFolderPath,
+          merge,
           renameTo: needsRenameAfterMove ? destBasename : null,
-          conflictMode,
+          ...plan,
         },
-        `[dry-run] mv ${pool.slug}:${srcPath} -> ${destPath}`
+        lines.join('\n')
       );
       return;
     }
@@ -1039,6 +1437,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
           targetFolderPath,
           poolId: pool.id,
           conflictMode,
+          ...(merge ? { mergeIntoTarget: true } : {}),
         }),
       }
     );
@@ -1069,7 +1468,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
 
     emitSuccess(
       ctx,
-      { action: 'move', poolId: pool.id, poolSlug: pool.slug, targetFolderPath, results },
+      { action: 'move', poolId: pool.id, poolSlug: pool.slug, targetFolderPath, merge, results },
       `Moved ${pool.slug}:${srcPath} -> ${destPath}`
     );
     return;
@@ -1089,18 +1488,46 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
   }));
 
   if (ctx.flags.dryRun) {
+    const plan = await ctx.transport.requestJson<SamePoolMovePlanResponse>(
+      '/api/items/move/plan',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items,
+          targetFolderPath: destPath,
+          poolId: pool.id,
+          conflictMode,
+        }),
+      }
+    );
+    const lines = [
+      `[dry-run] mv ${srcPaths.length} item(s) -> ${pool.slug}:${destPath}`,
+      `Can Proceed: ${plan.canProceed ? 'yes' : 'no'} | Scope: ${plan.totalFiles} file(s), ${plan.totalFolders} folder(s)`,
+    ];
+    renderPlanWarningsAndErrors(lines, plan);
+    if (plan.resolvedItems.length > 0) {
+      lines.push('', `Resolved Items (${plan.resolvedItems.length}${plan.resolvedItemsTruncated ? '+' : ''}):`);
+      lines.push(
+        renderTable(plan.resolvedItems.slice(0, 25), [
+          { key: 'action', header: 'ACTION' },
+          { key: 'kind', header: 'KIND' },
+          { key: 'sourcePath', header: 'SOURCE' },
+          { key: 'destPath', header: 'DEST' },
+        ])
+      );
+    }
+
     emitSuccess(
       ctx,
       {
         dryRun: true,
         action: 'move',
-        poolId: pool.id,
         poolSlug: pool.slug,
         sources: srcPaths,
-        targetFolderPath: destPath,
-        conflictMode,
+        ...plan,
       },
-      `[dry-run] mv ${srcPaths.length} item(s) -> ${pool.slug}:${destPath}`
+      lines.join('\n')
     );
     return;
   }

@@ -65,6 +65,7 @@ interface StoredShareLink {
 
 interface LocalAuditResponse {
   ok: boolean;
+  poolId?: number | null;
   integrity: { ok: boolean; messages: string[] };
   orphanFolderFiles: Array<{ id: string; poolId: number; virtualPath: string; folderId: string }>;
   orphanAccountFiles: Array<{ id: string; poolId: number; virtualPath: string; accountId: string }>;
@@ -1135,9 +1136,11 @@ export async function handleAudit(ctx: CliContext, args: string[]): Promise<void
       );
     }
 
-    const audit = await ctx.transport.requestJson<LocalAuditResponse>('/api/sync/audit/local');
+    const scopedPool = ctx.flags.pool ? await resolvePoolArg(ctx) : null;
+    const qs = scopedPool ? `?poolId=${scopedPool.id}` : '';
+    const audit = await ctx.transport.requestJson<LocalAuditResponse>(`/api/sync/audit/local${qs}`);
     const lines = [
-      `Local Audit: ${audit.ok ? 'OK' : 'ISSUES FOUND'}`,
+      `Local Audit${scopedPool ? ` (pool: ${scopedPool.slug}, id=${scopedPool.id})` : ''}: ${audit.ok ? 'OK' : 'ISSUES FOUND'}`,
       `SQLite Integrity: ${audit.integrity.ok ? 'ok' : audit.integrity.messages.join('; ')}`,
       `Orphan Folder Files: ${audit.orphanFolderFiles.length}`,
       `Orphan Account Files: ${audit.orphanAccountFiles.length}`,
@@ -1164,7 +1167,15 @@ export async function handleAudit(ctx: CliContext, args: string[]): Promise<void
       );
     }
 
-    emitSuccess(ctx, { mode: 'local', ...audit }, lines.join('\n'));
+    emitSuccess(
+      ctx,
+      {
+        mode: 'local',
+        ...(scopedPool ? { poolSlug: scopedPool.slug } : {}),
+        ...audit,
+      },
+      lines.join('\n')
+    );
     return;
   }
 

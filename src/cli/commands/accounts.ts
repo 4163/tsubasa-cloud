@@ -8,6 +8,15 @@ import {
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
+import {
+  assertJobSucceeded,
+  emitLocalRunNotice,
+  pollJobUntilTerminal,
+  redactTargetAccountSummary,
+  renderTargetAccountSummaryTable,
+  type FailedJobItemEntry,
+  type TargetAccountSummaryEntry,
+} from '../lib/jobWaiter.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 import { resolveAccountSelector, type AccountCandidate } from '../lib/selectors.js';
 
@@ -453,8 +462,35 @@ export async function handleAccountDisable(ctx: CliContext, args: string[]): Pro
   return toggleAccountEnabled(ctx, args, false);
 }
 
+interface EvacuatePlanTargetEntry {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+interface EvacuatePlanResponse {
+  canProceed: boolean;
+  blockedReason: string | null;
+  sourceAccountId: string;
+  poolId: number;
+  totalItems: number;
+  totalBytes: number;
+  willDisableSource: boolean;
+  targetAccountSummary: EvacuatePlanTargetEntry[];
+  availableDailyBudgetBytes: number;
+  dailyCapPauseExpected: boolean;
+  pathLimitViolations: Array<{
+    virtualPath: string;
+    byteLength: number;
+    maxBytes: number;
+    excessBytes: number;
+  }>;
+}
+
 interface EvacuateResponse {
-  jobId: string;
+  jobId: string | null;
   status: string;
   sourceAccountId: string;
   poolId: number;
@@ -465,26 +501,94 @@ interface EvacuateResponse {
   bytesMoved: number;
   removed: boolean;
   queued: boolean;
+  pauseReason?: string | null;
   lastError: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItemDetails?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
 }
 
 interface RemoveAccountResponse {
   sourceAccountId: string;
+  status?: string;
   filesMoved: number;
+  failedItems?: number;
   bytesMoved: number;
   transfers: unknown[];
   removed: boolean;
   queued: boolean;
-  jobId?: string;
+  jobId?: string | null;
   filesQueued?: number;
+  lastError?: string | null;
+}
+
+function renderEvacuatePlanHuman(
+  ctx: CliContext,
+  acc: ResolvedAccount,
+  masked: string,
+  plan: EvacuatePlanResponse,
+  actionLabel: string
+): {
+  lines: string[];
+  redactedTargets: Array<EvacuatePlanTargetEntry & { accountRef: string }>;
+} {
+  const redactedTargets = (plan.targetAccountSummary ?? []).map((t) => ({
+    ...t,
+    accountRef: toAccountRef(t.accountId),
+    accountId: ctx.flags.showEmails ? t.accountId : maskEmail(t.accountId),
+  }));
+
+  const lines = [
+    `[dry-run] ${actionLabel} ${acc.accountRef} (${masked}) in pool ${plan.poolId}`,
+    `Can Proceed:  ${plan.canProceed ? 'yes' : 'no'} | Will Disable Source: ${plan.willDisableSource ? 'yes' : 'no'}`,
+    `Scope:        ${plan.totalItems} file(s), ${formatBytes(plan.totalBytes)}`,
+    `24h Budget:   ${formatBytes(plan.availableDailyBudgetBytes)} (pauseExpected=${plan.dailyCapPauseExpected})`,
+  ];
+
+  if (plan.blockedReason) {
+    lines.push(`Blocked:      ${plan.blockedReason}`);
+  }
+
+  if (plan.pathLimitViolations && plan.pathLimitViolations.length > 0) {
+    lines.push('', `Path Limit Violations (${plan.pathLimitViolations.length}):`);
+    lines.push(
+      renderTable(
+        plan.pathLimitViolations.slice(0, 20).map((v) => ({ ...v })),
+        [
+          { key: 'virtualPath', header: 'PATH' },
+          { key: 'byteLength', header: 'BYTES', align: 'right' },
+          { key: 'excessBytes', header: 'OVER BY', align: 'right' },
+        ]
+      )
+    );
+  }
+
+  if (redactedTargets.length > 0) {
+    lines.push('', 'Planned Destination Accounts:');
+    lines.push(
+      renderTable(redactedTargets, [
+        { key: 'accountRef', header: 'REF' },
+        { key: 'accountId', header: 'ACCOUNT' },
+        { key: 'filesCount', header: 'FILES', align: 'right' },
+        { key: 'bytesAllocated', header: 'BYTES', align: 'right', format: (r) => formatBytes(r.bytesAllocated) },
+        { key: 'headroomBeforeBytes', header: 'HEADROOM BEFORE', align: 'right', format: (r) => formatBytes(r.headroomBeforeBytes) },
+        { key: 'headroomAfterBytes', header: 'HEADROOM AFTER', align: 'right', format: (r) => formatBytes(r.headroomAfterBytes) },
+      ])
+    );
+  }
+
+  return { lines, redactedTargets };
 }
 
 export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Promise<void> {
-  let wait = false;
+  let wait = true;
   let explicitDetach = false;
+  let keepEnabled = false;
+  let targetAccountSelector: string | undefined;
   const positionals: string[] = [];
 
-  for (const token of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
     if (token === '--wait') {
       wait = true;
       explicitDetach = false;
@@ -493,6 +597,25 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
     if (token === '--detach') {
       wait = false;
       explicitDetach = true;
+      continue;
+    }
+    if (token === '--keep-enabled') {
+      keepEnabled = true;
+      continue;
+    }
+    if (token === '--to') {
+      targetAccountSelector = readFlagValue(args, i, '--to');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--to=')) {
+      const value = token.slice('--to='.length).trim();
+      if (!value) {
+        throw new CliError('USAGE_ERROR', 'Flag --to requires a non-empty account selector.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      targetAccountSelector = value;
       continue;
     }
     if (token.startsWith('-')) {
@@ -509,34 +632,79 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
       hint: 'Start the Tsubasa server for detached background jobs, or omit --detach.',
     });
   }
-  if (ctx.transport.mode === 'local') {
-    wait = true;
-  }
 
   if (positionals.length !== 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa account evacuate <account> [--wait]', {
-      exitCode: EXIT_CODES.USAGE,
-    });
+    throw new CliError(
+      'USAGE_ERROR',
+      'Usage: tsubasa account evacuate <account> [--to <account>] [--keep-enabled] [--wait|--detach]',
+      { exitCode: EXIT_CODES.USAGE }
+    );
   }
 
   const acc = await resolveAccountArg(ctx, positionals[0]);
   const masked = ctx.flags.showEmails ? acc.email : maskEmail(acc.email);
 
+  let targetAcc: ResolvedAccount | null = null;
+  if (targetAccountSelector) {
+    targetAcc = await resolveAccountArg(ctx, targetAccountSelector);
+    if (targetAcc.accountId === acc.accountId) {
+      throw new CliError(
+        'VALIDATION_ERROR',
+        'Destination account (--to) must be different from the source account.',
+        { exitCode: EXIT_CODES.USAGE }
+      );
+    }
+    if (targetAcc.poolId !== acc.poolId) {
+      throw new CliError(
+        'VALIDATION_ERROR',
+        `Destination account ${targetAcc.accountRef} belongs to pool ${targetAcc.poolId}, not pool ${acc.poolId}.`,
+        { exitCode: EXIT_CODES.USAGE }
+      );
+    }
+  }
+
   if (ctx.flags.dryRun) {
+    const plan = await ctx.transport.requestJson<EvacuatePlanResponse>(
+      `/api/accounts/${encodeURIComponent(acc.accountId)}/evacuate/plan`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(targetAcc ? { targetAccountId: targetAcc.accountId } : {}),
+          keepEnabled,
+          removeAfter: false,
+        }),
+      }
+    );
+
+    const { lines, redactedTargets } = renderEvacuatePlanHuman(
+      ctx,
+      acc,
+      masked,
+      plan,
+      'evacuate account'
+    );
+
     emitSuccess(
       ctx,
       {
         dryRun: true,
         action: 'account evacuate',
         accountRef: acc.accountRef,
-        accountId: acc.accountId,
-        poolId: acc.poolId,
+        ...(targetAcc ? { targetAccountRef: targetAcc.accountRef } : {}),
+        keepEnabled,
         wait,
-        canSwitchPool: acc.canSwitchPool,
+        ...plan,
+        targetAccountSummary: redactedTargets,
       },
-      `[dry-run] evacuate account ${acc.accountRef} (${masked}) in pool ${acc.poolId}`
+      lines.join('\n')
     );
     return;
+  }
+
+  const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace) {
+    emitLocalRunNotice(ctx, 'account evacuation');
   }
 
   const res = await ctx.transport.requestJson<EvacuateResponse>(
@@ -544,25 +712,126 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wait, removeAfter: false }),
+      body: JSON.stringify({
+        wait: waitInPlace,
+        removeAfter: false,
+        ...(targetAcc ? { targetAccountId: targetAcc.accountId } : {}),
+        ...(keepEnabled ? { keepEnabled: true } : {}),
+      }),
     }
   );
 
-  const payload = {
-    accountRef: acc.accountRef,
-    ...res,
-  };
+  if (!wait) {
+    emitSuccess(
+      ctx,
+      { accountRef: acc.accountRef, ...res },
+      `Evacuation job ${res.jobId ?? '-'} (${res.status}) for ${acc.accountRef} (${masked}): moved ${res.filesMoved}/${res.totalItems} file(s), ${formatBytes(res.bytesMoved)}${res.queued ? ' [queued]' : ''}.`
+    );
+    return;
+  }
+
+  let finalStatus = res.status;
+  let totalItems = res.totalItems;
+  let filesMoved = res.filesMoved;
+  let failedItemsCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
+  let totalBytes = res.totalBytes;
+  let bytesMoved = res.bytesMoved;
+  let pauseReason = res.pauseReason ?? null;
+  let lastError = res.lastError;
+  let targetAccountSummary = res.targetAccountSummary;
+  let failedItemsList: FailedJobItemEntry[] | undefined =
+    Array.isArray(res.failedItems)
+      ? (res.failedItems as unknown as FailedJobItemEntry[])
+      : res.failedItemDetails;
+  let failedItemsTotal = res.failedItemsTotal ?? failedItemsCount;
+
+  if (!waitInPlace && res.jobId) {
+    const detail = await pollJobUntilTerminal(ctx, res.jobId, {
+      eventName: 'evacuate_progress',
+      labelPrefix: 'evacuate',
+    });
+    finalStatus = detail.job.status;
+    totalItems = detail.job.totalItems;
+    filesMoved = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    totalBytes = detail.job.totalBytes;
+    bytesMoved = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItemsList = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  } else if (
+    waitInPlace &&
+    res.jobId &&
+    (finalStatus !== 'completed' || failedItemsCount > 0) &&
+    (!failedItemsList || failedItemsList.length === 0)
+  ) {
+    const detail = await ctx.transport.requestJson<{
+      targetAccountSummary?: TargetAccountSummaryEntry[];
+      failedItems?: FailedJobItemEntry[];
+      failedItemsTotal?: number;
+    }>(`/api/jobs/${encodeURIComponent(res.jobId)}`);
+    targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
+    failedItemsList = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
+  }
+
+  assertJobSucceeded(ctx, {
+    jobId: res.jobId,
+    kind: 'account_evacuate',
+    status: finalStatus,
+    totalItems,
+    completedItems: filesMoved,
+    failedItemsCount,
+    totalBytes,
+    transferredBytes: bytesMoved,
+    pauseReason,
+    lastError,
+    targetAccountSummary,
+    failedItems: failedItemsList,
+    failedItemsTotal,
+    extraDetails: {
+      accountRef: acc.accountRef,
+      sourceAccountId: acc.accountId,
+      poolId: res.poolId,
+    },
+  });
+
+  const redactedTargets = redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails);
+  const lines = [
+    `Evacuation job ${res.jobId ?? '-'} (${finalStatus}) for ${acc.accountRef} (${masked}): moved ${filesMoved}/${totalItems} file(s), ${formatBytes(bytesMoved)}.`,
+  ];
+  if (redactedTargets.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  }
 
   emitSuccess(
     ctx,
-    payload,
-    `Evacuation job ${res.jobId} (${res.status}) for ${acc.accountRef} (${masked}): moved ${res.filesMoved}/${res.totalItems} file(s), ${formatBytes(res.bytesMoved)}${res.queued ? ' [queued]' : ''}.`
+    {
+      accountRef: acc.accountRef,
+      jobId: res.jobId,
+      status: finalStatus,
+      sourceAccountId: res.sourceAccountId,
+      poolId: res.poolId,
+      totalItems,
+      filesMoved,
+      failedItems: failedItemsCount,
+      totalBytes,
+      bytesMoved,
+      removed: res.removed,
+      queued: false,
+      keepEnabled,
+      lastError,
+      targetAccountSummary: redactedTargets,
+    },
+    lines.join('\n')
   );
 }
 
 export async function handleAccountRemove(ctx: CliContext, args: string[]): Promise<void> {
   let evacuate = false;
-  let wait = false;
+  let wait = true;
   let explicitDetach = false;
   const positionals: string[] = [];
 
@@ -595,14 +864,11 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
       hint: 'Start the Tsubasa server for detached background jobs, or omit --detach.',
     });
   }
-  if (ctx.transport.mode === 'local') {
-    wait = true;
-  }
 
   if (positionals.length !== 1) {
     throw new CliError(
       'USAGE_ERROR',
-      'Usage: tsubasa account remove <account> [--evacuate] [--yes] [--wait]',
+      'Usage: tsubasa account remove <account> [--evacuate] [--yes] [--wait|--detach]',
       { exitCode: EXIT_CODES.USAGE }
     );
   }
@@ -622,6 +888,39 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
   }
 
   if (ctx.flags.dryRun) {
+    if (!acc.canSwitchPool && evacuate) {
+      const plan = await ctx.transport.requestJson<EvacuatePlanResponse>(
+        `/api/accounts/${encodeURIComponent(acc.accountId)}/evacuate/plan`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ removeAfter: true }),
+        }
+      );
+      const { lines, redactedTargets } = renderEvacuatePlanHuman(
+        ctx,
+        acc,
+        masked,
+        plan,
+        'remove account (with evacuation)'
+      );
+      emitSuccess(
+        ctx,
+        {
+          dryRun: true,
+          action: 'account remove',
+          accountRef: acc.accountRef,
+          requiresEvacuation: true,
+          evacuate,
+          wait,
+          ...plan,
+          targetAccountSummary: redactedTargets,
+        },
+        lines.join('\n')
+      );
+      return;
+    }
+
     emitSuccess(
       ctx,
       {
@@ -644,28 +943,116 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
     `remove account ${acc.accountRef} (${masked})${!acc.canSwitchPool ? ' after evacuating its files' : ''}`
   );
 
+  const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace && !acc.canSwitchPool) {
+    emitLocalRunNotice(ctx, 'account evacuation and removal');
+  }
+
   const res = await ctx.transport.requestJson<RemoveAccountResponse>(
-    `/api/accounts/${encodeURIComponent(acc.accountId)}${wait ? '?wait=true' : ''}`,
+    `/api/accounts/${encodeURIComponent(acc.accountId)}${waitInPlace ? '?wait=true' : ''}`,
     { method: 'DELETE' }
   );
 
-  const payload = {
-    accountRef: acc.accountRef,
-    ...res,
-  };
-
-  if (res.queued) {
+  if (res.queued && !wait) {
     emitSuccess(
       ctx,
-      payload,
+      { accountRef: acc.accountRef, ...res },
       `Queued evacuation & removal for ${acc.accountRef} (${masked}), jobId=${res.jobId ?? '-'}, filesQueued=${res.filesQueued ?? 0}.`
     );
     return;
   }
 
+  if (res.queued && wait && res.jobId) {
+    const detail = await pollJobUntilTerminal(ctx, res.jobId, {
+      eventName: 'remove_evacuate_progress',
+      labelPrefix: 'remove',
+    });
+    assertJobSucceeded(ctx, {
+      jobId: detail.job.id,
+      kind: 'account_evacuate',
+      status: detail.job.status,
+      totalItems: detail.job.totalItems,
+      completedItems: detail.job.completedItems,
+      failedItemsCount: detail.job.failedItems,
+      totalBytes: detail.job.totalBytes,
+      transferredBytes: detail.job.transferredBytes,
+      pauseReason: detail.job.pauseReason,
+      lastError: detail.job.lastError,
+      targetAccountSummary: detail.targetAccountSummary,
+      failedItems: detail.failedItems,
+      failedItemsTotal: detail.failedItemsTotal ?? detail.job.failedItems,
+      extraDetails: { accountRef: acc.accountRef, sourceAccountId: acc.accountId },
+    });
+
+    const redactedTargets = redactTargetAccountSummary(
+      detail.targetAccountSummary,
+      ctx.flags.showEmails
+    );
+    const lines = [
+      `Removed account ${acc.accountRef} (${masked}) (moved ${detail.job.completedItems} file(s), ${formatBytes(detail.job.transferredBytes)}).`,
+    ];
+    if (redactedTargets.length > 0) {
+      lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+    }
+
+    emitSuccess(
+      ctx,
+      {
+        accountRef: acc.accountRef,
+        sourceAccountId: acc.accountId,
+        jobId: detail.job.id,
+        status: detail.job.status,
+        filesMoved: detail.job.completedItems,
+        bytesMoved: detail.job.transferredBytes,
+        removed: true,
+        queued: false,
+        targetAccountSummary: redactedTargets,
+      },
+      lines.join('\n')
+    );
+    return;
+  }
+
+  const localFailedCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
+  if (
+    (res.status && res.status !== 'completed') ||
+    localFailedCount > 0 ||
+    (!res.removed && !res.queued)
+  ) {
+    let targetAccountSummary: TargetAccountSummaryEntry[] | undefined;
+    let failedItems: FailedJobItemEntry[] | undefined;
+    let failedItemsTotal = localFailedCount;
+    if (res.jobId) {
+      const detail = await ctx.transport.requestJson<{
+        targetAccountSummary?: TargetAccountSummaryEntry[];
+        failedItems?: FailedJobItemEntry[];
+        failedItemsTotal?: number;
+      }>(`/api/jobs/${encodeURIComponent(res.jobId)}`);
+      targetAccountSummary = detail.targetAccountSummary;
+      failedItems = detail.failedItems;
+      failedItemsTotal = detail.failedItemsTotal ?? localFailedCount;
+    }
+
+    assertJobSucceeded(ctx, {
+      jobId: res.jobId ?? null,
+      kind: 'account_evacuate',
+      status: res.status ?? 'failed',
+      totalItems: res.filesMoved + localFailedCount,
+      completedItems: res.filesMoved,
+      failedItemsCount: localFailedCount,
+      totalBytes: res.bytesMoved,
+      transferredBytes: res.bytesMoved,
+      lastError: res.lastError ?? null,
+      targetAccountSummary,
+      failedItems,
+      failedItemsTotal,
+      extraDetails: { accountRef: acc.accountRef, sourceAccountId: acc.accountId },
+    });
+  }
+
   emitSuccess(
     ctx,
-    payload,
+    { accountRef: acc.accountRef, ...res },
     `Removed account ${acc.accountRef} (${masked})${res.filesMoved > 0 ? ` (moved ${res.filesMoved} file(s), ${formatBytes(res.bytesMoved)})` : ''}.`
   );
 }

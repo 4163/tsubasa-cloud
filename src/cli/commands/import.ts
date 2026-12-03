@@ -8,12 +8,15 @@ import {
   type PoolInfo,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
+import { formatBytes, renderTable } from '../lib/format.js';
 import {
-  formatBytes,
-  formatStderrEvent,
-  renderProgressBar,
-  renderTable,
-} from '../lib/format.js';
+  assertJobSucceeded,
+  emitLocalRunNotice,
+  pollJobUntilTerminal,
+  redactTargetAccountSummary,
+  renderTargetAccountSummaryTable,
+  type JobDetailResponse,
+} from '../lib/jobWaiter.js';
 import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
 
 type ImportDriveMode = 'copy' | 'stream';
@@ -74,29 +77,6 @@ interface ImportDriveJobResult {
   queued: boolean;
 }
 
-interface JobDetailResponse {
-  job: {
-    id: string;
-    kind: string;
-    status: string;
-    poolId: number | null;
-    totalItems: number;
-    completedItems: number;
-    failedItems: number;
-    skippedItems: number;
-    totalBytes: number;
-    transferredBytes: number;
-    pauseReason: string | null;
-    lastError: string | null;
-    metadata: Record<string, unknown> | null;
-    createdAt: number;
-    updatedAt: number;
-    completedAt: number | null;
-  };
-  itemSummary: Record<string, number>;
-  activeShareCount: number;
-}
-
 interface CachedSourceTokenSummary {
   cacheKey: string;
   clientId: string;
@@ -114,11 +94,6 @@ const VALID_CONFLICTS = new Set<ImportDriveConflictMode>([
   'replace',
   'keep_both',
 ]);
-const ACTIVE_STATUSES = new Set(['pending', 'queued', 'running']);
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<void> {
   const [action, ...rest] = args;
@@ -360,6 +335,10 @@ async function runImportDriveImpl(
       noBrowser = true;
       continue;
     }
+    if (token === '--wait') {
+      detach = false;
+      continue;
+    }
     if (token === '--detach') {
       detach = true;
       continue;
@@ -450,6 +429,9 @@ async function runImportDriveImpl(
   }
 
   const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace) {
+    emitLocalRunNotice(ctx, 'Drive import');
+  }
   const started = await ctx.transport.requestJson<ImportDriveJobResult>(
     '/api/transfers/import-drive',
     {
@@ -478,52 +460,24 @@ async function runImportDriveImpl(
     return;
   }
 
-  let detail = await ctx.transport.requestJson<JobDetailResponse>(
-    `/api/jobs/${encodeURIComponent(started.jobId)}`
-  );
-
-  while (!waitInPlace && ACTIVE_STATUSES.has(detail.job.status)) {
-    if (!ctx.flags.quiet) {
-      if (ctx.flags.json) {
-        ctx.stderr.write(
-          formatStderrEvent({
-            event: 'import_progress',
-            jobId: detail.job.id,
-            status: detail.job.status,
-            completedItems: detail.job.completedItems,
-            totalItems: detail.job.totalItems,
-            skippedItems: detail.job.skippedItems,
-            failedItems: detail.job.failedItems,
-            transferredBytes: detail.job.transferredBytes,
-            totalBytes: detail.job.totalBytes,
-          })
-        );
-      } else if (ctx.stderr.isTTY) {
-        ctx.stderr.write(
-          `\r${renderProgressBar({
-            current: detail.job.transferredBytes,
-            total: detail.job.totalBytes,
-            label: `import:${detail.job.completedItems}/${detail.job.totalItems}`,
-          })}`
-        );
-      }
-    }
-
-    await sleep(1000);
-    detail = await ctx.transport.requestJson<JobDetailResponse>(
-      `/api/jobs/${encodeURIComponent(started.jobId)}`
-    );
-  }
-
-  if (!waitInPlace && !ctx.flags.quiet && !ctx.flags.json && ctx.stderr.isTTY) {
-    ctx.stderr.write('\n');
-  }
+  const detail = waitInPlace
+    ? await ctx.transport.requestJson<JobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(started.jobId)}`
+      )
+    : await pollJobUntilTerminal(ctx, started.jobId, {
+        eventName: 'import_progress',
+        labelPrefix: 'import',
+      });
 
   const finalJob = detail.job;
   const safeLastError =
     finalJob.lastError && !ctx.flags.showEmails
       ? scrubEmailsInString(finalJob.lastError)
       : finalJob.lastError;
+  const redactedTargets = redactTargetAccountSummary(
+    detail.targetAccountSummary,
+    ctx.flags.showEmails
+  );
   const summary = {
     jobId: finalJob.id,
     status: finalJob.status,
@@ -540,39 +494,41 @@ async function runImportDriveImpl(
     lastError: safeLastError,
     itemSummary: detail.itemSummary,
     activeShareCount: detail.activeShareCount,
+    targetAccountSummary: redactedTargets,
   };
 
-  if (finalJob.status === 'paused') {
-    const message =
-      safeLastError ?? `Import job ${finalJob.id} paused (${finalJob.pauseReason ?? 'DAILY_TRANSFER_CAP'}).`;
-    throw new CliError(
-      finalJob.pauseReason === 'DAILY_TRANSFER_CAP' ? 'TRANSFER_QUOTA_EXCEEDED' : 'CONFLICT',
-      message,
-      {
-        exitCode:
-          finalJob.pauseReason === 'DAILY_TRANSFER_CAP' ? EXIT_CODES.QUOTA : EXIT_CODES.CONFLICT,
-        details: summary,
-        hint: `Run "tsubasa job resume ${finalJob.id}" after the 24h transfer window resets.`,
-      }
-    );
+  assertJobSucceeded(ctx, {
+    jobId: finalJob.id,
+    kind: 'import_drive',
+    status: finalJob.status,
+    totalItems: finalJob.totalItems,
+    completedItems: finalJob.completedItems,
+    failedItemsCount: finalJob.failedItems,
+    skippedItems: finalJob.skippedItems,
+    totalBytes: finalJob.totalBytes,
+    transferredBytes: finalJob.transferredBytes,
+    pauseReason: finalJob.pauseReason,
+    lastError: finalJob.lastError,
+    targetAccountSummary: detail.targetAccountSummary,
+    failedItems: detail.failedItems,
+    failedItemsTotal: detail.failedItemsTotal ?? finalJob.failedItems,
+    extraDetails: {
+      poolId: pool.id,
+      poolSlug: pool.slug,
+      destPath,
+      itemSummary: detail.itemSummary,
+      activeShareCount: detail.activeShareCount,
+    },
+  });
+
+  const lines = [
+    `Import drive job ${finalJob.id} (${finalJob.status}): completed=${finalJob.completedItems}/${finalJob.totalItems}, skipped=${finalJob.skippedItems}, failed=${finalJob.failedItems}, transferred=${formatBytes(finalJob.transferredBytes)}.`,
+  ];
+  if (redactedTargets.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
   }
 
-  if (finalJob.status === 'failed') {
-    throw new CliError(
-      'UPSTREAM_ERROR',
-      safeLastError || `Import drive job ${finalJob.id} failed.`,
-      {
-        exitCode: EXIT_CODES.AUTH_UPSTREAM,
-        details: summary,
-      }
-    );
-  }
-
-  emitSuccess(
-    ctx,
-    summary,
-    `Import drive job ${finalJob.id} (${finalJob.status}): completed=${finalJob.completedItems}/${finalJob.totalItems}, skipped=${finalJob.skippedItems}, failed=${finalJob.failedItems}, transferred=${formatBytes(finalJob.transferredBytes)}.`
-  );
+  emitSuccess(ctx, summary, lines.join('\n'));
 }
 
 export async function handleImport(ctx: CliContext, args: string[]): Promise<void> {

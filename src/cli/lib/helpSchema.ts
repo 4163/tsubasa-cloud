@@ -11,6 +11,8 @@ export interface HelpCommandSchema {
   description: string;
   flags?: HelpFlagSchema[];
   subcommands?: HelpCommandSchema[];
+  notes?: string[];
+  examples?: string[];
   destructive?: boolean;
 }
 
@@ -84,6 +86,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       flags: [
         { name: '--glob', arg: '<pattern>', description: 'Match item names or paths against a glob pattern.' },
         { name: '--path', arg: '<dir>', description: 'Restrict search to a virtual directory subtree.' },
+        { name: '--no-recursive', description: 'Search only direct children of --path.' },
         { name: '--limit', arg: '<n>', description: 'Maximum number of entries to return.' },
         { name: '--cursor', arg: '<afterPath>', description: 'Resume search strictly after the given virtual path.' },
         { name: '--format', arg: '<table|json|jsonl>', description: 'Output format.' },
@@ -100,10 +103,21 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       description: 'Move or rename virtual files and folders within a pool or across pools.',
       flags: [
         { name: '--to-pool', arg: '<id|slug>', description: 'Target pool for cross-pool moves.' },
-        { name: '--conflict', arg: '<reject|skip|keep_both|overwrite>', description: 'Collision policy when moving items.' },
+        { name: '--merge', description: 'Merge a single source folder directly into an existing destination folder instead of nesting.' },
+        { name: '--conflict', arg: '<reject|skip|keep_both|overwrite>', description: 'Collision policy when moving items (default reject).' },
         { name: '--stdin', description: 'Read newline-delimited source paths from standard input.' },
-        { name: '--wait', description: 'Wait for a cross-pool move job to complete.' },
-        { name: '--detach', description: 'Return cross-pool job ID immediately (HTTP server mode only).' },
+        { name: '--wait', description: 'Wait for a cross-pool move job to finish (default in HTTP and local modes).' },
+        { name: '--detach', description: 'Return cross-pool job ID immediately without waiting (HTTP server mode only).' },
+      ],
+      notes: [
+        'Folder nesting follows POSIX mv rules: moving /Photos to an existing folder /Photos nests it at /Photos/Photos.',
+        'To merge /Photos into an existing /Photos folder in another pool, pass --merge or target the parent folder (for example, destPool:/).',
+        'Cross-pool moves wait by default and stream progress to stderr. Pass --detach in HTTP mode to return the job ID immediately.',
+        'Use --dry-run to preview descendant counts, destination paths, headroom, conflicts, and Google Drive 104-byte virtualPath limits.',
+      ],
+      examples: [
+        'tsubasa mv poolA:/Photos poolB:/Photos --merge --dry-run',
+        'tsubasa mv /Photos --to-pool archive / --conflict skip',
       ],
     },
     {
@@ -161,11 +175,16 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     },
     {
       name: 'audit',
-      usage: 'tsubasa audit [--local|--remote]',
+      usage: 'tsubasa audit [--local|--remote] [--pool <id|slug>]',
       description: 'Verify local SQLite integrity, quota drift, and outbox health, or run remote Drive discrepancy scan.',
       flags: [
         { name: '--local', description: 'Run read-only local SQLite integrity and quota audit (default).' },
         { name: '--remote', description: 'Run remote Google Drive discrepancy scan.' },
+        { name: '--account', arg: '<selector>', description: 'Limit --remote audit to one account.' },
+        { name: '--refresh', description: 'Refresh remote Drive scan cache instead of reusing cached results (--remote only).' },
+      ],
+      notes: [
+        'Pass --pool <id|slug> to isolate local or remote audit results to one pool.',
       ],
     },
     {
@@ -222,12 +241,23 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         { name: 'disable', usage: 'tsubasa account disable <account>', description: 'Disable new placements on an account while keeping reads active.' },
         {
           name: 'evacuate',
-          usage: 'tsubasa account evacuate <account> [--wait]',
-          description: 'Evacuate all stored files off an account onto remaining pool members via a persisted job.',
+          usage: 'tsubasa account evacuate <account> [--to <account>] [--keep-enabled] [--wait|--detach]',
+          description: 'Move all stored files off an account onto another pool member via a persisted job.',
           destructive: true,
           flags: [
-            { name: '--wait', description: 'Wait for evacuation job completion.' },
+            { name: '--to', arg: '<account>', description: 'Move files only to this active account in the same pool.' },
+            { name: '--keep-enabled', description: 'Keep the source account enabled for new placements after evacuation.' },
+            { name: '--wait', description: 'Wait for evacuation completion with stderr progress (default in HTTP and local modes).' },
             { name: '--detach', description: 'Queue evacuation and return jobId immediately (HTTP mode only).' },
+          ],
+          notes: [
+            'By default, evacuation disables the source account so new uploads do not land on it. Pass --keep-enabled to leave it enabled.',
+            'Waits by default in both HTTP and local modes. Pass --detach in HTTP mode to return the job ID immediately.',
+            'Use --dry-run to preview item count, total bytes, receiving account headroom, and path-length checks.',
+          ],
+          examples: [
+            'tsubasa account evacuate acc_12345678 --to acc_87654321 --keep-enabled --dry-run',
+            'tsubasa account evacuate acc_12345678 --detach',
           ],
         },
         {
@@ -241,12 +271,12 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         },
         {
           name: 'remove',
-          usage: 'tsubasa account remove <account> [--evacuate] [--wait]',
+          usage: 'tsubasa account remove <account> [--evacuate] [--wait|--detach]',
           description: 'Unlink an account (requires --evacuate --yes when the account still holds files).',
           destructive: true,
           flags: [
             { name: '--evacuate', description: 'Evacuate stored files before removing the account.' },
-            { name: '--wait', description: 'Wait for evacuation and removal to finish.' },
+            { name: '--wait', description: 'Wait for evacuation and removal to finish (default in HTTP and local modes).' },
             { name: '--detach', description: 'Queue evacuation and removal and return jobId immediately (HTTP mode only).' },
           ],
         },
@@ -261,18 +291,32 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           name: 'list',
           usage: 'tsubasa job list [--kind <kind>] [--status <status>] [--limit <n>]',
           description: 'List persisted transfer jobs and live in-memory OAuth cold sync jobs.',
+          flags: [
+            { name: '--kind', arg: '<kind>', description: 'Filter jobs by kind.' },
+            { name: '--status', arg: '<status>', description: 'Filter jobs by status.' },
+            { name: '--limit', arg: '<n>', description: 'Maximum number of jobs to return (1-500).' },
+          ],
         },
         {
           name: 'status',
-          usage: 'tsubasa job status <job-id> [--follow]',
-          description: 'Show item progress, byte totals, and error details for a job.',
-          flags: [{ name: '--follow', description: 'Poll until the job reaches a terminal state.' }],
+          usage: 'tsubasa job status <job-id> [--follow] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
+          description: 'Show per-target account totals, failed items, byte progress, and paginated job items.',
+          flags: [
+            { name: '--follow', alias: '-f', description: 'Poll until the job reaches a terminal state.' },
+            { name: '--limit', arg: '<n>', description: 'Maximum item rows to return (1-500, default 100).' },
+            { name: '--offset', arg: '<n>', description: 'Zero-based item offset for pagination (default 0).' },
+            { name: '--status', arg: '<status>', description: 'Filter returned item rows by status.' },
+            { name: '--failed', description: 'Shorthand for --status failed.' },
+          ],
         },
         {
           name: 'resume',
-          usage: 'tsubasa job resume <job-id> [--detach]',
-          description: 'Resume an interrupted upload, cross-pool move, evacuation, or Drive import job.',
-          flags: [{ name: '--detach', description: 'Resume asynchronously in HTTP server mode.' }],
+          usage: 'tsubasa job resume <job-id> [--wait|--detach]',
+          description: 'Resume an interrupted upload, cross-pool move, evacuation, or Drive import job and retry failed items.',
+          flags: [
+            { name: '--wait', description: 'Wait for the resumed job to finish (default in HTTP and local modes).' },
+            { name: '--detach', description: 'Resume asynchronously in HTTP server mode.' },
+          ],
         },
         { name: 'cancel', usage: 'tsubasa job cancel <job-id>', description: 'Cancel an active or paused job and revoke temporary Drive shares.', destructive: true },
       ],
@@ -303,8 +347,13 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       subcommands: [
         {
           name: 'list',
-          usage: 'tsubasa outbox list [--status <pending|processing|failed|dead>]',
+          usage: 'tsubasa outbox list [--status <pending|processing|failed|dead>] [--account <selector>] [--limit <n>]',
           description: 'List queued Drive outbox entries.',
+          flags: [
+            { name: '--status', arg: '<pending|processing|failed|dead>', description: 'Filter entries by status.' },
+            { name: '--account', arg: '<selector>', description: 'Restrict listing to one account.' },
+            { name: '--limit', arg: '<n>', description: 'Maximum entries to return (1-1000).' },
+          ],
         },
         {
           name: 'retry',

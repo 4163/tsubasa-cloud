@@ -7,7 +7,12 @@ import {
 } from './context.js';
 import { createCliTransport, createProbeOnlyTransport } from './transport.js';
 import { CliError, EXIT_CODES, formatCliError } from './lib/errors.js';
-import { CLI_HELP_SCHEMA, serializeHelpSchema } from './lib/helpSchema.js';
+import {
+  CLI_HELP_SCHEMA,
+  serializeHelpSchema,
+  type HelpCommandSchema,
+  type HelpFlagSchema,
+} from './lib/helpSchema.js';
 import {
   handleStatus,
   handleLs,
@@ -154,23 +159,58 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
   }
 }
 
-function renderHumanHelp(commandName?: string): string {
+function formatHelpFlagLines(flags: readonly HelpFlagSchema[]): string[] {
+  const labels = flags.map((flag) => [flag.name, flag.alias, flag.arg].filter(Boolean).join(' '));
+  const width = Math.max(28, ...labels.map((label) => label.length + 2));
+  return flags.map((flag, idx) => `  ${labels[idx].padEnd(width)} ${flag.description}`);
+}
+
+function renderCommandSchemaHelp(cmd: HelpCommandSchema): string {
+  const lines = [cmd.usage, '', cmd.description];
+
+  if (cmd.flags && cmd.flags.length > 0) {
+    lines.push('', 'Flags:');
+    lines.push(...formatHelpFlagLines(cmd.flags));
+  }
+
+  if (cmd.subcommands && cmd.subcommands.length > 0) {
+    const usageWidth = Math.max(42, ...cmd.subcommands.map((sub) => sub.usage.length + 2));
+    lines.push('', 'Subcommands:');
+    for (const sub of cmd.subcommands) {
+      lines.push(`  ${sub.usage.padEnd(usageWidth)} ${sub.description}`);
+    }
+    lines.push('', `Run \`tsubasa ${cmd.name} <subcommand> --help\` for subcommand flags and notes.`);
+  }
+
+  if (cmd.notes && cmd.notes.length > 0) {
+    lines.push('', 'Notes:');
+    for (const note of cmd.notes) {
+      lines.push(`  - ${note}`);
+    }
+  }
+
+  if (cmd.examples && cmd.examples.length > 0) {
+    lines.push('', 'Examples:');
+    for (const example of cmd.examples) {
+      lines.push(`  ${example}`);
+    }
+  }
+
+  lines.push('', 'Run `tsubasa --help` for global flags and all commands.');
+  return `${lines.join('\n')}\n`;
+}
+
+function renderHumanHelp(commandName?: string, subcommandName?: string): string {
   if (commandName) {
     const matched = CLI_HELP_SCHEMA.commands.find((c) => c.name === commandName);
     if (matched) {
-      const lines = [
-        `${matched.usage}`,
-        '',
-        matched.description,
-      ];
-      if (matched.subcommands && matched.subcommands.length > 0) {
-        lines.push('', 'Subcommands:');
-        for (const sub of matched.subcommands) {
-          lines.push(`  ${sub.usage.padEnd(42)} ${sub.description}`);
+      if (subcommandName && matched.subcommands) {
+        const sub = matched.subcommands.find((s) => s.name === subcommandName);
+        if (sub) {
+          return renderCommandSchemaHelp(sub);
         }
       }
-      lines.push('', 'Run `tsubasa --help` for global flags and all commands.');
-      return `${lines.join('\n')}\n`;
+      return renderCommandSchemaHelp(matched);
     }
   }
 
@@ -181,12 +221,8 @@ function renderHumanHelp(commandName?: string): string {
     '  tsubasa [global-flags] <command> [args...]',
     '',
     'Global flags:',
+    ...formatHelpFlagLines(CLI_HELP_SCHEMA.globalFlags),
   ];
-
-  for (const flag of CLI_HELP_SCHEMA.globalFlags) {
-    const label = [flag.name, flag.alias, flag.arg].filter(Boolean).join(' ');
-    lines.push(`  ${label.padEnd(28)} ${flag.description}`);
-  }
 
   lines.push('', 'Commands:');
   for (const cmd of CLI_HELP_SCHEMA.commands) {
@@ -215,7 +251,7 @@ async function main(): Promise<void> {
       if (flags.json) {
         process.stdout.write(`${serializeHelpSchema(true)}\n`);
       } else {
-        process.stdout.write(renderHumanHelp(args[0]));
+        process.stdout.write(renderHumanHelp(args[0], args[1]));
       }
       return;
     }

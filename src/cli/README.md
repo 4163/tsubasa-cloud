@@ -5,8 +5,9 @@ Headless CLI for automation, batch operations, agent workflows, and maintenance 
 ## Build and run
 
 ```bash
-npm run tsubasa -- <command>      # Run from TypeScript in development
-npm run build:cli && npm link     # Compile dist/cli/index.js and install tsubasa on PATH
+npm run tsubasa -- <command>           # Run from TypeScript in development
+npm run --silent tsubasa -- <command>  # Omit npm script header lines (required for strict --json parsers)
+npm run build:cli && npm link          # Compile dist/cli/index.js and install tsubasa on PATH
 tsubasa <command>
 ```
 
@@ -28,7 +29,7 @@ tsubasa <command>
 | `import` | `drive`, `tokens list`, `tokens clear` |
 | `plan` | `upload`, `import-drive` |
 
-> **Full command schema:** Run `tsubasa --help --json` for the complete static JSON schema of commands, flags, and exit codes.
+> **Command help and schema:** Run `tsubasa <command> --help` or `tsubasa <command> <subcommand> --help` for flags, notes, and examples. Run `tsubasa --help --json` for the static JSON schema of all commands, flags, and exit codes.
 
 ## Global flags and selectors
 
@@ -40,7 +41,7 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 
 ## Automation and agent contract
 
-- **Structured JSON (`--json`).** Stdout emits only the valid JSON payload. Progress writes NDJSON to stderr. Failures write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr.
+- **Structured JSON (`--json`).** Stdout emits only the valid JSON payload. Progress writes NDJSON to stderr. Command failures and failed, paused, or cancelled waited jobs write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr and exit non-zero.
 - **Email redaction.** Emails mask deterministically by default (`a***e@g***.com`), and account records include a non-PII `accountRef` join key. Only `--show-emails` unmasks emails; no environment variable enables unmasking.
 - **Non-TTY confirmations.** Destructive commands exit `2` without `--yes` in non-TTY mode: `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear`.
 
@@ -48,11 +49,18 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 |---|---|---|
 | `0` | `success` | Completed without errors. |
 | `1` | `runtime_error` | Internal or runtime failure. |
-| `2` | `usage_or_validation_error` | Invalid arguments, ambiguous selector, or missing `--yes` in non-TTY mode. |
+| `2` | `usage_or_validation_error` | Invalid arguments, ambiguous selector, missing `--yes` in non-TTY mode, or a virtual path exceeding Google Drive's 104-byte UTF-8 `appProperties` limit. |
 | `3` | `quota_or_ceiling_exceeded` | 750 MB reserve headroom, 14.25 GB file ceiling, or 750 GB 24-hour upload cap exceeded. |
 | `4` | `conflict_or_lock_held` | Path conflict, writer lock held, pool not empty, or Share Pool read-only. |
 | `5` | `auth_or_upstream_error` | OAuth failure, Drive upstream error, or unreachable explicit server. |
 | `6` | `not_found` | Requested path, pool, account, job, or extension does not exist. |
+
+## Operations and jobs
+
+- **Folder moves.** `mv` nests a folder inside an existing destination folder by default. Pass `--merge` to merge a single folder into an existing destination folder, or target the parent folder. Pass `--dry-run` to preview descendant counts, resolved paths, headroom, collisions, self-nesting warnings, and 104-byte UTF-8 `virtualPath` checks.
+- **Account evacuation.** `account evacuate <account>` moves all files off an account and disables it by default. Pass `--to <account>` to target one active account in the same pool, `--keep-enabled` to keep the source enabled, or `--dry-run` to preview receiving headroom.
+- **Job inspection and retry.** `job status <job-id>` prints per-target account totals, failed items, and paginated rows via `--limit`, `--offset`, `--status`, `--failed`, and `--follow`. Run `job resume <job-id>` to retry failed or paused items.
+- **Scoped audits.** `audit --pool <id|slug>` isolates both `--local` and `--remote` checks to that pool.
 
 ## Transfers and external import
 
@@ -68,4 +76,4 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 - **Home override (`--home <dir>` or `TSUBASA_HOME`).** Sets the root for `data/`, `.oauths/`, and `extensions/`. Defaults to the package root from `import.meta.url`, never `process.cwd()`.
 - **Write locking and outbox drain.** Standalone writes acquire `data/tsubasa.writer.lock` atomically, re-probe `/api/health` once (unless `--local`), and drain newly queued `drive_outbox` rows (up to 30 s) before exiting unless `--no-wait-outbox` is passed.
 
-> **Detached jobs (`--detach`):** Requires an active HTTP server so background transfers survive after the CLI exits (`mv --to-pool`, `account evacuate`, `account remove`, `job resume`, `import drive`).
+> **Waiting and detached jobs (`--wait` / `--detach`):** `mv --to-pool`, `account evacuate`, `account remove`, `job resume`, and `import drive` wait by default in both HTTP and local modes and stream progress to stderr. Pass `--detach` in HTTP mode to return `jobId` immediately.

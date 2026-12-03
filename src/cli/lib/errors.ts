@@ -31,6 +31,7 @@ const USAGE_CODES = new Set<string>([
   'VALIDATION_ERROR',
   'INVALID_ARGUMENT',
   'INVALID_POOL_SLUG',
+  'PATH_TOO_LONG',
 ]);
 
 const QUOTA_CODES = new Set<string>([
