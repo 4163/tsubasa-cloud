@@ -33,6 +33,9 @@ export interface SidebarProps {
   currentNav: 'files' | 'trash';
   onSelectNav: (nav: 'files' | 'trash') => void;
   onOpenExternalChanges?: (id: string) => void;
+  onSyncAccount?: (accountId: string) => void;
+  syncingAccountIds?: Set<string>;
+  isSyncingAll?: boolean;
   onImportOAuth?: (file: File) => void;
   onRefreshStorage?: () => void;
   onDisableAccount?: (account: AccountItem) => void;
@@ -587,6 +590,9 @@ export function Sidebar({
   currentNav,
   onSelectNav,
   onOpenExternalChanges,
+  onSyncAccount,
+  syncingAccountIds,
+  isSyncingAll = false,
   onImportOAuth,
   onRefreshStorage,
   onDisableAccount,
@@ -944,6 +950,9 @@ export function Sidebar({
               onAuthorizeDemoAccount={onAuthorizeDemoAccount}
               onToggleAccountFilter={onToggleAccountFilter}
               onRefreshStorage={onRefreshStorage}
+              onSyncAccount={onSyncAccount}
+              isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
+              isSyncDisabled={Boolean(isSyncingAll)}
               onOpenExternalChanges={onOpenExternalChanges}
               onOpenMovePool={onOpenMovePool}
               onEnableAccount={onEnableAccount}

@@ -59,6 +59,9 @@ export function useSyncAndRebalance({
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const isSyncingRef = useRef(isSyncing);
   isSyncingRef.current = isSyncing;
+  const [syncingAccountIds, setSyncingAccountIds] = useState<Set<string>>(() => new Set());
+  const syncingAccountIdsRef = useRef(syncingAccountIds);
+  syncingAccountIdsRef.current = syncingAccountIds;
   const [transferringFileIds, setTransferringFileIds] = useState<Set<string>>(() => new Set());
 
   const handleSyncAll = useCallback(async () => {
@@ -107,6 +110,84 @@ export function useSyncAndRebalance({
     checkAccountDiscrepancies,
     surfaceWorkspaceError,
   ]);
+
+  const handleSyncAccount = useCallback(
+    async (accountId: string) => {
+      const reqPoolId = activePoolIdRef.current;
+      if (isPoolSharePool(reqPoolId)) return;
+      if (isSyncingRef.current || syncingAccountIdsRef.current.has(accountId)) return;
+
+      setWorkspaceError(null);
+      setSyncingAccountIds((prev) => {
+        const next = new Set(prev);
+        next.add(accountId);
+        syncingAccountIdsRef.current = next;
+        return next;
+      });
+
+      try {
+        const hydrateRes = await client.api.accounts.hydrate[':id'].$post({
+          param: { id: accountId },
+        });
+        if (activePoolIdRef.current !== reqPoolId) return;
+        if (!hydrateRes.ok) {
+          const msg = await readResponseError(hydrateRes, 'Failed to fetch Drive changes');
+          surfaceWorkspaceError('handleSyncAccount', msg, 'Failed to fetch Drive changes');
+          return;
+        }
+
+        const res = await client.api.sync[':id'].$post({
+          param: { id: accountId },
+        });
+        if (activePoolIdRef.current !== reqPoolId) return;
+        if (res.ok) {
+          invalidateShareInspectCache();
+          await res.json();
+          if (activePoolIdRef.current !== reqPoolId) return;
+          if (currentNavRef.current !== 'trash') {
+            markTrashStale(reqPoolId);
+          }
+          const [freshAccounts] = await Promise.all([
+            loadClusterData(reqPoolId),
+            loadFiles(currentPathRef.current, reqPoolId),
+          ]);
+          if (activePoolIdRef.current !== reqPoolId) return;
+          await checkAccountDiscrepancies(
+            (freshAccounts ?? discoveredRef.current).filter((a) => a.accountId === accountId),
+            true,
+            reqPoolId
+          );
+        } else {
+          const msg = await readResponseError(res, 'Failed to fetch Drive changes');
+          surfaceWorkspaceError('handleSyncAccount', msg, 'Failed to fetch Drive changes');
+        }
+      } catch (err) {
+        if (activePoolIdRef.current !== reqPoolId) return;
+        surfaceWorkspaceError('handleSyncAccount', err, 'Failed to fetch Drive changes');
+      } finally {
+        setSyncingAccountIds((prev) => {
+          if (!prev.has(accountId)) return prev;
+          const next = new Set(prev);
+          next.delete(accountId);
+          syncingAccountIdsRef.current = next;
+          return next;
+        });
+      }
+    },
+    [
+      activePoolIdRef,
+      currentNavRef,
+      currentPathRef,
+      discoveredRef,
+      setWorkspaceError,
+      isPoolSharePool,
+      markTrashStale,
+      loadClusterData,
+      loadFiles,
+      checkAccountDiscrepancies,
+      surfaceWorkspaceError,
+    ]
+  );
 
   // Count active files per account to show the filter toggle only on accounts with files in the pool
   const accountFileCountMap = useMemo(() => {
@@ -284,8 +365,10 @@ export function useSyncAndRebalance({
   return {
     isSyncing,
     isSyncingRef,
+    syncingAccountIds,
     transferringFileIds,
     handleSyncAll,
+    handleSyncAccount,
     accountItems,
     accountItemsRef,
     externalChangesAccounts,

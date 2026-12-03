@@ -22,6 +22,7 @@ import {
   handleListShareLinks,
   handleListTrash,
   handleMoveItems,
+  handleHydrateAccount,
   handleMoveToRoot,
   handlePlacementBatch,
   handlePlacementFile,
@@ -41,6 +42,7 @@ import {
   handleShareValidate,
   handleStorageOverview,
   handleSwitchAccountPool,
+  handleSyncAccount,
   handleSyncAll,
   handleTrashFile,
   mapDemoErrorToHttp,
@@ -279,6 +281,10 @@ async function dispatchDemoRequest(
   if (method === 'DELETE' && deleteAccountMatch) {
     return jsonResponse(await handleRemoveAccount(decodeURIComponent(deleteAccountMatch[1])));
   }
+  const hydrateMatch = /^\/api\/accounts\/hydrate\/([^/]+)$/.exec(pathname);
+  if (method === 'POST' && hydrateMatch) {
+    return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
+  }
 
   // --- Files & Folders ---
   if (method === 'GET' && pathname === '/api/files') {
@@ -513,6 +519,10 @@ async function dispatchDemoRequest(
   const autoRebalanceMatch = /^\/api\/sync\/rebalance\/auto\/([^/]+)$/.exec(pathname);
   if (method === 'POST' && autoRebalanceMatch) {
     return jsonResponse(await handleAutoRebalance(decodeURIComponent(autoRebalanceMatch[1])));
+  }
+  const syncAccountMatch = /^\/api\/sync\/([^/]+)$/.exec(pathname);
+  if (method === 'POST' && syncAccountMatch) {
+    return jsonResponse(await handleSyncAccount(decodeURIComponent(syncAccountMatch[1])));
   }
 
   // --- Public Sharing & Share Pool ---

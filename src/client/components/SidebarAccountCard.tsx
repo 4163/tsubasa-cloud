@@ -3,7 +3,7 @@ import { colors, motion, radius, spacing, typography } from '../tokens.stylex.js
 import type { AccountItem } from '../types.js';
 import { AccountAvatar } from './AccountAvatar.js';
 import { AccountTransferGauge } from './AccountTransferGauge.js';
-import { IconFolder, IconFunnel, IconFunnelX } from './Icons.js';
+import { IconFolder, IconFunnel, IconFunnelX, IconRefreshCw } from './Icons.js';
 import { RedactedEmail } from './RedactedEmail.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 
@@ -20,6 +20,9 @@ export interface SidebarAccountCardProps {
   isAuthorizing?: boolean;
   onAuthorizeDemoAccount?: (accountId: string) => void;
   onToggleAccountFilter?: (accountId: string) => void;
+  isSyncingAccount?: boolean;
+  isSyncDisabled?: boolean;
+  onSyncAccount?: (accountId: string) => void;
   onRefreshStorage?: () => void;
   onOpenExternalChanges?: (accountId: string) => void;
   onOpenMovePool?: (account: AccountItem) => void;
@@ -83,7 +86,7 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     minWidth: 0,
   },
-  accountFilterBtn: {
+  accountIconBtn: {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
@@ -110,6 +113,10 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
+    },
+    ':disabled': {
+      opacity: 0.6,
+      cursor: 'not-allowed',
     },
     '@media (pointer: coarse)': {
       minWidth: '36px',
@@ -476,6 +483,9 @@ export function SidebarAccountCard({
   isAuthorizing = false,
   onAuthorizeDemoAccount,
   onToggleAccountFilter,
+  isSyncingAccount = false,
+  isSyncDisabled = false,
+  onSyncAccount,
   onRefreshStorage,
   onOpenExternalChanges,
   onOpenMovePool,
@@ -521,11 +531,31 @@ export function SidebarAccountCard({
               >
                 {acc.displayName || acc.id}
               </span>
+              {acc.authorized && !isSharePool && onSyncAccount && (
+                <button
+                  type="button"
+                  {...stylex.props(styles.accountIconBtn)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSyncAccount(acc.id);
+                  }}
+                  disabled={isSyncingAccount || isSyncDisabled}
+                  aria-busy={isSyncingAccount}
+                  title={isSyncingAccount ? 'Fetching Drive changes' : 'Fetch Drive changes'}
+                  aria-label={
+                    isSyncingAccount
+                      ? `Fetching Drive changes for ${acc.displayName || acc.id}`
+                      : `Fetch Drive changes for ${acc.displayName || acc.id}`
+                  }
+                >
+                  <IconRefreshCw size={11} />
+                </button>
+              )}
               {hasFiles && (
                 <button
                   type="button"
                   {...stylex.props(
-                    styles.accountFilterBtn,
+                    styles.accountIconBtn,
                     isFiltered && styles.accountFilterBtnActive
                   )}
                   onClick={(e) => {

@@ -2310,6 +2310,34 @@ export async function handleSyncAll(poolId: number) {
   };
 }
 
+export async function handleHydrateAccount(accountId: string) {
+  const state = await loadDemoState();
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) {
+    throw new DemoHttpError(404, `Account ${accountId} not found`, 'NOT_FOUND');
+  }
+
+  return {
+    accountId: account.id,
+    email: account.email,
+    poolId: account.poolId,
+  };
+}
+
+export async function handleSyncAccount(accountId: string) {
+  const state = await loadDemoState();
+  assertAccountNotInSharePool(
+    state,
+    accountId,
+    'Syncing Drive changes is disabled for Share Pool accounts'
+  );
+
+  return {
+    accountId,
+    changes: 0,
+  };
+}
+
 export async function handleGetExternalChanges(accountId: string): Promise<DiscrepancyReport> {
   const state = await loadDemoState();
   const account = assertAccountNotInSharePool(

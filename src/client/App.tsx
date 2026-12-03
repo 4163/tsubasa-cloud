@@ -534,8 +534,10 @@ export function App() {
 
   const {
     isSyncing,
+    syncingAccountIds,
     transferringFileIds,
     handleSyncAll,
+    handleSyncAccount,
     accountItems,
     externalChangesAccounts,
     handleTransferFile,
@@ -1252,6 +1254,9 @@ export function App() {
         currentNav={currentNav}
         onSelectNav={handleSelectNav}
         onRefreshStorage={loadClusterData}
+        onSyncAccount={isSharePoolActive ? undefined : handleSyncAccount}
+        syncingAccountIds={syncingAccountIds}
+        isSyncingAll={isSyncing}
         onOpenExternalChanges={isSharePoolActive ? undefined : handleOpenExternalChanges}
         onImportOAuth={handleImportOAuth}
         onDisableAccount={handleDisableAccountItem}
