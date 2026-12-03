@@ -171,6 +171,7 @@ export interface SelectedAccountGroup {
   accountName: string;
   fileIds: string[];
   totalBytes: number;
+  itemCount: number;
 }
 
 export interface SelectedShareBatch {

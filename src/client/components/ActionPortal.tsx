@@ -229,7 +229,7 @@ export function ActionPortal({
 
   const accountGroupsKey =
     selectedAccountGroups
-      ?.map((g) => `${g.accountId}:${g.fileIds.length}:${g.totalBytes}`)
+      ?.map((g) => `${g.accountId}:${g.itemCount}:${g.fileIds.length}:${g.totalBytes}`)
       .join(',') ?? '';
   const shareBatchesKey =
     selectedShareBatches

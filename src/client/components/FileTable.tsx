@@ -48,6 +48,7 @@ import type {
   SortColumn,
   SortDirection,
 } from '../types.js';
+import type { SingleAccountFolderInfo } from '../utils/folderAccounts.js';
 
 const TABLE_ROW_HEIGHT_DESKTOP = 36;
 const TABLE_ROW_HEIGHT_COARSE = 44;
@@ -81,9 +82,12 @@ interface FileTableProps {
   scrollRequest?: { id: string; seq: number } | null;
   clipboard?: { mode: 'cut' | 'copy'; items: Array<{ kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }> } | null;
   accounts?: AccountItem[];
+  singleAccountFolders?: Map<string, SingleAccountFolderInfo>;
   onTransferFile?: (fileId: string, targetAccountId: string) => Promise<void>;
   transferringFileId?: string | null;
   transferringFileIds?: ReadonlySet<string>;
+  onTransferFolder?: (folder: ClientFolder, targetAccountId: string) => void;
+  transferringFolderIds?: ReadonlySet<string>;
   sortColumn?: SortColumn;
   sortDirection?: SortDirection;
   onSortChange?: (column: SortColumn, direction: SortDirection) => void;
@@ -397,9 +401,12 @@ export function FileTable({
   scrollRequest,
   clipboard,
   accounts = [],
+  singleAccountFolders,
   onTransferFile,
   transferringFileId = null,
   transferringFileIds,
+  onTransferFolder,
+  transferringFolderIds,
   sortColumn: sortColumnProp,
   sortDirection: sortDirectionProp,
   onSortChange,
@@ -937,7 +944,9 @@ export function FileTable({
     [hideMarqueeBox, isTrashView, onSelect]
   );
 
-  const canTransferFiles = Boolean(!isSharePoolActive && accounts && accounts.length > 1 && onTransferFile);
+  const canTransferAccounts = Boolean(!isSharePoolActive && !isTrashView && accounts && accounts.length > 1);
+  const canTransferFiles = canTransferAccounts && Boolean(onTransferFile);
+  const canTransferFolders = canTransferAccounts && Boolean(onTransferFolder);
 
   return (
     <div
@@ -1165,6 +1174,7 @@ export function FileTable({
 
                 if (item.kind === 'folder') {
                   const folder = item.data;
+                  const singleAccount = singleAccountFolders?.get(folder.id);
                   const folderBatchLinks =
                     isSharePoolActive && !isTrashView && getParentDir(folder.virtualPath) === '/'
                       ? shareLinksByBatch?.[folder.name]
@@ -1180,6 +1190,12 @@ export function FileTable({
                       isDragOver={dragOverRowId === folder.id}
                       isCut={clipboardCutIds.has(folder.id)}
                       folderSize={folderSizeMap.get(folder.id) || 0}
+                      singleAccount={singleAccount}
+                      folderAcc={singleAccount ? accountById.get(singleAccount.accountId) : undefined}
+                      accounts={accounts}
+                      canTransfer={canTransferFolders}
+                      isTransferring={Boolean(transferringFolderIds?.has(folder.id))}
+                      onTransferFolder={onTransferFolder}
                       folderBatchLinks={folderBatchLinks}
                       isCopiedBatch={copiedBatchId === folder.id}
                       isTrashView={isTrashView}

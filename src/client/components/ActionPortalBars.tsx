@@ -474,8 +474,8 @@ export function SelectionBatchBar({
 }: SelectionBatchBarProps) {
   if (selectedCount <= 0) return null;
 
-  const groupedFilesCount = selectedAccountGroups?.reduce((sum, g) => sum + g.fileIds.length, 0) ?? 0;
-  const nonGroupedCount = selectedCount - groupedFilesCount;
+  const groupedItemsCount = selectedAccountGroups?.reduce((sum, g) => sum + g.itemCount, 0) ?? 0;
+  const nonGroupedCount = selectedCount - groupedItemsCount;
 
   return (
     <>
@@ -519,10 +519,10 @@ export function SelectionBatchBar({
                       data-compact-label="true"
                       {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
                     >
-                      {`${group.fileIds.length} selected`}
+                      {`${group.itemCount} selected`}
                     </span>
                     {compact && (
-                      <span data-compact-short="true">{`(${group.fileIds.length})`}</span>
+                      <span data-compact-short="true">{`(${group.itemCount})`}</span>
                     )}
                   </span>
                   <span {...stylex.props(styles.selectionBadgeBtnSize)}>

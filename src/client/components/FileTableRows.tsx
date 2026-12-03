@@ -26,6 +26,7 @@ import { evaluateAccountTransferCandidate } from '../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import { RedactedEmail } from './RedactedEmail.js';
 import type { AccountItem, ClientFileRecord, ClientFolder } from '../types.js';
+import type { SingleAccountFolderInfo } from '../utils/folderAccounts.js';
 
 export const rowStyles = stylex.create({
   gutterCell: {
@@ -520,6 +521,71 @@ export const MemoParentRow = React.memo(function MemoParentRow({
   );
 });
 
+interface AccountTransferSelectProps {
+  ariaLabel: string;
+  currentAccountId: string;
+  currentAccount?: AccountItem;
+  accounts: AccountItem[];
+  requiredBytes: number;
+  isTransferring: boolean;
+  onSelectTarget: (targetId: string) => void;
+}
+
+function AccountTransferSelect({
+  ariaLabel,
+  currentAccountId,
+  currentAccount,
+  accounts,
+  requiredBytes,
+  isTransferring,
+  onSelectTarget,
+}: AccountTransferSelectProps) {
+  return (
+    <div {...stylex.props(rowStyles.selectWrapper)}>
+      <select
+        aria-label={ariaLabel}
+        value={currentAccountId}
+        disabled={isTransferring}
+        {...stylex.props(
+          rowStyles.accountSelect,
+          isTransferring && rowStyles.accountSelectTransferring
+        )}
+        onClick={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onChange={(e) => {
+          e.stopPropagation();
+          const targetId = e.target.value;
+          if (targetId && targetId !== currentAccountId) {
+            onSelectTarget(targetId);
+          }
+        }}
+      >
+        {!currentAccount && (
+          <option value={currentAccountId} disabled>
+            {currentAccountId}
+          </option>
+        )}
+        {accounts.map((acc) => {
+          const { isMuted, optionLabel } = evaluateAccountTransferCandidate(
+            acc,
+            requiredBytes,
+            { isCurrent: acc.id === currentAccountId }
+          );
+
+          return (
+            <option key={acc.id} value={acc.id} disabled={isMuted}>
+              {optionLabel}
+            </option>
+          );
+        })}
+      </select>
+      <div {...stylex.props(rowStyles.selectChevron)}>
+        <IconChevronDown size={10} strokeWidth={2.5} />
+      </div>
+    </div>
+  );
+}
+
 interface MemoFolderRowProps {
   folder: ClientFolder;
   rowIndex: number;
@@ -529,6 +595,12 @@ interface MemoFolderRowProps {
   isDragOver: boolean;
   isCut: boolean;
   folderSize: number;
+  singleAccount?: SingleAccountFolderInfo;
+  folderAcc?: AccountItem;
+  accounts?: AccountItem[];
+  canTransfer?: boolean;
+  isTransferring?: boolean;
+  onTransferFolder?: (folder: ClientFolder, targetAccountId: string) => void;
   folderBatchLinks?: Array<{ webViewLink: string; accountId: string }>;
   isCopiedBatch: boolean;
   isTrashView: boolean;
@@ -555,6 +627,12 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   isDragOver,
   isCut,
   folderSize,
+  singleAccount,
+  folderAcc,
+  accounts,
+  canTransfer,
+  isTransferring,
+  onTransferFolder,
   folderBatchLinks,
   isCopiedBatch,
   isTrashView,
@@ -678,7 +756,19 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
         </div>
 
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
-          <span {...stylex.props(rowStyles.accountPill)}>Cluster folder</span>
+          {singleAccount && canTransfer && accounts && onTransferFolder ? (
+            <AccountTransferSelect
+              ariaLabel={`Move all files in ${folder.name} to another account`}
+              currentAccountId={singleAccount.accountId}
+              currentAccount={folderAcc}
+              accounts={accounts}
+              requiredBytes={singleAccount.totalBytes}
+              isTransferring={Boolean(isTransferring)}
+              onSelectTarget={(id) => onTransferFolder(folder, id)}
+            />
+          ) : (
+            <span {...stylex.props(rowStyles.accountPill)}>Cluster folder</span>
+          )}
         </div>
 
         <div
@@ -912,48 +1002,15 @@ export const MemoFileRow = React.memo(function MemoFileRow({
 
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
           {!isTrashItem && canTransfer && accounts && onTransferFile ? (
-            <div {...stylex.props(rowStyles.selectWrapper)}>
-              <select
-                aria-label={`Transfer ${file.name} to another account`}
-                value={file.accountId}
-                disabled={isTransferring}
-                {...stylex.props(
-                  rowStyles.accountSelect,
-                  isTransferring && rowStyles.accountSelectTransferring
-                )}
-                onClick={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-                onChange={(e) => {
-                  e.stopPropagation();
-                  const targetId = e.target.value;
-                  if (targetId && targetId !== file.accountId) {
-                    onTransferFile(file.id, targetId);
-                  }
-                }}
-              >
-                {!fileAcc && (
-                  <option value={file.accountId} disabled>
-                    {file.accountId}
-                  </option>
-                )}
-                {accounts.map((acc) => {
-                  const { isMuted, optionLabel } = evaluateAccountTransferCandidate(
-                    acc,
-                    file.sizeBytes,
-                    { isCurrent: acc.id === file.accountId }
-                  );
-
-                  return (
-                    <option key={acc.id} value={acc.id} disabled={isMuted}>
-                      {optionLabel}
-                    </option>
-                  );
-                })}
-              </select>
-              <div {...stylex.props(rowStyles.selectChevron)}>
-                <IconChevronDown size={10} strokeWidth={2.5} />
-              </div>
-            </div>
+            <AccountTransferSelect
+              ariaLabel={`Transfer ${file.name} to another account`}
+              currentAccountId={file.accountId}
+              currentAccount={fileAcc}
+              accounts={accounts}
+              requiredBytes={file.sizeBytes}
+              isTransferring={isTransferring}
+              onSelectTarget={(id) => onTransferFile(file.id, id)}
+            />
           ) : (
             <RedactedEmail
               email={fileAcc?.email || file.accountId}

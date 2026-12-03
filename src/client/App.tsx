@@ -32,6 +32,10 @@ import {
   reportDevError,
   safeStorageSet,
 } from './utils/workspaceHelpers.js';
+import {
+  buildSingleAccountFolderMap,
+  collectFileIdsUnderFolders,
+} from './utils/folderAccounts.js';
 import { resetDemoState, subscribeDemoSync, type DemoSyncEventType } from './demo/index.js';
 import { useThemeChoice } from './hooks/useResolvedTheme.js';
 import { useWorkspaceData } from './hooks/useWorkspaceData.js';
@@ -536,12 +540,14 @@ export function App() {
     isSyncing,
     syncingAccountIds,
     transferringFileIds,
+    transferringFolderIds,
     handleSyncAll,
     handleSyncAccount,
     accountItems,
     externalChangesAccounts,
     handleTransferFile,
     handleTransferBatch,
+    handleTransferFolder,
   } = useSyncAndRebalance({
     activePoolId,
     activePoolIdRef,
@@ -885,18 +891,62 @@ export function App() {
   const sharePoolTotalItemCount =
     Math.max(activePool?.fileCount ?? 0, files.length) + folders.length + trashedFiles.length;
 
+  const singleAccountFolders = useMemo(
+    () => buildSingleAccountFolderMap(folders, files),
+    [folders, files]
+  );
+
   const selectedAccountGroups: SelectedAccountGroup[] = useMemo(() => {
     if (currentNav === 'trash') return [];
-    const groupsMap = new Map<string, { fileIds: string[]; totalBytes: number }>();
+    const groupsMap = new Map<
+      string,
+      { fileIds: string[]; seen: Set<string>; totalBytes: number; itemCount: number }
+    >();
+
+    const getOrCreateGroup = (accountId: string) => {
+      let group = groupsMap.get(accountId);
+      if (!group) {
+        group = { fileIds: [], seen: new Set<string>(), totalBytes: 0, itemCount: 0 };
+        groupsMap.set(accountId, group);
+      }
+      return group;
+    };
+
     for (const f of selectedFiles) {
-      const existing = groupsMap.get(f.accountId);
-      if (existing) {
-        existing.fileIds.push(f.id);
-        existing.totalBytes += f.sizeBytes || 0;
-      } else {
-        groupsMap.set(f.accountId, { fileIds: [f.id], totalBytes: f.sizeBytes || 0 });
+      const group = getOrCreateGroup(f.accountId);
+      if (!group.seen.has(f.id)) {
+        group.seen.add(f.id);
+        group.fileIds.push(f.id);
+        group.totalBytes += f.sizeBytes || 0;
+      }
+      group.itemCount += 1;
+    }
+
+    const selectedSingleFolders = displayedFolders.filter(
+      (f) => selectedIds.has(f.id) && singleAccountFolders.has(f.id)
+    );
+    if (selectedSingleFolders.length > 0) {
+      const idsByFolder = collectFileIdsUnderFolders(selectedSingleFolders, files);
+      const fileById = new Map<string, ClientFileRecord>();
+      for (const f of files) {
+        if (!f.isTrashed) fileById.set(f.id, f);
+      }
+
+      for (const folder of selectedSingleFolders) {
+        const info = singleAccountFolders.get(folder.id);
+        if (!info) continue;
+        const group = getOrCreateGroup(info.accountId);
+        group.itemCount += 1;
+        const folderFileIds = idsByFolder.get(folder.id) ?? [];
+        for (const fid of folderFileIds) {
+          if (group.seen.has(fid)) continue;
+          group.seen.add(fid);
+          group.fileIds.push(fid);
+          group.totalBytes += fileById.get(fid)?.sizeBytes || 0;
+        }
       }
     }
+
     return Array.from(groupsMap.entries()).map(([accountId, group]) => {
       const acc = accountItems.find((a) => a.id === accountId);
       return {
@@ -904,9 +954,10 @@ export function App() {
         accountName: acc?.displayName || accountId,
         fileIds: group.fileIds,
         totalBytes: group.totalBytes,
+        itemCount: group.itemCount,
       };
     });
-  }, [currentNav, selectedFiles, accountItems]);
+  }, [currentNav, selectedFiles, displayedFolders, selectedIds, singleAccountFolders, files, accountItems]);
 
   const selectedShareBatches: SelectedShareBatch[] = useMemo(() => {
     if (!isShareLinksReady || currentNav === 'trash' || currentPath !== '/') {
@@ -931,10 +982,10 @@ export function App() {
   const modalFiles = useMemo(() => {
     if (!moveFilesModalGroup) return [];
     const idsSet = new Set(moveFilesModalGroup.fileIds);
-    return selectedFiles.filter(
-      (f) => idsSet.has(f.id) && f.accountId === moveFilesModalGroup.accountId
+    return files.filter(
+      (f) => idsSet.has(f.id) && f.accountId === moveFilesModalGroup.accountId && !f.isTrashed
     );
-  }, [moveFilesModalGroup, selectedFiles]);
+  }, [moveFilesModalGroup, files]);
 
   const handleRenamePoolPrompt = useCallback((pool: PoolSummary) => {
     setRenameModalItem({ kind: 'pool', id: String(pool.id), name: pool.name });
@@ -1414,8 +1465,11 @@ export function App() {
                 scrollRequest={scrollRequest}
                 clipboard={isSharePoolActive ? null : clipboard}
                 accounts={accountItems}
+                singleAccountFolders={singleAccountFolders}
                 onTransferFile={isSharePoolActive ? undefined : handleTransferFile}
                 transferringFileIds={transferringFileIds}
+                onTransferFolder={isSharePoolActive ? undefined : handleTransferFolder}
+                transferringFolderIds={transferringFolderIds}
                 onShareItem={isSharePoolActive ? undefined : handleShareItem}
                 isSharePoolActive={isSharePoolActive}
                 shareLinksByBatch={isShareLinksReady ? shareLinksByBatch : undefined}

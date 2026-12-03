@@ -3,9 +3,11 @@ import { client } from '../api.js';
 import type {
   AccountItem,
   ClientFileRecord,
+  ClientFolder,
   DiscoveredAccount,
   StorageOverview,
 } from '../types.js';
+import { collectFileIdsUnderFolders } from '../utils/folderAccounts.js';
 import { invalidateShareInspectCache } from '../utils/queryCache.js';
 import { extractErrorMessage, readResponseError } from '../utils/workspaceHelpers.js';
 
@@ -63,6 +65,11 @@ export function useSyncAndRebalance({
   const syncingAccountIdsRef = useRef(syncingAccountIds);
   syncingAccountIdsRef.current = syncingAccountIds;
   const [transferringFileIds, setTransferringFileIds] = useState<Set<string>>(() => new Set());
+  const transferringFileIdsRef = useRef(transferringFileIds);
+  transferringFileIdsRef.current = transferringFileIds;
+  const [transferringFolderIds, setTransferringFolderIds] = useState<Set<string>>(() => new Set());
+  const filesRef = useRef(files);
+  filesRef.current = files;
 
   const handleSyncAll = useCallback(async () => {
     const reqPoolId = activePoolIdRef.current;
@@ -283,8 +290,12 @@ export function useSyncAndRebalance({
   const handleTransferFile = useCallback(
     async (fileId: string, targetAccountId: string) => {
       if (isSharePoolActive) return;
+      if (transferringFileIdsRef.current.has(fileId)) return;
       setWorkspaceError(null);
       const poolId = activePoolIdRef.current;
+      const nextTransferring = new Set(transferringFileIdsRef.current);
+      nextTransferring.add(fileId);
+      transferringFileIdsRef.current = nextTransferring;
       setTransferringFileIds((prev) => new Set(prev).add(fileId));
       await runPendingOp(async () => {
         try {
@@ -305,7 +316,11 @@ export function useSyncAndRebalance({
             surfaceWorkspaceError('handleTransferFile', err, 'Failed to transfer file');
           }
         } finally {
+          const remaining = new Set(transferringFileIdsRef.current);
+          remaining.delete(fileId);
+          transferringFileIdsRef.current = remaining;
           setTransferringFileIds((prev) => {
+            if (!prev.has(fileId)) return prev;
             const next = new Set(prev);
             next.delete(fileId);
             return next;
@@ -362,11 +377,64 @@ export function useSyncAndRebalance({
     ]
   );
 
+  const handleTransferFolder = useCallback(
+    async (folder: ClientFolder, targetAccountId: string) => {
+      if (isSharePoolActive) return;
+      const fileIds = collectFileIdsUnderFolders([folder], filesRef.current).get(folder.id) ?? [];
+      if (fileIds.length === 0) return;
+      if (fileIds.some((id) => transferringFileIdsRef.current.has(id))) return;
+
+      const poolId = activePoolIdRef.current;
+      const nextTransferring = new Set(transferringFileIdsRef.current);
+      for (const id of fileIds) {
+        nextTransferring.add(id);
+      }
+      transferringFileIdsRef.current = nextTransferring;
+      setTransferringFileIds((prev) => {
+        const next = new Set(prev);
+        for (const id of fileIds) {
+          next.add(id);
+        }
+        return next;
+      });
+      setTransferringFolderIds((prev) => new Set(prev).add(folder.id));
+      try {
+        await handleTransferBatch(fileIds, targetAccountId);
+      } catch (err) {
+        if (activePoolIdRef.current === poolId) {
+          surfaceWorkspaceError('handleTransferFolder', err, 'Failed to move folder');
+        }
+      } finally {
+        const remaining = new Set(transferringFileIdsRef.current);
+        for (const id of fileIds) {
+          remaining.delete(id);
+        }
+        transferringFileIdsRef.current = remaining;
+        setTransferringFileIds((prev) => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const id of fileIds) {
+            if (next.delete(id)) changed = true;
+          }
+          return changed ? next : prev;
+        });
+        setTransferringFolderIds((prev) => {
+          if (!prev.has(folder.id)) return prev;
+          const next = new Set(prev);
+          next.delete(folder.id);
+          return next;
+        });
+      }
+    },
+    [isSharePoolActive, activePoolIdRef, handleTransferBatch, surfaceWorkspaceError]
+  );
+
   return {
     isSyncing,
     isSyncingRef,
     syncingAccountIds,
     transferringFileIds,
+    transferringFolderIds,
     handleSyncAll,
     handleSyncAccount,
     accountItems,
@@ -374,5 +442,6 @@ export function useSyncAndRebalance({
     externalChangesAccounts,
     handleTransferFile,
     handleTransferBatch,
+    handleTransferFolder,
   };
 }
