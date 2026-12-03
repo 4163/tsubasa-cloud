@@ -718,9 +718,20 @@ export function isFolderPathSuppressed(
   return false;
 }
 
-export function getOutboxStatusSummary(): OutboxStatusSummary {
+export function getOutboxStatusSummary(poolId?: number): OutboxStatusSummary {
   const stmts = getStmts();
-  const countRows = stmts.selectStatusCounts.all() as Array<{
+  const countRows = (
+    poolId !== undefined
+      ? sqlite
+          .prepare(
+            `SELECT status, COUNT(*) as cnt
+             FROM drive_outbox
+             WHERE pool_id = ? OR (pool_id IS NULL AND account_id IN (SELECT id FROM accounts WHERE pool_id = ?))
+             GROUP BY status`
+          )
+          .all(poolId, poolId)
+      : stmts.selectStatusCounts.all()
+  ) as Array<{
     status: 'pending' | 'processing' | 'failed' | 'dead';
     cnt: number;
   }>;
@@ -735,7 +746,21 @@ export function getOutboxStatusSummary(): OutboxStatusSummary {
     counts[row.status] = Number(row.cnt);
   }
 
-  const failureRows = stmts.selectRecentFailures.all() as Array<{
+  const failureRows = (
+    poolId !== undefined
+      ? sqlite
+          .prepare(
+            `SELECT id, account_id, pool_id, op_type, drive_file_id, status, attempts,
+                    next_retry_at, last_error, created_at, updated_at
+             FROM drive_outbox
+             WHERE status IN ('failed', 'dead')
+               AND (pool_id = ? OR (pool_id IS NULL AND account_id IN (SELECT id FROM accounts WHERE pool_id = ?)))
+             ORDER BY updated_at DESC
+             LIMIT 25`
+          )
+          .all(poolId, poolId)
+      : stmts.selectRecentFailures.all()
+  ) as Array<{
     id: string;
     account_id: string;
     pool_id: number | null;

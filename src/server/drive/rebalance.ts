@@ -4,7 +4,7 @@ import { accounts, files, type FileRecord } from '../db/schema.js';
 import { eq, inArray } from 'drizzle-orm';
 import { getDriveClient } from './client.js';
 import { runBoundedConcurrency, withDriveRetry } from './errors.js';
-import { buildTsubasaAppProperties } from './appProperties.js';
+import { assertVirtualPathAppPropertyLimits, buildTsubasaAppProperties } from './appProperties.js';
 import { copyDriveFileCrossAccount } from './crossAccountCopy.js';
 import { deleteRemoteFileIgnoreNotFound } from './outboxExecutors.js';
 import { enqueueDriveOutbox } from './outbox.js';
@@ -140,6 +140,8 @@ export async function rebalanceFilesBatch(
   if (targetAccount.isDisabled) {
     throw new RebalanceValidationError(`Target account ${targetAccountId} is disabled`);
   }
+
+  assertVirtualPathAppPropertyLimits(batchFiles.map((f) => f.virtualPath));
 
   const totalBytes = batchFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
 

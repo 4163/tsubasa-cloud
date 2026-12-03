@@ -14,7 +14,12 @@ import {
   selectPlacementForFile,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import { buildTsubasaAppProperties } from './appProperties.js';
+import {
+  assertVirtualPathAppPropertyLimits,
+  buildTsubasaAppProperties,
+  collectVirtualPathLimitViolations,
+  type VirtualPathLimitViolation,
+} from './appProperties.js';
 import { authPool } from './auth.js';
 import { getAccessToken, getDriveClient } from './client.js';
 import { invalidateDiscrepancyCache } from './discrepancyCache.js';
@@ -111,6 +116,7 @@ export interface ImportDrivePlanSummary {
   availableDailyBudgetBytes: number;
   hasSufficientHeadroom: boolean;
   dailyCapPauseExpected: boolean;
+  pathLimitViolations: VirtualPathLimitViolation[];
   items: Array<{
     sourceDriveFileId: string;
     relativePath: string;
@@ -556,6 +562,10 @@ export async function planImportDrive(
     0
   );
 
+  const pathLimitViolations = collectVirtualPathLimitViolations(
+    discovered.filter((item) => !item.skipReason).map((item) => item.destVirtualPath)
+  );
+
   return {
     sourceFolderId,
     isRootTarget,
@@ -574,6 +584,7 @@ export async function planImportDrive(
     availableDailyBudgetBytes,
     hasSufficientHeadroom: availablePoolHeadroomBytes >= importableBytes,
     dailyCapPauseExpected: importableBytes > availableDailyBudgetBytes,
+    pathLimitViolations,
     items: discovered.map((item) => ({
       sourceDriveFileId: item.id,
       relativePath: item.relativePath,
@@ -1473,6 +1484,7 @@ export async function startImportDrive(
 
   const jobId = randomUUID();
   const importable = discovered.filter((d) => !d.skipReason);
+  assertVirtualPathAppPropertyLimits(importable.map((item) => item.destVirtualPath));
   const skippedCount = discovered.length - importable.length;
   const totalBytes = importable.reduce((sum, item) => sum + item.sizeBytes, 0);
 

@@ -8,6 +8,8 @@ import {
 import { listBackgroundJobs } from '../drive/backgroundJobs.js';
 import {
   cancelCrossPoolMoveJob,
+  planCrossPoolMove,
+  readTransferJobDiagnostics,
   resumeCrossPoolMoveJob,
   revokeJobShares,
   startCrossPoolMove,
@@ -316,6 +318,65 @@ const router = new Hono()
         signal: c.req.raw.signal,
       });
       return c.json(result, 200);
+    } catch (err) {
+      return mapTransferError(c, err);
+    }
+  })
+  .post('/api/transfers/cross-pool-move/plan', async (c) => {
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const sourcePoolId = parseStrictPoolId(body?.sourcePoolId);
+    const destPoolId = parseStrictPoolId(body?.destPoolId);
+    if (sourcePoolId === null || destPoolId === null) {
+      return c.json(
+        { error: 'sourcePoolId and destPoolId must be positive integers', code: 'VALIDATION_ERROR' },
+        400
+      );
+    }
+
+    if (!Array.isArray(body?.items) || body.items.length === 0) {
+      return c.json({ error: 'items (non-empty array) is required', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const parsedItems: CrossPoolMoveTarget[] = [];
+    for (const rawItem of body.items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        return c.json({ error: 'Each item must be an object with id or path', code: 'VALIDATION_ERROR' }, 400);
+      }
+      const rec = rawItem as Record<string, unknown>;
+      const kind = rec.kind === 'file' || rec.kind === 'folder' ? rec.kind : undefined;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
+      const itemPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
+      if (!id && !itemPath) {
+        return c.json({ error: 'Each item must specify id or path', code: 'VALIDATION_ERROR' }, 400);
+      }
+      parsedItems.push({ kind, id, path: itemPath });
+    }
+
+    const parsedConflict = parseConflictMode(
+      body.conflictMode ?? body.conflict,
+      MOVE_CONFLICT_MODES,
+      'Invalid conflictMode: must be reject, skip, keep_both, or overwrite'
+    );
+    if (!parsedConflict.ok) {
+      return c.json({ error: parsedConflict.error, code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    try {
+      const plan = await planCrossPoolMove({
+        sourcePoolId,
+        destPoolId,
+        items: parsedItems,
+        destDir: typeof body.destDir === 'string' ? body.destDir : undefined,
+        destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
+        conflictMode: (parsedConflict.value as MoveConflictMode | undefined) ?? 'reject',
+      });
+      return c.json(plan, 200);
     } catch (err) {
       return mapTransferError(c, err);
     }
@@ -634,6 +695,7 @@ const router = new Hono()
     const jobId = c.req.param('id');
     const itemStatusFilter = c.req.query('itemStatus')?.trim() || undefined;
     const rawItemsLimit = c.req.query('itemsLimit');
+    const rawItemsOffset = c.req.query('itemsOffset');
 
     let itemsLimit = 100;
     if (rawItemsLimit !== undefined && rawItemsLimit !== '') {
@@ -642,6 +704,15 @@ const router = new Hono()
         return c.json({ error: 'itemsLimit must be an integer between 1 and 500', code: 'VALIDATION_ERROR' }, 400);
       }
       itemsLimit = parsed;
+    }
+
+    let itemsOffset = 0;
+    if (rawItemsOffset !== undefined && rawItemsOffset !== '') {
+      const parsed = Number(rawItemsOffset);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        return c.json({ error: 'itemsOffset must be a non-negative integer', code: 'VALIDATION_ERROR' }, 400);
+      }
+      itemsOffset = parsed;
     }
 
     const row = sqlite
@@ -679,9 +750,14 @@ const router = new Hono()
         skipped: 0,
         cancelled: 0,
       };
+      let totalAllItems = 0;
       for (const cr of countRows) {
-        itemSummary[cr.status] = Number(cr.cnt);
+        const cnt = Number(cr.cnt);
+        itemSummary[cr.status] = cnt;
+        totalAllItems += cnt;
       }
+
+      const totalMatchingItems = itemStatusFilter ? (itemSummary[itemStatusFilter] ?? 0) : totalAllItems;
 
       const activeSharesRow = sqlite
         .prepare(
@@ -703,16 +779,30 @@ const router = new Hono()
            FROM transfer_job_items
            WHERE job_id = ? ${itemStatusFilter ? 'AND status = ?' : ''}
            ORDER BY updated_at DESC, rowid ASC
-           LIMIT ?`
+           LIMIT ? OFFSET ?`
         )
-        .all(...(itemStatusFilter ? [jobId, itemStatusFilter, itemsLimit] : [jobId, itemsLimit])) as Array<
-        Record<string, unknown> & { createdAt: number; updatedAt: number }
-      >;
+        .all(
+          ...(itemStatusFilter
+            ? [jobId, itemStatusFilter, itemsLimit, itemsOffset]
+            : [jobId, itemsLimit, itemsOffset])
+        ) as Array<Record<string, unknown> & { createdAt: number; updatedAt: number }>;
+
+      const diagnostics = readTransferJobDiagnostics(jobId, 50);
 
       return c.json({
         job: formatPersistedJob(row),
         itemSummary,
         activeShareCount: Number(activeSharesRow?.cnt ?? 0),
+        itemsPagination: {
+          limit: itemsLimit,
+          offset: itemsOffset,
+          total: totalMatchingItems,
+          returned: items.length,
+          truncated: itemsOffset + items.length < totalMatchingItems,
+        },
+        targetAccountSummary: diagnostics.targetAccountSummary,
+        failedItems: diagnostics.failedItems,
+        failedItemsTotal: diagnostics.failedItemsTotal,
         items: items.map((it) => ({
           ...it,
           createdAt: Number(it.createdAt) * 1000,
@@ -749,6 +839,16 @@ const router = new Hono()
         },
         itemSummary: {},
         activeShareCount: 0,
+        itemsPagination: {
+          limit: itemsLimit,
+          offset: itemsOffset,
+          total: 0,
+          returned: 0,
+          truncated: false,
+        },
+        targetAccountSummary: [],
+        failedItems: [],
+        failedItemsTotal: 0,
         items: [],
       });
     }

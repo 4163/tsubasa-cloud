@@ -4,6 +4,7 @@ import { files, folders } from '../db/schema.js';
 import {
   UploadConflictError,
   UploadValidationError,
+  PathLimitExceededError,
   SharePoolReadOnlyError,
   type UploadConflictMode,
   MoveConflictError,
@@ -84,6 +85,20 @@ export function checkPoolEtag(c: Context, key: string, poolId: number): boolean 
 export function mapDomainErrorToResponse(c: Context, err: unknown) {
   if (err instanceof SharePoolReadOnlyError) {
     return c.json(sharePoolReadOnlyError(err.message), 403);
+  }
+  if (err instanceof PathLimitExceededError) {
+    return c.json(
+      {
+        error: err.message,
+        code: err.code,
+        details: {
+          maxBytes: err.maxBytes,
+          violations: err.violations,
+        },
+        hint: err.hint,
+      },
+      400
+    );
   }
   if (err instanceof UploadValidationError) {
     return c.json({ error: err.message }, 400);

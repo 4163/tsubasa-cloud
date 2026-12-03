@@ -11,6 +11,7 @@ import {
 import { calculateUsableLimit } from '../storage/index.js';
 import {
   INVALID_POOL_ID_ERROR,
+  parseOptionalPoolId,
   parsePoolIdWithDefault,
   sharePoolReadOnlyError,
   isAccountInSharePool,
@@ -178,45 +179,96 @@ const router = new Hono()
     });
   })
   .get('/api/sync/audit/local', (c) => {
+    const parsedPool = parseOptionalPoolId(c.req.query('poolId'));
+    if (!parsedPool.ok) {
+      return c.json({ error: INVALID_POOL_ID_ERROR, code: 'VALIDATION_ERROR' }, 400);
+    }
+    const scopedPoolId = parsedPool.poolId;
+
     const integrityRows = sqlite.pragma('integrity_check') as Array<{ integrity_check: string }>;
     const integrityMessages = integrityRows.map((row) => String(row.integrity_check));
     const integrityOk = integrityMessages.length === 1 && integrityMessages[0] === 'ok';
 
-    const orphanFolderFiles = sqlite
-      .prepare(
-        `SELECT id, pool_id as poolId, virtual_path as virtualPath, folder_id as folderId
-         FROM files
-         WHERE folder_id IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = files.folder_id)`
-      )
-      .all() as Array<{ id: string; poolId: number; virtualPath: string; folderId: string }>;
+    const orphanFolderFiles = (
+      scopedPoolId !== undefined
+        ? sqlite
+            .prepare(
+              `SELECT id, pool_id as poolId, virtual_path as virtualPath, folder_id as folderId
+               FROM files
+               WHERE pool_id = ?
+                 AND folder_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = files.folder_id)`
+            )
+            .all(scopedPoolId)
+        : sqlite
+            .prepare(
+              `SELECT id, pool_id as poolId, virtual_path as virtualPath, folder_id as folderId
+               FROM files
+               WHERE folder_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = files.folder_id)`
+            )
+            .all()
+    ) as Array<{ id: string; poolId: number; virtualPath: string; folderId: string }>;
 
-    const orphanAccountFiles = sqlite
-      .prepare(
-        `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId
-         FROM files
-         WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = files.account_id)`
-      )
-      .all() as Array<{ id: string; poolId: number; virtualPath: string; accountId: string }>;
+    const orphanAccountFiles = (
+      scopedPoolId !== undefined
+        ? sqlite
+            .prepare(
+              `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId
+               FROM files
+               WHERE pool_id = ?
+                 AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = files.account_id)`
+            )
+            .all(scopedPoolId)
+        : sqlite
+            .prepare(
+              `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId
+               FROM files
+               WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = files.account_id)`
+            )
+            .all()
+    ) as Array<{ id: string; poolId: number; virtualPath: string; accountId: string }>;
 
-    const accountRows = sqlite
-      .prepare(
-        `SELECT
-           a.id as accountId,
-           a.email,
-           a.pool_id as poolId,
-           a.quota_limit_bytes as quotaLimitBytes,
-           a.quota_used_bytes as quotaUsedBytes,
-           COALESCE(f.total_bytes, 0) as indexedBytes
-         FROM accounts a
-         LEFT JOIN (
-           SELECT account_id, SUM(size_bytes) as total_bytes
-           FROM files
-           GROUP BY account_id
-         ) f ON f.account_id = a.id
-         ORDER BY a.pool_id ASC, a.email ASC`
-      )
-      .all() as Array<{
+    const accountRows = (
+      scopedPoolId !== undefined
+        ? sqlite
+            .prepare(
+              `SELECT
+                 a.id as accountId,
+                 a.email,
+                 a.pool_id as poolId,
+                 a.quota_limit_bytes as quotaLimitBytes,
+                 a.quota_used_bytes as quotaUsedBytes,
+                 COALESCE(f.total_bytes, 0) as indexedBytes
+               FROM accounts a
+               LEFT JOIN (
+                 SELECT account_id, SUM(size_bytes) as total_bytes
+                 FROM files
+                 GROUP BY account_id
+               ) f ON f.account_id = a.id
+               WHERE a.pool_id = ?
+               ORDER BY a.pool_id ASC, a.email ASC`
+            )
+            .all(scopedPoolId)
+        : sqlite
+            .prepare(
+              `SELECT
+                 a.id as accountId,
+                 a.email,
+                 a.pool_id as poolId,
+                 a.quota_limit_bytes as quotaLimitBytes,
+                 a.quota_used_bytes as quotaUsedBytes,
+                 COALESCE(f.total_bytes, 0) as indexedBytes
+               FROM accounts a
+               LEFT JOIN (
+                 SELECT account_id, SUM(size_bytes) as total_bytes
+                 FROM files
+                 GROUP BY account_id
+               ) f ON f.account_id = a.id
+               ORDER BY a.pool_id ASC, a.email ASC`
+            )
+            .all()
+    ) as Array<{
       accountId: string;
       email: string;
       poolId: number;
@@ -243,7 +295,7 @@ const router = new Hono()
     });
 
     const overCeilingAccounts = accountQuotaChecks.filter((acc) => acc.isOverCeiling);
-    const outbox = getOutboxStatusSummary();
+    const outbox = getOutboxStatusSummary(scopedPoolId);
 
     const ok =
       integrityOk &&
@@ -254,6 +306,7 @@ const router = new Hono()
 
     return c.json({
       ok,
+      poolId: scopedPoolId ?? null,
       integrity: {
         ok: integrityOk,
         messages: integrityMessages,

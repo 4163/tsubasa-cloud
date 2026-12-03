@@ -1,5 +1,6 @@
 import { sqlite } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { checkVirtualPathAppPropertyLimit } from '../drive/appProperties.js';
 import {
   buildPoolFolderAffinityMap,
   getEligibleAccounts,
@@ -15,6 +16,7 @@ export type UploadPlanDecisionStatus =
   | 'ok'
   | 'skip'
   | 'reject_ceiling'
+  | 'reject_path_limit'
   | 'reject_headroom'
   | 'reject_quota_24h'
   | 'conflict';
@@ -161,6 +163,20 @@ export async function planDryRunUpload(
         status: 'reject_ceiling',
         accountId: null,
         reason: `File exceeds 14.25 GB single-file ceiling (${item.sizeBytes} bytes).`,
+      };
+      continue;
+    }
+
+    const pathViolation = checkVirtualPathAppPropertyLimit(item.virtualPath);
+    if (pathViolation) {
+      rejectedFiles += 1;
+      decisions[i] = {
+        relativePath: item.relativePath,
+        virtualPath: item.virtualPath,
+        sizeBytes: item.sizeBytes,
+        status: 'reject_path_limit',
+        accountId: null,
+        reason: `Virtual path is ${pathViolation.byteLength} UTF-8 bytes, exceeding Google Drive's ${pathViolation.maxBytes}-byte appProperties limit by ${pathViolation.excessBytes} byte(s).`,
       };
       continue;
     }

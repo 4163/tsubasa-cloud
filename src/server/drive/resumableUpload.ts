@@ -13,7 +13,7 @@ import {
   validateTargetPlacement,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import { buildTsubasaAppProperties } from './appProperties.js';
+import { assertVirtualPathAppPropertyLimits, buildTsubasaAppProperties } from './appProperties.js';
 import { getAccessToken, getDriveClient } from './client.js';
 import { ItemNotFoundError, validateItemName } from './errors.js';
 import { normalizeMd5 } from './jobHelpers.js';
@@ -613,6 +613,8 @@ export async function executeVerifiedSmallUpload(
     }
   }
 
+  assertVirtualPathAppPropertyLimits([virtualPath]);
+
   const inFlightKey = `${poolId}:${virtualPath}`;
   const uploadToken = randomUUID();
   inFlightUploadPaths.set(inFlightKey, uploadToken);
@@ -899,6 +901,8 @@ export async function initChunkedResumableUpload(
       );
     }
   }
+
+  assertVirtualPathAppPropertyLimits([virtualPath]);
 
   const inFlightKey = `${poolId}:${virtualPath}`;
   const jobId = randomUUID();

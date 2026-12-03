@@ -5,7 +5,7 @@ import { accounts, files, type FileRecord } from '../db/schema.js';
 import { eq, and, sql } from 'drizzle-orm';
 import { getAccessToken, getDriveClient } from './client.js';
 import { isSharePoolId } from './poolRegistry.js';
-import { buildTsubasaAppProperties } from './appProperties.js';
+import { assertVirtualPathAppPropertyLimits, buildTsubasaAppProperties } from './appProperties.js';
 import { allocateUniqueVirtualPath, displaceTrashedFileAtPath } from './operationsDb.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { ensureRemoteFolderHierarchy } from './mirror.js';
@@ -156,6 +156,8 @@ async function prepareUploadTarget(
       );
     }
   }
+
+  assertVirtualPathAppPropertyLimits([virtualPath]);
 
   const inFlightKey = `${poolId}:${virtualPath}`;
   const uploadToken = randomUUID();

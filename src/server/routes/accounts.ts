@@ -14,6 +14,7 @@ import {
 } from '../drive/index.js';
 import {
   EvacuationInProgressError,
+  planAccountEvacuation,
   startAccountEvacuation,
 } from '../drive/accountEvacuate.js';
 import {
@@ -255,10 +256,46 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       }
     }
   )
+  .post('/api/accounts/:id/evacuate/plan', async (c) => {
+    const accountId = c.req.param('id');
+    let removeAfterEvacuate = false;
+    let targetAccountId: string | undefined;
+    let keepEnabled = false;
+
+    try {
+      const rawBody = await c.req.text();
+      if (rawBody.trim()) {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        removeAfterEvacuate = parsed.removeAfter === true || parsed.removeAfterEvacuate === true;
+        keepEnabled = parsed.keepEnabled === true;
+        if (parsed.targetAccountId !== undefined && parsed.targetAccountId !== null) {
+          if (typeof parsed.targetAccountId !== 'string' || !parsed.targetAccountId.trim()) {
+            return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+          }
+          targetAccountId = parsed.targetAccountId.trim();
+        }
+      }
+    } catch {
+      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    try {
+      const plan = await planAccountEvacuation(accountId, {
+        removeAfterEvacuate,
+        targetAccountId,
+        keepEnabled,
+      });
+      return c.json(plan, 200);
+    } catch (err) {
+      return mapDomainErrorToResponse(c, err);
+    }
+  })
   .post('/api/accounts/:id/evacuate', async (c) => {
     const accountId = c.req.param('id');
     let wait = false;
     let removeAfterEvacuate = false;
+    let targetAccountId: string | undefined;
+    let keepEnabled = false;
 
     try {
       const rawBody = await c.req.text();
@@ -266,6 +303,13 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         const parsed = JSON.parse(rawBody) as Record<string, unknown>;
         wait = parsed.wait === true;
         removeAfterEvacuate = parsed.removeAfter === true || parsed.removeAfterEvacuate === true;
+        keepEnabled = parsed.keepEnabled === true;
+        if (parsed.targetAccountId !== undefined && parsed.targetAccountId !== null) {
+          if (typeof parsed.targetAccountId !== 'string' || !parsed.targetAccountId.trim()) {
+            return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+          }
+          targetAccountId = parsed.targetAccountId.trim();
+        }
       }
     } catch {
       return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
@@ -279,6 +323,8 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       const result = await startAccountEvacuation(accountId, {
         removeAfterEvacuate,
         wait,
+        targetAccountId,
+        keepEnabled,
       });
       return c.json(result, result.queued ? 202 : 200);
     } catch (err) {
@@ -320,12 +366,15 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       return c.json(
         {
           sourceAccountId: result.sourceAccountId,
+          status: result.status,
           filesMoved: result.filesMoved,
+          failedItems: result.failedItems,
           bytesMoved: result.bytesMoved,
           transfers: [],
           removed: result.removed,
           queued: false,
           jobId: result.jobId,
+          lastError: result.lastError ?? null,
         },
         200
       );

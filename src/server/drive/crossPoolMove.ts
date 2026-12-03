@@ -2,15 +2,22 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { bumpPoolRevision, buildDirectoryPrefixBounds, sqlite } from '../db/index.js';
 import {
+  getEligibleAccounts,
   InsufficientStorageError,
   invalidatePooledStorageOverview,
   planBatchPlacement,
   recordTransferSync,
   reserveAccountCapacity,
+  simulateBatchPlacement,
   validateTargetPlacement,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import { buildTsubasaAppProperties } from './appProperties.js';
+import {
+  assertVirtualPathAppPropertyLimits,
+  buildTsubasaAppProperties,
+  collectVirtualPathLimitViolations,
+  type VirtualPathLimitViolation,
+} from './appProperties.js';
 import { getDriveClient } from './client.js';
 import { invalidateDiscrepancyCache } from './discrepancyCache.js';
 import {
@@ -68,6 +75,152 @@ export interface CrossPoolMoveOptions {
   wait?: boolean;
 }
 
+export interface TransferJobTargetAccountSummary {
+  accountId: string | null;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems: number;
+  pendingItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+}
+
+export interface TransferJobFailedItemSummary {
+  id: string;
+  virtualPath: string;
+  fileName: string;
+  sourceAccountId: string | null;
+  targetAccountId: string | null;
+  sizeBytes: number;
+  lastError: string | null;
+}
+
+export interface TransferJobDiagnostics {
+  targetAccountSummary: TransferJobTargetAccountSummary[];
+  failedItems: TransferJobFailedItemSummary[];
+  failedItemsTotal: number;
+}
+
+export function readTransferJobDiagnostics(jobId: string, failedLimit = 50): TransferJobDiagnostics {
+  const accountRows = sqlite
+    .prepare(
+      `SELECT target_account_id as accountId,
+              COUNT(*) as totalItems,
+              SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) as completedItems,
+              SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failedItems,
+              SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END) as skippedItems,
+              SUM(CASE WHEN status IN ('pending', 'running', 'paused') THEN 1 ELSE 0 END) as pendingItems,
+              COALESCE(SUM(size_bytes), 0) as totalBytes,
+              COALESCE(SUM(transferred_bytes), 0) as transferredBytes
+       FROM transfer_job_items
+       WHERE job_id = ?
+       GROUP BY target_account_id
+       ORDER BY totalBytes DESC, accountId ASC`
+    )
+    .all(jobId) as Array<{
+    accountId: string | null;
+    totalItems: number;
+    completedItems: number;
+    failedItems: number;
+    skippedItems: number;
+    pendingItems: number;
+    totalBytes: number;
+    transferredBytes: number;
+  }>;
+
+  const targetAccountSummary: TransferJobTargetAccountSummary[] = accountRows.map((r) => ({
+    accountId: r.accountId ?? null,
+    totalItems: Number(r.totalItems ?? 0),
+    completedItems: Number(r.completedItems ?? 0),
+    failedItems: Number(r.failedItems ?? 0),
+    skippedItems: Number(r.skippedItems ?? 0),
+    pendingItems: Number(r.pendingItems ?? 0),
+    totalBytes: Number(r.totalBytes ?? 0),
+    transferredBytes: Number(r.transferredBytes ?? 0),
+  }));
+
+  const failedCountRow = sqlite
+    .prepare(
+      `SELECT COUNT(*) as cnt
+       FROM transfer_job_items
+       WHERE job_id = ? AND status = 'failed'`
+    )
+    .get(jobId) as { cnt: number } | undefined;
+  const failedItemsTotal = Number(failedCountRow?.cnt ?? 0);
+
+  const failedItems =
+    failedItemsTotal > 0
+      ? (sqlite
+          .prepare(
+            `SELECT id, virtual_path as virtualPath, file_name as fileName,
+                    source_account_id as sourceAccountId, target_account_id as targetAccountId,
+                    size_bytes as sizeBytes, last_error as lastError
+             FROM transfer_job_items
+             WHERE job_id = ? AND status = 'failed'
+             ORDER BY updated_at DESC, rowid ASC
+             LIMIT ?`
+          )
+          .all(jobId, failedLimit) as TransferJobFailedItemSummary[])
+      : [];
+
+  return {
+    targetAccountSummary,
+    failedItems,
+    failedItemsTotal,
+  };
+}
+
+export interface CrossPoolMovePlanConflict {
+  sourcePath: string;
+  destPath: string;
+  existingKind: 'file' | 'folder';
+}
+
+export interface SelfNestingWarning {
+  sourcePath: string;
+  destPath: string;
+  message: string;
+}
+
+export interface CrossPoolMovePlanAccountSummary {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+export interface CrossPoolMovePlanResolvedItem {
+  sourcePath: string;
+  destPath: string;
+  sizeBytes: number;
+  action: 'move' | 'skip' | 'conflict' | 'keep_both' | 'overwrite';
+  targetAccountId: string | null;
+}
+
+export interface CrossPoolMovePlanResult {
+  canProceed: boolean;
+  blockedReason: string | null;
+  sourcePoolId: number;
+  destPoolId: number;
+  conflictMode: MoveConflictMode;
+  totalFiles: number;
+  totalFolders: number;
+  totalBytes: number;
+  skippedFiles: number;
+  conflicts: CrossPoolMovePlanConflict[];
+  selfNestingWarnings: SelfNestingWarning[];
+  pathLimitViolations: VirtualPathLimitViolation[];
+  targetAccountSummary: CrossPoolMovePlanAccountSummary[];
+  availablePoolHeadroomBytes: number;
+  availableDailyBudgetBytes: number;
+  hasSufficientHeadroom: boolean;
+  dailyCapPauseExpected: boolean;
+  resolvedItems: CrossPoolMovePlanResolvedItem[];
+  resolvedItemsTruncated: boolean;
+}
+
 export interface CrossPoolMoveResult {
   jobId: string;
   status: 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
@@ -81,6 +234,9 @@ export interface CrossPoolMoveResult {
   transferredBytes: number;
   queued: boolean;
   lastError?: string | null;
+  targetAccountSummary?: TransferJobTargetAccountSummary[];
+  failedItemDetails?: TransferJobFailedItemSummary[];
+  failedItemsTotal?: number;
 }
 
 interface ResolvedSourceFile {
@@ -131,6 +287,7 @@ function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
   filesToMove: ResolvedSourceFile[];
   sourceFolderPaths: string[];
   destFolderPaths: string[];
+  selfNestingWarnings: SelfNestingWarning[];
 } {
   const { sourcePoolId, items } = options;
   const destDir = normalizeVirtualPath(options.destDir || '/');
@@ -143,6 +300,7 @@ function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
   const filesById = new Map<string, ResolvedSourceFile>();
   const sourceFolderPaths = new Set<string>();
   const destFolderPaths = new Set<string>();
+  const selfNestingWarnings: SelfNestingWarning[] = [];
 
   const getFileById = sqlite.prepare(
     `SELECT id, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType,
@@ -218,6 +376,14 @@ function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
         throw new UploadValidationError('Destination folder path cannot be root "/"');
       }
 
+      if (!explicitDestPath && destDir !== '/' && path.posix.basename(destDir) === folderRow.name) {
+        selfNestingWarnings.push({
+          sourcePath: srcPrefix,
+          destPath: destFolderRoot,
+          message: `Destination "${destDir}" already ends with "${folderRow.name}". Moving here nests it at "${destFolderRoot}". Use --merge or target "${path.posix.dirname(destDir)}" to merge contents instead.`,
+        });
+      }
+
       sourceFolderPaths.add(srcPrefix);
       destFolderPaths.add(destFolderRoot);
 
@@ -271,6 +437,7 @@ function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
     filesToMove: Array.from(filesById.values()),
     sourceFolderPaths: Array.from(sourceFolderPaths),
     destFolderPaths: Array.from(destFolderPaths),
+    selfNestingWarnings,
   };
 }
 
@@ -306,6 +473,8 @@ function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveRe
     throw new ItemNotFoundError(`Cross-pool move job '${jobId}' not found`);
   }
 
+  const diagnostics = !queued ? readTransferJobDiagnostics(jobId) : null;
+
   return {
     jobId: row.id,
     status: row.status,
@@ -319,6 +488,13 @@ function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveRe
     transferredBytes: row.transferredBytes,
     queued,
     lastError: row.lastError,
+    ...(diagnostics
+      ? {
+          targetAccountSummary: diagnostics.targetAccountSummary,
+          failedItemDetails: diagnostics.failedItems,
+          failedItemsTotal: diagnostics.failedItemsTotal,
+        }
+      : {}),
   };
 }
 
@@ -743,6 +919,191 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
   return readCrossPoolMoveResult(jobId, false);
 }
 
+const MAX_PLAN_RESOLVED_ITEMS = 200;
+
+export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<CrossPoolMovePlanResult> {
+  const { sourcePoolId, destPoolId, conflictMode = 'reject' } = options;
+
+  if (isSharePoolId(sourcePoolId) || isSharePoolId(destPoolId)) {
+    throw new SharePoolReadOnlyError('Cross-pool move cannot target or leave Share Pool');
+  }
+  if (sourcePoolId === destPoolId) {
+    throw new UploadValidationError('Source and destination pools must be different for cross-pool move');
+  }
+  if (!Array.isArray(options.items) || options.items.length === 0) {
+    throw new UploadValidationError('At least one item is required for cross-pool move');
+  }
+
+  const sourcePoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(sourcePoolId);
+  if (!sourcePoolExists) {
+    throw new ItemNotFoundError(`Source pool ${sourcePoolId} not found`);
+  }
+  const destPoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(destPoolId);
+  if (!destPoolExists) {
+    throw new ItemNotFoundError(`Destination pool ${destPoolId} not found`);
+  }
+
+  const { filesToMove, sourceFolderPaths, selfNestingWarnings } = resolveCrossPoolSourceItems(options);
+
+  const checkDestFileStmt = sqlite.prepare(
+    'SELECT 1 FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
+  );
+  const checkDestFolderStmt = sqlite.prepare(
+    'SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
+  );
+
+  const conflicts: CrossPoolMovePlanConflict[] = [];
+  const reservedDestPaths = new Set<string>();
+  const plannedEntries: Array<{
+    file: ResolvedSourceFile;
+    finalDestPath: string;
+    action: CrossPoolMovePlanResolvedItem['action'];
+  }> = [];
+
+  for (const file of filesToMove) {
+    const existingFile = Boolean(checkDestFileStmt.get(destPoolId, file.destVirtualPath));
+    const existingFolder = Boolean(checkDestFolderStmt.get(destPoolId, file.destVirtualPath));
+
+    if (existingFolder) {
+      conflicts.push({
+        sourcePath: file.virtualPath,
+        destPath: file.destVirtualPath,
+        existingKind: 'folder',
+      });
+      plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'conflict' });
+      continue;
+    }
+
+    if (existingFile || reservedDestPaths.has(file.destVirtualPath)) {
+      if (conflictMode === 'reject') {
+        conflicts.push({
+          sourcePath: file.virtualPath,
+          destPath: file.destVirtualPath,
+          existingKind: 'file',
+        });
+        plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'conflict' });
+        continue;
+      }
+      if (conflictMode === 'skip') {
+        plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'skip' });
+        continue;
+      }
+      if (conflictMode === 'keep_both') {
+        const allocated = allocateCrossPoolKeepBothPath(destPoolId, file.destVirtualPath, reservedDestPaths);
+        plannedEntries.push({ file, finalDestPath: allocated, action: 'keep_both' });
+        continue;
+      }
+      reservedDestPaths.add(file.destVirtualPath);
+      plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'overwrite' });
+      continue;
+    }
+
+    reservedDestPaths.add(file.destVirtualPath);
+    plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'move' });
+  }
+
+  const activeEntries = plannedEntries.filter((e) => e.action !== 'skip' && e.action !== 'conflict');
+  const skippedFiles = plannedEntries.filter((e) => e.action === 'skip').length;
+  const totalBytes = activeEntries.reduce((sum, e) => sum + e.file.sizeBytes, 0);
+  const pathLimitViolations = collectVirtualPathLimitViolations(activeEntries.map((e) => e.finalDestPath));
+
+  const candidates = await getEligibleAccounts(destPoolId, Date.now());
+  const availablePoolHeadroomBytes = candidates.reduce((sum, c) => sum + c.headroomBytes, 0);
+  const availableDailyBudgetBytes = candidates.reduce((sum, c) => sum + c.transferStats.remainingUploadBytes24h, 0);
+  const dailyCapPauseExpected = totalBytes > availableDailyBudgetBytes;
+
+  const placementByPath = new Map<string, string>();
+  const targetAccountSummary: CrossPoolMovePlanAccountSummary[] = [];
+  let hasSufficientHeadroom = activeEntries.length === 0 || availablePoolHeadroomBytes >= totalBytes;
+  let placementError: string | null = null;
+
+  if (activeEntries.length > 0) {
+    try {
+      const batchPlan = await simulateBatchPlacement(
+        activeEntries.map((e) => ({ virtualPath: e.finalDestPath, sizeBytes: e.file.sizeBytes })),
+        candidates,
+        destPoolId
+      );
+      const candidateById = new Map(candidates.map((c) => [c.id, c]));
+      const allocMap = new Map<string, { filesCount: number; bytesAllocated: number }>();
+
+      for (const decision of batchPlan.decisions) {
+        placementByPath.set(decision.virtualPath, decision.accountId);
+        const cur = allocMap.get(decision.accountId) ?? { filesCount: 0, bytesAllocated: 0 };
+        cur.filesCount += 1;
+        cur.bytesAllocated += decision.sizeBytes;
+        allocMap.set(decision.accountId, cur);
+      }
+
+      for (const [accountId, alloc] of allocMap.entries()) {
+        const cand = candidateById.get(accountId);
+        const headroomBeforeBytes = cand?.headroomBytes ?? 0;
+        targetAccountSummary.push({
+          accountId,
+          filesCount: alloc.filesCount,
+          bytesAllocated: alloc.bytesAllocated,
+          headroomBeforeBytes,
+          headroomAfterBytes: Math.max(0, headroomBeforeBytes - alloc.bytesAllocated),
+        });
+      }
+      targetAccountSummary.sort((a, b) => b.bytesAllocated - a.bytesAllocated || a.accountId.localeCompare(b.accountId));
+      hasSufficientHeadroom = true;
+    } catch (err) {
+      if (err instanceof InsufficientStorageError) {
+        hasSufficientHeadroom = false;
+        placementError = err.message;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  let blockedReason: string | null = null;
+  if (conflicts.length > 0) {
+    blockedReason = `${conflicts.length} destination conflict(s) found under conflictMode="${conflictMode}".`;
+  } else if (pathLimitViolations.length > 0) {
+    blockedReason = `${pathLimitViolations.length} destination path(s) exceed Google Drive's 104-byte UTF-8 virtual path limit.`;
+  } else if (placementError) {
+    blockedReason = placementError;
+  }
+
+  const resolvedItemsTruncated = plannedEntries.length > MAX_PLAN_RESOLVED_ITEMS;
+  const resolvedItems: CrossPoolMovePlanResolvedItem[] = plannedEntries
+    .slice(0, MAX_PLAN_RESOLVED_ITEMS)
+    .map((entry) => ({
+      sourcePath: entry.file.virtualPath,
+      destPath: entry.finalDestPath,
+      sizeBytes: entry.file.sizeBytes,
+      action: entry.action,
+      targetAccountId:
+        entry.action === 'skip' || entry.action === 'conflict'
+          ? null
+          : (placementByPath.get(entry.finalDestPath) ?? null),
+    }));
+
+  return {
+    canProceed: blockedReason === null,
+    blockedReason,
+    sourcePoolId,
+    destPoolId,
+    conflictMode,
+    totalFiles: plannedEntries.length,
+    totalFolders: sourceFolderPaths.length,
+    totalBytes,
+    skippedFiles,
+    conflicts,
+    selfNestingWarnings,
+    pathLimitViolations,
+    targetAccountSummary,
+    availablePoolHeadroomBytes,
+    availableDailyBudgetBytes,
+    hasSufficientHeadroom,
+    dailyCapPauseExpected,
+    resolvedItems,
+    resolvedItemsTruncated,
+  };
+}
+
 export async function startCrossPoolMove(options: CrossPoolMoveOptions): Promise<CrossPoolMoveResult> {
   const { sourcePoolId, destPoolId, conflictMode = 'reject' } = options;
 
@@ -845,6 +1206,7 @@ export async function startCrossPoolMove(options: CrossPoolMoveOptions): Promise
   }
 
   const activeEntries = plannedEntries.filter((e) => !e.skipped);
+  assertVirtualPathAppPropertyLimits(activeEntries.map((e) => e.finalDestPath));
   const placementByPath = new Map<string, string>();
   if (activeEntries.length > 0) {
     const batchPlan = await planBatchPlacement(

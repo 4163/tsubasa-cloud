@@ -4,6 +4,10 @@ import { files, folders } from '../db/schema.js';
 import { eq, or, and } from 'drizzle-orm';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
+  collectVirtualPathLimitViolations,
+  type VirtualPathLimitViolation,
+} from './appProperties.js';
+import {
   evaluateFileContentMatch,
   type FileContentMatchStatus,
   type MoveConflictItem,
@@ -127,7 +131,8 @@ export async function planMoveItems(
   items: MoveItemInput[],
   destFolder: string,
   poolId: number,
-  conflictMode: MoveConflictMode
+  conflictMode: MoveConflictMode,
+  mergeIntoTarget = false
 ): Promise<MovePlanResult> {
   const stmts = getStmts();
 
@@ -489,7 +494,10 @@ export async function planMoveItems(
       continue;
     }
 
-    const newFolderPath = normalizeVirtualPath(path.posix.join(destFolder, folder.name));
+    const newFolderPath =
+      mergeIntoTarget && destFolder !== '/'
+        ? destFolder
+        : normalizeVirtualPath(path.posix.join(destFolder, folder.name));
     if (newFolderPath === oldFolderPath) {
       results.push({
         id: folder.id,
@@ -871,5 +879,137 @@ export async function planMoveItems(
     overwriteTargets,
     conflicts,
     cleanCount,
+  };
+}
+
+export function collectPlannedMoveDestinationPaths(plannedOps: readonly PlannedMoveOp[]): string[] {
+  const paths: string[] = [];
+  for (const op of plannedOps) {
+    if (op.kind === 'file') {
+      paths.push(op.newVirtualPath);
+    } else if (op.kind === 'folder') {
+      for (const f of op.descendantFiles) {
+        const fileNewPath = f.virtual_path.startsWith(`${op.oldFolderPath}/`)
+          ? op.newFolderPath + f.virtual_path.slice(op.oldFolderPath.length)
+          : path.posix.join(op.newFolderPath, f.name);
+        paths.push(normalizeVirtualPath(fileNewPath));
+      }
+    } else {
+      for (const fm of op.fileMoves) {
+        paths.push(fm.newVirtualPath);
+      }
+      for (const tfm of op.trashedFileMoves) {
+        paths.push(tfm.newVirtualPath);
+      }
+    }
+  }
+  return paths;
+}
+
+export interface SamePoolMovePlanResult {
+  canProceed: boolean;
+  blockedReason: string | null;
+  poolId: number;
+  targetFolderPath: string;
+  conflictMode: MoveConflictMode;
+  totalFiles: number;
+  totalFolders: number;
+  conflicts: Array<{ sourcePath: string; destPath: string; existingKind: 'file' | 'folder' }>;
+  selfNestingWarnings: Array<{ sourcePath: string; destPath: string; message: string }>;
+  pathLimitViolations: VirtualPathLimitViolation[];
+  resolvedItems: Array<{ kind: 'file' | 'folder'; sourcePath: string; destPath: string; action: string }>;
+  resolvedItemsTruncated: boolean;
+}
+
+const MAX_SAME_POOL_PREVIEW_ITEMS = 200;
+
+export async function planSamePoolMovePreview(
+  items: MoveItemInput[],
+  targetFolderPath: string,
+  poolId: number,
+  conflictMode: MoveConflictMode = 'reject',
+  mergeIntoTarget = false
+): Promise<SamePoolMovePlanResult> {
+  const destFolder = normalizeVirtualPath(targetFolderPath);
+  const plan = await planMoveItems(items, destFolder, poolId, conflictMode, mergeIntoTarget);
+
+  const destPaths = collectPlannedMoveDestinationPaths(plan.plannedOps);
+  const pathLimitViolations = collectVirtualPathLimitViolations(destPaths);
+
+  const conflicts: SamePoolMovePlanResult['conflicts'] = plan.conflicts.map((c) => ({
+    sourcePath: c.sourcePath,
+    destPath: c.destPath,
+    existingKind: c.canOverwrite === false ? 'folder' : 'file',
+  }));
+
+  const selfNestingWarnings: SamePoolMovePlanResult['selfNestingWarnings'] = [];
+  const allResolved: SamePoolMovePlanResult['resolvedItems'] = [];
+  let totalFiles = 0;
+  let totalFolders = 0;
+
+  for (const res of plan.results) {
+    if (res.kind === 'folder') {
+      totalFolders += 1;
+      if (
+        !mergeIntoTarget &&
+        res.success &&
+        destFolder !== '/' &&
+        path.posix.basename(destFolder) === path.posix.basename(res.oldPath)
+      ) {
+        selfNestingWarnings.push({
+          sourcePath: res.oldPath,
+          destPath: res.newPath,
+          message: `Destination "${destFolder}" already ends with "${path.posix.basename(res.oldPath)}". Moving here nests it at "${res.newPath}". Use --merge or target "${path.posix.dirname(destFolder)}" to merge contents instead.`,
+        });
+      }
+      allResolved.push({
+        kind: 'folder',
+        sourcePath: res.oldPath,
+        destPath: res.newPath,
+        action: !res.success ? 'error' : res.skipped ? 'merge_partial' : 'move',
+      });
+    } else {
+      totalFiles += 1;
+      allResolved.push({
+        kind: 'file',
+        sourcePath: res.oldPath,
+        destPath: res.newPath,
+        action: !res.success ? 'error' : res.skipped ? 'skip' : 'move',
+      });
+    }
+  }
+
+  for (const op of plan.plannedOps) {
+    if (op.kind === 'folder') {
+      totalFiles += op.descendantFiles.filter((f) => !f.is_trashed).length;
+      totalFolders += op.descendantFolders.length;
+    } else if (op.kind === 'folder_merge') {
+      totalFiles += op.fileMoves.length;
+    }
+  }
+
+  const failedResults = plan.results.filter((r) => !r.success);
+  let blockedReason: string | null = null;
+  if (conflicts.length > 0) {
+    blockedReason = `${conflicts.length} destination conflict(s) found under conflictMode="${conflictMode}".`;
+  } else if (pathLimitViolations.length > 0) {
+    blockedReason = `${pathLimitViolations.length} destination path(s) exceed Google Drive's 104-byte UTF-8 virtual path limit.`;
+  } else if (failedResults.length > 0) {
+    blockedReason = failedResults[0].error ?? `${failedResults.length} item(s) cannot be moved.`;
+  }
+
+  return {
+    canProceed: blockedReason === null,
+    blockedReason,
+    poolId,
+    targetFolderPath: destFolder,
+    conflictMode,
+    totalFiles,
+    totalFolders,
+    conflicts,
+    selfNestingWarnings,
+    pathLimitViolations,
+    resolvedItems: allResolved.slice(0, MAX_SAME_POOL_PREVIEW_ITEMS),
+    resolvedItemsTruncated: allResolved.length > MAX_SAME_POOL_PREVIEW_ITEMS,
   };
 }

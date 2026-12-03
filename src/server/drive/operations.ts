@@ -3,6 +3,7 @@ import { db, sqlite, buildDirectoryPrefixBounds, bumpPoolRevision } from '../db/
 import { files, folders } from '../db/schema.js';
 import { eq, or, and } from 'drizzle-orm';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { assertVirtualPathAppPropertyLimits } from './appProperties.js';
 import {
   ItemConflictError,
   ItemNotFoundError,
@@ -71,6 +72,8 @@ export async function renameItem(
     if (collidingFolder) {
       throw new ItemConflictError(`A folder named "${newName}" already exists in this directory`);
     }
+
+    assertVirtualPathAppPropertyLimits([newVirtualPath]);
 
     const validParentId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
     if (parentDir !== '/' && parentDir !== '.') {
@@ -155,6 +158,16 @@ export async function renameItem(
     oldFolderBounds.lower,
     oldFolderBounds.upper
   ) as DescendantFolderRow[];
+
+  assertVirtualPathAppPropertyLimits(
+    allDescendantFiles.map((f) =>
+      normalizeVirtualPath(
+        f.virtual_path.startsWith(`${oldFolderPath}/`)
+          ? newFolderPath + f.virtual_path.slice(oldFolderPath.length)
+          : path.posix.join(newFolderPath, f.name)
+      )
+    )
+  );
 
   sqlite.transaction(() => {
     sqlite.pragma('defer_foreign_keys = ON');

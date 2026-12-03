@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { sqlite, buildDirectoryPrefixBounds, bumpPoolRevision } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { assertVirtualPathAppPropertyLimits } from './appProperties.js';
 import { MoveConflictError } from './errors.js';
 import { markAccountQuotaDecreased } from './client.js';
 import { ensureLocalFolderPath, formatFolderId } from './sync.js';
@@ -21,6 +22,7 @@ import {
   type MoveItemInput,
 } from './operationsDb.js';
 import {
+  collectPlannedMoveDestinationPaths,
   planMoveItems,
   type MoveConflictMode,
   type MoveResult,
@@ -31,17 +33,20 @@ export async function moveItems(
   items: MoveItemInput[],
   targetFolderPath: string,
   poolId = 1,
-  conflictMode: MoveConflictMode = 'reject'
+  conflictMode: MoveConflictMode = 'reject',
+  mergeIntoTarget = false
 ): Promise<MoveResult[]> {
   const destFolder = normalizeVirtualPath(targetFolderPath);
   assertFolderPathNotOccupiedByFile(destFolder, poolId);
   const stmts = getStmts();
 
-  const plan = await planMoveItems(items, destFolder, poolId, conflictMode);
+  const plan = await planMoveItems(items, destFolder, poolId, conflictMode, mergeIntoTarget);
 
   if (conflictMode === 'reject' && plan.conflicts.length > 0) {
     throw new MoveConflictError(plan.conflicts, plan.cleanCount);
   }
+
+  assertVirtualPathAppPropertyLimits(collectPlannedMoveDestinationPaths(plan.plannedOps));
 
   const hasDestFolderChanges =
     plan.plannedOps.length > 0 || plan.overwriteTargets.size > 0;

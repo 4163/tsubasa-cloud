@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { validator } from 'hono/validator';
 import {
   moveItems,
+  planSamePoolMovePreview,
   type MoveConflictMode,
   copyItems,
   renameItem,
@@ -20,7 +21,7 @@ import {
 
 const router = new Hono()
   .post(
-    '/api/items/move',
+    '/api/items/move/plan',
     validator(
       'json',
       (
@@ -32,6 +33,7 @@ const router = new Hono()
             targetFolderPath: string;
             poolId?: number;
             conflictMode?: MoveConflictMode;
+            mergeIntoTarget?: boolean;
           }
         | Response => {
         const body = value as Record<string, unknown>;
@@ -59,16 +61,81 @@ const router = new Hono()
           targetFolderPath: body.targetFolderPath,
           poolId: parsedPool.poolId,
           conflictMode: parsedMode.value,
+          mergeIntoTarget: body?.mergeIntoTarget === true,
         };
       }
     ),
     async (c) => {
-      const { items, targetFolderPath, poolId = 1, conflictMode } = c.req.valid('json');
+      const { items, targetFolderPath, poolId = 1, conflictMode, mergeIntoTarget = false } = c.req.valid('json');
       if (isSharePoolId(poolId)) {
         return c.json(sharePoolReadOnlyError('Moving items inside Share Pool is disabled'), 403);
       }
       try {
-        const result = await moveItems(items, targetFolderPath, poolId, conflictMode ?? 'reject');
+        const result = await planSamePoolMovePreview(
+          items,
+          targetFolderPath,
+          poolId,
+          conflictMode ?? 'reject',
+          mergeIntoTarget
+        );
+        return c.json(result);
+      } catch (err) {
+        return mapDomainErrorToResponse(c, err);
+      }
+    }
+  )
+  .post(
+    '/api/items/move',
+    validator(
+      'json',
+      (
+        value,
+        c
+      ):
+        | {
+            items: Array<{ kind: 'file' | 'folder'; id: string }>;
+            targetFolderPath: string;
+            poolId?: number;
+            conflictMode?: MoveConflictMode;
+            mergeIntoTarget?: boolean;
+          }
+        | Response => {
+        const body = value as Record<string, unknown>;
+        const items = parseItemTargets(body?.items);
+        if (!items || typeof body?.targetFolderPath !== 'string') {
+          return c.json(
+            { error: 'items (non-empty array of { kind: "file" | "folder", id: string }) and targetFolderPath (string) are required' },
+            400
+          );
+        }
+        const parsedPool = parseOptionalPoolId(body?.poolId);
+        if (!parsedPool.ok) {
+          return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
+        }
+        const parsedMode = parseConflictMode(
+          body?.conflictMode,
+          MOVE_CONFLICT_MODES,
+          'Invalid conflictMode: must be reject, skip, keep_both, or overwrite'
+        );
+        if (!parsedMode.ok) {
+          return c.json({ error: parsedMode.error }, 400);
+        }
+        return {
+          items,
+          targetFolderPath: body.targetFolderPath,
+          poolId: parsedPool.poolId,
+          conflictMode: parsedMode.value,
+          mergeIntoTarget: body?.mergeIntoTarget === true,
+        };
+      }
+    ),
+    async (c) => {
+      const { items, targetFolderPath, poolId = 1, conflictMode, mergeIntoTarget = false } = c.req.valid('json');
+      if (isSharePoolId(poolId)) {
+        return c.json(sharePoolReadOnlyError('Moving items inside Share Pool is disabled'), 403);
+      }
+      try {
+        const result = await moveItems(items, targetFolderPath, poolId, conflictMode ?? 'reject', mergeIntoTarget);
         return c.json(result);
       } catch (err) {
         return mapDomainErrorToResponse(c, err);
