@@ -2,6 +2,7 @@ import type { drive_v3 } from 'googleapis';
 import { eq } from 'drizzle-orm';
 import { db, sqlite } from '../db/index.js';
 import { accounts } from '../db/schema.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 import { getDriveClient } from './client.js';
 import {
   ensurePoolExistsInDb,
@@ -14,6 +15,7 @@ import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from './e
 import {
   clearRemoteFolderCache,
   getCachedVirtualPathByDriveId,
+  getRemoteFolderCacheGeneration,
   setCachedRemoteFolder,
 } from './mirror.js';
 
@@ -28,7 +30,13 @@ export interface RemoteFolderTree {
   folderIds: Set<string>;
   folderPathById: Map<string, string>;
   folderIdByPath: Map<string, string>;
+  folderIdsByPath: Map<string, string[]>;
   folders: RemoteFolderItem[];
+}
+
+function normalizeFolderPath(rawPath: string): string {
+  const normalized = normalizeVirtualPath(rawPath);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') || '/' : normalized;
 }
 
 /**
@@ -39,8 +47,10 @@ export async function resolveRemoteFolderTree(
   drive: drive_v3.Drive,
   rootFolderId: string
 ): Promise<RemoteFolderTree> {
+  const cacheGeneration = getRemoteFolderCacheGeneration(rootFolderId);
   const folderPathById = new Map<string, string>([[rootFolderId, '/']]);
   const folderIdByPath = new Map<string, string>([['/', rootFolderId]]);
+  const folderIdsByPath = new Map<string, string[]>([['/', [rootFolderId]]]);
   const folderIds = new Set<string>([rootFolderId]);
   const folders: RemoteFolderItem[] = [];
 
@@ -87,11 +97,19 @@ export async function resolveRemoteFolderTree(
             parentVirtualPath === '/'
               ? `/${child.name}`
               : `${parentVirtualPath}/${child.name}`;
-          const virtualPath = child.appProperties?.tsubasa_folder_path || computedPath;
+          const virtualPath = normalizeFolderPath(
+            child.appProperties?.tsubasa_folder_path || computedPath
+          );
 
           folderPathById.set(child.id, virtualPath);
           folderIdByPath.set(virtualPath, child.id);
-          setCachedRemoteFolder(rootFolderId, virtualPath, child.id);
+          const existingIds = folderIdsByPath.get(virtualPath);
+          if (existingIds) {
+            existingIds.push(child.id);
+          } else {
+            folderIdsByPath.set(virtualPath, [child.id]);
+          }
+          setCachedRemoteFolder(rootFolderId, virtualPath, child.id, cacheGeneration);
 
           folders.push({
             id: child.id,
@@ -113,6 +131,7 @@ export async function resolveRemoteFolderTree(
     folderIds,
     folderPathById,
     folderIdByPath,
+    folderIdsByPath,
     folders,
   };
 }
@@ -122,7 +141,11 @@ export async function resolveRemoteParentPath(
   rootFolderId: string,
   parentFolderId: string,
   cache: Map<string, string | null>,
-  options?: { onResolvedFolder?: (virtualPath: string) => void; visiting?: Set<string> }
+  options?: {
+    onResolvedFolder?: (virtualPath: string) => void;
+    visiting?: Set<string>;
+    cacheGeneration?: number;
+  }
 ): Promise<{ isInsidePool: boolean; path: string }> {
   if (parentFolderId === rootFolderId) {
     return { isInsidePool: true, path: '/' };
@@ -143,6 +166,8 @@ export async function resolveRemoteParentPath(
   if (visiting.has(parentFolderId)) {
     return { isInsidePool: false, path: '/' };
   }
+
+  const cacheGeneration = options?.cacheGeneration ?? getRemoteFolderCacheGeneration(rootFolderId);
 
   visiting.add(parentFolderId);
   try {
@@ -165,7 +190,7 @@ export async function resolveRemoteParentPath(
       rootFolderId,
       folder.parents[0],
       cache,
-      { onResolvedFolder: options?.onResolvedFolder, visiting }
+      { onResolvedFolder: options?.onResolvedFolder, visiting, cacheGeneration }
     );
 
     if (!parentResult.isInsidePool) {
@@ -175,9 +200,9 @@ export async function resolveRemoteParentPath(
 
     const fallbackPath =
       parentResult.path === '/' ? `/${folder.name}` : `${parentResult.path}/${folder.name}`;
-    const computedPath = folder.appProperties?.tsubasa_folder_path || fallbackPath;
+    const computedPath = normalizeFolderPath(folder.appProperties?.tsubasa_folder_path || fallbackPath);
 
-    setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId);
+    setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId, cacheGeneration);
     cache.set(parentFolderId, computedPath);
     options?.onResolvedFolder?.(computedPath);
 

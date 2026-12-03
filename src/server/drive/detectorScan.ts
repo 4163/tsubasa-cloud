@@ -26,6 +26,12 @@ import {
 } from './sync.js';
 import { enqueueDriveOutbox, scheduleOutboxDrain } from './outbox.js';
 import {
+  getPendingOutboxDeleteDriveIds,
+  getPendingOutboxDriveIds,
+  getPendingOutboxSuppressedFolderPaths,
+  isFolderPathSuppressed,
+} from './outboxQueue.js';
+import {
   DISCREPANCY_CACHE_TTL_MS,
   discrepancyCache,
   inFlightScans,
@@ -440,6 +446,13 @@ export async function scanAccountDiscrepancies(
     const drive = getDriveClient(accountId);
     const poolId = account.poolId ?? 1;
 
+    // Capture outbox state before Drive calls so ops that finish mid-scan still suppress stale remote state.
+    const suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
+    const pendingOutboxIdsBefore = new Set<string>([
+      ...getPendingOutboxDeleteDriveIds(accountId),
+      ...getPendingOutboxDriveIds(accountId),
+    ]);
+
     const [folderTree, poolAccounts, allPoolActiveFiles] = await Promise.all([
       resolveRemoteFolderTree(drive, account.rootFolderId),
       db.query.accounts.findMany({ where: eq(accounts.poolId, poolId) }),
@@ -451,15 +464,30 @@ export async function scanAccountDiscrepancies(
     const validFolderIds = folderTree.folderIds;
 
     if (folderTree.folders.length > 0) {
+      const suppressedFolders = new Set<string>([
+        ...suppressedFoldersBefore,
+        ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
+      ]);
       const existingFolderRows = sqlite
         .prepare('SELECT virtual_path FROM folders WHERE pool_id = ?')
         .all(poolId) as Array<{ virtual_path: string }>;
       const existingFolderPaths = new Set(existingFolderRows.map((r) => r.virtual_path));
-      const missingFolders = folderTree.folders.filter((f) => !existingFolderPaths.has(f.virtualPath));
-      if (missingFolders.length > 0) {
+      const missingFolderPaths = new Set<string>();
+      for (const folder of folderTree.folders) {
+        const normalizedPath = normalizeVirtualPath(folder.virtualPath);
+        if (
+          normalizedPath === '/' ||
+          existingFolderPaths.has(normalizedPath) ||
+          isFolderPathSuppressed(normalizedPath, suppressedFolders)
+        ) {
+          continue;
+        }
+        missingFolderPaths.add(normalizedPath);
+      }
+      if (missingFolderPaths.size > 0) {
         sqlite.transaction(() => {
-          for (const folder of missingFolders) {
-            insertFolderRecord(folder.virtualPath, poolId);
+          for (const folderPath of missingFolderPaths) {
+            insertFolderRecord(folderPath, poolId);
           }
         })();
       }
@@ -530,6 +558,10 @@ export async function scanAccountDiscrepancies(
 
               if (Array.isArray(remote.parents) && remote.parents.length > 0) {
                 driveFileParentsCache.set(`${accountId}:${remote.id}`, remote.parents);
+              }
+
+              if (pendingOutboxIdsBefore.has(remote.id)) {
+                continue;
               }
 
               const sizeBytes = Number(remote.size || 0);
@@ -637,9 +669,20 @@ export async function scanAccountDiscrepancies(
       })
     );
 
+    const pendingOutboxIds = new Set<string>([
+      ...pendingOutboxIdsBefore,
+      ...getPendingOutboxDeleteDriveIds(accountId),
+      ...getPendingOutboxDriveIds(accountId),
+    ]);
+
+    const filteredConflicts = conflicts.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+    const filteredUnindexed = unindexed.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+    const filteredModified = modified.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+    const filteredOverCeiling = overCeiling.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+
     const missingRemote: MissingFileDiscrepancy[] = [];
     for (const kf of knownFiles) {
-      if (!foundRemoteIds.has(kf.driveFileId)) {
+      if (!foundRemoteIds.has(kf.driveFileId) && !pendingOutboxIds.has(kf.driveFileId)) {
         missingRemote.push({
           fileId: kf.id,
           driveFileId: kf.driveFileId,
@@ -653,10 +696,10 @@ export async function scanAccountDiscrepancies(
       accountId,
       poolFolderName: resolvePoolDriveFolderName(poolId),
       scannedFiles: foundRemoteIds.size,
-      conflicts,
-      unindexed,
-      modified,
-      overCeiling,
+      conflicts: filteredConflicts,
+      unindexed: filteredUnindexed,
+      modified: filteredModified,
+      overCeiling: filteredOverCeiling,
       missingRemote,
     };
 

@@ -6,7 +6,12 @@ import {
 import { resolveRemoteFolderTree } from './remoteTree.js';
 import { runBoundedConcurrency, withDriveRetry } from './errors.js';
 import { db, sqlite, bumpPoolRevision } from '../db/index.js';
-import { getPendingOutboxDeleteDriveIds, getPendingOutboxDriveIds } from './outboxQueue.js';
+import {
+  getPendingOutboxDeleteDriveIds,
+  getPendingOutboxDriveIds,
+  getPendingOutboxSuppressedFolderPaths,
+  isFolderPathSuppressed,
+} from './outboxQueue.js';
 import { accounts, files } from '../db/schema.js';
 import { eq, and } from 'drizzle-orm';
 import path from 'node:path';
@@ -194,6 +199,14 @@ function getDeletePendingDriveSyncStmt(): any {
   return _deletePendingDriveSyncStmt;
 }
 
+let _selectFolderExistsStmt: ReturnType<typeof sqlite.prepare> | null = null;
+function getSelectFolderExistsStmt(): any {
+  if (!_selectFolderExistsStmt) {
+    _selectFolderExistsStmt = sqlite.prepare('SELECT 1 FROM folders WHERE id = ? LIMIT 1');
+  }
+  return _selectFolderExistsStmt;
+}
+
 export function extractFolderPaths(virtualPath: string): string[] {
   const result: string[] = [];
   let currentDir = path.posix.dirname(virtualPath);
@@ -237,7 +250,13 @@ export function ensureLocalFolderPath(folderVirtualPath: string, poolId = 1): vo
 export function upsertFileRecord(f: DiscoveredFile): 'indexed' | 'conflict' {
   const poolId = f.poolId ?? 1;
   const parentPath = path.posix.dirname(f.virtualPath);
-  const folderId = parentPath === '/' || parentPath === '.' ? null : formatFolderId(poolId, parentPath);
+  const candidateFolderId =
+    parentPath === '/' || parentPath === '.' ? null : formatFolderId(poolId, parentPath);
+  // Trashed files from deleted folders must not violate the files.folder_id foreign key.
+  const folderId =
+    candidateFolderId && (!f.isTrashed || Boolean(getSelectFolderExistsStmt().get(candidateFolderId)))
+      ? candidateFolderId
+      : null;
 
   const existingAtPath = getSelectFileByPathStmt().get(poolId, f.virtualPath) as
     | { id: string; account_id: string; drive_file_id: string; is_trashed: number }
@@ -361,14 +380,14 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     }
 
     const poolId = accountRecord.poolId ?? 1;
+    // Capture outbox state before Drive calls so ops that finish mid-crawl still suppress stale remote state.
+    const suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
+    const pendingOutboxDeleteIdsBefore = getPendingOutboxDeleteDriveIds(accountId);
+    const pendingOutboxDriveIdsBefore = getPendingOutboxDriveIds(accountId);
+
     const folderTree = await resolveRemoteFolderTree(drive, accountRecord.rootFolderId);
     const validFolderIds = folderTree.folderIds;
-    const discoveredFolderPaths = new Set<string>();
     const orphanDriveIds: string[] = [];
-
-    for (const folder of folderTree.folders) {
-      discoveredFolderPaths.add(normalizeVirtualPath(folder.virtualPath));
-    }
 
     const folderIdList = Array.from(validFolderIds);
     const folderChunks: Array<{ chunk: string[]; index: number }> = [];
@@ -488,10 +507,6 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         } else {
           unstampedEntries.push(entry.file);
         }
-
-        for (const folder of extractFolderPaths(entry.file.virtualPath)) {
-          discoveredFolderPaths.add(folder);
-        }
       }
     }
 
@@ -505,17 +520,29 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
 
     const pendingRows = getSelectPendingDriveSyncStmt().all(accountId) as Array<{ drive_file_id: string }>;
     const pendingDbDriveIds = new Set(pendingRows.map((r) => r.drive_file_id));
-    const pendingOutboxDeleteIds = getPendingOutboxDeleteDriveIds(accountId);
-    const pendingOutboxDriveIds = getPendingOutboxDriveIds(accountId);
+    const pendingOutboxDeleteIds = new Set<string>([
+      ...pendingOutboxDeleteIdsBefore,
+      ...getPendingOutboxDeleteDriveIds(accountId),
+    ]);
+    const pendingOutboxDriveIds = new Set<string>([
+      ...pendingOutboxDriveIdsBefore,
+      ...getPendingOutboxDriveIds(accountId),
+    ]);
+    const suppressedFolders = new Set<string>([
+      ...suppressedFoldersBefore,
+      ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
+    ]);
 
     let indexedCount = 0;
     let conflictsDetected = 0;
     let indexedActiveBytes = 0;
+    const indexedFolderPaths = new Set<string>();
 
     const applySync = sqlite.transaction(() => {
       indexedCount = 0;
       conflictsDetected = 0;
       indexedActiveBytes = 0;
+      indexedFolderPaths.clear();
 
       for (const lf of localAccountFiles) {
         if (
@@ -535,11 +562,16 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       }
 
       for (const folder of folderTree.folders) {
-        insertFolderRecord(normalizeVirtualPath(folder.virtualPath), poolId);
-      }
-
-      for (const folderPath of discoveredFolderPaths) {
-        insertFolderRecord(folderPath, poolId);
+        const normalizedFolderPath = normalizeVirtualPath(folder.virtualPath);
+        if (
+          normalizedFolderPath === '/' ||
+          indexedFolderPaths.has(normalizedFolderPath) ||
+          isFolderPathSuppressed(normalizedFolderPath, suppressedFolders)
+        ) {
+          continue;
+        }
+        insertFolderRecord(normalizedFolderPath, poolId);
+        indexedFolderPaths.add(normalizedFolderPath);
       }
 
       for (const f of discoveredFiles) {
@@ -552,6 +584,30 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         ) {
           continue;
         }
+
+        if (!f.isTrashed) {
+          const parentFolders = extractFolderPaths(f.virtualPath);
+          const immediateParent = parentFolders[0];
+          if (
+            immediateParent &&
+            isFolderPathSuppressed(immediateParent, suppressedFolders) &&
+            !getSelectFolderExistsStmt().get(formatFolderId(poolId, immediateParent))
+          ) {
+            continue;
+          }
+          for (let i = parentFolders.length - 1; i >= 0; i--) {
+            const folderPath = parentFolders[i];
+            if (
+              indexedFolderPaths.has(folderPath) ||
+              isFolderPathSuppressed(folderPath, suppressedFolders)
+            ) {
+              continue;
+            }
+            insertFolderRecord(folderPath, poolId);
+            indexedFolderPaths.add(folderPath);
+          }
+        }
+
         const status = upsertFileRecord(f);
         if (status === 'conflict') {
           if (!f.isTrashed) {
@@ -586,7 +642,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     return {
       accountId,
       filesIndexed: indexedCount,
-      foldersIndexed: discoveredFolderPaths.size,
+      foldersIndexed: indexedFolderPaths.size,
       bytesTotal: indexedActiveBytes,
       conflictsDetected,
     };

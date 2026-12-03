@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { sqlite } from '../db/index.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 import { listBackgroundJobs, type TrackedBackgroundJob } from './backgroundJobs.js';
 
 export type DriveOutboxOpType =
@@ -13,6 +14,7 @@ export type DriveOutboxOpType =
   | 'folder_move_account'
   | 'folder_merge_account'
   | 'folder_trash_account'
+  | 'folder_prune_account'
   | 'clear_share_account';
 
 export interface FileMoveOutboxPayload {
@@ -48,6 +50,7 @@ export interface FileRestoreOutboxPayload {
 export interface FileDeleteOutboxPayload {
   fileId: string;
   driveFileId: string;
+  virtualPath?: string;
 }
 
 export interface FolderRenameAccountOutboxPayload {
@@ -81,6 +84,10 @@ export interface FolderMergeAccountOutboxPayload {
 export interface FolderTrashAccountOutboxPayload {
   normPath: string;
   files: Array<{ id: string; driveFileId: string }>;
+}
+
+export interface FolderPruneAccountOutboxPayload {
+  sourceFolderPathsToPrune: string[];
 }
 
 export interface ClearShareAccountOutboxPayload {
@@ -170,6 +177,7 @@ let cachedStmts: {
   selectFileVirtualPath: SqliteStmt;
   selectPendingDeleteDriveIds: SqliteStmt;
   selectPendingDriveRows: SqliteStmt;
+  selectPendingFolderOutboxRows: SqliteStmt;
   selectStatusCounts: SqliteStmt;
   selectRecentFailures: SqliteStmt;
   retryAll: SqliteStmt;
@@ -241,6 +249,18 @@ export function getStmts() {
     selectPendingDriveRows: sqlite.prepare(
       `SELECT op_type, drive_file_id, payload_json FROM drive_outbox
        WHERE account_id = ? AND status IN ('pending', 'processing', 'failed')`
+    ),
+    selectPendingFolderOutboxRows: sqlite.prepare(
+      `SELECT op_type, payload_json FROM drive_outbox
+       WHERE status IN ('pending', 'processing', 'failed')
+         AND op_type IN (
+           'folder_trash_account',
+           'folder_prune_account',
+           'folder_merge_account',
+           'folder_move_account',
+           'folder_rename_account'
+         )
+         AND (pool_id = ? OR (? IS NOT NULL AND account_id = ?))`
     ),
     selectStatusCounts: sqlite.prepare(
       `SELECT status, COUNT(*) AS cnt FROM drive_outbox GROUP BY status`
@@ -373,33 +393,47 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
           }
           break;
         }
+        case 'file_delete': {
+          if (typeof payload.virtualPath === 'string' && payload.virtualPath) {
+            folderPaths.push(normalizeFolderPath(path.posix.dirname(normalizeVirtualPath(payload.virtualPath))));
+          }
+          break;
+        }
         case 'folder_rename_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(payload.oldFolderPath);
-          if (typeof payload.newFolderPath === 'string') folderPaths.push(payload.newFolderPath);
+          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
+          if (typeof payload.newFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.newFolderPath));
           break;
         }
         case 'folder_move_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(payload.oldFolderPath);
-          if (typeof payload.newFolderPath === 'string') folderPaths.push(payload.newFolderPath);
-          if (typeof payload.destFolder === 'string') folderPaths.push(payload.destFolder);
+          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
+          if (typeof payload.newFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.newFolderPath));
+          if (typeof payload.destFolder === 'string') folderPaths.push(normalizeFolderPath(payload.destFolder));
           break;
         }
         case 'folder_merge_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(payload.oldFolderPath);
+          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
           if (Array.isArray(payload.sourceFolderPathsToPrune)) {
             for (const p of payload.sourceFolderPathsToPrune) {
-              if (typeof p === 'string') folderPaths.push(p);
+              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
             }
           }
           if (Array.isArray(payload.ensuredFolderPaths)) {
             for (const p of payload.ensuredFolderPaths) {
-              if (typeof p === 'string') folderPaths.push(p);
+              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
             }
           }
           break;
         }
         case 'folder_trash_account': {
-          if (typeof payload.normPath === 'string') folderPaths.push(payload.normPath);
+          if (typeof payload.normPath === 'string') folderPaths.push(normalizeFolderPath(payload.normPath));
+          break;
+        }
+        case 'folder_prune_account': {
+          if (Array.isArray(payload.sourceFolderPathsToPrune)) {
+            for (const p of payload.sourceFolderPathsToPrune) {
+              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
+            }
+          }
           break;
         }
       }
@@ -597,6 +631,91 @@ export function getPendingOutboxDriveIds(accountId: string): Set<string> {
   }
 
   return ids;
+}
+
+function normalizeFolderPath(rawPath: string): string {
+  const normalized = normalizeVirtualPath(rawPath);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') || '/' : normalized;
+}
+
+function addSuppressedFolderPrefix(target: Set<string>, rawPath: unknown): void {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return;
+  }
+  const normalized = normalizeFolderPath(rawPath);
+  if (normalized !== '/') {
+    target.add(normalized);
+  }
+}
+
+/**
+ * Returns normalized non-root folder path prefixes whose remote removal/relocation
+ * is still active in drive_outbox (pending, processing, or retrying failed).
+ * Scans and syncs use this to avoid re-inserting stale Drive folders mid-drain.
+ */
+export function getPendingOutboxSuppressedFolderPaths(
+  poolId: number,
+  accountId?: string
+): Set<string> {
+  const rows = getStmts().selectPendingFolderOutboxRows.all(
+    poolId,
+    accountId ?? null,
+    accountId ?? null
+  ) as Array<{ op_type: DriveOutboxOpType; payload_json: string }>;
+
+  const suppressed = new Set<string>();
+  for (const row of rows) {
+    try {
+      const payload = JSON.parse(row.payload_json) as Record<string, unknown> | null;
+      if (!payload || typeof payload !== 'object') {
+        continue;
+      }
+      switch (row.op_type) {
+        case 'folder_trash_account':
+          addSuppressedFolderPrefix(suppressed, payload.normPath);
+          break;
+        case 'folder_move_account':
+        case 'folder_rename_account':
+          addSuppressedFolderPrefix(suppressed, payload.oldFolderPath);
+          break;
+        case 'folder_merge_account':
+        case 'folder_prune_account':
+          if (Array.isArray(payload.sourceFolderPathsToPrune)) {
+            for (const p of payload.sourceFolderPathsToPrune) {
+              addSuppressedFolderPrefix(suppressed, p);
+            }
+          }
+          break;
+      }
+    } catch {
+      // Ignore malformed payload JSON during read protection
+    }
+  }
+
+  return suppressed;
+}
+
+export function isFolderPathSuppressed(
+  folderPath: string,
+  suppressedPrefixes: Iterable<string>
+): boolean {
+  const normalized = normalizeFolderPath(folderPath);
+  if (normalized === '/') {
+    return false;
+  }
+  for (const rawPrefix of suppressedPrefixes) {
+    if (!rawPrefix) {
+      continue;
+    }
+    const prefix = normalizeFolderPath(rawPrefix);
+    if (prefix === '/') {
+      continue;
+    }
+    if (normalized === prefix || normalized.startsWith(`${prefix}/`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function getOutboxStatusSummary(): OutboxStatusSummary {

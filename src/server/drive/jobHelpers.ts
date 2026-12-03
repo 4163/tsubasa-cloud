@@ -262,6 +262,7 @@ export async function deleteDriveFileWithOutboxFallback(
     poolId: number;
     fileId: string;
     driveFileId: string;
+    virtualPath?: string;
     contextLabel: string;
   }
 ): Promise<void> {
@@ -275,7 +276,11 @@ export async function deleteDriveFileWithOutboxFallback(
         poolId: params.poolId,
         opType: 'file_delete',
         driveFileId: params.driveFileId,
-        payload: { fileId: params.fileId, driveFileId: params.driveFileId },
+        payload: {
+          fileId: params.fileId,
+          driveFileId: params.driveFileId,
+          ...(params.virtualPath ? { virtualPath: params.virtualPath } : {}),
+        },
       },
     ]);
   }

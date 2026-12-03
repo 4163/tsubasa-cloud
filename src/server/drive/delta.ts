@@ -9,6 +9,7 @@ import {
   runColdReconciliationLocked,
   runWithAccountSyncLock,
   extractFolderPaths,
+  formatFolderId,
   insertFolderRecord,
   upsertFileRecord,
   deleteFileStmt,
@@ -17,13 +18,19 @@ import {
 import {
   evictRemoteFolderByDriveId,
   getCachedVirtualPathByDriveId,
+  getRemoteFolderCacheGeneration,
   setCachedRemoteFolder,
 } from './mirror.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { MAX_SINGLE_FILE_BYTES } from '../storage/index.js';
 import { invalidateDiscrepancyCache } from './discrepancyCache.js';
 import { db, sqlite, bumpPoolRevision } from '../db/index.js';
-import { getPendingOutboxDeleteDriveIds, getPendingOutboxDriveIds } from './outboxQueue.js';
+import {
+  getPendingOutboxDeleteDriveIds,
+  getPendingOutboxDriveIds,
+  getPendingOutboxSuppressedFolderPaths,
+  isFolderPathSuppressed,
+} from './outboxQueue.js';
 import { accounts } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 
@@ -33,6 +40,26 @@ export interface DeltaSyncReport {
   filesUpdated: number;
   filesRemoved: number;
   newToken: string | null;
+}
+
+function normalizeFolderPath(rawPath: string): string {
+  const normalized = normalizeVirtualPath(rawPath);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') || '/' : normalized;
+}
+
+function evictSuppressedCachedFolders(
+  rootFolderId: string,
+  folderPathCache: Map<string, string | null>,
+  suppressedFolders: Set<string>
+): void {
+  if (suppressedFolders.size === 0) {
+    return;
+  }
+  for (const [folderId, folderPath] of folderPathCache.entries()) {
+    if (folderPath && isFolderPathSuppressed(folderPath, suppressedFolders)) {
+      evictRemoteFolderByDriveId(rootFolderId, folderId);
+    }
+  }
 }
 
 const inFlightIncrementalSyncs = new Map<string, Promise<DeltaSyncReport>>();
@@ -107,6 +134,12 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
     let updatedCount = 0;
     let removedCount = 0;
 
+    let suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
+    let pendingOutboxDeleteIdsBefore = getPendingOutboxDeleteDriveIds(accountId);
+    let pendingOutboxDriveIdsBefore = getPendingOutboxDriveIds(accountId);
+    let cacheGenerationBefore = getRemoteFolderCacheGeneration(rootFolderId);
+    const selectFolderExistsStmt = sqlite.prepare('SELECT 1 FROM folders WHERE id = ? LIMIT 1');
+
     while (pageToken) {
       const res: any = await withDriveRetry(() =>
         drive.changes.list({
@@ -122,8 +155,18 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       const batch = res.data.changes || [];
       changesCount += batch.length;
 
-      const pendingOutboxDeleteIds = getPendingOutboxDeleteDriveIds(accountId);
-      const pendingOutboxDriveIds = getPendingOutboxDriveIds(accountId);
+      const pendingOutboxDeleteIds = new Set<string>([
+        ...pendingOutboxDeleteIdsBefore,
+        ...getPendingOutboxDeleteDriveIds(accountId),
+      ]);
+      const pendingOutboxDriveIds = new Set<string>([
+        ...pendingOutboxDriveIdsBefore,
+        ...getPendingOutboxDriveIds(accountId),
+      ]);
+      const suppressedFolders = new Set<string>([
+        ...suppressedFoldersBefore,
+        ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
+      ]);
       const batchFolderPaths = new Set<string>();
       const batchOperations: Array<() => void> = [];
 
@@ -149,28 +192,46 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
           let folderInsidePool = false;
           if (!file.trashed && file.parents && file.parents.length > 0) {
             for (const parentId of file.parents) {
+              const resolvedAncestors: string[] = [];
               const parentRes = await resolveRemoteParentPath(
                 drive,
                 rootFolderId,
                 parentId,
                 folderPathCache,
                 {
-                  onResolvedFolder: (virtualPath) => batchFolderPaths.add(virtualPath),
+                  onResolvedFolder: (virtualPath) => resolvedAncestors.push(virtualPath),
+                  cacheGeneration: cacheGenerationBefore,
                 }
               );
               if (parentRes.isInsidePool) {
-                const folderPath = normalizeVirtualPath(
+                const folderPath = normalizeFolderPath(
                   file.appProperties?.tsubasa_folder_path ||
                     (parentRes.path === '/'
                       ? `/${file.name}`
                       : `${parentRes.path}/${file.name}`)
                 );
+                if (isFolderPathSuppressed(folderPath, suppressedFolders)) {
+                  evictRemoteFolderByDriveId(rootFolderId, change.fileId);
+                  evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
+                  folderInsidePool = true;
+                  break;
+                }
+                for (const ancestorPath of resolvedAncestors) {
+                  const normalizedAncestor = normalizeFolderPath(ancestorPath);
+                  if (!isFolderPathSuppressed(normalizedAncestor, suppressedFolders)) {
+                    batchFolderPaths.add(normalizedAncestor);
+                  }
+                }
                 batchFolderPaths.add(folderPath);
                 folderPathCache.set(change.fileId, folderPath);
                 const cachedFolderPath = getCachedVirtualPathByDriveId(rootFolderId, change.fileId);
                 if (cachedFolderPath && cachedFolderPath !== folderPath) {
+                  const cacheFresh = getRemoteFolderCacheGeneration(rootFolderId) === cacheGenerationBefore;
                   evictRemoteFolderByDriveId(rootFolderId, change.fileId);
-                  setCachedRemoteFolder(rootFolderId, folderPath, change.fileId);
+                  if (cacheFresh) {
+                    setCachedRemoteFolder(rootFolderId, folderPath, change.fileId);
+                    cacheGenerationBefore = getRemoteFolderCacheGeneration(rootFolderId);
+                  }
                 }
                 folderInsidePool = true;
                 break;
@@ -204,11 +265,13 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
               rootFolderId,
               parentId,
               folderPathCache,
-              {
-                onResolvedFolder: (virtualPath) => batchFolderPaths.add(virtualPath),
-              }
+              { cacheGeneration: cacheGenerationBefore }
             );
             if (res.isInsidePool) {
+              if (isFolderPathSuppressed(res.path, suppressedFolders)) {
+                evictRemoteFolderByDriveId(rootFolderId, parentId);
+                evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
+              }
               isInsidePool = true;
               parentFolderPath = res.path;
               break;
@@ -241,11 +304,30 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
           const hash =
             file.appProperties.tsubasa_checksum || file.md5Checksum || file.sha256Checksum || null;
 
-          for (const folder of extractFolderPaths(virtualPath)) {
-            batchFolderPaths.add(folder);
+          const fileParentFolders = extractFolderPaths(virtualPath);
+          const immediateParent = fileParentFolders[0];
+          const driveFileId = file.id || change.fileId;
+
+          for (const folder of fileParentFolders) {
+            if (!isFolderPathSuppressed(folder, suppressedFolders)) {
+              batchFolderPaths.add(folder);
+            }
           }
 
           batchOperations.push(() => {
+            if (
+              pendingOutboxDeleteIds.has(driveFileId) ||
+              pendingOutboxDriveIds.has(driveFileId)
+            ) {
+              return;
+            }
+            if (
+              immediateParent &&
+              isFolderPathSuppressed(immediateParent, suppressedFolders) &&
+              !selectFolderExistsStmt.get(formatFolderId(poolId, immediateParent))
+            ) {
+              return;
+            }
             upsertFileRecord({
               id: fileId,
               virtualPath,
@@ -254,23 +336,46 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
               mimeType: file.mimeType || 'application/octet-stream',
               hash,
               accountId,
-              driveFileId: file.id || change.fileId,
+              driveFileId,
               isTrashed: false,
               poolId,
             });
+            updatedCount++;
           });
-          updatedCount++;
         }
       }
 
+      const suppressedFoldersAtCommit = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
+      for (const prefix of suppressedFoldersAtCommit) {
+        suppressedFolders.add(prefix);
+      }
+      const pendingOutboxDeleteIdsAtCommit = getPendingOutboxDeleteDriveIds(accountId);
+      for (const id of pendingOutboxDeleteIdsAtCommit) {
+        pendingOutboxDeleteIds.add(id);
+      }
+      const pendingOutboxDriveIdsAtCommit = getPendingOutboxDriveIds(accountId);
+      for (const id of pendingOutboxDriveIdsAtCommit) {
+        pendingOutboxDriveIds.add(id);
+      }
+
+      evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
+
       sqlite.transaction(() => {
+        for (const folder of batchFolderPaths) {
+          if (isFolderPathSuppressed(folder, suppressedFolders)) {
+            continue;
+          }
+          insertFolderRecord(folder, poolId);
+        }
         for (const op of batchOperations) {
           op();
         }
-        for (const folder of batchFolderPaths) {
-          insertFolderRecord(folder, poolId);
-        }
       })();
+
+      suppressedFoldersBefore = suppressedFoldersAtCommit;
+      pendingOutboxDeleteIdsBefore = pendingOutboxDeleteIdsAtCommit;
+      pendingOutboxDriveIdsBefore = pendingOutboxDriveIdsAtCommit;
+      cacheGenerationBefore = getRemoteFolderCacheGeneration(rootFolderId);
 
       if (res.data.newStartPageToken) {
         newStartToken = res.data.newStartPageToken;

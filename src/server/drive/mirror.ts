@@ -24,11 +24,19 @@ function bumpCacheGeneration(rootFolderId?: string): void {
   rootCacheGeneration.set(rootFolderId, getCacheGeneration(rootFolderId) + 1);
 }
 
+export function getRemoteFolderCacheGeneration(rootFolderId: string): number {
+  return getCacheGeneration(rootFolderId);
+}
+
 export function setCachedRemoteFolder(
   rootFolderId: string,
   virtualPath: string,
-  driveFolderId: string
+  driveFolderId: string,
+  expectedGeneration?: number
 ): void {
+  if (expectedGeneration !== undefined && getCacheGeneration(rootFolderId) !== expectedGeneration) {
+    return;
+  }
   const normalized = normalizeVirtualPath(virtualPath);
   remoteFolderCache.set(`${rootFolderId}:${normalized}`, driveFolderId);
   driveIdToPathCache.set(`${rootFolderId}:${driveFolderId}`, {

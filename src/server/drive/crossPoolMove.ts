@@ -33,9 +33,12 @@ import { ensureRemoteFolderHierarchy } from './mirror.js';
 import {
   allocateUniqueVirtualPath,
   displaceTrashedFileAtPath,
+  enqueuePoolAccountOutbox,
+  getRelevantPoolAccountIds,
 } from './operationsDb.js';
 import type { MoveConflictMode } from './operationsMovePlan.js';
 import { enqueueDriveOutbox } from './outbox.js';
+import type { FolderPruneAccountOutboxPayload } from './outboxQueue.js';
 import { isSharePoolId } from './poolRegistry.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { UploadJobStateError } from './resumableUpload.js';
@@ -435,8 +438,8 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
       try {
         const currentSource = sqlite
           .prepare(
-            `SELECT id, pool_id as poolId, account_id as accountId, drive_file_id as driveFileId,
-                    size_bytes as sizeBytes, hash
+            `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId,
+                    drive_file_id as driveFileId, size_bytes as sizeBytes, hash
              FROM files
              WHERE id = ? AND is_trashed = 0
              LIMIT 1`
@@ -445,6 +448,7 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
           | {
               id: string;
               poolId: number;
+              virtualPath: string;
               accountId: string;
               driveFileId: string;
               sizeBytes: number;
@@ -608,6 +612,7 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
           poolId: job.sourcePoolId,
           fileId: item.sourceFileId,
           driveFileId: currentSource.driveFileId,
+          virtualPath: currentSource.virtualPath,
           contextLabel: 'cross-pool move source cleanup',
         });
       } catch (err) {
@@ -632,18 +637,65 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         }
       }
 
-      const sortedSourceFolders = [...meta.sourceFolderPaths].sort((a, b) => b.length - a.length);
-      for (const srcFolder of sortedSourceFolders) {
-        const { lower, upper } = buildDirectoryPrefixBounds(srcFolder);
-        const remainingFile = sqlite
-          .prepare(
-            `SELECT 1 FROM files WHERE pool_id = ? AND virtual_path >= ? AND virtual_path < ? LIMIT 1`
-          )
-          .get(job.sourcePoolId, lower, upper);
-        if (!remainingFile) {
-          sqlite
-            .prepare(`DELETE FROM folders WHERE pool_id = ? AND virtual_path = ?`)
-            .run(job.sourcePoolId, srcFolder);
+      const sortedSourceFolders = [...meta.sourceFolderPaths]
+        .map((folderPath) => normalizeVirtualPath(folderPath))
+        .filter((folderPath) => folderPath !== '/')
+        .sort((a, b) => b.length - a.length);
+
+      if (sortedSourceFolders.length > 0) {
+        const remainingFileStmt = sqlite.prepare(
+          `SELECT 1 FROM files
+           WHERE pool_id = ? AND ((virtual_path >= ? AND virtual_path < ?) OR folder_id = ?)
+           LIMIT 1`
+        );
+        const remainingSubfolderStmt = sqlite.prepare(
+          `SELECT 1 FROM folders
+           WHERE pool_id = ? AND virtual_path >= ? AND virtual_path < ?
+           LIMIT 1`
+        );
+        const deleteSourceFolderStmt = sqlite.prepare(
+          `DELETE FROM folders WHERE pool_id = ? AND virtual_path = ?`
+        );
+
+        let prunedSourcePaths: string[] = [];
+        sqlite.transaction(() => {
+          const pruned: string[] = [];
+          const seen = new Set<string>();
+          for (const srcFolder of sortedSourceFolders) {
+            if (seen.has(srcFolder)) {
+              continue;
+            }
+            seen.add(srcFolder);
+
+            const { lower, upper } = buildDirectoryPrefixBounds(srcFolder);
+            const folderId = formatFolderId(job.sourcePoolId, srcFolder);
+            const hasRemainingFile = Boolean(remainingFileStmt.get(job.sourcePoolId, lower, upper, folderId));
+            const hasRemainingSubfolder = Boolean(remainingSubfolderStmt.get(job.sourcePoolId, lower, upper));
+            if (hasRemainingFile || hasRemainingSubfolder) {
+              continue;
+            }
+
+            deleteSourceFolderStmt.run(job.sourcePoolId, srcFolder);
+            pruned.push(srcFolder);
+          }
+
+          if (pruned.length > 0) {
+            enqueuePoolAccountOutbox(
+              job.sourcePoolId,
+              'folder_prune_account',
+              new Map<string, never[]>(),
+              (): FolderPruneAccountOutboxPayload => ({
+                sourceFolderPathsToPrune: pruned,
+              })
+            );
+          }
+          prunedSourcePaths = pruned;
+        }).immediate();
+
+        if (prunedSourcePaths.length > 0) {
+          for (const accountId of getRelevantPoolAccountIds(job.sourcePoolId, touchedAccounts)) {
+            touchedAccounts.add(accountId);
+          }
         }
       }
     }

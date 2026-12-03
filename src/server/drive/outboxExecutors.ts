@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   getDriveClient,
   markAccountQuotaDecreased,
@@ -21,6 +22,7 @@ import {
   type FileTrashOutboxPayload,
   type FolderMergeAccountOutboxPayload,
   type FolderMoveAccountOutboxPayload,
+  type FolderPruneAccountOutboxPayload,
   type FolderRenameAccountOutboxPayload,
   type FolderTrashAccountOutboxPayload,
   type OutboxRow,
@@ -69,6 +71,114 @@ async function trashDriveFileIgnoreNotFound(
   }
 }
 
+function normalizeFolderPath(rawPath: string): string {
+  const normalized = normalizeVirtualPath(rawPath);
+  return normalized.length > 1 ? normalized.replace(/\/+$/, '') || '/' : normalized;
+}
+
+async function hasActiveRemoteChildren(
+  drive: ReturnType<typeof getDriveClient>,
+  folderId: string
+): Promise<boolean> {
+  const childRes = await withDriveRetry(() =>
+    drive.files.list({
+      q: `'${folderId}' in parents and trashed = false`,
+      fields: 'files(id)',
+      pageSize: 1,
+      spaces: 'drive',
+      supportsAllDrives: false,
+    })
+  );
+  return (childRes.data.files || []).length > 0;
+}
+
+async function partitionDuplicateRemoteFolders(
+  drive: ReturnType<typeof getDriveClient>,
+  folderIds: string[]
+): Promise<{ keepIds: string[]; emptyDuplicateIds: string[] }> {
+  if (folderIds.length <= 1) {
+    return { keepIds: folderIds, emptyDuplicateIds: [] };
+  }
+
+  const nonEmptyIds: string[] = [];
+  const emptyIds: string[] = [];
+  for (const id of folderIds) {
+    if (await hasActiveRemoteChildren(drive, id)) {
+      nonEmptyIds.push(id);
+    } else {
+      emptyIds.push(id);
+    }
+  }
+
+  if (nonEmptyIds.length > 0) {
+    return { keepIds: nonEmptyIds, emptyDuplicateIds: emptyIds };
+  }
+
+  return { keepIds: [folderIds[0]], emptyDuplicateIds: folderIds.slice(1) };
+}
+
+async function pruneEmptyRemoteFolders(
+  drive: ReturnType<typeof getDriveClient>,
+  rootFolderId: string,
+  sourceFolderPathsToPrune: string[],
+  excludePaths?: Iterable<string>
+): Promise<void> {
+  const normalizedRoots = new Set<string>();
+  for (const rawPath of sourceFolderPathsToPrune) {
+    const normalized = normalizeFolderPath(rawPath);
+    if (normalized !== '/') {
+      normalizedRoots.add(normalized);
+    }
+  }
+  if (normalizedRoots.size === 0) {
+    return;
+  }
+
+  const excluded = new Set<string>();
+  if (excludePaths) {
+    for (const rawPath of excludePaths) {
+      excluded.add(normalizeFolderPath(rawPath));
+    }
+  }
+
+  const tree = await resolveRemoteFolderTree(drive, rootFolderId);
+  const candidatePaths = new Set<string>();
+  for (const rootPath of normalizedRoots) {
+    if (!excluded.has(rootPath)) {
+      candidatePaths.add(rootPath);
+    }
+  }
+  for (const folder of tree.folders) {
+    const folderPath = normalizeFolderPath(folder.virtualPath);
+    if (excluded.has(folderPath)) {
+      continue;
+    }
+    for (const rootPath of normalizedRoots) {
+      if (folderPath === rootPath || folderPath.startsWith(`${rootPath}/`)) {
+        candidatePaths.add(folderPath);
+        break;
+      }
+    }
+  }
+
+  // Prune deepest subfolders first so emptied parents can also be trashed cleanly.
+  const sortedDesc = Array.from(candidatePaths).sort((a, b) => b.length - a.length);
+  try {
+    for (const sourcePath of sortedDesc) {
+      const remoteFolderIds = tree.folderIdsByPath.get(sourcePath) ?? [];
+      for (const remoteFolderId of remoteFolderIds) {
+        if (await hasActiveRemoteChildren(drive, remoteFolderId)) {
+          continue;
+        }
+        // Trash rather than permanently delete so trashed child files remain restorable via restoreFile.
+        await trashDriveFileIgnoreNotFound(drive, remoteFolderId);
+      }
+    }
+  } finally {
+    clearRemoteFolderCache(rootFolderId);
+  }
+}
+
 async function syncDescendantFolderAndFilePaths(
   drive: ReturnType<typeof getDriveClient>,
   rootFolderId: string,
@@ -77,11 +187,13 @@ async function syncDescendantFolderAndFilePaths(
   newFolderPath: string,
   files: Array<{ id: string; driveFileId: string; newVirtualPath: string }>
 ): Promise<void> {
+  const normalizedOldPath = normalizeFolderPath(oldFolderPath);
+  const normalizedNewPath = normalizeFolderPath(newFolderPath);
   const descendantFolders = tree.folders.filter((sub) =>
-    sub.virtualPath.startsWith(oldFolderPath + '/')
+    normalizeFolderPath(sub.virtualPath).startsWith(`${normalizedOldPath}/`)
   );
   await runBoundedConcurrency(descendantFolders, ITEM_BATCH_CONCURRENCY, async (sub) => {
-    const subNewPath = newFolderPath + sub.virtualPath.slice(oldFolderPath.length);
+    const subNewPath = normalizedNewPath + normalizeFolderPath(sub.virtualPath).slice(normalizedOldPath.length);
     await withDriveRetry(() =>
       drive.files.update({
         fileId: sub.id,
@@ -258,76 +370,102 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
     case 'folder_rename_account': {
       const p = payload as FolderRenameAccountOutboxPayload;
       const rootFolderId = await getAccountRootFolderId(row.account_id);
+      const oldFolderPath = normalizeFolderPath(p.oldFolderPath);
+      const newFolderPath = normalizeFolderPath(p.newFolderPath);
       const tree = await resolveRemoteFolderTree(drive, rootFolderId);
 
-      const remoteFolderId = tree.folderIdByPath.get(p.oldFolderPath);
-      if (remoteFolderId) {
-        await withDriveRetry(() =>
-          drive.files.update({
-            fileId: remoteFolderId,
-            requestBody: {
-              name: p.newName,
-              appProperties: {
-                tsubasa_managed: 'true',
-                tsubasa_folder_path: p.newFolderPath,
-              },
-            },
-            supportsAllDrives: false,
-          })
-        );
-      }
+      try {
+        const remoteFolderIds = tree.folderIdsByPath.get(oldFolderPath) ?? [];
+        const { keepIds, emptyDuplicateIds } = await partitionDuplicateRemoteFolders(drive, remoteFolderIds);
 
-      await syncDescendantFolderAndFilePaths(
-        drive,
-        rootFolderId,
-        tree,
-        p.oldFolderPath,
-        p.newFolderPath,
-        p.files
-      );
+        await runBoundedConcurrency(keepIds, ITEM_BATCH_CONCURRENCY, async (remoteFolderId) => {
+          await withDriveRetry(() =>
+            drive.files.update({
+              fileId: remoteFolderId,
+              requestBody: {
+                name: p.newName,
+                appProperties: {
+                  tsubasa_managed: 'true',
+                  tsubasa_folder_path: newFolderPath,
+                },
+              },
+              supportsAllDrives: false,
+            })
+          );
+        });
+
+        await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
+          await trashDriveFileIgnoreNotFound(drive, duplicateId);
+        });
+
+        await syncDescendantFolderAndFilePaths(
+          drive,
+          rootFolderId,
+          tree,
+          oldFolderPath,
+          newFolderPath,
+          p.files
+        );
+      } finally {
+        clearRemoteFolderCache(rootFolderId);
+      }
       return;
     }
 
     case 'folder_move_account': {
       const p = payload as FolderMoveAccountOutboxPayload;
       const rootFolderId = await getAccountRootFolderId(row.account_id);
+      const oldFolderPath = normalizeFolderPath(p.oldFolderPath);
+      const newFolderPath = normalizeFolderPath(p.newFolderPath);
       const tree = await resolveRemoteFolderTree(drive, rootFolderId);
 
-      const remoteFolderId = tree.folderIdByPath.get(p.oldFolderPath);
-      if (remoteFolderId) {
-        const targetRemoteParentId = await ensureRemoteFolderHierarchy(drive, rootFolderId, p.destFolder);
-        const folderRes = await withDriveRetry(() =>
-          drive.files.get({
-            fileId: remoteFolderId,
-            fields: 'parents',
-            supportsAllDrives: false,
-          })
-        );
-        const prevParents = (folderRes.data.parents || []).join(',');
-        await withDriveRetry(() =>
-          drive.files.update({
-            fileId: remoteFolderId,
-            addParents: targetRemoteParentId,
-            ...(prevParents ? { removeParents: prevParents } : {}),
-            requestBody: {
-              appProperties: {
-                tsubasa_managed: 'true',
-                tsubasa_folder_path: p.newFolderPath,
-              },
-            },
-            supportsAllDrives: false,
-          })
-        );
-      }
+      try {
+        const remoteFolderIds = tree.folderIdsByPath.get(oldFolderPath) ?? [];
+        const { keepIds, emptyDuplicateIds } = await partitionDuplicateRemoteFolders(drive, remoteFolderIds);
 
-      await syncDescendantFolderAndFilePaths(
-        drive,
-        rootFolderId,
-        tree,
-        p.oldFolderPath,
-        p.newFolderPath,
-        p.files
-      );
+        if (keepIds.length > 0) {
+          const targetRemoteParentId = await ensureRemoteFolderHierarchy(drive, rootFolderId, p.destFolder);
+          await runBoundedConcurrency(keepIds, ITEM_BATCH_CONCURRENCY, async (remoteFolderId) => {
+            const folderRes = await withDriveRetry(() =>
+              drive.files.get({
+                fileId: remoteFolderId,
+                fields: 'parents',
+                supportsAllDrives: false,
+              })
+            );
+            const prevParents = (folderRes.data.parents || []).join(',');
+            await withDriveRetry(() =>
+              drive.files.update({
+                fileId: remoteFolderId,
+                addParents: targetRemoteParentId,
+                ...(prevParents ? { removeParents: prevParents } : {}),
+                requestBody: {
+                  appProperties: {
+                    tsubasa_managed: 'true',
+                    tsubasa_folder_path: newFolderPath,
+                  },
+                },
+                supportsAllDrives: false,
+              })
+            );
+          });
+        }
+
+        await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
+          await trashDriveFileIgnoreNotFound(drive, duplicateId);
+        });
+
+        await syncDescendantFolderAndFilePaths(
+          drive,
+          rootFolderId,
+          tree,
+          oldFolderPath,
+          newFolderPath,
+          p.files
+        );
+      } finally {
+        clearRemoteFolderCache(rootFolderId);
+      }
       return;
     }
 
@@ -369,26 +507,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       }
 
       if (p.sourceFolderPathsToPrune.length > 0) {
-        const tree = await resolveRemoteFolderTree(drive, rootFolderId);
-        // Prune deepest subfolders first so emptied parents can also be removed cleanly.
-        const sortedDesc = [...p.sourceFolderPathsToPrune].sort((a, b) => b.length - a.length);
-        for (const sourcePath of sortedDesc) {
-          const remoteFolderId = tree.folderIdByPath.get(sourcePath);
-          if (!remoteFolderId) continue;
-          const childRes = await withDriveRetry(() =>
-            drive.files.list({
-              q: `'${remoteFolderId}' in parents`,
-              fields: 'files(id)',
-              pageSize: 1,
-              spaces: 'drive',
-              supportsAllDrives: false,
-            })
-          );
-          if ((childRes.data.files || []).length === 0) {
-            await deleteRemoteFileIgnoreNotFound(drive, remoteFolderId);
-          }
-        }
-        clearRemoteFolderCache(rootFolderId);
+        await pruneEmptyRemoteFolders(drive, rootFolderId, p.sourceFolderPathsToPrune, p.ensuredFolderPaths);
       }
       return;
     }
@@ -396,6 +515,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
     case 'folder_trash_account': {
       const p = payload as FolderTrashAccountOutboxPayload;
       const rootFolderId = await getAccountRootFolderId(row.account_id);
+      const normPath = normalizeFolderPath(p.normPath);
 
       await runBoundedConcurrency(p.files, ITEM_BATCH_CONCURRENCY, async (f) => {
         if (!f.driveFileId) return;
@@ -403,17 +523,29 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       });
 
       const tree = await resolveRemoteFolderTree(drive, rootFolderId);
-      const remoteFolderId = tree.folderIdByPath.get(p.normPath);
-      if (remoteFolderId) {
-        await trashDriveFileIgnoreNotFound(drive, remoteFolderId);
+      const folderIdsToTrash = new Set<string>(tree.folderIdsByPath.get(normPath) ?? []);
+      for (const sub of tree.folders) {
+        if (normalizeFolderPath(sub.virtualPath).startsWith(`${normPath}/`)) {
+          folderIdsToTrash.add(sub.id);
+        }
       }
 
-      const descendantFolders = tree.folders.filter((sub) => sub.virtualPath.startsWith(p.normPath + '/'));
-      await runBoundedConcurrency(descendantFolders, ITEM_BATCH_CONCURRENCY, async (sub) => {
-        await trashDriveFileIgnoreNotFound(drive, sub.id);
-      });
+      try {
+        await runBoundedConcurrency(Array.from(folderIdsToTrash), ITEM_BATCH_CONCURRENCY, async (folderId) => {
+          await trashDriveFileIgnoreNotFound(drive, folderId);
+        });
+      } finally {
+        clearRemoteFolderCache(rootFolderId);
+      }
+      return;
+    }
 
-      clearRemoteFolderCache(rootFolderId);
+    case 'folder_prune_account': {
+      const p = payload as FolderPruneAccountOutboxPayload;
+      if (p.sourceFolderPathsToPrune.length > 0) {
+        const rootFolderId = await getAccountRootFolderId(row.account_id);
+        await pruneEmptyRemoteFolders(drive, rootFolderId, p.sourceFolderPathsToPrune);
+      }
       return;
     }
 
