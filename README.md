@@ -20,7 +20,7 @@
 
 > **14.25 GB direct upload limit.** Free Google Drive accounts have 15 GB of storage, and Tsubasa reserves 750 MB for Gmail and Google Photos.
 
-> **750 GB daily upload tracking.** Google Drive caps uploads at 750 GB per account every 24 hours, and Tsubasa tracks usage against that limit.
+> **750 GB daily upload tracking.** Google Drive caps uploads and server-side copies at 750 GB per account every 24 hours, and Tsubasa tracks usage against that limit.
 
 ## Setup
 
