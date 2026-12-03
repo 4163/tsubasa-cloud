@@ -221,7 +221,17 @@ export function useExternalChanges({
           refreshFiles: true,
         });
       } else {
-        setStatusNotice(await readResponseError(res, 'Failed to accept file'));
+        const msg = await readResponseError(res, 'Failed to accept file');
+        if (res.status === 409) {
+          invalidateDiscrepancyReportCache(selectedAccount);
+          const rescanned = await scanAccount(selectedAccount, true);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(rescanned ?? report),
+            refreshFiles: false,
+          });
+        }
+        setStatusNotice(msg);
       }
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : String(err));
@@ -256,7 +266,35 @@ export function useExternalChanges({
       if (res.ok) {
         const data = await res.json();
         setConfirmingEject(false);
-        if (
+        const skippedConflicts =
+          action === 'accept-all' &&
+          'skippedConflicts' in data &&
+          Array.isArray(data.skippedConflicts)
+            ? data.skippedConflicts
+            : [];
+        const acceptedCount =
+          action === 'accept-all' &&
+          'acceptedCount' in data &&
+          typeof data.acceptedCount === 'number'
+            ? data.acceptedCount
+            : 0;
+
+        if (action === 'accept-all' && skippedConflicts.length > 0) {
+          invalidateDiscrepancyReportCache(selectedAccount);
+          const rescanned = await scanAccount(selectedAccount, true);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(rescanned ?? report),
+            refreshFiles: acceptedCount > 0,
+          });
+          const conflictLabel =
+            skippedConflicts.length === 1 ? 'path conflict' : 'path conflicts';
+          setStatusNotice(
+            acceptedCount > 0
+              ? `Accepted ${acceptedCount.toLocaleString()} files. Skipped ${skippedConflicts.length.toLocaleString()} ${conflictLabel} for review.`
+              : `Skipped ${skippedConflicts.length.toLocaleString()} ${conflictLabel} for review.`
+          );
+        } else if (
           action === 'eject-all' &&
           'failedCount' in data &&
           typeof data.failedCount === 'number' &&
@@ -291,7 +329,17 @@ export function useExternalChanges({
       } else {
         const fallback =
           action === 'accept-all' ? 'Failed to accept files' : 'Failed to eject files';
-        setStatusNotice(await readResponseError(res, fallback));
+        const msg = await readResponseError(res, fallback);
+        if (action === 'accept-all' && res.status === 409) {
+          invalidateDiscrepancyReportCache(selectedAccount);
+          const rescanned = await scanAccount(selectedAccount, true);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(rescanned ?? report),
+            refreshFiles: false,
+          });
+        }
+        setStatusNotice(msg);
       }
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : String(err));
@@ -423,23 +471,56 @@ export function useExternalChanges({
           driveFileId: item.driveFileId,
           resolution,
           targetVirtualPath: item.virtualPath,
+          ...(item.conflictSource === 'unindexed' && resolution === 'replace_existing'
+            ? { replacedDriveFileId: item.existingFile.driveFileId }
+            : {}),
         },
       });
 
       if (res.ok) {
-        const nextReport: DiscrepancyReport | null = report
-          ? {
-              ...report,
-              conflicts: report.conflicts.filter((c) => c.driveFileId !== item.driveFileId),
-            }
-          : null;
-        if (nextReport) setDiscrepancyReportCache(selectedAccount, nextReport);
-        setReport(nextReport);
-        await onResolved({
-          accountId: selectedAccount,
-          remainingCount: countDiscrepancies(nextReport),
-          refreshFiles: resolution !== 'eject' && resolution !== 'deduplicate',
-        });
+        const data = await res.json();
+        const replacedDriveFileId =
+          'replacedDriveFileId' in data && typeof data.replacedDriveFileId === 'string'
+            ? data.replacedDriveFileId
+            : item.conflictSource === 'unindexed' && resolution === 'replace_existing'
+              ? item.existingFile.driveFileId
+              : undefined;
+        const hasSiblingConflictsAtPath =
+          resolution === 'replace_existing' &&
+          (report?.conflicts.some(
+            (c) => c.driveFileId !== item.driveFileId && c.virtualPath === item.virtualPath
+          ) ??
+            false);
+
+        if (hasSiblingConflictsAtPath) {
+          invalidateDiscrepancyReportCache(selectedAccount);
+          const rescanned = await scanAccount(selectedAccount, true);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(rescanned ?? report),
+            refreshFiles: true,
+          });
+        } else {
+          const nextReport: DiscrepancyReport | null = report
+            ? {
+                ...report,
+                conflicts: report.conflicts.filter((c) => c.driveFileId !== item.driveFileId),
+                unindexed: replacedDriveFileId
+                  ? report.unindexed.filter((u) => u.driveFileId !== replacedDriveFileId)
+                  : report.unindexed,
+                modified: replacedDriveFileId
+                  ? report.modified.filter((m) => m.driveFileId !== replacedDriveFileId)
+                  : report.modified,
+              }
+            : null;
+          if (nextReport) setDiscrepancyReportCache(selectedAccount, nextReport);
+          setReport(nextReport);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(nextReport),
+            refreshFiles: resolution !== 'eject' && resolution !== 'deduplicate',
+          });
+        }
       } else {
         setStatusNotice(await readResponseError(res, 'Failed to resolve conflict'));
       }

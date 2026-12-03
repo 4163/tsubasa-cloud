@@ -480,6 +480,8 @@ async function dispatchDemoRequest(
         driveFileId: body.driveFileId,
         resolution: body.resolution,
         targetVirtualPath: typeof body.targetVirtualPath === 'string' ? body.targetVirtualPath : undefined,
+        replacedDriveFileId:
+          typeof body.replacedDriveFileId === 'string' ? body.replacedDriveFileId : undefined,
       })
     );
   }

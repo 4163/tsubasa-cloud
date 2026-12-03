@@ -1,4 +1,5 @@
 import type { DiscrepancyReport } from './detectorScan.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 
 export const DISCREPANCY_CACHE_TTL_MS = 30_000;
 
@@ -76,4 +77,54 @@ export function findCachedDiscrepancyItem(
     mimeType: match.mimeType,
     hash: match.hash,
   };
+}
+
+export function collectCachedDiscrepancyPaths(accountId: string, excludeDriveFileId?: string): Set<string> {
+  const paths = new Set<string>();
+  const report = getCachedDiscrepancyReport(accountId);
+  if (!report) return paths;
+  for (const list of [report.unindexed, report.modified, report.conflicts]) {
+    for (const item of list) {
+      if (excludeDriveFileId && item.driveFileId === excludeDriveFileId) continue;
+      paths.add(normalizeVirtualPath(item.virtualPath));
+    }
+  }
+  return paths;
+}
+
+export function findCachedSiblingAtPath(
+  accountId: string,
+  virtualPath: string,
+  excludeDriveFileId: string
+): { driveFileId: string } | null {
+  const report = getCachedDiscrepancyReport(accountId);
+  if (!report) return null;
+  const normalizedTarget = normalizeVirtualPath(virtualPath);
+  for (const list of [report.unindexed, report.modified]) {
+    for (const item of list) {
+      if (item.driveFileId !== excludeDriveFileId && normalizeVirtualPath(item.virtualPath) === normalizedTarget) {
+        return { driveFileId: item.driveFileId };
+      }
+    }
+  }
+  const conflictMatch = report.conflicts.find(
+    (item) => item.driveFileId === excludeDriveFileId && normalizeVirtualPath(item.virtualPath) === normalizedTarget
+  );
+  if (conflictMatch?.existingFile.driveFileId && conflictMatch.existingFile.driveFileId !== excludeDriveFileId) {
+    return { driveFileId: conflictMatch.existingFile.driveFileId };
+  }
+  return null;
+}
+
+export function hasOtherCachedConflictAtPath(
+  accountId: string,
+  virtualPath: string,
+  excludeDriveFileId: string
+): boolean {
+  const report = getCachedDiscrepancyReport(accountId);
+  if (!report) return false;
+  const normalizedTarget = normalizeVirtualPath(virtualPath);
+  return report.conflicts.some(
+    (item) => item.driveFileId !== excludeDriveFileId && normalizeVirtualPath(item.virtualPath) === normalizedTarget
+  );
 }

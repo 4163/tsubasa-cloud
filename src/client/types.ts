@@ -94,6 +94,7 @@ export interface PathConflictItem {
   accountEmail: string;
   accountDisplayName: string;
   discrepancyType: 'conflict';
+  conflictSource?: 'indexed' | 'unindexed';
   isExactDuplicate: boolean;
   existingFile: {
     fileId: string;

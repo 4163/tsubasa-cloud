@@ -8,13 +8,14 @@ import {
 } from './client.js';
 import { CLEARED_TSUBASA_APP_PROPERTIES } from './appProperties.js';
 import { resolveRemoteParentPath } from './remoteTree.js';
-import { withDriveRetry, runBoundedConcurrency } from './errors.js';
+import { ItemConflictError, withDriveRetry, runBoundedConcurrency } from './errors.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { FileExceedsCeilingError, MAX_SINGLE_FILE_BYTES } from '../storage/index.js';
 import { pendingAppPropertyDriveIds } from './sync.js';
 import {
   bumpScanGeneration,
   getCachedDiscrepancyReport,
+  invalidateDiscrepancyCache,
   removeDriveIdFromCachedReport,
   findCachedDiscrepancyItem,
 } from './discrepancyCache.js';
@@ -52,17 +53,25 @@ export async function acceptExternalFile(
     const mimeType = preScanned?.mimeType ?? cachedItem?.mimeType ?? 'application/octet-stream';
     const hash = preScanned?.hash !== undefined ? preScanned.hash : (cachedItem?.hash ?? null);
 
-    const committedFileId = commitIndexedFileTx({
-      poolId,
-      accountId,
-      driveFileId,
-      virtualPath,
-      fileName,
-      sizeBytes: fastSizeBytes,
-      mimeType,
-      hash,
-      markPendingDriveSync: true,
-    });
+    let committedFileId: string;
+    try {
+      committedFileId = commitIndexedFileTx({
+        poolId,
+        accountId,
+        driveFileId,
+        virtualPath,
+        fileName,
+        sizeBytes: fastSizeBytes,
+        mimeType,
+        hash,
+        markPendingDriveSync: true,
+      });
+    } catch (err) {
+      if (err instanceof ItemConflictError) {
+        invalidateDiscrepancyCache(accountId);
+      }
+      throw err;
+    }
 
     pendingAppPropertyDriveIds.add(driveFileId);
     void stampAcceptedAppProperties(accountId, [
@@ -119,18 +128,26 @@ export async function acceptExternalFile(
   const mimeType = remote.mimeType || 'application/octet-stream';
   const hash = remote.md5Checksum || null;
 
-  const committedFileId = commitIndexedFileTx({
-    poolId,
-    accountId,
-    driveFileId: remoteId,
-    virtualPath,
-    fileName,
-    sizeBytes,
-    mimeType,
-    hash,
-    preferredFileId: remote.appProperties?.tsubasa_virtual_id || undefined,
-    markPendingDriveSync: true,
-  });
+  let committedFileId: string;
+  try {
+    committedFileId = commitIndexedFileTx({
+      poolId,
+      accountId,
+      driveFileId: remoteId,
+      virtualPath,
+      fileName,
+      sizeBytes,
+      mimeType,
+      hash,
+      preferredFileId: remote.appProperties?.tsubasa_virtual_id || undefined,
+      markPendingDriveSync: true,
+    });
+  } catch (err) {
+    if (err instanceof ItemConflictError) {
+      invalidateDiscrepancyCache(accountId);
+    }
+    throw err;
+  }
 
   pendingAppPropertyDriveIds.add(remoteId);
   void stampAcceptedAppProperties(accountId, [{ driveFileId: remoteId, virtualPath, fileId: committedFileId }]);
@@ -167,15 +184,26 @@ export async function ejectAllExternalFiles(
   return { ejectedCount: items.length - failedCount, failedCount };
 }
 
+export interface SkippedAcceptConflict {
+  driveFileId: string;
+  virtualPath: string;
+  reason: string;
+}
+
+export interface AcceptAllExternalFilesResult {
+  acceptedCount: number;
+  skippedConflicts: SkippedAcceptConflict[];
+}
+
 /**
- * Accepts every unindexed and modified file under the account's pool folder in one pass.
- * SQLite is updated in a single transaction so the UI reflects the result immediately;
- * Drive appProperties are stamped afterwards in the background.
+ * Accepts every non-conflicting unindexed and modified file under the account's pool folder in one pass.
+ * Colliding items are skipped and returned instead of aborting the batch; Drive appProperties are stamped
+ * afterwards in the background for committed items only.
  */
 export async function acceptAllExternalFiles(
   accountId: string,
   preScannedItems?: PreScannedBatchItem[]
-): Promise<{ acceptedCount: number }> {
+): Promise<AcceptAllExternalFilesResult> {
   let items: Array<{
     driveFileId: string;
     virtualPath: string;
@@ -199,7 +227,7 @@ export async function acceptAllExternalFiles(
   }
 
   if (items.length === 0) {
-    return { acceptedCount: 0 };
+    return { acceptedCount: 0, skippedConflicts: [] };
   }
 
   for (const item of items) {
@@ -212,26 +240,42 @@ export async function acceptAllExternalFiles(
   const poolId = account?.poolId ?? 1;
 
   const stamps: AppPropertyStamp[] = [];
+  const skippedConflicts: SkippedAcceptConflict[] = [];
   const ensuredFolders = new Set<string>();
 
   const applyAccept = sqlite.transaction(() => {
+    stamps.length = 0;
+    skippedConflicts.length = 0;
+    ensuredFolders.clear();
     const trashSuffix = `.trashed-${Date.now()}`;
     for (const item of items) {
       const virtualPath = normalizeVirtualPath(item.virtualPath);
-      const fileId = upsertIndexedFileInCurrentTx({
-        poolId,
-        accountId,
-        driveFileId: item.driveFileId,
-        virtualPath,
-        sizeBytes: item.sizeBytes,
-        mimeType: item.mimeType,
-        hash: item.hash,
-        trashSuffix,
-        ensuredFolders,
-        markPendingDriveSync: true,
-      });
+      try {
+        const fileId = upsertIndexedFileInCurrentTx({
+          poolId,
+          accountId,
+          driveFileId: item.driveFileId,
+          virtualPath,
+          sizeBytes: item.sizeBytes,
+          mimeType: item.mimeType,
+          hash: item.hash,
+          trashSuffix,
+          ensuredFolders,
+          markPendingDriveSync: true,
+        });
 
-      stamps.push({ driveFileId: item.driveFileId, virtualPath, fileId });
+        stamps.push({ driveFileId: item.driveFileId, virtualPath, fileId });
+      } catch (err) {
+        if (err instanceof ItemConflictError) {
+          skippedConflicts.push({
+            driveFileId: item.driveFileId,
+            virtualPath,
+            reason: err.message,
+          });
+          continue;
+        }
+        throw err;
+      }
     }
   });
 
@@ -240,21 +284,27 @@ export async function acceptAllExternalFiles(
     pendingAppPropertyDriveIds.add(stamp.driveFileId);
   }
 
-  const cachedReport = getCachedDiscrepancyReport(accountId);
-  if (cachedReport) {
-    const acceptedSet = new Set(items.map((item) => item.driveFileId));
-    cachedReport.unindexed = cachedReport.unindexed.filter((item) => !acceptedSet.has(item.driveFileId));
-    cachedReport.modified = cachedReport.modified.filter((item) => !acceptedSet.has(item.driveFileId));
-    cachedReport.conflicts = cachedReport.conflicts.filter((item) => !acceptedSet.has(item.driveFileId));
-    cachedReport.overCeiling = cachedReport.overCeiling.filter((item) => !acceptedSet.has(item.driveFileId));
-    cachedReport.missingRemote = cachedReport.missingRemote.filter((item) => !acceptedSet.has(item.driveFileId));
+  if (skippedConflicts.length > 0) {
+    invalidateDiscrepancyCache(accountId);
+  } else {
+    const cachedReport = getCachedDiscrepancyReport(accountId);
+    if (cachedReport) {
+      const acceptedSet = new Set(stamps.map((stamp) => stamp.driveFileId));
+      cachedReport.unindexed = cachedReport.unindexed.filter((item) => !acceptedSet.has(item.driveFileId));
+      cachedReport.modified = cachedReport.modified.filter((item) => !acceptedSet.has(item.driveFileId));
+      cachedReport.conflicts = cachedReport.conflicts.filter((item) => !acceptedSet.has(item.driveFileId));
+      cachedReport.overCeiling = cachedReport.overCeiling.filter((item) => !acceptedSet.has(item.driveFileId));
+      cachedReport.missingRemote = cachedReport.missingRemote.filter((item) => !acceptedSet.has(item.driveFileId));
+    }
+    bumpScanGeneration(accountId);
   }
-  bumpScanGeneration(accountId);
 
-  void stampAcceptedAppProperties(accountId, stamps);
-  void refreshAccountLiveQuota(accountId).catch(() => {});
+  if (stamps.length > 0) {
+    void stampAcceptedAppProperties(accountId, stamps);
+    void refreshAccountLiveQuota(accountId).catch(() => {});
+  }
 
-  return { acceptedCount: items.length };
+  return { acceptedCount: stamps.length, skippedConflicts };
 }
 
 export async function ejectFileToDriveRoot(accountId: string, driveFileId: string): Promise<void> {

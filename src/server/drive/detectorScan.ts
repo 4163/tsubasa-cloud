@@ -28,8 +28,6 @@ import { enqueueDriveOutbox, scheduleOutboxDrain } from './outbox.js';
 import {
   getPendingOutboxDeleteDriveIds,
   getPendingOutboxDriveIds,
-  getPendingOutboxSuppressedFolderPaths,
-  isFolderPathSuppressed,
 } from './outboxQueue.js';
 import {
   DISCREPANCY_CACHE_TTL_MS,
@@ -53,6 +51,8 @@ export interface ExternalFileDiscrepancy {
   discrepancyType: 'unindexed' | 'modified' | 'over_ceiling';
 }
 
+export type ConflictSource = 'indexed' | 'unindexed';
+
 export interface PathConflictDiscrepancy {
   driveFileId: string;
   name: string;
@@ -65,6 +65,7 @@ export interface PathConflictDiscrepancy {
   accountEmail: string;
   accountDisplayName: string;
   discrepancyType: 'conflict';
+  conflictSource: ConflictSource;
   isExactDuplicate: boolean;
   existingFile: {
     fileId: string;
@@ -234,7 +235,9 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
   } = params;
 
   if (replacedActiveFile && replacedActiveFile.driveFileId !== driveFileId) {
-    getDeleteByIdStmt().run(replacedActiveFile.id);
+    if (replacedActiveFile.id) {
+      getDeleteByIdStmt().run(replacedActiveFile.id);
+    }
     if (enqueueTrashForReplaced) {
       enqueueDriveOutbox([
         {
@@ -243,7 +246,7 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
           opType: 'file_trash',
           driveFileId: replacedActiveFile.driveFileId,
           payload: {
-            fileId: replacedActiveFile.id,
+            fileId: replacedActiveFile.id || replacedActiveFile.driveFileId,
             driveFileId: replacedActiveFile.driveFileId,
             clearAppProperties: true,
           },
@@ -415,6 +418,42 @@ export async function performEjectFileToDriveRoot(accountId: string, driveFileId
   bumpScanGeneration(accountId);
 }
 
+interface ScanAcceptableCandidate {
+  item: ExternalFileDiscrepancy;
+  modifiedTime: string | null;
+  rawChecksums: Array<string | null | undefined>;
+  existingFileId: string | null;
+}
+
+function compareScanCandidates(a: ScanAcceptableCandidate, b: ScanAcceptableCandidate): number {
+  const aRank = a.item.discrepancyType === 'modified' ? 0 : 1;
+  const bRank = b.item.discrepancyType === 'modified' ? 0 : 1;
+  if (aRank !== bRank) return aRank - bRank;
+
+  const aParsed = a.modifiedTime ? Date.parse(a.modifiedTime) : Number.NEGATIVE_INFINITY;
+  const bParsed = b.modifiedTime ? Date.parse(b.modifiedTime) : Number.NEGATIVE_INFINITY;
+  const aTime = Number.isFinite(aParsed) ? aParsed : Number.NEGATIVE_INFINITY;
+  const bTime = Number.isFinite(bParsed) ? bParsed : Number.NEGATIVE_INFINITY;
+  if (aTime !== bTime) return bTime - aTime;
+
+  if (a.item.driveFileId < b.item.driveFileId) return -1;
+  if (a.item.driveFileId > b.item.driveFileId) return 1;
+  return 0;
+}
+
+function compareByPathThenDriveId(
+  a: { virtualPath: string; driveFileId: string },
+  b: { virtualPath: string; driveFileId: string }
+): number {
+  if (a.virtualPath !== b.virtualPath) {
+    return a.virtualPath < b.virtualPath ? -1 : 1;
+  }
+  if (a.driveFileId !== b.driveFileId) {
+    return a.driveFileId < b.driveFileId ? -1 : 1;
+  }
+  return 0;
+}
+
 export async function scanAccountDiscrepancies(
   accountId: string,
   forceRefresh = false
@@ -447,7 +486,6 @@ export async function scanAccountDiscrepancies(
     const poolId = account.poolId ?? 1;
 
     // Capture outbox state before Drive calls so ops that finish mid-scan still suppress stale remote state.
-    const suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
     const pendingOutboxIdsBefore = new Set<string>([
       ...getPendingOutboxDeleteDriveIds(accountId),
       ...getPendingOutboxDriveIds(accountId),
@@ -462,36 +500,6 @@ export async function scanAccountDiscrepancies(
     ]);
 
     const validFolderIds = folderTree.folderIds;
-
-    if (folderTree.folders.length > 0) {
-      const suppressedFolders = new Set<string>([
-        ...suppressedFoldersBefore,
-        ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
-      ]);
-      const existingFolderRows = sqlite
-        .prepare('SELECT virtual_path FROM folders WHERE pool_id = ?')
-        .all(poolId) as Array<{ virtual_path: string }>;
-      const existingFolderPaths = new Set(existingFolderRows.map((r) => r.virtual_path));
-      const missingFolderPaths = new Set<string>();
-      for (const folder of folderTree.folders) {
-        const normalizedPath = normalizeVirtualPath(folder.virtualPath);
-        if (
-          normalizedPath === '/' ||
-          existingFolderPaths.has(normalizedPath) ||
-          isFolderPathSuppressed(normalizedPath, suppressedFolders)
-        ) {
-          continue;
-        }
-        missingFolderPaths.add(normalizedPath);
-      }
-      if (missingFolderPaths.size > 0) {
-        sqlite.transaction(() => {
-          for (const folderPath of missingFolderPaths) {
-            insertFolderRecord(folderPath, poolId);
-          }
-        })();
-      }
-    }
 
     const pendingRows = sqlite
       .prepare('SELECT drive_file_id FROM pending_drive_sync WHERE account_id = ?')
@@ -519,8 +527,7 @@ export async function scanAccountDiscrepancies(
 
     const foundRemoteIds = new Set<string>();
     const conflicts: PathConflictDiscrepancy[] = [];
-    const unindexed: ExternalFileDiscrepancy[] = [];
-    const modified: ExternalFileDiscrepancy[] = [];
+    const acceptableCandidates: ScanAcceptableCandidate[] = [];
     const overCeiling: ExternalFileDiscrepancy[] = [];
 
     const folderIdList = Array.from(validFolderIds);
@@ -572,6 +579,11 @@ export async function scanAccountDiscrepancies(
                 remote.appProperties?.tsubasa_virtual_path || computedPath
               );
               const isOverCeiling = sizeBytes > MAX_SINGLE_FILE_BYTES;
+              const rawChecksums = [
+                remote.appProperties?.tsubasa_checksum,
+                remote.md5Checksum,
+                remote.sha256Checksum,
+              ];
               const remoteHash =
                 remote.appProperties?.tsubasa_checksum || remote.md5Checksum || remote.sha256Checksum || null;
 
@@ -590,12 +602,15 @@ export async function scanAccountDiscrepancies(
               }
 
               const occupantAtPath = activeFileByPath.get(virtualPath);
-              if (occupantAtPath && occupantAtPath.driveFileId !== remote.id) {
+              if (
+                occupantAtPath &&
+                (occupantAtPath.driveFileId !== remote.id || occupantAtPath.accountId !== accountId)
+              ) {
                 const ownerAcc = accountMap.get(occupantAtPath.accountId);
                 const isExactDuplicate =
                   evaluateFileContentMatch(
                     sizeBytes,
-                    [remote.appProperties?.tsubasa_checksum, remote.md5Checksum, remote.sha256Checksum],
+                    rawChecksums,
                     occupantAtPath.sizeBytes,
                     occupantAtPath.hash
                   ) === 'identical';
@@ -612,6 +627,7 @@ export async function scanAccountDiscrepancies(
                   accountEmail: account.email,
                   accountDisplayName: account.displayName,
                   discrepancyType: 'conflict',
+                  conflictSource: 'indexed',
                   isExactDuplicate,
                   existingFile: {
                     fileId: occupantAtPath.id,
@@ -629,15 +645,20 @@ export async function scanAccountDiscrepancies(
 
               const existing = knownMapByDriveId.get(remote.id);
               if (!existing) {
-                unindexed.push({
-                  driveFileId: remote.id,
-                  name: remote.name,
-                  virtualPath,
-                  sizeBytes,
-                  mimeType: remote.mimeType || 'application/octet-stream',
-                  hash: remoteHash,
-                  accountId,
-                  discrepancyType: 'unindexed',
+                acceptableCandidates.push({
+                  item: {
+                    driveFileId: remote.id,
+                    name: remote.name,
+                    virtualPath,
+                    sizeBytes,
+                    mimeType: remote.mimeType || 'application/octet-stream',
+                    hash: remoteHash,
+                    accountId,
+                    discrepancyType: 'unindexed',
+                  },
+                  modifiedTime: remote.modifiedTime || null,
+                  rawChecksums,
+                  existingFileId: null,
                 });
               } else if (
                 !pendingDriveIdsForAccount.has(remote.id) &&
@@ -645,20 +666,25 @@ export async function scanAccountDiscrepancies(
                   existing.virtualPath !== virtualPath ||
                   evaluateFileContentMatch(
                     sizeBytes,
-                    [remote.appProperties?.tsubasa_checksum, remote.md5Checksum, remote.sha256Checksum],
+                    rawChecksums,
                     existing.sizeBytes,
                     existing.hash
                   ) === 'different')
               ) {
-                modified.push({
-                  driveFileId: remote.id,
-                  name: remote.name,
-                  virtualPath,
-                  sizeBytes,
-                  mimeType: remote.mimeType || 'application/octet-stream',
-                  hash: remoteHash,
-                  accountId,
-                  discrepancyType: 'modified',
+                acceptableCandidates.push({
+                  item: {
+                    driveFileId: remote.id,
+                    name: remote.name,
+                    virtualPath,
+                    sizeBytes,
+                    mimeType: remote.mimeType || 'application/octet-stream',
+                    hash: remoteHash,
+                    accountId,
+                    discrepancyType: 'modified',
+                  },
+                  modifiedTime: remote.modifiedTime || null,
+                  rawChecksums,
+                  existingFileId: existing.id,
                 });
               }
             }
@@ -676,9 +702,77 @@ export async function scanAccountDiscrepancies(
     ]);
 
     const filteredConflicts = conflicts.filter((item) => !pendingOutboxIds.has(item.driveFileId));
-    const filteredUnindexed = unindexed.filter((item) => !pendingOutboxIds.has(item.driveFileId));
-    const filteredModified = modified.filter((item) => !pendingOutboxIds.has(item.driveFileId));
     const filteredOverCeiling = overCeiling.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+
+    // Group non-indexed acceptable files by virtualPath after all chunk workers finish so sibling
+    // collisions (duplicate files, duplicate Drive folders, or path normalization collisions) classify deterministically.
+    const candidatesByPath = new Map<string, ScanAcceptableCandidate[]>();
+    for (const candidate of acceptableCandidates) {
+      if (pendingOutboxIds.has(candidate.item.driveFileId)) continue;
+      const group = candidatesByPath.get(candidate.item.virtualPath);
+      if (group) {
+        group.push(candidate);
+      } else {
+        candidatesByPath.set(candidate.item.virtualPath, [candidate]);
+      }
+    }
+
+    const filteredUnindexed: ExternalFileDiscrepancy[] = [];
+    const filteredModified: ExternalFileDiscrepancy[] = [];
+
+    for (const group of candidatesByPath.values()) {
+      if (group.length > 1) {
+        group.sort(compareScanCandidates);
+      }
+      const primary = group[0];
+      if (primary.item.discrepancyType === 'modified') {
+        filteredModified.push(primary.item);
+      } else {
+        filteredUnindexed.push(primary.item);
+      }
+
+      for (let i = 1; i < group.length; i++) {
+        const dup = group[i];
+        const isExactDuplicate =
+          evaluateFileContentMatch(
+            dup.item.sizeBytes,
+            dup.rawChecksums,
+            primary.item.sizeBytes,
+            primary.item.hash
+          ) === 'identical';
+
+        filteredConflicts.push({
+          driveFileId: dup.item.driveFileId,
+          name: dup.item.name,
+          virtualPath: dup.item.virtualPath,
+          sizeBytes: dup.item.sizeBytes,
+          mimeType: dup.item.mimeType,
+          hash: dup.item.hash,
+          modifiedTime: dup.modifiedTime,
+          accountId,
+          accountEmail: account.email,
+          accountDisplayName: account.displayName,
+          discrepancyType: 'conflict',
+          conflictSource: 'unindexed',
+          isExactDuplicate,
+          existingFile: {
+            fileId: primary.existingFileId ?? '',
+            driveFileId: primary.item.driveFileId,
+            accountId,
+            accountEmail: account.email,
+            accountDisplayName: account.displayName,
+            sizeBytes: primary.item.sizeBytes,
+            hash: primary.item.hash,
+            updatedAt: primary.modifiedTime,
+          },
+        });
+      }
+    }
+
+    filteredConflicts.sort(compareByPathThenDriveId);
+    filteredUnindexed.sort(compareByPathThenDriveId);
+    filteredModified.sort(compareByPathThenDriveId);
+    filteredOverCeiling.sort(compareByPathThenDriveId);
 
     const missingRemote: MissingFileDiscrepancy[] = [];
     for (const kf of knownFiles) {

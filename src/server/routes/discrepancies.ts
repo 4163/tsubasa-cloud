@@ -153,7 +153,9 @@ const router = new Hono()
       }
       try {
         const result = await acceptAllExternalFiles(accountId, items);
-        bumpPoolRevision(getAccountPoolId(accountId));
+        if (result.acceptedCount > 0) {
+          bumpPoolRevision(getAccountPoolId(accountId));
+        }
         return c.json(result);
       } catch (err) {
         return mapDomainErrorToResponse(c, err);
@@ -199,6 +201,7 @@ const router = new Hono()
             driveFileId: string;
             resolution: ConflictResolutionAction;
             targetVirtualPath?: string;
+            replacedDriveFileId?: string;
           }
         | Response => {
         const body = value as Record<string, unknown>;
@@ -224,11 +227,13 @@ const router = new Hono()
           driveFileId: body.driveFileId,
           resolution,
           targetVirtualPath: typeof body.targetVirtualPath === 'string' ? body.targetVirtualPath : undefined,
+          replacedDriveFileId:
+            typeof body.replacedDriveFileId === 'string' ? body.replacedDriveFileId : undefined,
         };
       }
     ),
     async (c) => {
-      const { accountId, driveFileId, resolution, targetVirtualPath } = c.req.valid('json');
+      const { accountId, driveFileId, resolution, targetVirtualPath, replacedDriveFileId } = c.req.valid('json');
       if (isAccountInSharePool(accountId)) {
         return c.json(
           sharePoolReadOnlyError('Conflict resolution is disabled for Share Pool accounts'),
@@ -236,7 +241,13 @@ const router = new Hono()
         );
       }
       try {
-        const res = await resolvePathConflict(accountId, driveFileId, resolution, targetVirtualPath);
+        const res = await resolvePathConflict(
+          accountId,
+          driveFileId,
+          resolution,
+          targetVirtualPath,
+          replacedDriveFileId
+        );
         bumpPoolRevision(getAccountPoolId(accountId));
         return c.json(res);
       } catch (err) {

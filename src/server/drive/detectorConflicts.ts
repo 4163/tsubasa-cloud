@@ -12,11 +12,15 @@ import { resolveRemoteParentPath } from './remoteTree.js';
 import { ItemConflictError, withDriveRetry, runBoundedConcurrency } from './errors.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { FileExceedsCeilingError, MAX_SINGLE_FILE_BYTES } from '../storage/index.js';
-import { allocateUniqueVirtualPath, getAvailableCopyPath } from './operationsDb.js';
+import { allocateUniqueVirtualPath } from './operationsDb.js';
 import {
   bumpScanGeneration,
-  removeDriveIdFromCachedReport,
+  collectCachedDiscrepancyPaths,
   findCachedDiscrepancyItem,
+  findCachedSiblingAtPath,
+  hasOtherCachedConflictAtPath,
+  invalidateDiscrepancyCache,
+  removeDriveIdFromCachedReport,
 } from './discrepancyCache.js';
 import {
   commitIndexedFileTx,
@@ -35,17 +39,49 @@ export interface PreScannedBatchItem {
   hash?: string | null;
 }
 
+function buildOccupiedPathsForKeepBoth(
+  poolId: number,
+  accountId: string,
+  excludeDriveFileId?: string
+): Set<string> {
+  const activeRows = sqlite
+    .prepare('SELECT virtual_path FROM files WHERE pool_id = ? AND is_trashed = 0')
+    .all(poolId) as Array<{ virtual_path: string }>;
+  const occupiedPaths = new Set(activeRows.map((r) => r.virtual_path));
+  for (const cachedPath of collectCachedDiscrepancyPaths(accountId, excludeDriveFileId)) {
+    occupiedPaths.add(cachedPath);
+  }
+  return occupiedPaths;
+}
+
+function reserveAvailableCopyPath(targetDir: string, baseName: string, occupiedPaths: Set<string>): string {
+  // Always skip the base path so conflict keep_both cannot steal an unindexed primary's path even if cache expired.
+  const candidatePath = allocateUniqueVirtualPath({
+    targetDir,
+    baseName,
+    kind: 'file',
+    style: 'copy',
+    startCounter: 1,
+    skipBase: true,
+    isTaken: (pathCandidate) => occupiedPaths.has(pathCandidate),
+  });
+  occupiedPaths.add(candidatePath);
+  return candidatePath;
+}
+
 export async function resolvePathConflict(
   accountId: string,
   driveFileId: string,
   resolution: ConflictResolutionAction,
-  targetVirtualPath?: string
+  targetVirtualPath?: string,
+  replacedDriveFileId?: string
 ): Promise<{
   resolution: ConflictResolutionAction;
   accountId: string;
   driveFileId: string;
   virtualPath?: string;
   file?: FileRecord;
+  replacedDriveFileId?: string;
 }> {
   const account = await db.query.accounts.findFirst({ where: eq(accounts.id, accountId) });
   if (!account) {
@@ -132,7 +168,8 @@ export async function resolvePathConflict(
   if (resolution === 'keep_both') {
     const parentDir = path.posix.dirname(baseVirtualPath);
     const baseName = path.posix.basename(baseVirtualPath);
-    const newVirtualPath = await getAvailableCopyPath(parentDir, baseName, 'file', poolId);
+    const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId, remoteId);
+    const newVirtualPath = reserveAvailableCopyPath(parentDir, baseName, occupiedPaths);
     const newFileName = path.posix.basename(newVirtualPath);
     const fileId = resolveNonCollidingFileId();
 
@@ -175,17 +212,44 @@ export async function resolvePathConflict(
     };
   }
 
+  const hadSiblingConflicts = hasOtherCachedConflictAtPath(accountId, baseVirtualPath, remoteId);
   const existingActive = await db.query.files.findFirst({
     where: and(eq(files.poolId, poolId), eq(files.virtualPath, baseVirtualPath), eq(files.isTrashed, false)),
   });
 
-  let trashReplacedFailed = false;
+  let replacedTarget: { id: string; accountId: string; driveFileId: string } | null = null;
   if (existingActive && existingActive.driveFileId !== remoteId) {
+    replacedTarget = {
+      id: existingActive.id,
+      accountId: existingActive.accountId,
+      driveFileId: existingActive.driveFileId,
+    };
+  } else if (!existingActive) {
+    const candidateSiblingDriveId =
+      replacedDriveFileId && replacedDriveFileId !== remoteId
+        ? replacedDriveFileId
+        : findCachedSiblingAtPath(accountId, baseVirtualPath, remoteId)?.driveFileId;
+    if (candidateSiblingDriveId && candidateSiblingDriveId !== remoteId) {
+      const siblingRow = sqlite
+        .prepare('SELECT id, account_id, drive_file_id FROM files WHERE drive_file_id = ? AND account_id = ? LIMIT 1')
+        .get(candidateSiblingDriveId, accountId) as
+        | { id: string; account_id: string; drive_file_id: string }
+        | undefined;
+      replacedTarget = {
+        id: siblingRow?.id ?? '',
+        accountId,
+        driveFileId: candidateSiblingDriveId,
+      };
+    }
+  }
+
+  let trashReplacedFailed = false;
+  if (replacedTarget) {
     try {
-      const prevDrive = getDriveClient(existingActive.accountId);
+      const prevDrive = getDriveClient(replacedTarget.accountId);
       await withDriveRetry(() =>
         prevDrive.files.update({
-          fileId: existingActive.driveFileId,
+          fileId: replacedTarget.driveFileId,
           requestBody: {
             trashed: true,
             appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
@@ -193,11 +257,11 @@ export async function resolvePathConflict(
           supportsAllDrives: false,
         })
       );
-      await refreshAccountLiveQuota(existingActive.accountId).catch(() => {});
+      await refreshAccountLiveQuota(replacedTarget.accountId).catch(() => {});
     } catch (err) {
       trashReplacedFailed = true;
       console.warn(
-        `Failed to trash replaced Drive file ${existingActive.driveFileId} on ${existingActive.accountId}:`,
+        `Failed to trash replaced Drive file ${replacedTarget.driveFileId} on ${replacedTarget.accountId}:`,
         err
       );
     }
@@ -231,14 +295,19 @@ export async function resolvePathConflict(
     mimeType,
     hash: checksum,
     resolvedFileId: fileId,
-    replacedActiveFile: existingActive
-      ? { id: existingActive.id, accountId: existingActive.accountId, driveFileId: existingActive.driveFileId }
-      : null,
+    replacedActiveFile: replacedTarget,
     enqueueTrashForReplaced: trashReplacedFailed,
   });
 
   removeDriveIdFromCachedReport(accountId, driveFileId);
-  bumpScanGeneration(accountId);
+  if (replacedTarget && replacedTarget.accountId === accountId) {
+    removeDriveIdFromCachedReport(accountId, replacedTarget.driveFileId);
+  }
+  if (hadSiblingConflicts) {
+    invalidateDiscrepancyCache(accountId);
+  } else {
+    bumpScanGeneration(accountId);
+  }
   const inserted = await db.query.files.findFirst({ where: eq(files.id, fileId) });
   return {
     resolution: 'replace_existing',
@@ -246,20 +315,8 @@ export async function resolvePathConflict(
     driveFileId,
     virtualPath: baseVirtualPath,
     file: inserted,
+    ...(replacedTarget ? { replacedDriveFileId: replacedTarget.driveFileId } : {}),
   };
-}
-
-function reserveAvailableCopyPath(targetDir: string, baseName: string, occupiedPaths: Set<string>): string {
-  const candidatePath = allocateUniqueVirtualPath({
-    targetDir,
-    baseName,
-    kind: 'file',
-    style: 'copy',
-    startCounter: 1,
-    isTaken: (pathCandidate) => occupiedPaths.has(pathCandidate),
-  });
-  occupiedPaths.add(candidatePath);
-  return candidatePath;
 }
 
 export async function resolvePathConflictsBatch(
@@ -295,10 +352,7 @@ export async function resolvePathConflictsBatch(
   }> = new Array(items.length);
 
   if (resolution === 'keep_both') {
-    const activeRows = sqlite
-      .prepare('SELECT virtual_path FROM files WHERE pool_id = ? AND is_trashed = 0')
-      .all(poolId) as Array<{ virtual_path: string }>;
-    const occupiedPaths = new Set(activeRows.map((r) => r.virtual_path));
+    const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId);
 
     interface ResolvedKeepBothMeta {
       index: number;

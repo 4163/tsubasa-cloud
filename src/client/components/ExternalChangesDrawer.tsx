@@ -724,15 +724,20 @@ export function ExternalChangesDrawer({
         return (
           <DrawerSectionHeader
             icon={<IconAlertTriangle size={14} color={colors.warning} />}
-            title="Path conflicts in pool"
+            title="Path conflicts"
             count={row.count.toLocaleString()}
           />
         );
-      case 'conflicts-subbar':
+      case 'conflicts-subbar': {
+        const allUnindexedConflicts =
+          (report?.conflicts?.length ?? 0) > 0 &&
+          report!.conflicts.every((c) => c.conflictSource === 'unindexed');
         return (
           <div {...stylex.props(styles.sectionSubBar)}>
             <p {...stylex.props(styles.cardDesc)}>
-              These files share the same folder path as files already stored on another drive in this pool.
+              {allUnindexedConflicts
+                ? 'Multiple files in this Drive folder resolve to the same path.'
+                : 'These files share the same path as another file in this pool or Drive folder.'}
             </p>
             {row.conflictCount > 1 && report?.conflicts && (
               <div {...stylex.props(styles.batchActionsBar)}>
@@ -756,8 +761,10 @@ export function ExternalChangesDrawer({
             )}
           </div>
         );
+      }
       case 'conflict-item': {
         const { item } = row;
+        const isUnindexedConflict = item.conflictSource === 'unindexed';
         return (
           <div {...stylex.props(styles.card, styles.cardConflict)}>
             <div {...stylex.props(styles.fileHeaderRow)}>
@@ -785,7 +792,9 @@ export function ExternalChangesDrawer({
 
             <div {...stylex.props(styles.conflictCompareBox)}>
               <div {...stylex.props(styles.conflictCompareRow)}>
-                <span {...stylex.props(styles.conflictOriginTag)}>In pool</span>
+                <span {...stylex.props(styles.conflictOriginTag)}>
+                  {isUnindexedConflict ? 'Pending copy' : 'In pool'}
+                </span>
                 <span
                   {...stylex.props(styles.conflictAccountEmail)}
                   onMouseEnter={syncOverflowTitle}
@@ -797,7 +806,9 @@ export function ExternalChangesDrawer({
                 </span>
               </div>
               <div {...stylex.props(styles.conflictCompareRow)}>
-                <span {...stylex.props(styles.conflictOriginTag)}>This drive</span>
+                <span {...stylex.props(styles.conflictOriginTag)}>
+                  {isUnindexedConflict ? 'Duplicate' : 'This drive'}
+                </span>
                 <span {...stylex.props(styles.conflictAccountEmail)} onMouseEnter={syncOverflowTitle}>
                   {item.accountEmail}
                 </span>
@@ -827,7 +838,7 @@ export function ExternalChangesDrawer({
                     onClick={() => handleResolveConflict(item, 'replace_existing')}
                     disabled={isLocked}
                   >
-                    Use drive copy
+                    {isUnindexedConflict ? 'Use this copy' : 'Use drive copy'}
                   </DrawerButton>
                   <DrawerButton
                     variant="secondary"
@@ -852,7 +863,7 @@ export function ExternalChangesDrawer({
                     onClick={() => handleResolveConflict(item, 'replace_existing')}
                     disabled={isLocked}
                   >
-                    Replace pool
+                    {isUnindexedConflict ? 'Use this copy' : 'Replace pool'}
                   </DrawerButton>
                   <DrawerButton
                     variant="secondary"

@@ -328,7 +328,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
             ) {
               return;
             }
-            upsertFileRecord({
+            const status = upsertFileRecord({
               id: fileId,
               virtualPath,
               name: file.name || 'unnamed',
@@ -340,7 +340,9 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
               isTrashed: false,
               poolId,
             });
-            updatedCount++;
+            if (status === 'indexed') {
+              updatedCount++;
+            }
           });
         }
       }
