@@ -93,7 +93,7 @@ export const rowStyles = stylex.create({
     minWidth: 0,
     height: '100%',
     display: 'grid',
-    gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 96px',
+    gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 124px',
     alignItems: 'center',
     paddingLeft: '0px',
     paddingRight: spacing.space4,
@@ -106,7 +106,7 @@ export const rowStyles = stylex.create({
     backgroundColor: 'transparent',
     transition: motion.transitionFast,
     '@media (pointer: coarse)': {
-      gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 120px',
+      gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 160px',
     },
     '@media (max-width: 768px)': {
       gridTemplateColumns: '36px minmax(0, 1fr) auto',
@@ -614,6 +614,7 @@ interface MemoFolderRowProps {
   onRowDrop: (e: React.DragEvent, targetVirtualPath: string) => void;
   onShareItem?: (item: { kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }) => void;
   onCopyBatchLinks?: (folderId: string, folderName: string) => void;
+  onDownloadFolder?: (folder: ClientFolder) => void;
   onDeleteFolder?: (folder: ClientFolder) => void;
   onNavigate: (path: string) => void;
 }
@@ -646,6 +647,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   onRowDrop,
   onShareItem,
   onCopyBatchLinks,
+  onDownloadFolder,
   onDeleteFolder,
   onNavigate,
 }: MemoFolderRowProps) {
@@ -827,6 +829,21 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               ) : (
                 <IconLink {...stylex.props(rowStyles.actionIcon)} />
               )}
+            </button>
+          )}
+          {!isTrashView && onDownloadFolder && (
+            <button
+              type="button"
+              {...stylex.props(rowStyles.rowBtn)}
+              aria-label={`Download folder ${folder.name}`}
+              title="Download"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownloadFolder(folder);
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <IconDownload {...stylex.props(rowStyles.actionIcon)} />
             </button>
           )}
           {onDeleteFolder && (

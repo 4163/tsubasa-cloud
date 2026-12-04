@@ -8,6 +8,9 @@ import {
   renameItem,
   validateItemName,
   isSharePoolId,
+  createDownloadArchiveTicket,
+  getDownloadArchiveTicket,
+  openDownloadArchiveStream,
 } from '../drive/index.js';
 import {
   INVALID_POOL_ID_ERROR,
@@ -17,6 +20,7 @@ import {
   parseConflictMode,
   mapDomainErrorToResponse,
   parseItemTargets,
+  buildContentDisposition,
 } from './shared.js';
 
 const router = new Hono()
@@ -230,6 +234,67 @@ const router = new Hono()
         return mapDomainErrorToResponse(c, err);
       }
     }
-  );
+  )
+  .post(
+    '/api/items/download',
+    validator(
+      'json',
+      (
+        value,
+        c
+      ): { items: Array<{ kind: 'file' | 'folder'; id: string }>; poolId?: number } | Response => {
+        const body = value as Record<string, unknown>;
+        const items = parseItemTargets(body?.items);
+        if (!items) {
+          return c.json(
+            {
+              error: 'items (non-empty array of { kind: "file" | "folder", id: string }) is required',
+              code: 'VALIDATION_ERROR',
+            },
+            400
+          );
+        }
+        const parsedPool = parseOptionalPoolId(body?.poolId);
+        if (!parsedPool.ok) {
+          return c.json({ error: INVALID_POOL_ID_ERROR, code: 'VALIDATION_ERROR' }, 400);
+        }
+        return {
+          items,
+          poolId: parsedPool.poolId,
+        };
+      }
+    ),
+    async (c) => {
+      const { items, poolId = 1 } = c.req.valid('json');
+      try {
+        const result = await createDownloadArchiveTicket(poolId, items);
+        return c.json(result, 200);
+      } catch (err) {
+        return mapDomainErrorToResponse(c, err);
+      }
+    }
+  )
+  .get('/api/items/download/:ticket', (c) => {
+    const ticketId = c.req.param('ticket');
+    const ticket = getDownloadArchiveTicket(ticketId);
+    if (!ticket) {
+      return c.json({ error: 'Download ticket not found or expired', code: 'NOT_FOUND' }, 404);
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/zip',
+      'Content-Length': String(ticket.contentLength),
+      'Content-Disposition': buildContentDisposition(ticket.filename),
+      'Cache-Control': 'no-cache, no-transform',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Disposition',
+    };
+
+    if (c.req.method === 'HEAD') {
+      return new Response(null, { status: 200, headers });
+    }
+
+    const stream = openDownloadArchiveStream(ticket, c.req.raw.signal);
+    return new Response(stream, { status: 200, headers });
+  });
 
 export default router;

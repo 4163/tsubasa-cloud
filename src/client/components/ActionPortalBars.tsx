@@ -11,6 +11,7 @@ import {
   IconShare,
   IconLink,
   IconCheck,
+  IconDownload,
 } from './Icons.js';
 import { formatBytes, COPY_FEEDBACK_DURATION_MS } from '../utils/format.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
@@ -443,6 +444,8 @@ export interface SelectionBatchBarProps {
   onCutSelected?: () => void;
   onCopySelected?: () => void;
   onShareSelected?: () => void;
+  onDownloadSelected?: () => void;
+  isPreparingDownload?: boolean;
   isTrashView: boolean;
   isSharePoolActive: boolean;
   selectedShareBatches?: SelectedShareBatch[];
@@ -464,6 +467,8 @@ export function SelectionBatchBar({
   onCutSelected,
   onCopySelected,
   onShareSelected,
+  onDownloadSelected,
+  isPreparingDownload = false,
   isTrashView,
   isSharePoolActive,
   selectedShareBatches,
@@ -698,6 +703,30 @@ export function SelectionBatchBar({
             />
           );
         })}
+
+      {!isTrashView && onDownloadSelected && (
+        <button
+          type="button"
+          data-compact-btn="secondary"
+          {...stylex.props(
+            actionButtonStyles.secondaryBtn,
+            actionButtonStyles.focusRing,
+            compact && actionButtonStyles.iconOnlyBtn
+          )}
+          onClick={onDownloadSelected}
+          disabled={isPreparingDownload}
+          aria-label={isPreparingDownload ? 'Preparing download' : 'Download selected items'}
+          title={compact && !isPreparingDownload ? 'Download' : undefined}
+        >
+          <IconDownload {...stylex.props(actionButtonStyles.btnIcon)} />
+          <span
+            data-compact-label="true"
+            {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+          >
+            {isPreparingDownload ? 'Preparing...' : 'Download'}
+          </span>
+        </button>
+      )}
 
       {onDeleteSelected && (
         <button

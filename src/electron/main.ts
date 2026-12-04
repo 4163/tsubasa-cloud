@@ -84,7 +84,10 @@ function isHttpProtocol(url: URL): boolean {
 }
 
 function isDownloadApiPath(pathname: string): boolean {
-  return /^\/api\/files\/[^/]+\/download(?:\/|$)/.test(pathname);
+  return (
+    /^\/api\/files\/[^/]+\/download(?:\/|$)/.test(pathname) ||
+    /^\/api\/items\/download\/[^/]+(?:\/|$)/.test(pathname)
+  );
 }
 
 function readIcoPngFrames(icoPath: string): Map<number, Buffer> {

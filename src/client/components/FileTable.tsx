@@ -66,6 +66,7 @@ interface FileTableProps {
   onClearSelection?: () => void;
   onNavigate: (path: string) => void;
   onDownload: (file: ClientFileRecord) => void;
+  onDownloadFolder?: (folder: ClientFolder) => void;
   onTrash: (file: ClientFileRecord) => void;
   onDeleteFolder?: (folder: ClientFolder) => void;
   isTrashView?: boolean;
@@ -156,7 +157,7 @@ const styles = stylex.create({
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
     // Widened Account/Date/Actions columns for inline transfer selects and action buttons
-    gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 96px',
+    gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 124px',
     alignItems: 'stretch',
     marginLeft: layout.ditherStripHeight,
     paddingLeft: '0px',
@@ -169,7 +170,7 @@ const styles = stylex.create({
     overflow: 'hidden',
     flexShrink: 0,
     '@media (pointer: coarse)': {
-      gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 120px',
+      gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 160px',
     },
     '@media (max-width: 768px)': {
       display: 'none',
@@ -310,13 +311,13 @@ const styles = stylex.create({
     flexDirection: 'column',
     minHeight: '100%',
     width: '100%',
-    minWidth: '835px',
+    minWidth: '863px',
     paddingLeft: layout.ditherStripHeight,
     position: 'relative',
     boxSizing: 'border-box',
     userSelect: 'none',
     '@media (pointer: coarse)': {
-      minWidth: '859px',
+      minWidth: '899px',
     },
     '@media (max-width: 768px)': {
       minWidth: 0,
@@ -389,6 +390,7 @@ export function FileTable({
   onClearSelection,
   onNavigate,
   onDownload,
+  onDownloadFolder,
   onTrash,
   onDeleteFolder,
   isTrashView = false,
@@ -1209,6 +1211,7 @@ export function FileTable({
                       onRowDrop={handleRowDrop}
                       onShareItem={onShareItem}
                       onCopyBatchLinks={onCopyShareLinks ? handleCopyBatchLinks : undefined}
+                      onDownloadFolder={onDownloadFolder}
                       onDeleteFolder={onDeleteFolder}
                       onNavigate={onNavigate}
                     />

@@ -453,6 +453,9 @@ export function App() {
     setIsResolvingMoveConflict,
     handleCreateFolder,
     handleDownload,
+    handleDownloadFolder,
+    handleDownloadSelected,
+    isPreparingDownload,
     handleDeleteFolder,
     handleDeleteSelected,
     handleMoveItems,
@@ -1371,6 +1374,8 @@ export function App() {
             onCopyItemsToPath={isSharePoolActive ? undefined : handleCopyItems}
             onDropExternalToPath={isSharePoolActive ? undefined : handleDropExternalToPath}
             onShareSelected={isSharePoolActive ? undefined : handleShareSelected}
+            onDownloadSelected={currentNav === 'trash' ? undefined : handleDownloadSelected}
+            isPreparingDownload={isPreparingDownload}
             isSharePoolActive={isSharePoolActive}
             sharePoolItemCount={isSharePoolDataReady ? sharePoolTotalItemCount : 0}
             onClearSharePool={isSharePoolDataReady ? handleOpenClearSharePool : undefined}
@@ -1453,6 +1458,7 @@ export function App() {
                 onClearSelection={handleClearSelection}
                 onNavigate={handleNavigatePath}
                 onDownload={handleDownload}
+                onDownloadFolder={handleDownloadFolder}
                 onTrash={handleTrash}
                 onDeleteFolder={handleDeleteFolder}
                 isTrashView={false}
@@ -1498,6 +1504,7 @@ export function App() {
                 onClearSelection={handleClearSelection}
                 onNavigate={handleNavigatePath}
                 onDownload={handleDownload}
+                onDownloadFolder={undefined}
                 onTrash={handleTrash}
                 onDeleteFolder={handleDeleteFolder}
                 isTrashView={true}

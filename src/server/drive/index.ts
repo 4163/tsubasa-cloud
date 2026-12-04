@@ -78,3 +78,5 @@ export * from './backgroundJobs.js';
 export * from './outbox.js';
 export * from './sharePlanner.js';
 export * from './share.js';
+export * from './zipStream.js';
+export * from './downloadArchive.js';

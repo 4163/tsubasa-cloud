@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 import { client } from '../api.js';
-import { recordDemoDownload } from '../demo/index.js';
+import { recordDemoDownload, runDemoBatchDownload } from '../demo/index.js';
 import type {
   ActionPortalClipboard,
   ClientFileRecord,
@@ -30,6 +30,19 @@ import {
   reportDevError,
 } from '../utils/workspaceHelpers.js';
 import { trashFileRequest } from './useTrashMutations.js';
+
+function triggerNativeDownload(url: string, filename?: string): void {
+  const win = window.open(url, '_blank');
+  if (!win) {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename || '';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }
+}
 
 export interface PendingMoveConflict {
   items: Array<{ kind: 'file' | 'folder'; id: string }>;
@@ -128,6 +141,8 @@ export function useItemCrudAndTransfer({
   const [pendingMoveConflict, setPendingMoveConflict] = useState<PendingMoveConflict | null>(null);
   const [isResolvingMoveConflict, setIsResolvingMoveConflict] = useState(false);
   const resolvingMoveConflictRef = useRef(false);
+  const [isPreparingDownload, setIsPreparingDownload] = useState(false);
+  const preparingDownloadRef = useRef(false);
 
   const runPendingOp = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
     setPendingOpsCount((c) => c + 1);
@@ -253,17 +268,81 @@ export function useItemCrudAndTransfer({
     }
 
     const url = `/api/files/${encodeURIComponent(file.id)}/download`;
-    const win = window.open(url, '_blank');
-    if (!win) {
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = file.name || '';
-      link.rel = 'noopener';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    }
+    triggerNativeDownload(url, file.name);
   }, []);
+
+  const requestArchiveDownload = useCallback(
+    async (items: Array<{ kind: 'file' | 'folder'; id: string }>) => {
+      if (items.length === 0 || preparingDownloadRef.current) return;
+      preparingDownloadRef.current = true;
+      setIsPreparingDownload(true);
+      setWorkspaceError(null);
+      const poolId = activePoolIdRef.current;
+
+      try {
+        if (__DEMO_MODE__) {
+          const result = await runDemoBatchDownload(poolId, items);
+          if (!result.ok) {
+            surfaceWorkspaceError('downloadArchive', result.error, 'Failed to prepare download');
+          }
+          return;
+        }
+
+        const res = await client.api.items.download.$post({
+          json: { items, poolId },
+        });
+        if (!res.ok) {
+          const msg = await readResponseError(res, 'Failed to prepare download');
+          surfaceWorkspaceError('downloadArchive', msg, 'Failed to prepare download');
+          return;
+        }
+
+        const data = (await res.json()) as { ticket?: string; filename?: string };
+        if (!data?.ticket) {
+          surfaceWorkspaceError('downloadArchive', null, 'Failed to prepare download');
+          return;
+        }
+
+        const url = `/api/items/download/${encodeURIComponent(data.ticket)}`;
+        triggerNativeDownload(url, data.filename);
+      } catch (err) {
+        surfaceWorkspaceError('downloadArchive', err, 'Failed to prepare download');
+      } finally {
+        preparingDownloadRef.current = false;
+        setIsPreparingDownload(false);
+      }
+    },
+    [activePoolIdRef, setWorkspaceError, surfaceWorkspaceError]
+  );
+
+  const handleDownloadFolder = useCallback(
+    (folder: ClientFolder) => {
+      void requestArchiveDownload([{ kind: 'folder', id: folder.id }]);
+    },
+    [requestArchiveDownload]
+  );
+
+  const handleDownloadSelected = useCallback(() => {
+    if (currentNavRef.current === 'trash') return;
+    const idsToDownload = new Set(Array.from(selectedIds).filter((id) => id !== '__parent__'));
+    if (idsToDownload.size === 0) return;
+
+    const selectedFolders = foldersRef.current.filter((f) => idsToDownload.has(f.id));
+    const selectedFilesList = filesRef.current.filter((f) => !f.isTrashed && idsToDownload.has(f.id));
+
+    if (selectedFolders.length === 0 && selectedFilesList.length === 1) {
+      handleDownload(selectedFilesList[0]);
+      return;
+    }
+
+    const items: Array<{ kind: 'file' | 'folder'; id: string }> = [
+      ...selectedFolders.map((f) => ({ kind: 'folder' as const, id: f.id })),
+      ...selectedFilesList.map((f) => ({ kind: 'file' as const, id: f.id })),
+    ];
+    if (items.length > 0) {
+      void requestArchiveDownload(items);
+    }
+  }, [currentNavRef, selectedIds, foldersRef, filesRef, handleDownload, requestArchiveDownload]);
 
   const handleDeleteFolder = useCallback(
     async (folder: ClientFolder) => {
@@ -1116,6 +1195,9 @@ export function useItemCrudAndTransfer({
     setIsResolvingMoveConflict,
     handleCreateFolder,
     handleDownload,
+    handleDownloadFolder,
+    handleDownloadSelected,
+    isPreparingDownload,
     handleDeleteFolder,
     executeDeleteBatch,
     handleDeleteSelected,

@@ -13,3 +13,8 @@ export {
   type DemoUploadParams,
   type DemoUploadResult,
 } from './handlers.js';
+export {
+  runDemoBatchDownload,
+  type DemoBatchDownloadResult,
+  type DemoDownloadTargetInput,
+} from './downloadArchive.js';

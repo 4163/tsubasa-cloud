@@ -171,7 +171,7 @@ export function findSharePoolRow(): SharePoolRow | null {
   return row ?? null;
 }
 
-function computeLowestCommonParentDir(paths: string[]): string {
+export function computeLowestCommonParentDir(paths: string[]): string {
   if (paths.length === 0) return '/';
 
   const segmentLists = paths.map((p) => {
@@ -254,8 +254,7 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
 
-export function generateShareBatchFolderName(sharePoolId: number | null): string {
-  const now = new Date();
+export function formatCompactLocalTimestamp(now = new Date()): string {
   const yyyy = String(now.getFullYear()).padStart(4, '0');
   const mm = pad2(now.getMonth() + 1);
   const dd = pad2(now.getDate());
@@ -263,8 +262,11 @@ export function generateShareBatchFolderName(sharePoolId: number | null): string
   const min = pad2(now.getMinutes());
   const ss = pad2(now.getSeconds());
   const ms = String(now.getMilliseconds()).padStart(3, '0');
+  return `${yyyy}${mm}${dd}${hh}${min}${ss}${ms}`;
+}
 
-  let candidate = `${yyyy}${mm}${dd}${hh}${min}${ss}${ms}`;
+export function generateShareBatchFolderName(sharePoolId: number | null): string {
+  let candidate = formatCompactLocalTimestamp();
   const occupied = loadOccupiedTopSegments(sharePoolId);
   while (occupied.has(candidate) || inFlightBatchFolderNames.has(candidate)) {
     candidate = (BigInt(candidate) + 1n).toString();

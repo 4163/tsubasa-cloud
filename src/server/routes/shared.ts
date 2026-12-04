@@ -16,6 +16,8 @@ import {
   RebalanceValidationError,
   ShareValidationError,
   SharePoolNotFoundError,
+  DownloadValidationError,
+  DownloadAuthError,
   type ShareTargetInput,
 } from '../drive/index.js';
 import {
@@ -129,7 +131,14 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
   if (err instanceof AccountPoolLockedError) {
     return c.json({ error: err.message, code: 'ACCOUNT_POOL_LOCKED' }, 409);
   }
-  if (err instanceof RebalanceValidationError || err instanceof ShareValidationError) {
+  if (err instanceof DownloadAuthError) {
+    return c.json({ error: err.message, code: err.code }, err.status);
+  }
+  if (
+    err instanceof RebalanceValidationError ||
+    err instanceof ShareValidationError ||
+    err instanceof DownloadValidationError
+  ) {
     return c.json({ error: err.message, code: 'VALIDATION_ERROR' }, 400);
   }
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);

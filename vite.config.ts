@@ -56,6 +56,7 @@ function stripDemoModulePlugin(): Plugin {
       return [
         'export const createDemoFetch = () => fetch;',
         'export const runDemoUpload = async () => ({ ok: false, error: "Demo mode disabled" });',
+        'export const runDemoBatchDownload = async () => ({ ok: false, error: "Demo mode disabled" });',
         'export const authorizeDemoAccount = async () => ({ ok: false, error: "Demo mode disabled" });',
         'export const recordDemoDownload = async () => {};',
         'export const resetDemoState = async () => {};',

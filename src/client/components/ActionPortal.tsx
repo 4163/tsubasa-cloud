@@ -48,6 +48,8 @@ interface ActionPortalProps {
   onCopyItemsToPath?: (items: Array<{ kind: 'file' | 'folder'; id: string }>, targetPath: string) => void;
   onDropExternalToPath?: (targetPath: string, dataTransfer: DataTransfer) => void;
   onShareSelected?: () => void;
+  onDownloadSelected?: () => void;
+  isPreparingDownload?: boolean;
   isSharePoolActive?: boolean;
   sharePoolItemCount?: number;
   onClearSharePool?: () => void;
@@ -206,6 +208,8 @@ export function ActionPortal({
   onCopyItemsToPath,
   onDropExternalToPath,
   onShareSelected,
+  onDownloadSelected,
+  isPreparingDownload = false,
   isSharePoolActive = false,
   sharePoolItemCount = 0,
   onClearSharePool,
@@ -254,6 +258,8 @@ export function ActionPortal({
     onCutSelected ? 1 : 0,
     onCopySelected ? 1 : 0,
     onShareSelected ? 1 : 0,
+    onDownloadSelected ? 1 : 0,
+    isPreparingDownload ? 1 : 0,
     onDeleteSelected ? 1 : 0,
     onClearSelection ? 1 : 0,
     onPaste ? 1 : 0,
@@ -614,6 +620,8 @@ export function ActionPortal({
         onCutSelected={onCutSelected}
         onCopySelected={onCopySelected}
         onShareSelected={onShareSelected}
+        onDownloadSelected={onDownloadSelected}
+        isPreparingDownload={isPreparingDownload}
         isTrashView={isTrashView}
         isSharePoolActive={isSharePoolActive}
         selectedShareBatches={selectedShareBatches}
