@@ -26,6 +26,7 @@ interface UploadDrawerProps {
   stagedEmptyFolders?: string[];
   currentPath: string;
   accounts?: AccountItem[];
+  busyTransferAccountIds?: ReadonlySet<string>;
   poolId?: number;
   onUploadComplete: () => Promise<void>;
   onClearFiles: () => void;
@@ -426,6 +427,7 @@ export function UploadDrawer({
   stagedEmptyFolders = EMPTY_FOLDERS,
   currentPath,
   accounts = [],
+  busyTransferAccountIds,
   poolId = 1,
   onUploadComplete,
   onClearFiles,
@@ -584,6 +586,7 @@ export function UploadDrawer({
         selectedAccountId={selectedAccountId}
         chosenAcc={chosenAcc}
         accounts={accounts}
+        busyTransferAccountIds={busyTransferAccountIds}
         isUploading={isUploading}
         isPlanning={isPlanning}
         planError={planError}

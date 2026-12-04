@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { bumpPoolRevision, db, sqlite } from '../db/index.js';
+import { bumpPoolRevision, chunkArray, db, sqlite } from '../db/index.js';
 import { accounts, files, type FileRecord } from '../db/schema.js';
 import { eq, inArray } from 'drizzle-orm';
 import { getDriveClient } from './client.js';
@@ -26,6 +26,21 @@ export class RebalanceValidationError extends Error {
   }
 }
 
+export class RebalanceBusyError extends Error {
+  constructor(message = 'One of the selected accounts is already transferring files') {
+    super(message);
+    this.name = 'RebalanceBusyError';
+  }
+}
+
+const activeRebalanceAccounts = new Set<string>();
+
+function assertAccountsNotBusy(sourceAccountId: string, targetAccountId: string): void {
+  if (activeRebalanceAccounts.has(sourceAccountId) || activeRebalanceAccounts.has(targetAccountId)) {
+    throw new RebalanceBusyError();
+  }
+}
+
 export interface RebalanceOperationResult {
   fileId: string;
   virtualPath: string;
@@ -41,6 +56,37 @@ export interface BatchRebalanceResult {
   totalFiles: number;
   totalBytesMoved: number;
   results: RebalanceOperationResult[];
+}
+
+export type RebalanceProgressEvent =
+  | { type: 'start'; totalFiles: number; totalBytes: number }
+  | { type: 'file_start'; fileId: string; virtualPath: string }
+  | { type: 'file_done'; fileId: string; bytesMoved: number; newDriveFileId: string }
+  | { type: 'file_error'; fileId: string; virtualPath: string; error: string }
+  | {
+      type: 'complete';
+      movedCount: number;
+      failedCount: number;
+      movedBytes: number;
+    };
+
+export interface RebalanceBatchOptions {
+  onProgress?: (event: RebalanceProgressEvent) => void;
+  continueOnError?: boolean;
+}
+
+export interface PreparedRebalanceBatch {
+  sourceAccountId: string;
+  targetAccountId: string;
+  sourcePoolId: number;
+  targetPoolId: number;
+  targetAccountEmail: string;
+  targetRootFolderId: string;
+  batchFiles: FileRecord[];
+  totalBytes: number;
+  driveSource: ReturnType<typeof getDriveClient>;
+  driveTarget: ReturnType<typeof getDriveClient>;
+  release: () => void;
 }
 
 export interface AccountRebalancePlan {
@@ -84,23 +130,37 @@ function getRebalanceCommitStmts() {
   return _rebalanceCommitStmts;
 }
 
-export async function rebalanceFilesBatch(
+export async function prepareRebalanceBatch(
   fileIds: string[],
   targetAccountId: string
-): Promise<BatchRebalanceResult> {
+): Promise<PreparedRebalanceBatch> {
   if (!Array.isArray(fileIds) || fileIds.length === 0) {
     throw new RebalanceValidationError('fileIds must be a non-empty array');
   }
 
   const uniqueFileIds = Array.from(new Set(fileIds));
 
-  const batchFiles = await db.query.files.findMany({
-    where: inArray(files.id, uniqueFileIds),
-  });
+  const fetchedFiles: FileRecord[] = [];
+  for (const idChunk of chunkArray(uniqueFileIds, 400)) {
+    const chunkRows = await db.query.files.findMany({
+      where: inArray(files.id, idChunk),
+    });
+    fetchedFiles.push(...chunkRows);
+  }
 
-  if (batchFiles.length !== uniqueFileIds.length) {
-    const foundIds = new Set(batchFiles.map((f) => f.id));
-    const missing = uniqueFileIds.filter((id) => !foundIds.has(id));
+  const fileById = new Map(fetchedFiles.map((f) => [f.id, f]));
+  const missing: string[] = [];
+  const batchFiles: FileRecord[] = [];
+  for (const id of uniqueFileIds) {
+    const file = fileById.get(id);
+    if (!file) {
+      missing.push(id);
+    } else {
+      batchFiles.push(file);
+    }
+  }
+
+  if (missing.length > 0) {
     if (uniqueFileIds.length === 1 && missing.length === 1) {
       throw new RebalanceValidationError(`File ${missing[0]} not found`);
     }
@@ -116,6 +176,8 @@ export async function rebalanceFilesBatch(
   if (sourceAccountId === targetAccountId) {
     throw new RebalanceValidationError('Target account must be different from source account');
   }
+
+  assertAccountsNotBusy(sourceAccountId, targetAccountId);
 
   const sourceAccount = await db.query.accounts.findFirst({
     where: eq(accounts.id, sourceAccountId),
@@ -165,98 +227,193 @@ export async function rebalanceFilesBatch(
 
   const driveSource = getDriveClient(sourceAccountId);
   const driveTarget = getDriveClient(targetAccountId);
-  const targetRootFolderId = targetAccount.rootFolderId;
+
+  // Re-check and claim synchronously after all async pre-flight reads so overlapping moves cannot race.
+  assertAccountsNotBusy(sourceAccountId, targetAccountId);
+  activeRebalanceAccounts.add(sourceAccountId);
+  activeRebalanceAccounts.add(targetAccountId);
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeRebalanceAccounts.delete(sourceAccountId);
+    activeRebalanceAccounts.delete(targetAccountId);
+  };
+
+  return {
+    sourceAccountId,
+    targetAccountId,
+    sourcePoolId: sourceAccount.poolId,
+    targetPoolId: targetAccount.poolId,
+    targetAccountEmail: targetAccount.email,
+    targetRootFolderId: targetAccount.rootFolderId,
+    batchFiles,
+    totalBytes,
+    driveSource,
+    driveTarget,
+    release,
+  };
+}
+
+export async function executePreparedRebalanceBatch(
+  prepared: PreparedRebalanceBatch,
+  options?: RebalanceBatchOptions
+): Promise<BatchRebalanceResult> {
+  const {
+    sourceAccountId,
+    targetAccountId,
+    sourcePoolId,
+    targetPoolId,
+    targetAccountEmail,
+    targetRootFolderId,
+    batchFiles,
+    totalBytes,
+    driveSource,
+    driveTarget,
+    release,
+  } = prepared;
+  const onProgress = options?.onProgress;
+  const continueOnError = options?.continueOnError ?? false;
+
   const results: RebalanceOperationResult[] = [];
   let totalBytesMoved = 0;
+  let failedCount = 0;
 
   try {
-    await runBoundedConcurrency(batchFiles, 5, async (file) => {
-      const parentDir = path.posix.dirname(file.virtualPath);
-      const targetFolderId = await ensureRemoteFolderHierarchy(
-        driveTarget,
-        targetRootFolderId,
-        parentDir
-      );
-
-      const newDriveFileId = await copyDriveFileCrossAccount({
-        sourceAccountId,
-        sourceDriveFileId: file.driveFileId,
-        targetAccountId,
-        targetAccountEmail: targetAccount.email,
-        targetRemoteFolderId: targetFolderId,
-        destFileName: file.name,
-        appProperties: buildTsubasaAppProperties({
-          virtualPath: file.virtualPath,
-          virtualId: file.id,
-          checksum: file.hash,
-          includeChecksum: true,
-        }),
-        fields: 'id, name, size, mimeType, md5Checksum',
-      });
-
-      if (file.isTrashed) {
-        try {
-          await withDriveRetry(() =>
-            driveTarget.files.update({
-              fileId: newDriveFileId,
-              requestBody: { trashed: true },
-              supportsAllDrives: false,
-            })
-          );
-        } catch (err) {
-          console.warn(`Failed to preserve trashed state on copied file ${newDriveFileId}:`, err);
-          enqueueDriveOutbox([
-            {
-              accountId: targetAccountId,
-              poolId: targetAccount.poolId,
-              opType: 'file_trash',
-              driveFileId: newDriveFileId,
-              payload: { fileId: file.id, driveFileId: newDriveFileId },
-            },
-          ]);
-        }
-      }
-
-      const stmts = getRebalanceCommitStmts();
-      sqlite.transaction(() => {
-        stmts.updateFile.run(targetAccountId, newDriveFileId, file.id);
-        stmts.decrementSourceQuota.run(file.sizeBytes, sourceAccountId);
-        stmts.incrementTargetQuota.run(file.sizeBytes, targetAccountId);
-        recordTransferSync(targetAccountId, 'upload', file.sizeBytes, Date.now(), sourceAccount.poolId);
-      }).immediate();
-
-      try {
-        await deleteRemoteFileIgnoreNotFound(driveSource, file.driveFileId);
-      } catch (err) {
-        console.warn(`Failed to delete source Drive file ${file.driveFileId} after rebalance:`, err);
-        enqueueDriveOutbox([
-          {
-            accountId: sourceAccountId,
-            poolId: sourceAccount.poolId,
-            opType: 'file_delete',
-            driveFileId: file.driveFileId,
-            payload: { fileId: file.id, driveFileId: file.driveFileId },
-          },
-        ]);
-      }
-
-      totalBytesMoved += file.sizeBytes;
-      results.push({
-        fileId: file.id,
-        virtualPath: file.virtualPath,
-        sourceAccountId,
-        targetAccountId,
-        newDriveFileId,
-        bytesMoved: file.sizeBytes,
-      });
+    onProgress?.({
+      type: 'start',
+      totalFiles: batchFiles.length,
+      totalBytes,
     });
+
+    await runBoundedConcurrency(
+      batchFiles,
+      5,
+      async (file) => {
+        onProgress?.({
+          type: 'file_start',
+          fileId: file.id,
+          virtualPath: file.virtualPath,
+        });
+
+        try {
+          const parentDir = path.posix.dirname(file.virtualPath);
+          const targetFolderId = await ensureRemoteFolderHierarchy(
+            driveTarget,
+            targetRootFolderId,
+            parentDir
+          );
+
+          const newDriveFileId = await copyDriveFileCrossAccount({
+            sourceAccountId,
+            sourceDriveFileId: file.driveFileId,
+            targetAccountId,
+            targetAccountEmail,
+            targetRemoteFolderId: targetFolderId,
+            destFileName: file.name,
+            appProperties: buildTsubasaAppProperties({
+              virtualPath: file.virtualPath,
+              virtualId: file.id,
+              checksum: file.hash,
+              includeChecksum: true,
+            }),
+            fields: 'id, name, size, mimeType, md5Checksum',
+          });
+
+          if (file.isTrashed) {
+            try {
+              await withDriveRetry(() =>
+                driveTarget.files.update({
+                  fileId: newDriveFileId,
+                  requestBody: { trashed: true },
+                  supportsAllDrives: false,
+                })
+              );
+            } catch (err) {
+              console.warn(`Failed to preserve trashed state on copied file ${newDriveFileId}:`, err);
+              enqueueDriveOutbox([
+                {
+                  accountId: targetAccountId,
+                  poolId: targetPoolId,
+                  opType: 'file_trash',
+                  driveFileId: newDriveFileId,
+                  payload: { fileId: file.id, driveFileId: newDriveFileId },
+                },
+              ]);
+            }
+          }
+
+          const stmts = getRebalanceCommitStmts();
+          sqlite.transaction(() => {
+            stmts.updateFile.run(targetAccountId, newDriveFileId, file.id);
+            stmts.decrementSourceQuota.run(file.sizeBytes, sourceAccountId);
+            stmts.incrementTargetQuota.run(file.sizeBytes, targetAccountId);
+            recordTransferSync(targetAccountId, 'upload', file.sizeBytes, Date.now(), sourcePoolId);
+          }).immediate();
+
+          try {
+            await deleteRemoteFileIgnoreNotFound(driveSource, file.driveFileId);
+          } catch (err) {
+            console.warn(`Failed to delete source Drive file ${file.driveFileId} after rebalance:`, err);
+            enqueueDriveOutbox([
+              {
+                accountId: sourceAccountId,
+                poolId: sourcePoolId,
+                opType: 'file_delete',
+                driveFileId: file.driveFileId,
+                payload: { fileId: file.id, driveFileId: file.driveFileId },
+              },
+            ]);
+          }
+
+          totalBytesMoved += file.sizeBytes;
+          results.push({
+            fileId: file.id,
+            virtualPath: file.virtualPath,
+            sourceAccountId,
+            targetAccountId,
+            newDriveFileId,
+            bytesMoved: file.sizeBytes,
+          });
+
+          onProgress?.({
+            type: 'file_done',
+            fileId: file.id,
+            bytesMoved: file.sizeBytes,
+            newDriveFileId,
+          });
+        } catch (err) {
+          failedCount += 1;
+          onProgress?.({
+            type: 'file_error',
+            fileId: file.id,
+            virtualPath: file.virtualPath,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          if (!continueOnError) {
+            throw err;
+          }
+        }
+      },
+      { continueOnError }
+    );
   } finally {
+    release();
+    // Bump pool revision before emitting complete so immediate client reloads bypass stale ETags.
     if (results.length > 0) {
-      bumpPoolRevision(sourceAccount.poolId);
+      bumpPoolRevision(sourcePoolId);
       invalidateDiscrepancyCache(sourceAccountId);
       invalidateDiscrepancyCache(targetAccountId);
     }
   }
+
+  onProgress?.({
+    type: 'complete',
+    movedCount: results.length,
+    failedCount,
+    movedBytes: totalBytesMoved,
+  });
 
   return {
     sourceAccountId,
@@ -265,6 +422,15 @@ export async function rebalanceFilesBatch(
     totalBytesMoved,
     results,
   };
+}
+
+export async function rebalanceFilesBatch(
+  fileIds: string[],
+  targetAccountId: string,
+  options?: RebalanceBatchOptions
+): Promise<BatchRebalanceResult> {
+  const prepared = await prepareRebalanceBatch(fileIds, targetAccountId);
+  return executePreparedRebalanceBatch(prepared, options);
 }
 
 export async function planAccountRebalance(

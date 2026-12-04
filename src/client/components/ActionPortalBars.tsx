@@ -14,9 +14,10 @@ import {
   IconCheck,
   IconDownload,
 } from './Icons.js';
-import { formatBytes, COPY_FEEDBACK_DURATION_MS } from '../utils/format.js';
+import { formatBytes, maskEmail, COPY_FEEDBACK_DURATION_MS } from '../utils/format.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import type {
+  AccountMoveJob,
   ActionPortalClipboard,
   SelectedAccountGroup,
   SelectedShareBatch,
@@ -234,6 +235,12 @@ const styles = stylex.create({
     ':focus-visible': {
       outlineColor: colors.accentGoldText,
     },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: colors.accentGold,
+      transform: 'none',
+    },
     '@media (pointer: coarse)': {
       height: 'auto',
       minHeight: '44px',
@@ -438,6 +445,12 @@ export interface SelectionBatchBarProps {
   selectedTotalBytes: number;
   selectedAccountGroups?: SelectedAccountGroup[];
   onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
+  activeMoveJobs?: AccountMoveJob[];
+  openMoveJobId?: string | null;
+  accountNameById?: ReadonlyMap<string, string>;
+  onOpenMoveJob?: (jobId: string) => void;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  hasTransferringSelection?: boolean;
   onClearSelection?: () => void;
   onDeleteSelected?: () => void;
   onOpenFileLocation?: () => void;
@@ -462,6 +475,12 @@ export function SelectionBatchBar({
   selectedTotalBytes,
   selectedAccountGroups,
   onOpenMoveFilesModal,
+  activeMoveJobs,
+  openMoveJobId,
+  accountNameById,
+  onOpenMoveJob,
+  busyTransferAccountIds,
+  hasTransferringSelection = false,
   onClearSelection,
   onDeleteSelected,
   onOpenFileLocation,
@@ -480,97 +499,188 @@ export function SelectionBatchBar({
   shareResetTrigger,
   onCopyStateChange,
 }: SelectionBatchBarProps) {
-  if (selectedCount <= 0) return null;
+  const activeJobs =
+    !isSharePoolActive && !isTrashView
+      ? (activeMoveJobs ?? []).filter(
+          (j) => j.status === 'running' || j.status === 'partial' || j.status === 'error'
+        )
+      : [];
+  const visibleMoveJobs = activeJobs.filter((j) => j.jobId !== openMoveJobId);
 
+  if (selectedCount <= 0 && visibleMoveJobs.length === 0) return null;
+
+  const activeSourceAccountIds = new Set(activeJobs.map((j) => j.sourceAccountId));
   const groupedItemsCount = selectedAccountGroups?.reduce((sum, g) => sum + g.itemCount, 0) ?? 0;
   const nonGroupedCount = selectedCount - groupedItemsCount;
+  const remainingSelectedGroups =
+    selectedAccountGroups?.filter((g) => !activeSourceAccountIds.has(g.accountId)) ?? [];
 
   return (
     <>
-      {!isSharePoolActive && selectedAccountGroups && selectedAccountGroups.length > 0 ? (
-        <>
-          {selectedAccountGroups.map((group) => {
-            const canTruncateName = group.accountName.length > 3;
-            return (
-              <button
-                key={group.accountId}
-                type="button"
-                data-badge-btn={canTruncateName ? 'true' : undefined}
-                {...stylex.props(
-                  actionButtonStyles.focusRing,
-                  styles.selectionBadgeBtn,
-                  !canTruncateName && styles.badgeNoShrink
-                )}
-                onClick={() => onOpenMoveFilesModal?.(group)}
-                title="Move selected files to another account"
+      {visibleMoveJobs.map((job) => {
+        const srcName = maskEmail(
+          accountNameById?.get(job.sourceAccountId) || job.sourceAccountName
+        );
+        const dstName = maskEmail(
+          accountNameById?.get(job.targetAccountId) || job.targetAccountName
+        );
+        const canTruncateName = srcName.length > 3;
+        const isSingle = job.totalFiles === 1;
+        const fullStatus =
+          job.status === 'running'
+            ? isSingle
+              ? 'Moving...'
+              : `Moving ${job.completedFiles}/${job.totalFiles}`
+            : `${job.failedFiles} failed`;
+        const shortStatus =
+          job.status === 'running'
+            ? isSingle
+              ? '(1)'
+              : `(${job.completedFiles}/${job.totalFiles})`
+            : `(${job.failedFiles}!)`;
+        const title =
+          job.status === 'running'
+            ? isSingle
+              ? `Moving ${job.items[0]?.name || 'file'} to ${dstName}`
+              : `Moving ${job.completedFiles} of ${job.totalFiles} files to ${dstName}`
+            : `Inspect failed move to ${dstName}`;
+
+        return (
+          <button
+            key={`move-${job.jobId}`}
+            type="button"
+            data-badge-btn={canTruncateName ? 'true' : undefined}
+            {...stylex.props(
+              actionButtonStyles.focusRing,
+              styles.selectionBadgeBtn,
+              !canTruncateName && styles.badgeNoShrink
+            )}
+            onClick={() => onOpenMoveJob?.(job.jobId)}
+            aria-label={title}
+            title={title}
+          >
+            {canTruncateName ? (
+              <span
+                data-badge-truncate="true"
+                {...stylex.props(styles.badgeTruncateText)}
+                onMouseEnter={syncOverflowTitle}
               >
-                {canTruncateName ? (
-                  <span
-                    data-badge-truncate="true"
-                    {...stylex.props(styles.badgeTruncateText)}
-                    onMouseEnter={syncOverflowTitle}
-                  >
-                    {group.accountName}
-                  </span>
-                ) : (
-                  <span {...stylex.props(styles.badgeStaticText)}>
-                    {group.accountName}
-                  </span>
-                )}
-                <span
-                  data-badge-static={canTruncateName ? 'true' : undefined}
-                  {...stylex.props(styles.badgeStaticWrap)}
-                >
-                  <span>
-                    {'· '}
-                    <span
-                      data-compact-label="true"
-                      {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
-                    >
-                      {`${group.itemCount} selected`}
-                    </span>
-                    {compact && (
-                      <span data-compact-short="true">{`(${group.itemCount})`}</span>
-                    )}
-                  </span>
-                  <span {...stylex.props(styles.selectionBadgeBtnSize)}>
-                    · {formatBytes(group.totalBytes)}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
-          {nonGroupedCount > 0 && (
-            <span {...stylex.props(styles.selectionBadge)}>
+                {srcName}
+              </span>
+            ) : (
+              <span {...stylex.props(styles.badgeStaticText)}>{srcName}</span>
+            )}
+            <span
+              data-badge-static={canTruncateName ? 'true' : undefined}
+              {...stylex.props(styles.badgeStaticWrap)}
+            >
               <span>
-                {nonGroupedCount} folder{nonGroupedCount === 1 ? '' : 's'}
+                {'· '}
+                <span
+                  data-compact-label="true"
+                  {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+                >
+                  {fullStatus}
+                </span>
+                {compact && <span data-compact-short="true">{shortStatus}</span>}
               </span>
             </span>
-          )}
-        </>
-      ) : (
-        <span
-          {...stylex.props(styles.selectionBadge)}
-          title={compact ? `${selectedCount} selected` : undefined}
-        >
-          <span>
+          </button>
+        );
+      })}
+
+      {selectedCount > 0 && (
+        <>
+          {!isSharePoolActive && selectedAccountGroups && selectedAccountGroups.length > 0 ? (
+            <>
+              {remainingSelectedGroups.map((group) => {
+                const canTruncateName = group.accountName.length > 3;
+                const isAccountBusy = Boolean(busyTransferAccountIds?.has(group.accountId));
+                return (
+                  <button
+                    key={group.accountId}
+                    type="button"
+                    disabled={isAccountBusy}
+                    data-badge-btn={canTruncateName ? 'true' : undefined}
+                    {...stylex.props(
+                      actionButtonStyles.focusRing,
+                      styles.selectionBadgeBtn,
+                      !canTruncateName && styles.badgeNoShrink
+                    )}
+                    onClick={() => onOpenMoveFilesModal?.(group)}
+                    title={
+                      isAccountBusy
+                        ? 'Account is busy moving files'
+                        : 'Move selected files to another account'
+                    }
+                  >
+                    {canTruncateName ? (
+                      <span
+                        data-badge-truncate="true"
+                        {...stylex.props(styles.badgeTruncateText)}
+                        onMouseEnter={syncOverflowTitle}
+                      >
+                        {group.accountName}
+                      </span>
+                    ) : (
+                      <span {...stylex.props(styles.badgeStaticText)}>
+                        {group.accountName}
+                      </span>
+                    )}
+                    <span
+                      data-badge-static={canTruncateName ? 'true' : undefined}
+                      {...stylex.props(styles.badgeStaticWrap)}
+                    >
+                      <span>
+                        {'· '}
+                        <span
+                          data-compact-label="true"
+                          {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+                        >
+                          {`${group.itemCount} selected`}
+                        </span>
+                        {compact && (
+                          <span data-compact-short="true">{`(${group.itemCount})`}</span>
+                        )}
+                      </span>
+                      <span {...stylex.props(styles.selectionBadgeBtnSize)}>
+                        · {formatBytes(group.totalBytes)}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+              {nonGroupedCount > 0 && (
+                <span {...stylex.props(styles.selectionBadge)}>
+                  <span>
+                    {nonGroupedCount} folder{nonGroupedCount === 1 ? '' : 's'}
+                  </span>
+                </span>
+              )}
+            </>
+          ) : (
             <span
-              data-compact-label="true"
-              {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+              {...stylex.props(styles.selectionBadge)}
+              title={compact ? `${selectedCount} selected` : undefined}
             >
-              {`${selectedCount} selected`}
-            </span>
-            {compact && (
-              <span data-compact-short="true">{`(${selectedCount})`}</span>
-            )}
-          </span>
-          {selectedTotalBytes > 0 && (
-            <span {...stylex.props(styles.selectionBadgeSize)}>
-              · {formatBytes(selectedTotalBytes)}
+              <span>
+                <span
+                  data-compact-label="true"
+                  {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+                >
+                  {`${selectedCount} selected`}
+                </span>
+                {compact && (
+                  <span data-compact-short="true">{`(${selectedCount})`}</span>
+                )}
+              </span>
+              {selectedTotalBytes > 0 && (
+                <span {...stylex.props(styles.selectionBadgeSize)}>
+                  · {formatBytes(selectedTotalBytes)}
+                </span>
+              )}
             </span>
           )}
-        </span>
-      )}
 
       {isTrashView && onRestoreSelected && (
         <button
@@ -616,8 +726,15 @@ export function SelectionBatchBar({
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
           onClick={onRenamePrompt}
+          disabled={hasTransferringSelection}
           aria-label="Rename item"
-          title={compact ? 'Rename' : undefined}
+          title={
+            hasTransferringSelection
+              ? 'Moving selected files to another account'
+              : compact
+                ? 'Rename'
+                : undefined
+          }
         >
           <IconEdit {...stylex.props(actionButtonStyles.btnIcon)} />
           <span
@@ -635,8 +752,15 @@ export function SelectionBatchBar({
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
           onClick={onCutSelected}
+          disabled={hasTransferringSelection}
           aria-label="Cut selected items"
-          title={compact ? 'Cut' : undefined}
+          title={
+            hasTransferringSelection
+              ? 'Moving selected files to another account'
+              : compact
+                ? 'Cut'
+                : undefined
+          }
         >
           <IconScissors {...stylex.props(actionButtonStyles.btnIcon)} />
           <span
@@ -654,8 +778,15 @@ export function SelectionBatchBar({
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
           onClick={onCopySelected}
+          disabled={hasTransferringSelection}
           aria-label="Copy selected items"
-          title={compact ? 'Copy' : undefined}
+          title={
+            hasTransferringSelection
+              ? 'Moving selected files to another account'
+              : compact
+                ? 'Copy'
+                : undefined
+          }
         >
           <IconCopy {...stylex.props(actionButtonStyles.btnIcon)} />
           <span
@@ -673,8 +804,15 @@ export function SelectionBatchBar({
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
           onClick={onShareSelected}
+          disabled={hasTransferringSelection}
           aria-label="Share selected items"
-          title={compact ? 'Share' : undefined}
+          title={
+            hasTransferringSelection
+              ? 'Moving selected files to another account'
+              : compact
+                ? 'Share'
+                : undefined
+          }
         >
           <IconShare {...stylex.props(actionButtonStyles.btnIcon)} />
           <span
@@ -761,8 +899,17 @@ export function SelectionBatchBar({
             compact && actionButtonStyles.iconOnlyBtn
           )}
           onClick={onDeleteSelected}
+          disabled={!isTrashView && hasTransferringSelection}
           aria-label={isTrashView ? 'Purge selected items' : 'Delete selected items'}
-          title={compact ? (isTrashView ? 'Purge' : 'Delete') : undefined}
+          title={
+            !isTrashView && hasTransferringSelection
+              ? 'Moving selected files to another account'
+              : compact
+                ? isTrashView
+                  ? 'Purge'
+                  : 'Delete'
+                : undefined
+          }
         >
           <IconTrash {...stylex.props(actionButtonStyles.btnIcon)} />
           <span
@@ -783,6 +930,8 @@ export function SelectionBatchBar({
         >
           Clear
         </button>
+      )}
+        </>
       )}
       <div {...stylex.props(styles.clusterDivider)} />
     </>

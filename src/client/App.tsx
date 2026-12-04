@@ -36,6 +36,7 @@ import {
   buildSingleAccountFolderMap,
   collectFileIdsUnderFolders,
 } from './utils/folderAccounts.js';
+import { maskEmail } from './utils/format.js';
 import { resetDemoState, subscribeDemoSync, type DemoSyncEventType } from './demo/index.js';
 import { useThemeChoice } from './hooks/useResolvedTheme.js';
 import { useWorkspaceData } from './hooks/useWorkspaceData.js';
@@ -243,6 +244,9 @@ export function App() {
   const [renameModalItem, setRenameModalItem] = useState<RenameTarget | null>(null);
   const [movePoolTargetAccount, setMovePoolTargetAccount] = useState<AccountItem | null>(null);
   const [moveFilesModalGroup, setMoveFilesModalGroup] = useState<SelectedAccountGroup | null>(null);
+  const [activeMoveJobId, setActiveMoveJobId] = useState<string | null>(null);
+  const activeMoveJobIdRef = useRef<string | null>(activeMoveJobId);
+  activeMoveJobIdRef.current = activeMoveJobId;
   const [scrollRequest, setScrollRequest] = useState<{
     id: string;
     seq: number;
@@ -556,6 +560,10 @@ export function App() {
     syncingAccountIds,
     transferringFileIds,
     transferringFolderIds,
+    busyTransferAccountIds,
+    accountMoveJobs,
+    activeMoveByFileId,
+    activeMoveByFolderId,
     handleSyncAll,
     handleSyncAccount,
     accountItems,
@@ -563,6 +571,8 @@ export function App() {
     handleTransferFile,
     handleTransferBatch,
     handleTransferFolder,
+    handleDismissMoveJob,
+    handleRetryFailedMoveJob,
   } = useSyncAndRebalance({
     activePoolId,
     activePoolIdRef,
@@ -576,6 +586,7 @@ export function App() {
     currentNavRef,
     currentPathRef,
     externalChangesAccountId,
+    openMoveJobIdRef: activeMoveJobIdRef,
     setWorkspaceError,
     surfaceWorkspaceError,
     runPendingOp,
@@ -584,6 +595,15 @@ export function App() {
     loadClusterData,
     loadFiles,
   });
+
+  const dismissOpenDoneMoveJob = useCallback(() => {
+    const openJobId = activeMoveJobIdRef.current;
+    if (!openJobId) return;
+    const openJob = accountMoveJobs.find((j) => j.jobId === openJobId);
+    if (openJob && openJob.status === 'done') {
+      handleDismissMoveJob(openJobId);
+    }
+  }, [accountMoveJobs, handleDismissMoveJob]);
 
   const {
     isImporting,
@@ -786,6 +806,8 @@ export function App() {
       setShareModalState(null);
       setIsClearSharePoolOpen(false);
       setMoveFilesModalGroup(null);
+      dismissOpenDoneMoveJob();
+      setActiveMoveJobId(null);
       setPendingMoveConflict(null);
       setPendingPurgeFiles(null);
       setIsResolvingMoveConflict(false);
@@ -802,6 +824,10 @@ export function App() {
       if (renameModalItem) setRenameModalItem(null);
       if (movePoolTargetAccount) setMovePoolTargetAccount(null);
       if (moveFilesModalGroup) setMoveFilesModalGroup(null);
+      if (activeMoveJobId) {
+        dismissOpenDoneMoveJob();
+        setActiveMoveJobId(null);
+      }
       if (pendingMoveConflict) setPendingMoveConflict(null);
       if (isUploadDrawerOpen) setIsUploadDrawerOpen(false);
       if (isExternalChangesOpen) setIsExternalChangesOpen(false);
@@ -1081,9 +1107,86 @@ export function App() {
     setConfirmEmptyTrash(true);
   }, []);
 
+  const activeMoveJob = useMemo(
+    () => (activeMoveJobId ? accountMoveJobs.find((j) => j.jobId === activeMoveJobId) ?? null : null),
+    [activeMoveJobId, accountMoveJobs]
+  );
+
+  const accountNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of accountItems) {
+      map.set(acc.id, acc.displayName?.trim() || maskEmail(acc.id));
+    }
+    return map;
+  }, [accountItems]);
+
   const handleOpenMoveFilesModal = useCallback((group: SelectedAccountGroup) => {
+    setActiveMoveJobId(null);
     setMoveFilesModalGroup(group);
   }, []);
+
+  const handleOpenMoveJob = useCallback((jobId: string) => {
+    setMoveFilesModalGroup(null);
+    setActiveMoveJobId(jobId);
+  }, []);
+
+  const hasTransferringSelection = useMemo(() => {
+    if (transferringFileIds.size === 0 && transferringFolderIds.size === 0) return false;
+    for (const id of selectedIds) {
+      if (transferringFileIds.has(id) || transferringFolderIds.has(id)) {
+        return true;
+      }
+    }
+    return false;
+  }, [selectedIds, transferringFileIds, transferringFolderIds]);
+
+  const handleCloseMoveFilesModal = useCallback(() => {
+    dismissOpenDoneMoveJob();
+    setActiveMoveJobId(null);
+    setMoveFilesModalGroup(null);
+  }, [dismissOpenDoneMoveJob]);
+
+  const handleConfirmMoveFiles = useCallback(
+    async (fileIds: string[], targetAccountId: string): Promise<string> => {
+      const groupAccountId = moveFilesModalGroup?.accountId;
+      const rootFolderIds = groupAccountId
+        ? displayedFolders
+            .filter(
+              (folder) =>
+                selectedIds.has(folder.id) &&
+                singleAccountFolders.get(folder.id)?.accountId === groupAccountId
+            )
+            .map((folder) => folder.id)
+        : [];
+      const jobId = await handleTransferBatch(fileIds, targetAccountId, { rootFolderIds });
+      activeMoveJobIdRef.current = jobId;
+      setActiveMoveJobId(jobId);
+      setMoveFilesModalGroup(null);
+      return jobId;
+    },
+    [moveFilesModalGroup, displayedFolders, selectedIds, singleAccountFolders, handleTransferBatch]
+  );
+
+  const handleDismissMoveJobAndClose = useCallback(
+    (jobId: string) => {
+      handleDismissMoveJob(jobId);
+      setActiveMoveJobId((prev) => (prev === jobId ? null : prev));
+      setMoveFilesModalGroup(null);
+    },
+    [handleDismissMoveJob]
+  );
+
+  const handleRetryMoveJob = useCallback(
+    (jobId: string) => {
+      void handleRetryFailedMoveJob(jobId).then((nextJobId) => {
+        if (nextJobId) {
+          activeMoveJobIdRef.current = nextJobId;
+          setActiveMoveJobId(nextJobId);
+        }
+      });
+    },
+    [handleRetryFailedMoveJob]
+  );
 
   const handleOpenClearSharePool = useCallback(() => {
     const poolId = activePoolIdRef.current;
@@ -1373,6 +1476,7 @@ export function App() {
         onSyncAccount={isSharePoolActive ? undefined : handleSyncAccount}
         syncingAccountIds={syncingAccountIds}
         isSyncingAll={isSyncing}
+        busyTransferAccountIds={busyTransferAccountIds}
         onOpenExternalChanges={isSharePoolActive ? undefined : handleOpenExternalChanges}
         onImportOAuth={handleImportOAuth}
         onDisableAccount={handleDisableAccountItem}
@@ -1427,6 +1531,12 @@ export function App() {
             selectedTotalBytes={selectedTotalBytes}
             selectedAccountGroups={selectedAccountGroups}
             onOpenMoveFilesModal={isSharePoolActive ? undefined : handleOpenMoveFilesModal}
+            activeMoveJobs={isSharePoolActive ? undefined : accountMoveJobs}
+            openMoveJobId={activeMoveJobId}
+            accountNameById={accountNameById}
+            onOpenMoveJob={isSharePoolActive ? undefined : handleOpenMoveJob}
+            busyTransferAccountIds={busyTransferAccountIds}
+            hasTransferringSelection={hasTransferringSelection}
             onClearSelection={handleClearSelection}
             onDeleteSelected={handleDeleteSelected}
             onOpenFileLocation={singleSelectedSearchItem ? handleOpenSelectedFileLocation : undefined}
@@ -1543,6 +1653,10 @@ export function App() {
                 transferringFileIds={transferringFileIds}
                 onTransferFolder={isSharePoolActive ? undefined : handleTransferFolder}
                 transferringFolderIds={transferringFolderIds}
+                busyTransferAccountIds={busyTransferAccountIds}
+                activeMoveByFileId={isSharePoolActive ? undefined : activeMoveByFileId}
+                activeMoveByFolderId={isSharePoolActive ? undefined : activeMoveByFolderId}
+                onOpenMoveJob={isSharePoolActive ? undefined : handleOpenMoveJob}
                 onShareItem={isSharePoolActive ? undefined : handleShareItem}
                 isSharePoolActive={isSharePoolActive}
                 shareLinksByBatch={isShareLinksReady ? shareLinksByBatch : undefined}
@@ -1651,9 +1765,13 @@ export function App() {
         onCloseMovePool={() => setMovePoolTargetAccount(null)}
         onConfirmMovePool={handleSwitchAccountPool}
         moveFilesModalGroup={moveFilesModalGroup}
-        onCloseMoveFilesModal={() => setMoveFilesModalGroup(null)}
+        onCloseMoveFilesModal={handleCloseMoveFilesModal}
         modalFiles={modalFiles}
-        onConfirmMoveFiles={handleTransferBatch}
+        onConfirmMoveFiles={handleConfirmMoveFiles}
+        busyTransferAccountIds={busyTransferAccountIds}
+        activeMoveJob={activeMoveJob}
+        onRetryFailedMoveJob={handleRetryMoveJob}
+        onDismissMoveJob={handleDismissMoveJobAndClose}
         pendingMoveConflict={pendingMoveConflict}
         isResolvingMoveConflict={isResolvingMoveConflict}
         onCloseMoveConflict={() => {

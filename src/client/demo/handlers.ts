@@ -1,5 +1,6 @@
 import type { EmptyShareAccount } from '../../server/storage/quota.js';
 import type {
+  AccountMoveProgressEvent,
   DiscrepancyReport,
   ExternalDiscrepancyItem,
   MoveConflictItem,
@@ -142,6 +143,14 @@ export interface DemoBatchRebalanceResult {
   totalFiles: number;
   totalBytesMoved: number;
   results: DemoRebalanceOperationResult[];
+}
+
+export interface PreparedDemoRebalanceBatch {
+  sourceAccountId: string;
+  targetAccountId: string;
+  batchFiles: DemoFileRecord[];
+  totalBytes: number;
+  release: () => void;
 }
 
 function isSharePoolRecord(pool: DemoPoolRecord | undefined, poolId: number): boolean {
@@ -3030,21 +3039,42 @@ export async function handleResolveConflictsBatch(input: {
   };
 }
 
-function executeRebalanceFilesInState(
+const activeDemoRebalanceAccounts = new Set<string>();
+
+function assertDemoAccountsNotBusy(sourceAccountId: string, targetAccountId: string): void {
+  if (
+    activeDemoRebalanceAccounts.has(sourceAccountId) ||
+    activeDemoRebalanceAccounts.has(targetAccountId)
+  ) {
+    throw new DemoHttpError(
+      409,
+      'One of the selected accounts is already transferring files',
+      'ACCOUNT_BUSY'
+    );
+  }
+}
+
+function validateDemoRebalanceBatch(
   state: DemoDatabaseState,
   fileIds: string[],
-  targetAccountId: string
+  targetAccountId: string,
+  sharePoolMessage = 'Moving Share Pool files between accounts is disabled'
 ): {
-  batchResult: DemoBatchRebalanceResult;
-  updatedFiles: DemoFileRecord[];
-  updatedSource: DemoAccountRecord;
-  updatedTarget: DemoAccountRecord;
-  newLogs: DemoTransferLogRecord[];
+  sourceAccountId: string;
+  sourceAccount: DemoAccountRecord;
+  targetAccount: DemoAccountRecord;
+  batchFiles: DemoFileRecord[];
+  totalBytes: number;
 } {
+  if (fileIds.length === 0) {
+    throw new DemoHttpError(400, 'fileIds must be a non-empty array', 'VALIDATION_ERROR');
+  }
+
   const uniqueIds = Array.from(new Set(fileIds));
+  const fileById = new Map(state.files.map((f) => [f.id, f]));
   const batchFiles: DemoFileRecord[] = [];
   for (const id of uniqueIds) {
-    const f = state.files.find((x) => x.id === id);
+    const f = fileById.get(id);
     if (!f) {
       throw new DemoHttpError(400, `File ${id} not found`, 'VALIDATION_ERROR');
     }
@@ -3062,12 +3092,13 @@ function executeRebalanceFilesInState(
   if (sourceAccountId === targetAccountId) {
     throw new DemoHttpError(400, 'Target account must be different from source account', 'VALIDATION_ERROR');
   }
+  assertDemoAccountsNotBusy(sourceAccountId, targetAccountId);
 
   const sourceAccount = state.accounts.find((a) => a.id === sourceAccountId);
   if (!sourceAccount) {
     throw new DemoHttpError(400, `Source account ${sourceAccountId} not registered`, 'VALIDATION_ERROR');
   }
-  assertNotSharePool(state, sourceAccount.poolId, 'Moving Share Pool files between accounts is disabled');
+  assertNotSharePool(state, sourceAccount.poolId, sharePoolMessage);
 
   const targetAccount = state.accounts.find((a) => a.id === targetAccountId);
   if (!targetAccount || !targetAccount.authorized) {
@@ -3097,6 +3128,30 @@ function executeRebalanceFilesInState(
     );
   }
 
+  return {
+    sourceAccountId,
+    sourceAccount,
+    targetAccount,
+    batchFiles,
+    totalBytes,
+  };
+}
+
+function executeRebalanceFilesInState(
+  state: DemoDatabaseState,
+  fileIds: string[],
+  targetAccountId: string
+): {
+  batchResult: DemoBatchRebalanceResult;
+  updatedFiles: DemoFileRecord[];
+  updatedSource: DemoAccountRecord;
+  updatedTarget: DemoAccountRecord;
+  newLogs: DemoTransferLogRecord[];
+} {
+  const { sourceAccountId, sourceAccount, targetAccount, batchFiles, totalBytes } =
+    validateDemoRebalanceBatch(state, fileIds, targetAccountId);
+
+  const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const results: DemoRebalanceOperationResult[] = [];
   const updatedFiles: DemoFileRecord[] = [];
@@ -3180,6 +3235,172 @@ export async function handleRebalanceBatch(fileIds: string[], targetAccountId: s
     });
 
     return batchResult;
+  });
+}
+
+export async function prepareDemoRebalanceBatch(
+  fileIds: string[],
+  targetAccountId: string
+): Promise<PreparedDemoRebalanceBatch> {
+  const state = await loadDemoState();
+  const validated = validateDemoRebalanceBatch(
+    state,
+    fileIds,
+    targetAccountId,
+    'Moving Share Pool files in batches is disabled'
+  );
+
+  // Claim atomically right after synchronous validation (no await since loadDemoState).
+  activeDemoRebalanceAccounts.add(validated.sourceAccountId);
+  activeDemoRebalanceAccounts.add(targetAccountId);
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeDemoRebalanceAccounts.delete(validated.sourceAccountId);
+    activeDemoRebalanceAccounts.delete(targetAccountId);
+  };
+
+  return {
+    sourceAccountId: validated.sourceAccountId,
+    targetAccountId,
+    batchFiles: validated.batchFiles,
+    totalBytes: validated.totalBytes,
+    release,
+  };
+}
+
+export async function runDemoRebalanceBatchStream(
+  prepared: PreparedDemoRebalanceBatch,
+  options: {
+    onProgress: (event: AccountMoveProgressEvent) => void;
+  }
+): Promise<void> {
+  const { targetAccountId, batchFiles, totalBytes, release } = prepared;
+  const { onProgress } = options;
+
+  let movedCount = 0;
+  let failedCount = 0;
+  let movedBytes = 0;
+
+  try {
+    onProgress({
+      type: 'start',
+      totalFiles: batchFiles.length,
+      totalBytes,
+    });
+
+    const stepDelayMs =
+      batchFiles.length <= 1
+        ? 320
+        : Math.max(120, Math.min(280, Math.round(1400 / batchFiles.length)));
+
+    for (const file of batchFiles) {
+      onProgress({
+        type: 'file_start',
+        fileId: file.id,
+        virtualPath: file.virtualPath,
+      });
+
+      await sleepWithAbort(stepDelayMs);
+
+      try {
+        const committed = await withDemoWriteLock(async () => {
+          const liveFile = await getRecordByKey<DemoFileRecord>('files', file.id);
+          if (!liveFile) {
+            throw new Error(`File ${file.name} not found`);
+          }
+          if (liveFile.accountId === targetAccountId) {
+            return { newDriveFileId: liveFile.driveFileId, bytesMoved: 0 };
+          }
+
+          const liveSource = await getRecordByKey<DemoAccountRecord>('accounts', liveFile.accountId);
+          const liveTarget = await getRecordByKey<DemoAccountRecord>('accounts', targetAccountId);
+          if (!liveSource || !liveTarget || !liveTarget.authorized) {
+            throw new Error('Source or target account is no longer available');
+          }
+          if (liveTarget.isDisabled) {
+            throw new Error(`Target account ${liveTarget.email} is disabled`);
+          }
+
+          const headroom = calculateHeadroom(liveTarget.quotaLimitBytes, liveTarget.quotaUsedBytes);
+          if (headroom < liveFile.sizeBytes) {
+            throw new DemoInsufficientStorageError(
+              `Target account ${liveTarget.email} does not have enough headroom for ${liveFile.name}`
+            );
+          }
+
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const newDriveFileId = generateDemoId('demo-drv');
+
+          const updatedFile: DemoFileRecord = {
+            ...liveFile,
+            accountId: targetAccountId,
+            driveFileId: newDriveFileId,
+            updatedAt: nowIso,
+          };
+          const updatedSource: DemoAccountRecord = {
+            ...liveSource,
+            quotaUsedBytes: Math.max(0, liveSource.quotaUsedBytes - liveFile.sizeBytes),
+            updatedAt: nowIso,
+          };
+          const updatedTarget: DemoAccountRecord = {
+            ...liveTarget,
+            quotaUsedBytes: liveTarget.quotaUsedBytes + liveFile.sizeBytes,
+            updatedAt: nowIso,
+          };
+          const logRecord: DemoTransferLogRecord | null =
+            liveFile.sizeBytes > 0
+              ? {
+                  id: generateDemoId('tx'),
+                  accountId: targetAccountId,
+                  transferType: 'upload',
+                  byteCount: liveFile.sizeBytes,
+                  timestamp: nowMs,
+                }
+              : null;
+
+          await runStoreMutation(['files', 'accounts', 'transferLogs'], (tx) => {
+            tx.objectStore('files').put(updatedFile);
+            tx.objectStore('accounts').put(updatedSource);
+            tx.objectStore('accounts').put(updatedTarget);
+            if (logRecord) {
+              tx.objectStore('transferLogs').put(logRecord);
+            }
+          });
+
+          return { newDriveFileId, bytesMoved: liveFile.sizeBytes };
+        });
+
+        movedCount += 1;
+        movedBytes += committed.bytesMoved;
+        onProgress({
+          type: 'file_done',
+          fileId: file.id,
+          bytesMoved: committed.bytesMoved,
+          newDriveFileId: committed.newDriveFileId,
+        });
+      } catch (err) {
+        failedCount += 1;
+        onProgress({
+          type: 'file_error',
+          fileId: file.id,
+          virtualPath: file.virtualPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  } finally {
+    release();
+  }
+
+  onProgress({
+    type: 'complete',
+    movedCount,
+    failedCount,
+    movedBytes,
   });
 }
 

@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react';
 import type {
   AccountItem,
+  AccountMoveJob,
   ClientFileRecord,
   PoolSummary,
   RenameTarget,
@@ -88,7 +89,11 @@ export interface WorkspaceOverlaysProps {
   moveFilesModalGroup: SelectedAccountGroup | null;
   onCloseMoveFilesModal: () => void;
   modalFiles: ClientFileRecord[];
-  onConfirmMoveFiles: (fileIds: string[], targetAccountId: string) => Promise<void>;
+  onConfirmMoveFiles: (fileIds: string[], targetAccountId: string) => Promise<void | string>;
+  busyTransferAccountIds: ReadonlySet<string>;
+  activeMoveJob: AccountMoveJob | null;
+  onRetryFailedMoveJob: (jobId: string) => void;
+  onDismissMoveJob: (jobId: string) => void;
 
   pendingMoveConflict: PendingMoveConflict | null;
   isResolvingMoveConflict: boolean;
@@ -155,6 +160,10 @@ export function WorkspaceOverlays({
   onCloseMoveFilesModal,
   modalFiles,
   onConfirmMoveFiles,
+  busyTransferAccountIds,
+  activeMoveJob,
+  onRetryFailedMoveJob,
+  onDismissMoveJob,
   pendingMoveConflict,
   isResolvingMoveConflict,
   onCloseMoveConflict,
@@ -192,6 +201,7 @@ export function WorkspaceOverlays({
           stagedEmptyFolders={stagedEmptyFolders}
           currentPath={uploadTargetPath ?? currentPath}
           accounts={accountItems}
+          busyTransferAccountIds={busyTransferAccountIds}
           poolId={activePoolId}
           onUploadComplete={onUploadComplete}
           onClearFiles={onClearUploadFiles}
@@ -238,14 +248,27 @@ export function WorkspaceOverlays({
         />
       )}
 
-      {moveFilesModalGroup !== null && (
+      {(moveFilesModalGroup !== null || activeMoveJob !== null) && (
         <MoveFilesModal
-          isOpen={moveFilesModalGroup !== null}
+          isOpen={moveFilesModalGroup !== null || activeMoveJob !== null}
           onClose={onCloseMoveFilesModal}
-          sourceAccount={accountItems.find((a) => a.id === moveFilesModalGroup?.accountId) ?? null}
+          sourceAccount={
+            accountItems.find(
+              (a) => a.id === (activeMoveJob?.sourceAccountId ?? moveFilesModalGroup?.accountId)
+            ) ?? null
+          }
           files={modalFiles}
           accounts={accountItems}
+          busyTransferAccountIds={busyTransferAccountIds}
           onConfirm={onConfirmMoveFiles}
+          activeJob={activeMoveJob}
+          jobPoolName={
+            activeMoveJob !== null && activeMoveJob.poolId !== activePoolId
+              ? (pools.find((p) => p.id === activeMoveJob.poolId)?.name ?? `Pool #${activeMoveJob.poolId}`)
+              : null
+          }
+          onRetryFailedJob={onRetryFailedMoveJob}
+          onDismissJob={onDismissMoveJob}
         />
       )}
 

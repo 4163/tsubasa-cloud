@@ -210,37 +210,45 @@ export async function withDriveRetry<T>(
   }
 }
 
+export interface BoundedConcurrencyOptions {
+  continueOnError?: boolean;
+}
+
 export async function runBoundedConcurrency<T>(
   items: T[],
   concurrency: number,
-  worker: (item: T) => Promise<void>
+  worker: (item: T) => Promise<void>,
+  options?: BoundedConcurrencyOptions
 ): Promise<void> {
   if (items.length === 0) {
     return;
   }
 
+  const continueOnError = options?.continueOnError ?? false;
   const limit = Math.max(1, Math.min(concurrency, items.length));
   let nextIndex = 0;
   let hasError = false;
   let firstError: unknown;
 
   const runners = Array.from({ length: limit }, async () => {
-    while (!hasError && nextIndex < items.length) {
+    while ((continueOnError || !hasError) && nextIndex < items.length) {
       const idx = nextIndex++;
       try {
         await worker(items[idx]);
       } catch (err) {
-        if (!hasError) {
-          hasError = true;
-          firstError = err;
+        if (!continueOnError) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+          return;
         }
-        return;
       }
     }
   });
 
   await Promise.allSettled(runners);
-  if (hasError) {
+  if (!continueOnError && hasError) {
     throw firstError;
   }
 }

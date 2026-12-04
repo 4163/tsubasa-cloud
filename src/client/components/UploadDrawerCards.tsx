@@ -296,6 +296,7 @@ export interface UploadFileCardProps {
   selectedAccountId?: string;
   chosenAcc?: AccountItem;
   accounts: AccountItem[];
+  busyTransferAccountIds?: ReadonlySet<string>;
   isUploading: boolean;
   isPlanning: boolean;
   planError: string | null;
@@ -316,6 +317,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
   selectedAccountId,
   chosenAcc,
   accounts,
+  busyTransferAccountIds,
   isUploading,
   isPlanning,
   planError,
@@ -482,6 +484,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
                       acc,
                       item.file.size,
                       {
+                        isBusy: Boolean(busyTransferAccountIds?.has(acc.id)),
                         freedBytes,
                         isAutoSelected: acc.id === preview?.targetAccountId,
                         compactHeadroomLabel: true,

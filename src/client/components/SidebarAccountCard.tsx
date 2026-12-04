@@ -22,6 +22,7 @@ export interface SidebarAccountCardProps {
   onToggleAccountFilter?: (accountId: string) => void;
   isSyncingAccount?: boolean;
   isSyncDisabled?: boolean;
+  isTransferBusy?: boolean;
   onSyncAccount?: (accountId: string) => void;
   onRefreshStorage?: () => void;
   onOpenExternalChanges?: (accountId: string) => void;
@@ -355,6 +356,11 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
     },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+    },
     '@media (pointer: coarse)': {
       minHeight: '36px',
     },
@@ -389,6 +395,13 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
+    },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+      borderColor: colors.borderSubtle,
+      color: colors.secondaryText,
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
@@ -458,6 +471,12 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
     },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+      borderColor: colors.borderSubtle,
+    },
     '@media (pointer: coarse)': {
       minHeight: '36px',
     },
@@ -485,6 +504,7 @@ export function SidebarAccountCard({
   onToggleAccountFilter,
   isSyncingAccount = false,
   isSyncDisabled = false,
+  isTransferBusy = false,
   onSyncAccount,
   onRefreshStorage,
   onOpenExternalChanges,
@@ -539,9 +559,15 @@ export function SidebarAccountCard({
                     e.stopPropagation();
                     onSyncAccount(acc.id);
                   }}
-                  disabled={isSyncingAccount || isSyncDisabled}
+                  disabled={isSyncingAccount || isSyncDisabled || isTransferBusy}
                   aria-busy={isSyncingAccount}
-                  title={isSyncingAccount ? 'Fetching Drive changes' : 'Fetch Drive changes'}
+                  title={
+                    isTransferBusy
+                      ? 'Account is busy moving files'
+                      : isSyncingAccount
+                        ? 'Fetching Drive changes'
+                        : 'Fetch Drive changes'
+                  }
                   aria-label={
                     isSyncingAccount
                       ? `Fetching Drive changes for ${acc.displayName || acc.id}`
@@ -716,6 +742,8 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.miniChangesBtnRed)}
+                  disabled={isTransferBusy}
+                  title={isTransferBusy ? 'Account is busy moving files' : undefined}
                   onClick={() => onOpenExternalChanges(acc.id)}
                 >
                   Changes
@@ -727,6 +755,8 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.miniSyncBtn)}
+                  disabled={isTransferBusy}
+                  title={isTransferBusy ? 'Account is busy moving files' : undefined}
                   onClick={() => onOpenMovePool?.(acc)}
                 >
                   Move pool
@@ -746,8 +776,11 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.miniSyncBtn)}
+                  disabled={isTransferBusy}
+                  title={
+                    isTransferBusy ? 'Account is busy moving files' : 'Exclude from storage pool'
+                  }
                   onClick={() => onDisableAccount(acc)}
-                  title="Exclude from storage pool"
                 >
                   Disable
                 </button>
@@ -756,6 +789,8 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.miniDangerBtn)}
+                  disabled={isTransferBusy}
+                  title={isTransferBusy ? 'Account is busy moving files' : undefined}
                   onClick={() => onRemoveAccount(acc)}
                 >
                   Remove

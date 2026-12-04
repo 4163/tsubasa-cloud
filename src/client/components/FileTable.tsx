@@ -44,6 +44,8 @@ import { useTableKeyboardNav } from '../hooks/useTableKeyboardNav.js';
 import { useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll.js';
 import type {
   AccountItem,
+  AccountMoveJob,
+  ActiveFileMoveEntry,
   ClientFileRecord,
   ClientFolder,
   SortColumn,
@@ -87,10 +89,13 @@ interface FileTableProps {
   accounts?: AccountItem[];
   singleAccountFolders?: Map<string, SingleAccountFolderInfo>;
   onTransferFile?: (fileId: string, targetAccountId: string) => Promise<void>;
-  transferringFileId?: string | null;
   transferringFileIds?: ReadonlySet<string>;
   onTransferFolder?: (folder: ClientFolder, targetAccountId: string) => void;
   transferringFolderIds?: ReadonlySet<string>;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  activeMoveByFileId?: ReadonlyMap<string, ActiveFileMoveEntry>;
+  activeMoveByFolderId?: ReadonlyMap<string, AccountMoveJob>;
+  onOpenMoveJob?: (jobId: string) => void;
   sortColumn?: SortColumn;
   sortDirection?: SortDirection;
   onSortChange?: (column: SortColumn, direction: SortDirection) => void;
@@ -435,10 +440,13 @@ export function FileTable({
   accounts = [],
   singleAccountFolders,
   onTransferFile,
-  transferringFileId = null,
   transferringFileIds,
   onTransferFolder,
   transferringFolderIds,
+  busyTransferAccountIds,
+  activeMoveByFileId,
+  activeMoveByFolderId,
+  onOpenMoveJob,
   sortColumn: sortColumnProp,
   sortDirection: sortDirectionProp,
   onSortChange,
@@ -1238,6 +1246,11 @@ export function FileTable({
                 if (item.kind === 'folder') {
                   const folder = item.data;
                   const singleAccount = singleAccountFolders?.get(folder.id);
+                  const activeMoveJob = activeMoveByFolderId?.get(folder.id);
+                  const activeMoveTargetName = activeMoveJob
+                    ? (accountById.get(activeMoveJob.targetAccountId)?.displayName?.trim() ||
+                      activeMoveJob.targetAccountName)
+                    : undefined;
                   const folderBatchLinks =
                     isSharePoolActive && !isTrashView && getParentDir(folder.virtualPath) === '/'
                       ? shareLinksByBatch?.[folder.name]
@@ -1258,6 +1271,10 @@ export function FileTable({
                       accounts={accounts}
                       canTransfer={canTransferFolders}
                       isTransferring={Boolean(transferringFolderIds?.has(folder.id))}
+                      busyTransferAccountIds={busyTransferAccountIds}
+                      activeMoveJob={activeMoveJob}
+                      activeMoveTargetName={activeMoveTargetName}
+                      onOpenMoveJob={onOpenMoveJob}
                       onTransferFolder={onTransferFolder}
                       folderBatchLinks={folderBatchLinks}
                       isCopiedBatch={copiedBatchId === folder.id}
@@ -1282,6 +1299,11 @@ export function FileTable({
 
                 const file = item.data;
                 const isTrashItem = item.kind === 'trash';
+                const activeMoveEntry = !isTrashItem ? activeMoveByFileId?.get(file.id) : undefined;
+                const activeMoveTargetName = activeMoveEntry
+                  ? (accountById.get(activeMoveEntry.job.targetAccountId)?.displayName?.trim() ||
+                    activeMoveEntry.job.targetAccountName)
+                  : undefined;
                 return (
                   <MemoFileRow
                     key={isTrashItem ? `trash-${file.id}` : file.id}
@@ -1295,7 +1317,11 @@ export function FileTable({
                     fileAcc={accountById.get(file.accountId)}
                     accounts={accounts}
                     canTransfer={canTransferFiles}
-                    isTransferring={Boolean(transferringFileIds?.has(file.id) || transferringFileId === file.id)}
+                    isTransferring={Boolean(transferringFileIds?.has(file.id))}
+                    busyTransferAccountIds={busyTransferAccountIds}
+                    activeMoveEntry={activeMoveEntry}
+                    activeMoveTargetName={activeMoveTargetName}
+                    onOpenMoveJob={onOpenMoveJob}
                     isTrashView={isTrashView}
                     isSharePoolActive={isSharePoolActive}
                     isSearching={isSearching}

@@ -1,3 +1,4 @@
+import type { AccountMoveProgressEvent } from '../types.js';
 import {
   DemoHttpError,
   handleAcceptAllExternalFiles,
@@ -29,6 +30,8 @@ import {
   handlePurgeFile,
   handleRebalanceBatch,
   handleRebalanceFile,
+  prepareDemoRebalanceBatch,
+  runDemoRebalanceBatchStream,
   handleRemoveAccount,
   handleRemoveMissing,
   handleRenameItem,
@@ -517,6 +520,77 @@ async function dispatchDemoRequest(
     return jsonResponse(
       await handleRebalanceBatch(body.fileIds as string[], body.targetAccountId)
     );
+  }
+  if (method === 'POST' && pathname === '/api/sync/rebalance/batch/stream') {
+    const body = await readJsonBody(input, init);
+    if (
+      !Array.isArray(body.fileIds) ||
+      body.fileIds.length === 0 ||
+      !body.fileIds.every((id) => typeof id === 'string' && id.trim().length > 0) ||
+      typeof body.targetAccountId !== 'string' ||
+      !body.targetAccountId.trim()
+    ) {
+      throw new DemoHttpError(
+        400,
+        'fileIds (non-empty array of strings) and targetAccountId (string) required'
+      );
+    }
+
+    const prepared = await prepareDemoRebalanceBatch(
+      body.fileIds as string[],
+      body.targetAccountId
+    );
+    const encoder = new TextEncoder();
+    let streamClosed = false;
+    try {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const enqueueEvent = (event: AccountMoveProgressEvent) => {
+            if (streamClosed) return;
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+            } catch {
+              streamClosed = true;
+            }
+          };
+
+          const closeStream = () => {
+            if (streamClosed) return;
+            streamClosed = true;
+            try {
+              controller.close();
+            } catch {
+              // Stream may already be closed or cancelled.
+            }
+          };
+
+          void runDemoRebalanceBatchStream(prepared, {
+            onProgress: enqueueEvent,
+          })
+            .catch((err) => {
+              console.error('Unexpected error in demo rebalance batch stream:', err);
+            })
+            .finally(() => {
+              closeStream();
+            });
+        },
+        cancel() {
+          streamClosed = true;
+        },
+      });
+
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          'X-Accel-Buffering': 'no',
+        },
+      });
+    } catch (err) {
+      prepared.release();
+      throw err;
+    }
   }
   const autoRebalanceMatch = /^\/api\/sync\/rebalance\/auto\/([^/]+)$/.exec(pathname);
   if (method === 'POST' && autoRebalanceMatch) {

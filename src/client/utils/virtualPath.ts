@@ -43,6 +43,17 @@ export function getParentDir(path: string): string {
   return `/${parts.slice(0, -1).join('/')}`;
 }
 
+export function countDistinctParentFolders(paths: ReadonlyArray<string>): number {
+  const dirs = new Set<string>();
+  for (const path of paths) {
+    const parent = getParentDir(path);
+    if (parent !== '/') {
+      dirs.add(parent);
+    }
+  }
+  return dirs.size;
+}
+
 export function getItemNameError(trimmedName: string, label = 'Name'): string | null {
   if (!trimmedName) {
     return `${label} cannot be empty`;

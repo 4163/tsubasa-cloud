@@ -220,6 +220,57 @@ export interface MoveFileItem {
   sizeBytes: number;
 }
 
+export type AccountMoveJobStatus = 'running' | 'done' | 'partial' | 'error';
+export type AccountMoveItemStatus = 'pending' | 'moving' | 'done' | 'failed';
+export type AccountMoveOrigin = 'row-file' | 'row-folder' | 'modal';
+
+export interface AccountMoveJobItem {
+  fileId: string;
+  name: string;
+  virtualPath: string;
+  sizeBytes: number;
+  status: AccountMoveItemStatus;
+  error?: string;
+}
+
+export interface AccountMoveJob {
+  jobId: string;
+  poolId: number;
+  sourceAccountId: string;
+  sourceAccountName: string;
+  targetAccountId: string;
+  targetAccountName: string;
+  targetAccountEmail?: string;
+  origin: AccountMoveOrigin;
+  rootFolderIds: string[];
+  folderCount: number;
+  items: AccountMoveJobItem[];
+  status: AccountMoveJobStatus;
+  totalFiles: number;
+  completedFiles: number;
+  failedFiles: number;
+  totalBytes: number;
+  movedBytes: number;
+  activePath: string | null;
+}
+
+export interface ActiveFileMoveEntry {
+  job: AccountMoveJob;
+  item: AccountMoveJobItem;
+}
+
+export type AccountMoveProgressEvent =
+  | { type: 'start'; totalFiles: number; totalBytes: number }
+  | { type: 'file_start'; fileId: string; virtualPath: string }
+  | { type: 'file_done'; fileId: string; bytesMoved: number; newDriveFileId: string }
+  | { type: 'file_error'; fileId: string; virtualPath: string; error: string }
+  | {
+      type: 'complete';
+      movedCount: number;
+      failedCount: number;
+      movedBytes: number;
+    };
+
 export interface AccountSummary {
   id: string;
   email: string;

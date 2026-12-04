@@ -14,7 +14,7 @@ import {
   IconShare,
   IconLink,
 } from './Icons.js';
-import { formatBytes } from '../utils/format.js';
+import { formatBytes, maskEmail } from '../utils/format.js';
 import {
   markDropHandled,
   setActiveInternalDragPayload,
@@ -26,7 +26,13 @@ import { formatDate } from '../utils/fileTableSort.js';
 import { evaluateAccountTransferCandidate } from '../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import { RedactedEmail } from './RedactedEmail.js';
-import type { AccountItem, ClientFileRecord, ClientFolder } from '../types.js';
+import type {
+  AccountItem,
+  AccountMoveJob,
+  ActiveFileMoveEntry,
+  ClientFileRecord,
+  ClientFolder,
+} from '../types.js';
 import type { SingleAccountFolderInfo } from '../utils/folderAccounts.js';
 
 export const rowStyles = stylex.create({
@@ -295,6 +301,73 @@ export const rowStyles = stylex.create({
     cursor: 'wait',
     pointerEvents: 'none',
   },
+  moveProgressChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space1,
+    width: '100%',
+    maxWidth: '136px',
+    height: '22px',
+    lineHeight: '18px',
+    paddingTop: '1px',
+    paddingBottom: '1px',
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    borderRadius: radius.compact,
+    backgroundColor: colors.brandAccentSurface,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    color: colors.brandAccent,
+    fontFamily: typography.fontFamilyMono,
+    fontSize: typography.fontSizeBadge,
+    fontVariantNumeric: 'tabular-nums',
+    boxSizing: 'border-box',
+    overflow: 'hidden',
+    cursor: 'pointer',
+    outline: 'none',
+    transitionProperty: 'background-color, border-color',
+    transitionDuration: motion.durationFast,
+    transitionTimingFunction: motion.easingOut,
+    ':hover': {
+      borderColor: colors.brandAccent,
+      backgroundColor: colors.surfaceAlt,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '-2px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '36px',
+    },
+  },
+  moveProgressChipQueued: {
+    backgroundColor: colors.surfaceAlt,
+    color: colors.secondaryText,
+  },
+  moveProgressChipWarning: {
+    backgroundColor: colors.warningSurface,
+    borderColor: colors.warningBorder,
+    color: colors.warning,
+  },
+  moveProgressChipDanger: {
+    backgroundColor: colors.dangerSurface,
+    borderColor: colors.dangerBorder,
+    color: colors.dangerTextOnSurface,
+  },
+  moveChipLabel: {
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
+  },
+  moveChipCount: {
+    flexShrink: 0,
+    whiteSpace: 'nowrap',
+  },
   accountPill: {
     fontSize: typography.fontSizeBadge,
     fontFamily: typography.fontFamilyMono,
@@ -373,6 +446,12 @@ export const rowStyles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
     },
+    ':disabled': {
+      opacity: 0.4,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+      color: colors.secondaryText,
+    },
     '@media (pointer: coarse)': {
       minWidth: '36px',
       minHeight: '36px',
@@ -382,6 +461,10 @@ export const rowStyles = stylex.create({
     ':hover': {
       color: colors.danger,
       backgroundColor: colors.dangerSurface,
+    },
+    ':disabled': {
+      color: colors.secondaryText,
+      backgroundColor: 'transparent',
     },
   },
   rowBtnCopied: {
@@ -538,6 +621,7 @@ interface AccountTransferSelectProps {
   accounts: AccountItem[];
   requiredBytes: number;
   isTransferring: boolean;
+  busyTransferAccountIds?: ReadonlySet<string>;
   onSelectTarget: (targetId: string) => void;
 }
 
@@ -548,6 +632,7 @@ function AccountTransferSelect({
   accounts,
   requiredBytes,
   isTransferring,
+  busyTransferAccountIds,
   onSelectTarget,
 }: AccountTransferSelectProps) {
   return (
@@ -579,7 +664,10 @@ function AccountTransferSelect({
           const { isMuted, optionLabel } = evaluateAccountTransferCandidate(
             acc,
             requiredBytes,
-            { isCurrent: acc.id === currentAccountId }
+            {
+              isCurrent: acc.id === currentAccountId,
+              isBusy: Boolean(busyTransferAccountIds?.has(acc.id)),
+            }
           );
 
           return (
@@ -593,6 +681,118 @@ function AccountTransferSelect({
         <IconChevronDown size={10} strokeWidth={2.5} />
       </div>
     </div>
+  );
+}
+
+interface AccountMoveProgressChipProps {
+  label: string;
+  count?: string;
+  tone?: 'brand' | 'queued' | 'warning' | 'danger';
+  title: string;
+  ariaLabel: string;
+  onClick: () => void;
+}
+
+function AccountMoveProgressChip({
+  label,
+  count,
+  tone = 'brand',
+  title,
+  ariaLabel,
+  onClick,
+}: AccountMoveProgressChipProps) {
+  return (
+    <button
+      type="button"
+      aria-label={ariaLabel}
+      title={title}
+      {...stylex.props(
+        rowStyles.moveProgressChip,
+        tone === 'queued' && rowStyles.moveProgressChipQueued,
+        tone === 'warning' && rowStyles.moveProgressChipWarning,
+        tone === 'danger' && rowStyles.moveProgressChipDanger
+      )}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      onMouseDown={(e) => e.stopPropagation()}
+    >
+      <span {...stylex.props(rowStyles.moveChipLabel)}>{label}</span>
+      {count && <span {...stylex.props(rowStyles.moveChipCount)}>{count}</span>}
+    </button>
+  );
+}
+
+function renderFolderMoveChip(
+  job: AccountMoveJob,
+  activeMoveTargetName: string | undefined,
+  onOpenMoveJob: (jobId: string) => void
+) {
+  const targetName = maskEmail(activeMoveTargetName || job.targetAccountName);
+  const done = job.completedFiles;
+  const total = job.totalFiles;
+  const failed = job.failedFiles;
+  const tone =
+    job.status === 'partial' ? 'warning' : job.status === 'error' ? 'danger' : 'brand';
+  const label = job.status === 'running' ? 'Moving' : `${failed} failed`;
+  const title =
+    job.status === 'running'
+      ? `Moving ${done} of ${total} files to ${targetName}`
+      : `Moved ${done} of ${total} files to ${targetName}`;
+  return (
+    <AccountMoveProgressChip
+      label={label}
+      count={`${done}/${total}`}
+      tone={tone}
+      title={title}
+      ariaLabel={title}
+      onClick={() => onOpenMoveJob(job.jobId)}
+    />
+  );
+}
+
+function renderFileMoveChip(
+  file: ClientFileRecord,
+  entry: ActiveFileMoveEntry,
+  activeMoveTargetName: string | undefined,
+  onOpenMoveJob: (jobId: string) => void
+) {
+  const { job, item } = entry;
+  const targetName = maskEmail(activeMoveTargetName || job.targetAccountName);
+  if (item.status === 'moving') {
+    const title = `Moving ${file.name} to ${targetName}`;
+    return (
+      <AccountMoveProgressChip
+        label="Moving..."
+        tone="brand"
+        title={title}
+        ariaLabel={title}
+        onClick={() => onOpenMoveJob(job.jobId)}
+      />
+    );
+  }
+  if (item.status === 'pending') {
+    const title = `Queued for move to ${targetName}`;
+    return (
+      <AccountMoveProgressChip
+        label="Queued"
+        tone="queued"
+        title={title}
+        ariaLabel={title}
+        onClick={() => onOpenMoveJob(job.jobId)}
+      />
+    );
+  }
+  const title = item.error || `Failed to move ${file.name}`;
+  return (
+    <AccountMoveProgressChip
+      label="Failed"
+      tone="danger"
+      title={title}
+      ariaLabel={title}
+      onClick={() => onOpenMoveJob(job.jobId)}
+    />
   );
 }
 
@@ -610,6 +810,10 @@ interface MemoFolderRowProps {
   accounts?: AccountItem[];
   canTransfer?: boolean;
   isTransferring?: boolean;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  activeMoveJob?: AccountMoveJob;
+  activeMoveTargetName?: string;
+  onOpenMoveJob?: (jobId: string) => void;
   onTransferFolder?: (folder: ClientFolder, targetAccountId: string) => void;
   folderBatchLinks?: Array<{ webViewLink: string; accountId: string }>;
   isCopiedBatch: boolean;
@@ -644,6 +848,10 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   accounts,
   canTransfer,
   isTransferring,
+  busyTransferAccountIds,
+  activeMoveJob,
+  activeMoveTargetName,
+  onOpenMoveJob,
   onTransferFolder,
   folderBatchLinks,
   isCopiedBatch,
@@ -685,7 +893,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
       />
       <div
         data-row="true"
-        draggable={!isTrashView}
+        draggable={!isTrashView && !isTransferring}
         onDragStart={(e) =>
           onRowDragStart(e, {
             kind: 'folder',
@@ -771,14 +979,19 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
         </div>
 
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
-          {singleAccount && canTransfer && accounts && onTransferFolder ? (
+          {activeMoveJob && activeMoveJob.status !== 'done' && onOpenMoveJob ? (
+            renderFolderMoveChip(activeMoveJob, activeMoveTargetName, onOpenMoveJob)
+          ) : singleAccount && canTransfer && accounts && onTransferFolder ? (
             <AccountTransferSelect
               ariaLabel={`Move all files in ${folder.name} to another account`}
               currentAccountId={singleAccount.accountId}
               currentAccount={folderAcc}
               accounts={accounts}
               requiredBytes={singleAccount.totalBytes}
-              isTransferring={Boolean(isTransferring)}
+              isTransferring={Boolean(
+                isTransferring || busyTransferAccountIds?.has(singleAccount.accountId)
+              )}
+              busyTransferAccountIds={busyTransferAccountIds}
               onSelectTarget={(id) => onTransferFolder(folder, id)}
             />
           ) : (
@@ -819,8 +1032,9 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
             <button
               type="button"
               {...stylex.props(rowStyles.rowBtn)}
+              disabled={Boolean(isTransferring)}
               aria-label={`Share folder ${folder.name}`}
-              title="Share"
+              title={isTransferring ? 'Moving files to another account' : 'Share'}
               onClick={(e) => {
                 e.stopPropagation();
                 onShareItem({
@@ -882,8 +1096,9 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
             <button
               type="button"
               {...stylex.props(rowStyles.rowBtn, rowStyles.rowBtnDanger)}
+              disabled={Boolean(isTransferring)}
               aria-label="Delete folder"
-              title="Delete"
+              title={isTransferring ? 'Moving files to another account' : 'Delete'}
               onClick={(e) => {
                 e.stopPropagation();
                 onDeleteFolder(folder);
@@ -922,6 +1137,10 @@ interface MemoFileRowProps {
   accounts?: AccountItem[];
   canTransfer: boolean;
   isTransferring: boolean;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  activeMoveEntry?: ActiveFileMoveEntry;
+  activeMoveTargetName?: string;
+  onOpenMoveJob?: (jobId: string) => void;
   isTrashView: boolean;
   isSharePoolActive: boolean;
   isSearching: boolean;
@@ -949,6 +1168,10 @@ export const MemoFileRow = React.memo(function MemoFileRow({
   accounts,
   canTransfer,
   isTransferring,
+  busyTransferAccountIds,
+  activeMoveEntry,
+  activeMoveTargetName,
+  onOpenMoveJob,
   isTrashView,
   isSharePoolActive,
   isSearching,
@@ -984,7 +1207,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
       />
       <div
         data-row="true"
-        draggable={!isTrashView}
+        draggable={!isTrashView && !isTransferring}
         onDragStart={(e) =>
           onRowDragStart(e, {
             kind: 'file',
@@ -1053,14 +1276,23 @@ export const MemoFileRow = React.memo(function MemoFileRow({
         </div>
 
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
-          {!isTrashItem && canTransfer && accounts && onTransferFile ? (
+          {!isTrashItem &&
+          activeMoveEntry &&
+          activeMoveEntry.job.status !== 'done' &&
+          activeMoveEntry.item.status !== 'done' &&
+          onOpenMoveJob ? (
+            renderFileMoveChip(file, activeMoveEntry, activeMoveTargetName, onOpenMoveJob)
+          ) : !isTrashItem && canTransfer && accounts && onTransferFile ? (
             <AccountTransferSelect
               ariaLabel={`Transfer ${file.name} to another account`}
               currentAccountId={file.accountId}
               currentAccount={fileAcc}
               accounts={accounts}
               requiredBytes={file.sizeBytes}
-              isTransferring={isTransferring}
+              isTransferring={Boolean(
+                isTransferring || busyTransferAccountIds?.has(file.accountId)
+              )}
+              busyTransferAccountIds={busyTransferAccountIds}
               onSelectTarget={(id) => onTransferFile(file.id, id)}
             />
           ) : (
@@ -1136,8 +1368,9 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                 <button
                   type="button"
                   {...stylex.props(rowStyles.rowBtn)}
+                  disabled={isTransferring}
                   aria-label={`Share file ${file.name}`}
-                  title="Share"
+                  title={isTransferring ? 'Moving file to another account' : 'Share'}
                   onClick={(e) => {
                     e.stopPropagation();
                     onShareItem({
@@ -1167,8 +1400,9 @@ export const MemoFileRow = React.memo(function MemoFileRow({
               <button
                 type="button"
                 {...stylex.props(rowStyles.rowBtn)}
+                disabled={isTransferring}
                 aria-label="Move to trash"
-                title="Delete"
+                title={isTransferring ? 'Moving file to another account' : 'Delete'}
                 onClick={(e) => {
                   e.stopPropagation();
                   onTrash(file);

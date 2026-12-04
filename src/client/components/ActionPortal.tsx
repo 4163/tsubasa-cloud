@@ -10,6 +10,7 @@ import {
 } from './Icons.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../utils/virtualPath.js';
 import type {
+  AccountMoveJob,
   ActionPortalClipboard,
   SelectedAccountGroup,
   SelectedShareBatch,
@@ -37,6 +38,12 @@ interface ActionPortalProps {
   selectedTotalBytes?: number;
   selectedAccountGroups?: SelectedAccountGroup[];
   onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
+  activeMoveJobs?: AccountMoveJob[];
+  openMoveJobId?: string | null;
+  accountNameById?: ReadonlyMap<string, string>;
+  onOpenMoveJob?: (jobId: string) => void;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  hasTransferringSelection?: boolean;
   onClearSelection?: () => void;
   onDeleteSelected?: () => void;
   onOpenFileLocation?: () => void;
@@ -199,6 +206,12 @@ export function ActionPortal({
   selectedTotalBytes = 0,
   selectedAccountGroups,
   onOpenMoveFilesModal,
+  activeMoveJobs,
+  openMoveJobId,
+  accountNameById,
+  onOpenMoveJob,
+  busyTransferAccountIds,
+  hasTransferringSelection = false,
   onClearSelection,
   onDeleteSelected,
   onOpenFileLocation,
@@ -243,12 +256,19 @@ export function ActionPortal({
     selectedShareBatches
       ?.map((b) => `${b.batchFolderName}:${b.linksCount}`)
       .join(',') ?? '';
+  const activeMoveKey =
+    activeMoveJobs
+      ?.filter((j) => j.status !== 'done')
+      .map((j) => `${j.jobId}:${j.status}:${j.completedFiles}:${j.failedFiles}:${j.totalFiles}`)
+      .join(',') ?? '';
   const layoutSignature = [
     currentPath,
     isSearching ? 1 : 0,
     selectedCount,
     selectedTotalBytes,
     accountGroupsKey,
+    activeMoveKey,
+    openMoveJobId ?? '',
     shareBatchesKey,
     clipboard ? `${clipboard.mode}:${clipboard.items.length}` : '',
     isTrashView ? 1 : 0,
@@ -620,6 +640,12 @@ export function ActionPortal({
         selectedTotalBytes={selectedTotalBytes}
         selectedAccountGroups={selectedAccountGroups}
         onOpenMoveFilesModal={onOpenMoveFilesModal}
+        activeMoveJobs={activeMoveJobs}
+        openMoveJobId={openMoveJobId}
+        accountNameById={accountNameById}
+        onOpenMoveJob={onOpenMoveJob}
+        busyTransferAccountIds={busyTransferAccountIds}
+        hasTransferringSelection={hasTransferringSelection}
         onClearSelection={onClearSelection}
         onDeleteSelected={onDeleteSelected}
         onOpenFileLocation={onOpenFileLocation}

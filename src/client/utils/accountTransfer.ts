@@ -14,6 +14,7 @@ export interface AccountTransferCandidateInput {
 
 export interface AccountTransferEvaluationOptions {
   isCurrent?: boolean;
+  isBusy?: boolean;
   freedBytes?: number;
   isAutoSelected?: boolean;
   compactHeadroomLabel?: boolean;
@@ -36,12 +37,14 @@ function getCandidateLabelSuffix(
   requiredBytes: number,
   flags: {
     isDriveDisabled: boolean;
+    isBusy: boolean;
     hasHeadroom: boolean;
     hasTransferBudget: boolean;
   },
   options?: AccountTransferEvaluationOptions,
 ): string {
   if (options?.isCurrent) return ' (Current)';
+  if (flags.isBusy) return ' (Moving)';
   if (flags.isDriveDisabled) return ' (Disabled)';
   if (!acc.authorized) return ' (Unauthorized)';
   if (!flags.hasHeadroom) {
@@ -66,16 +69,17 @@ export function evaluateAccountTransferCandidate(
   options?: AccountTransferEvaluationOptions,
 ): AccountTransferEvaluationResult {
   const isDriveDisabled = Boolean(acc.isDisabled);
+  const isBusy = Boolean(options?.isBusy);
   const hasHeadroom = acc.headroomBytes + (options?.freedBytes ?? 0) >= requiredBytes;
   const remainingBudget = acc.transferStats?.remainingUploadBytes24h ?? DAILY_UPLOAD_LIMIT_BYTES;
   const hasTransferBudget = remainingBudget >= requiredBytes;
-  const canHold = !isDriveDisabled && acc.authorized && hasHeadroom && hasTransferBudget;
+  const canHold = !isDriveDisabled && !isBusy && acc.authorized && hasHeadroom && hasTransferBudget;
   const isMuted = !options?.isCurrent && !canHold;
 
   const labelSuffix = getCandidateLabelSuffix(
     acc,
     requiredBytes,
-    { isDriveDisabled, hasHeadroom, hasTransferBudget },
+    { isDriveDisabled, isBusy, hasHeadroom, hasTransferBudget },
     options,
   );
   const name = acc.displayName || acc.id;

@@ -36,6 +36,7 @@ export interface SidebarProps {
   onSyncAccount?: (accountId: string) => void;
   syncingAccountIds?: Set<string>;
   isSyncingAll?: boolean;
+  busyTransferAccountIds?: ReadonlySet<string>;
   onImportOAuth?: (file: File) => void;
   onRefreshStorage?: () => void;
   onDisableAccount?: (account: AccountItem) => void;
@@ -593,6 +594,7 @@ export function Sidebar({
   onSyncAccount,
   syncingAccountIds,
   isSyncingAll = false,
+  busyTransferAccountIds,
   onImportOAuth,
   onRefreshStorage,
   onDisableAccount,
@@ -953,6 +955,7 @@ export function Sidebar({
               onSyncAccount={onSyncAccount}
               isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
               isSyncDisabled={Boolean(isSyncingAll)}
+              isTransferBusy={Boolean(busyTransferAccountIds?.has(acc.id))}
               onOpenExternalChanges={onOpenExternalChanges}
               onOpenMovePool={onOpenMovePool}
               onEnableAccount={onEnableAccount}
