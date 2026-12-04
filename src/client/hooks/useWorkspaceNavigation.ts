@@ -273,13 +273,11 @@ export function useWorkspaceNavigation({
   );
 
   const resetNavigationForPoolSwitch = useCallback((options?: { nav?: 'files' | 'trash' }) => {
-    const nextNav = options?.nav ?? currentNavRef.current;
+    const nextNav = options?.nav ?? 'files';
     currentPathRef.current = '/';
     searchQueryRef.current = '';
     searchEntryCommittedRef.current = false;
-    if (options?.nav) {
-      currentNavRef.current = nextNav;
-    }
+    currentNavRef.current = nextNav;
 
     if (typeof window !== 'undefined') {
       const nextState: NavigationHistoryState = {
@@ -292,9 +290,7 @@ export function useWorkspaceNavigation({
 
     setCurrentPath('/');
     setSearchQuery('');
-    if (options?.nav) {
-      setCurrentNav(nextNav);
-    }
+    setCurrentNav(nextNav);
   }, []);
 
   const handleNavigatePath = useCallback(
