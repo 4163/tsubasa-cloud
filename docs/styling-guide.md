@@ -95,6 +95,10 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 
 All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalHeader` (`48px` height) and `modalChromeStyles` (`radius.card` `8px` shell, `1px` `border`).
 
+### Ghost workspace backdrop (`src/client/components/GhostWorkspaceBackdrop.tsx`)
+
+One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Leave it alone during work-in-progress UI edits. Align its idle layout and chrome once changes to `App.tsx`, `Sidebar.tsx`, `SidebarPoolSection.tsx`, `SidebarAccountCard.tsx`, `AccountTransferGauge.tsx`, `Header.tsx`, `ActionPortal.tsx`, `ActionPortalBars.tsx`, `FileTable.tsx`, or `FileTableRows.tsx` are finalized, or before running `npm run sync:demo`.
+
 ### Buttons and account meters
 
 - **Primary button:** `32px` height (`26px` in `DrawerPrimitives`), `brandAccent` background (`#135349` light, `#35c4a8` dark), `brandAccentText` (`#ffffff` light, `#111d18` dark), and `brandAccentHover` on hover. Uses `8px` (`radius.button`) in Action Portal and `4px` (`radius.compact`) in modals and drawers.

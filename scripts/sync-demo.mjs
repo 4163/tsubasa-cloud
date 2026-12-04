@@ -90,4 +90,73 @@ try {
   fs.rmSync(stagingDir, RM_OPTIONS);
 }
 
+const BACKDROP_FILE = 'src/client/components/GhostWorkspaceBackdrop.tsx';
+const CHROME_SOURCE_FILES = [
+  'src/client/App.tsx',
+  'src/client/components/Sidebar.tsx',
+  'src/client/components/SidebarPoolSection.tsx',
+  'src/client/components/SidebarAccountCard.tsx',
+  'src/client/components/AccountTransferGauge.tsx',
+  'src/client/components/Header.tsx',
+  'src/client/components/ActionPortal.tsx',
+  'src/client/components/ActionPortalBars.tsx',
+  'src/client/components/FileTable.tsx',
+  'src/client/components/FileTableRows.tsx',
+];
+const MAX_DRIFT_COMMITS_SHOWN = 5;
+
+function runGit(args) {
+  const result = spawnSync('git', args, {
+    cwd: rootDir,
+    encoding: 'utf8',
+    shell: false,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (result.error || result.status !== 0) {
+    return null;
+  }
+  return result.stdout.trim();
+}
+
+function warnOnBackdropDrift() {
+  const backdropStatus = runGit(['status', '--porcelain', '--', BACKDROP_FILE]);
+  if (backdropStatus === null || backdropStatus.length > 0) {
+    return;
+  }
+
+  const lastBackdropHash = runGit(['log', '-1', '--format=%H', '--', BACKDROP_FILE]);
+  if (!lastBackdropHash) {
+    return;
+  }
+
+  const chromeLog = runGit([
+    'log',
+    `${lastBackdropHash}..HEAD`,
+    '--oneline',
+    '--',
+    ...CHROME_SOURCE_FILES,
+  ]);
+  if (!chromeLog) {
+    return;
+  }
+
+  const commits = chromeLog.split(/\r?\n/).filter(Boolean);
+  if (commits.length === 0) {
+    return;
+  }
+
+  const shown = commits.slice(0, MAX_DRIFT_COMMITS_SHOWN);
+  const remaining = commits.length - shown.length;
+  const lines = [
+    `Warning: ${BACKDROP_FILE} has not been updated since ${commits.length} workspace chrome commit(s):`,
+    ...shown.map((line) => `  - ${line}`),
+  ];
+  if (remaining > 0) {
+    lines.push(`  ... and ${remaining} more`);
+  }
+  lines.push(`Review ${BACKDROP_FILE} if idle workspace chrome changed.`);
+  console.warn(lines.join('\n'));
+}
+
 console.log(`Synced demo bundle to ${targetDemoDir}`);
+warnOnBackdropDrift();
