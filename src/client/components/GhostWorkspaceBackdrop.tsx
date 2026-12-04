@@ -14,6 +14,7 @@ import {
   IconFolder,
   IconFolderFilled,
   IconFolderPlus,
+  IconFunnel,
   IconGitHub,
   IconMenu,
   IconMonitor,
@@ -29,9 +30,17 @@ import {
 import { DitherDivider } from './DitherDivider.js';
 import brandLogo from '../assets/svg-r44.svg';
 
-const PLACEHOLDER_ROWS = [
+interface PlaceholderRow {
+  nameWidth: string;
+  isFolder: boolean;
+  accountWidth?: string;
+  sizeWidth: string;
+  dateWidth: string;
+}
+
+const PLACEHOLDER_ROWS: ReadonlyArray<PlaceholderRow> = [
   { nameWidth: '42%', isFolder: true, sizeWidth: '44px', dateWidth: '88px' },
-  { nameWidth: '34%', isFolder: true, sizeWidth: '36px', dateWidth: '82px' },
+  { nameWidth: '34%', isFolder: true, accountWidth: '68px', sizeWidth: '36px', dateWidth: '82px' },
   { nameWidth: '58%', isFolder: false, accountWidth: '72px', sizeWidth: '56px', dateWidth: '92px' },
   { nameWidth: '49%', isFolder: false, accountWidth: '60px', sizeWidth: '48px', dateWidth: '84px' },
   { nameWidth: '64%', isFolder: false, accountWidth: '84px', sizeWidth: '62px', dateWidth: '90px' },
@@ -40,7 +49,7 @@ const PLACEHOLDER_ROWS = [
   { nameWidth: '45%', isFolder: false, accountWidth: '64px', sizeWidth: '58px', dateWidth: '80px' },
   { nameWidth: '61%', isFolder: false, accountWidth: '80px', sizeWidth: '50px', dateWidth: '88px' },
   { nameWidth: '36%', isFolder: false, accountWidth: '68px', sizeWidth: '42px', dateWidth: '84px' },
-] as const;
+];
 
 const PLACEHOLDER_ACCOUNTS = [
   { nameWidth: '84px', emailWidth: '124px', quotaWidth: '68px', fillWidth: '54%', hasTransfer: true, transferFill: '14%' },
@@ -383,10 +392,25 @@ const styles = stylex.create({
     gap: spacing.space1,
     minWidth: 0,
   },
+  accountNameRow: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space1,
+    minWidth: 0,
+  },
   accountNameBar: {
     height: '11px',
     borderRadius: radius.compact,
     backgroundColor: colors.borderSubtle,
+  },
+  accountIconMock: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '18px',
+    height: '18px',
+    color: colors.secondaryText,
+    flexShrink: 0,
   },
   accountEmailBar: {
     height: '9px',
@@ -403,6 +427,13 @@ const styles = stylex.create({
     display: 'flex',
     flexDirection: 'column',
     gap: '3px',
+  },
+  transferSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '3px',
+    paddingTop: spacing.space1,
+    marginTop: spacing.space1,
   },
   storageHeaderRow: {
     display: 'flex',
@@ -725,6 +756,16 @@ const styles = stylex.create({
     gap: spacing.space2,
     whiteSpace: 'nowrap',
     flexShrink: 0,
+  },
+  portalCompactIconBtn: {
+    '@media (max-width: 960px)': {
+      width: '32px',
+      paddingLeft: spacing.space0,
+      paddingRight: spacing.space0,
+      justifyContent: 'center',
+    },
+  },
+  portalCompactLabel: {
     '@media (max-width: 960px)': {
       display: 'none',
     },
@@ -746,7 +787,7 @@ const styles = stylex.create({
     borderLeftColor: 'transparent',
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
-    gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 96px',
+    gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 124px',
     alignItems: 'stretch',
     paddingRight: spacing.space4,
     fontSize: typography.fontSizeTableHeader,
@@ -824,7 +865,7 @@ const styles = stylex.create({
     minWidth: 0,
     height: '100%',
     display: 'grid',
-    gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 96px',
+    gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 124px',
     alignItems: 'center',
     paddingRight: spacing.space4,
     boxSizing: 'border-box',
@@ -1022,7 +1063,7 @@ export function GhostWorkspaceBackdrop({
         </nav>
 
         <div {...stylex.props(styles.accountsSection)}>
-          <div {...stylex.props(styles.sectionHeading)}>Connected accounts</div>
+          <div {...stylex.props(styles.sectionHeading)}>Connected accounts (3)</div>
           <div {...stylex.props(styles.addAccountWrapper)}>
             <div {...stylex.props(styles.addAccountBox)}>
               <div {...stylex.props(styles.addAccountIconCircle)}>
@@ -1043,7 +1084,15 @@ export function GhostWorkspaceBackdrop({
                   <div {...stylex.props(styles.accountNameGroup)}>
                     <div {...stylex.props(styles.accountAvatar)} />
                     <div {...stylex.props(styles.accountTextGroup)}>
-                      <div {...stylex.props(styles.accountNameBar, styles.barWidth(acc.nameWidth))} />
+                      <div {...stylex.props(styles.accountNameRow)}>
+                        <div {...stylex.props(styles.accountNameBar, styles.barWidth(acc.nameWidth))} />
+                        <span {...stylex.props(styles.accountIconMock)}>
+                          <IconRefreshCw size={11} />
+                        </span>
+                        <span {...stylex.props(styles.accountIconMock)}>
+                          <IconFunnel size={11} />
+                        </span>
+                      </div>
                       <div {...stylex.props(styles.accountEmailBar, styles.barWidth(acc.emailWidth))} />
                     </div>
                   </div>
@@ -1062,7 +1111,7 @@ export function GhostWorkspaceBackdrop({
                   </div>
                 </div>
                 {acc.hasTransfer && (
-                  <div {...stylex.props(styles.storageSection)}>
+                  <div {...stylex.props(styles.transferSection)}>
                     <div {...stylex.props(styles.storageHeaderRow)}>
                       <span {...stylex.props(styles.storageLabel)}>
                         <IconClock size={11} />
@@ -1123,15 +1172,15 @@ export function GhostWorkspaceBackdrop({
           <div {...stylex.props(styles.headerRightGroup)}>
             <div {...stylex.props(styles.themeSelector)}>
               <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'auto' && styles.themeBtnActive)}>
-                <IconMonitor size={12} />
+                <IconMonitor size={13} />
                 <span>Auto</span>
               </span>
               <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'light' && styles.themeBtnActive)}>
-                <IconSun size={12} />
+                <IconSun size={13} />
                 <span>Light</span>
               </span>
               <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'dark' && styles.themeBtnActive)}>
-                <IconMoon size={12} />
+                <IconMoon size={13} />
                 <span>Dark</span>
               </span>
             </div>
@@ -1161,17 +1210,17 @@ export function GhostWorkspaceBackdrop({
           <div {...stylex.props(styles.breadcrumbsWrap)}>
             <span {...stylex.props(styles.breadcrumbActive)}>All files</span>
           </div>
-          <span {...stylex.props(styles.primaryBtnMock)}>
-            <IconUpload size={14} />
-            <span>Upload file</span>
+          <span {...stylex.props(styles.primaryBtnMock, styles.portalCompactIconBtn)}>
+            <IconUpload size={14} strokeWidth={2.5} />
+            <span {...stylex.props(styles.portalCompactLabel)}>Upload file</span>
           </span>
-          <span {...stylex.props(styles.secondaryBtnMock)}>
+          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
             <IconFolderPlus size={14} />
-            <span>Upload folder</span>
+            <span {...stylex.props(styles.portalCompactLabel)}>Upload folder</span>
           </span>
-          <span {...stylex.props(styles.secondaryBtnMock)}>
+          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
             <IconFolder size={14} />
-            <span>New folder</span>
+            <span {...stylex.props(styles.portalCompactLabel)}>New folder</span>
           </span>
           <span {...stylex.props(styles.secondaryBtnMock)}>
             <IconRefreshCw size={14} />
@@ -1219,15 +1268,15 @@ export function GhostWorkspaceBackdrop({
                   <div {...stylex.props(styles.rowBar, styles.barWidth(row.nameWidth))} />
                 </div>
                 <div {...stylex.props(styles.rowAccountCell)}>
-                  {row.isFolder ? (
-                    <span {...stylex.props(styles.rowFolderPill)}>Cluster folder</span>
-                  ) : (
+                  {row.accountWidth ? (
                     <div {...stylex.props(styles.rowAccountSelectMock)}>
                       <div {...stylex.props(styles.rowAccountSelectBar, styles.barWidth(row.accountWidth))} />
                       <span {...stylex.props(styles.rowAccountSelectChevron)}>
                         <IconChevronDown size={10} strokeWidth={2.5} />
                       </span>
                     </div>
+                  ) : (
+                    <span {...stylex.props(styles.rowFolderPill)}>Cluster folder</span>
                   )}
                 </div>
                 <div {...stylex.props(styles.rowDesktopCellLeft)}>
@@ -1242,6 +1291,9 @@ export function GhostWorkspaceBackdrop({
                   </span>
                   {row.isFolder ? (
                     <>
+                      <span {...stylex.props(styles.rowBtnMock)}>
+                        <IconDownload size={14} />
+                      </span>
                       <span {...stylex.props(styles.rowBtnMock)}>
                         <IconTrash size={14} />
                       </span>
