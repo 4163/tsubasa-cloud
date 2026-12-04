@@ -5,6 +5,7 @@ import {
   IconTrash,
   IconRotateCcw,
   IconEdit,
+  IconFolderOpen,
   IconCopy,
   IconScissors,
   IconClipboard,
@@ -439,6 +440,7 @@ export interface SelectionBatchBarProps {
   onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
   onClearSelection?: () => void;
   onDeleteSelected?: () => void;
+  onOpenFileLocation?: () => void;
   onRenamePrompt?: () => void;
   onRestoreSelected?: () => void;
   onCutSelected?: () => void;
@@ -462,6 +464,7 @@ export function SelectionBatchBar({
   onOpenMoveFilesModal,
   onClearSelection,
   onDeleteSelected,
+  onOpenFileLocation,
   onRenamePrompt,
   onRestoreSelected,
   onCutSelected,
@@ -584,6 +587,25 @@ export function SelectionBatchBar({
             {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
           >
             Restore
+          </span>
+        </button>
+      )}
+
+      {!isTrashView && selectedCount === 1 && onOpenFileLocation && (
+        <button
+          type="button"
+          data-compact-btn="secondary"
+          {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
+          onClick={onOpenFileLocation}
+          aria-label="Open file location"
+          title={compact ? 'Open file location' : undefined}
+        >
+          <IconFolderOpen {...stylex.props(actionButtonStyles.btnIcon)} />
+          <span
+            data-compact-label="true"
+            {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+          >
+            Open file location
           </span>
         </button>
       )}

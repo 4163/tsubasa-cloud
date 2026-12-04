@@ -38,6 +38,7 @@ interface ActionPortalProps {
   onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
   onClearSelection?: () => void;
   onDeleteSelected?: () => void;
+  onOpenFileLocation?: () => void;
   onRenamePrompt?: () => void;
   onRestoreSelected?: () => void;
   onCutSelected?: () => void;
@@ -198,6 +199,7 @@ export function ActionPortal({
   onOpenMoveFilesModal,
   onClearSelection,
   onDeleteSelected,
+  onOpenFileLocation,
   onRenamePrompt,
   onRestoreSelected,
   onCutSelected,
@@ -254,6 +256,7 @@ export function ActionPortal({
     isSyncing ? 1 : 0,
     copyFeedbackVersion,
     onRestoreSelected ? 1 : 0,
+    onOpenFileLocation ? 1 : 0,
     onRenamePrompt ? 1 : 0,
     onCutSelected ? 1 : 0,
     onCopySelected ? 1 : 0,
@@ -615,6 +618,7 @@ export function ActionPortal({
         onOpenMoveFilesModal={onOpenMoveFilesModal}
         onClearSelection={onClearSelection}
         onDeleteSelected={onDeleteSelected}
+        onOpenFileLocation={onOpenFileLocation}
         onRenamePrompt={onRenamePrompt}
         onRestoreSelected={onRestoreSelected}
         onCutSelected={onCutSelected}

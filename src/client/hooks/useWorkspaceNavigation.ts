@@ -137,7 +137,7 @@ export function useWorkspaceNavigation({
   );
 
   const handleNavigate = useCallback(
-    (newPath: string) => {
+    (newPath: string, options?: { selectedIds?: Set<string> }) => {
       setWorkspaceError(null);
       if (typeof window !== 'undefined') {
         const nextUrl = getPathUrl(newPath);
@@ -147,7 +147,7 @@ export function useWorkspaceNavigation({
       }
       startTransition(() => {
         setCurrentPath(newPath);
-        setSelectedIds(new Set());
+        setSelectedIds(options?.selectedIds ? new Set(options.selectedIds) : new Set());
       });
     },
     [currentPath, setSelectedIds, setWorkspaceError]

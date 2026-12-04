@@ -54,6 +54,7 @@ import {
   invalidateShareInspectCache,
 } from './utils/queryCache.js';
 import { useBeforeUnload, useMediaQuery } from './utils/useBeforeUnload.js';
+import { getParentDir, normalizeVirtualPath } from './utils/virtualPath.js';
 import { applyWindowTitle, formatWorkspaceTitle } from './utils/windowTitle.js';
 
 const styles = stylex.create({
@@ -244,7 +245,12 @@ export function App() {
   const [renameModalItem, setRenameModalItem] = useState<RenameTarget | null>(null);
   const [movePoolTargetAccount, setMovePoolTargetAccount] = useState<AccountItem | null>(null);
   const [moveFilesModalGroup, setMoveFilesModalGroup] = useState<SelectedAccountGroup | null>(null);
-  const [scrollRequest, setScrollRequest] = useState<{ id: string; seq: number } | null>(null);
+  const [scrollRequest, setScrollRequest] = useState<{
+    id: string;
+    seq: number;
+    targetPath?: string;
+    align?: 'auto' | 'center';
+  } | null>(null);
 
   const isSyncingRef = useRef(false);
   const pendingOpsCountRefForData = useRef(0);
@@ -692,6 +698,59 @@ export function App() {
       setRenameModalItem({ kind: 'file', id: foundFile.id, name: foundFile.name });
     }
   }, [isSharePoolActive, selectedIds, currentNav, folders, files, trashedFiles]);
+
+  const handleOpenFileLocation = useCallback(
+    (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => {
+      if (currentNavRef.current === 'trash') return;
+      const targetPath = getParentDir(normalizeVirtualPath(item.virtualPath));
+      setSearchQuery('');
+      handleNavigate(targetPath, { selectedIds: new Set([item.id]) });
+      setScrollRequest((prev) => ({
+        id: item.id,
+        seq: (prev?.seq ?? 0) + 1,
+        targetPath,
+        align: 'center',
+      }));
+    },
+    [currentNavRef, handleNavigate]
+  );
+
+  const isSearching = deferredSearchQuery.trim().length > 0;
+  const singleSelectedSearchItem = useMemo<
+    { kind: 'file' | 'folder'; id: string; virtualPath: string } | null
+  >(() => {
+    if (currentNav === 'trash' || !isSearching || actionableSelectedCount !== 1) return null;
+    let targetId: string | null = null;
+    for (const id of selectedIds) {
+      if (id !== '__parent__' && visibleSelectableIds.has(id)) {
+        targetId = id;
+        break;
+      }
+    }
+    if (!targetId) return null;
+    const foundFolder = displayedFolders.find((f) => f.id === targetId);
+    if (foundFolder) {
+      return { kind: 'folder', id: foundFolder.id, virtualPath: foundFolder.virtualPath };
+    }
+    const foundFile = displayedFiles.find((f) => f.id === targetId);
+    if (foundFile) {
+      return { kind: 'file', id: foundFile.id, virtualPath: foundFile.virtualPath };
+    }
+    return null;
+  }, [
+    currentNav,
+    isSearching,
+    actionableSelectedCount,
+    selectedIds,
+    visibleSelectableIds,
+    displayedFolders,
+    displayedFiles,
+  ]);
+
+  const handleOpenSelectedFileLocation = useCallback(() => {
+    if (!singleSelectedSearchItem) return;
+    handleOpenFileLocation(singleSelectedSearchItem);
+  }, [singleSelectedSearchItem, handleOpenFileLocation]);
 
   pendingOpsCountRefForData.current = pendingOpsCount;
   isPopStateBlockedRef.current = driveActionModal.isLoading || pendingOpsCount > 0 || isResolvingMoveConflict;
@@ -1364,6 +1423,7 @@ export function App() {
             onOpenMoveFilesModal={isSharePoolActive ? undefined : handleOpenMoveFilesModal}
             onClearSelection={handleClearSelection}
             onDeleteSelected={handleDeleteSelected}
+            onOpenFileLocation={singleSelectedSearchItem ? handleOpenSelectedFileLocation : undefined}
             onRenamePrompt={isSharePoolActive ? undefined : handleOpenRenameSelected}
             onRestoreSelected={handleBatchRestore}
             onCutSelected={isSharePoolActive ? undefined : handleCutSelected}
@@ -1457,6 +1517,7 @@ export function App() {
                 onSelectMultiple={handleSelectMultiple}
                 onClearSelection={handleClearSelection}
                 onNavigate={handleNavigatePath}
+                onOpenFileLocation={handleOpenFileLocation}
                 onDownload={handleDownload}
                 onDownloadFolder={handleDownloadFolder}
                 onTrash={handleTrash}
@@ -1503,6 +1564,7 @@ export function App() {
                 onSelectMultiple={handleSelectMultiple}
                 onClearSelection={handleClearSelection}
                 onNavigate={handleNavigatePath}
+                onOpenFileLocation={undefined}
                 onDownload={handleDownload}
                 onDownloadFolder={undefined}
                 onTrash={handleTrash}

@@ -95,7 +95,9 @@ export interface UseItemCrudAndTransferOptions {
   setClipboard: React.Dispatch<React.SetStateAction<ActionPortalClipboard | null>>;
   setPendingPurgeFiles: React.Dispatch<React.SetStateAction<ClientFileRecord[] | null>>;
   setConfirmEmptyTrash: React.Dispatch<React.SetStateAction<boolean>>;
-  setScrollRequest: React.Dispatch<React.SetStateAction<{ id: string; seq: number } | null>>;
+  setScrollRequest: React.Dispatch<
+    React.SetStateAction<{ id: string; seq: number; targetPath?: string; align?: 'auto' | 'center' } | null>
+  >;
   setWorkspaceError: React.Dispatch<React.SetStateAction<string | null>>;
   surfaceWorkspaceError: (context: string, err: unknown, fallback: string) => void;
   markTrashStale: (poolId?: number) => void;

@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import {
   IconFolderFilled,
+  IconFolderOpen,
   FileTypeIcon,
   IconDownload,
   IconTrash,
@@ -112,6 +113,15 @@ export const rowStyles = stylex.create({
       gridTemplateColumns: '36px minmax(0, 1fr) auto',
       paddingLeft: spacing.space2,
       paddingRight: spacing.space3,
+    },
+  },
+  rowMainSearching: {
+    gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 154px',
+    '@media (pointer: coarse)': {
+      gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 200px',
+    },
+    '@media (max-width: 768px)': {
+      gridTemplateColumns: '36px minmax(0, 1fr) auto',
     },
   },
   rowCutMuted: {
@@ -613,6 +623,7 @@ interface MemoFolderRowProps {
   onSetDragOverRowId: React.Dispatch<React.SetStateAction<string | null>>;
   onRowDrop: (e: React.DragEvent, targetVirtualPath: string) => void;
   onShareItem?: (item: { kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }) => void;
+  onOpenFileLocation?: (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => void;
   onCopyBatchLinks?: (folderId: string, folderName: string) => void;
   onDownloadFolder?: (folder: ClientFolder) => void;
   onDeleteFolder?: (folder: ClientFolder) => void;
@@ -646,6 +657,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   onSetDragOverRowId,
   onRowDrop,
   onShareItem,
+  onOpenFileLocation,
   onCopyBatchLinks,
   onDownloadFolder,
   onDeleteFolder,
@@ -725,6 +737,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
         }}
         {...stylex.props(
           rowStyles.rowMain,
+          isSearching && !isTrashView && Boolean(onOpenFileLocation) && rowStyles.rowMainSearching,
           isCut && rowStyles.rowCutMuted
         )}
         onClick={(e) => {
@@ -783,6 +796,25 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
           {formatDate(folder.updatedAt)}
         </div>
         <div role="gridcell" {...stylex.props(rowStyles.actionsCell)}>
+          {isSearching && !isTrashView && onOpenFileLocation && (
+            <button
+              type="button"
+              {...stylex.props(rowStyles.rowBtn)}
+              aria-label={`Open file location for ${folder.name}`}
+              title="Open file location"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFileLocation({
+                  kind: 'folder',
+                  id: folder.id,
+                  virtualPath: folder.virtualPath,
+                });
+              }}
+              onDoubleClick={(e) => e.stopPropagation()}
+            >
+              <IconFolderOpen {...stylex.props(rowStyles.actionIcon)} />
+            </button>
+          )}
           {!isTrashView && !isSharePoolActive && onShareItem && (
             <button
               type="button"
@@ -898,6 +930,7 @@ interface MemoFileRowProps {
   onRowDragStart: (e: React.DragEvent, item: DragItemPayload) => void;
   onTransferFile?: (fileId: string, targetAccountId: string) => void;
   onShareItem?: (item: { kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }) => void;
+  onOpenFileLocation?: (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => void;
   onDownload: (file: ClientFileRecord) => void;
   onTrash: (file: ClientFileRecord) => void;
   onRestore?: (file: ClientFileRecord) => void;
@@ -924,6 +957,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
   onRowDragStart,
   onTransferFile,
   onShareItem,
+  onOpenFileLocation,
   onDownload,
   onTrash,
   onRestore,
@@ -982,6 +1016,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
         }
         {...stylex.props(
           rowStyles.rowMain,
+          !isTrashItem && isSearching && !isTrashView && Boolean(onOpenFileLocation) && rowStyles.rowMainSearching,
           !isTrashItem && isCut && rowStyles.rowCutMuted
         )}
         onClick={(e) => {
@@ -1078,6 +1113,25 @@ export const MemoFileRow = React.memo(function MemoFileRow({
             </>
           ) : (
             <>
+              {isSearching && !isTrashView && onOpenFileLocation && (
+                <button
+                  type="button"
+                  {...stylex.props(rowStyles.rowBtn)}
+                  aria-label={`Open file location for ${file.name}`}
+                  title="Open file location"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenFileLocation({
+                      kind: 'file',
+                      id: file.id,
+                      virtualPath: file.virtualPath,
+                    });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <IconFolderOpen {...stylex.props(rowStyles.actionIcon)} />
+                </button>
+              )}
               {!isTrashView && !isSharePoolActive && onShareItem && (
                 <button
                   type="button"

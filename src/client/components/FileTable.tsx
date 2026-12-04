@@ -80,7 +80,8 @@ interface FileTableProps {
   }) => void;
   onMoveItems?: (items: Array<{ kind: 'file' | 'folder'; id: string }>, targetPath: string) => Promise<void> | void;
   onCopyItems?: (items: Array<{ kind: 'file' | 'folder'; id: string }>, targetPath: string) => Promise<void> | void;
-  scrollRequest?: { id: string; seq: number } | null;
+  scrollRequest?: { id: string; seq: number; targetPath?: string; align?: 'auto' | 'center' } | null;
+  onOpenFileLocation?: (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => void;
   clipboard?: { mode: 'cut' | 'copy'; items: Array<{ kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }> } | null;
   accounts?: AccountItem[];
   singleAccountFolders?: Map<string, SingleAccountFolderInfo>;
@@ -174,6 +175,12 @@ const styles = stylex.create({
     },
     '@media (max-width: 768px)': {
       display: 'none',
+    },
+  },
+  headerRowSearching: {
+    gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 154px',
+    '@media (pointer: coarse)': {
+      gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 200px',
     },
   },
   headerGutter: {
@@ -324,6 +331,15 @@ const styles = stylex.create({
       paddingLeft: '0px',
     },
   },
+  tableBodyContainerSearching: {
+    minWidth: '893px',
+    '@media (pointer: coarse)': {
+      minWidth: '939px',
+    },
+    '@media (max-width: 768px)': {
+      minWidth: 0,
+    },
+  },
   emptyDropZone: {
     flex: 1,
     minHeight: '120px',
@@ -401,6 +417,7 @@ export function FileTable({
   onMoveItems,
   onCopyItems,
   scrollRequest,
+  onOpenFileLocation,
   clipboard,
   accounts = [],
   singleAccountFolders,
@@ -688,17 +705,6 @@ export function FileTable({
     rowVirtualizer.measure();
   }, [rowHeight, rowVirtualizer]);
 
-  useEffect(() => {
-    if (!scrollRequest || scrollRequest.seq === lastHandledScrollSeqRef.current) return;
-    const idx = items.findIndex((it) => it.kind !== 'parent' && it.data.id === scrollRequest.id);
-    if (idx === -1) return;
-    lastHandledScrollSeqRef.current = scrollRequest.seq;
-    anchorIndexRef.current = idx;
-    focusIndexRef.current = idx;
-    lastSelectedIdRef.current = scrollRequest.id;
-    rowVirtualizer.scrollToIndex(idx, { align: 'auto' });
-  }, [scrollRequest, items, rowVirtualizer]);
-
   const getTotalSize = useCallback(() => rowVirtualizer.getTotalSize(), [rowVirtualizer]);
 
   const { marqueeBoxRef, justFinishedMarquee, hideMarqueeBox, handleMouseDown } = useMarqueeSelection({
@@ -779,6 +785,23 @@ export function FileTable({
     lastClickRef.current = null;
     resetTypeAhead();
   }, [cleanPath, resetTypeAhead]);
+
+  useEffect(() => {
+    if (!scrollRequest || scrollRequest.seq === lastHandledScrollSeqRef.current) return;
+    if (
+      scrollRequest.targetPath !== undefined &&
+      (isSearching || cleanPath !== normalizeVirtualPath(scrollRequest.targetPath))
+    ) {
+      return;
+    }
+    const idx = items.findIndex((it) => it.kind !== 'parent' && it.data.id === scrollRequest.id);
+    if (idx === -1) return;
+    lastHandledScrollSeqRef.current = scrollRequest.seq;
+    anchorIndexRef.current = idx;
+    focusIndexRef.current = idx;
+    lastSelectedIdRef.current = scrollRequest.id;
+    rowVirtualizer.scrollToIndex(idx, { align: scrollRequest.align ?? 'auto' });
+  }, [scrollRequest, items, isSearching, cleanPath, rowVirtualizer]);
 
   const handleCopyBatchLinks = useCallback(
     async (folderId: string, folderName: string) => {
@@ -949,6 +972,7 @@ export function FileTable({
   const canTransferAccounts = Boolean(!isSharePoolActive && !isTrashView && accounts && accounts.length > 1);
   const canTransferFiles = canTransferAccounts && Boolean(onTransferFile);
   const canTransferFolders = canTransferAccounts && Boolean(onTransferFolder);
+  const isSearchActionsExpanded = isSearching && !isTrashView && Boolean(onOpenFileLocation);
 
   return (
     <div
@@ -959,7 +983,12 @@ export function FileTable({
       {...stylex.props(styles.container)}
       aria-busy={isLoading ? 'true' : undefined}
     >
-      <div ref={headerRef} role="row" aria-rowindex={1} {...stylex.props(styles.headerRow)}>
+      <div
+        ref={headerRef}
+        role="row"
+        aria-rowindex={1}
+        {...stylex.props(styles.headerRow, isSearchActionsExpanded && styles.headerRowSearching)}
+      >
         <div {...stylex.props(styles.headerGutter)} data-marquee-gutter="true" aria-hidden="true" />
         <div role="columnheader" {...stylex.props(rowStyles.checkboxCell)}>
           <button
@@ -1144,7 +1173,12 @@ export function FileTable({
             )}
           </div>
         ) : (
-          <div {...stylex.props(styles.tableBodyContainer)}>
+          <div
+            {...stylex.props(
+              styles.tableBodyContainer,
+              isSearchActionsExpanded && styles.tableBodyContainerSearching
+            )}
+          >
             <div
               {...stylex.props(styles.virtualTrack)}
               style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
@@ -1210,6 +1244,7 @@ export function FileTable({
                       onSetDragOverRowId={setDragOverRowId}
                       onRowDrop={handleRowDrop}
                       onShareItem={onShareItem}
+                      onOpenFileLocation={onOpenFileLocation}
                       onCopyBatchLinks={onCopyShareLinks ? handleCopyBatchLinks : undefined}
                       onDownloadFolder={onDownloadFolder}
                       onDeleteFolder={onDeleteFolder}
@@ -1242,6 +1277,7 @@ export function FileTable({
                     onRowDragStart={handleRowDragStart}
                     onTransferFile={onTransferFile}
                     onShareItem={onShareItem}
+                    onOpenFileLocation={onOpenFileLocation}
                     onDownload={onDownload}
                     onTrash={onTrash}
                     onRestore={onRestore}
