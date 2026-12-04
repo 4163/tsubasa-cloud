@@ -32,6 +32,7 @@ import {
   getSessionSortColumn,
   getSessionSortDirection,
 } from '../utils/fileTableSort.js';
+import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import {
   MemoParentRow,
   MemoFolderRow,
@@ -308,7 +309,19 @@ const styles = stylex.create({
   emptyDesc: {
     fontSize: typography.fontSizeBody,
     color: colors.secondaryText,
-    maxWidth: '360px',
+    maxWidth: 'min(360px, 100%)',
+    minWidth: 0,
+  },
+  emptyQueryWrap: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    maxWidth: '100%',
+  },
+  emptyQueryText: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   emptyStateDragOver: {
     padding: spacing.space2,
@@ -1161,13 +1174,27 @@ export function FileTable({
                     : 'Folder is empty'}
                 </h3>
                 <p {...stylex.props(styles.emptyDesc)}>
-                  {isTrashView
-                    ? 'Soft-deleted files across connected accounts will appear here.'
-                    : isSearching
-                    ? `No files or directories match "${searchQuery}".`
-                    : isSharePoolActive
-                    ? 'Files and folders copied to the Share Pool appear here.'
-                    : 'Upload files or create subfolders to populate this directory.'}
+                  {isTrashView ? (
+                    'Soft-deleted files across connected accounts will appear here.'
+                  ) : isSearching ? (
+                    <>
+                      {'No files or directories match '}
+                      <span {...stylex.props(styles.emptyQueryWrap)}>
+                        {'"'}
+                        <span
+                          {...stylex.props(styles.emptyQueryText)}
+                          onMouseEnter={syncOverflowTitle}
+                        >
+                          {searchQuery}
+                        </span>
+                        {'".'}
+                      </span>
+                    </>
+                  ) : isSharePoolActive ? (
+                    'Files and folders copied to the Share Pool appear here.'
+                  ) : (
+                    'Upload files or create subfolders to populate this directory.'
+                  )}
                 </p>
               </>
             )}
