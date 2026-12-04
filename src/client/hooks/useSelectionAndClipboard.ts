@@ -10,6 +10,7 @@ export interface UseSelectionAndClipboardOptions {
   isSharePoolActive: boolean;
   currentNav: 'files' | 'trash';
   currentPath: string;
+  isSearching: boolean;
   files: ClientFileRecord[];
   folders: ClientFolder[];
   trashedFiles: ClientFileRecord[];
@@ -38,6 +39,7 @@ export function useSelectionAndClipboard({
   isSharePoolActive,
   currentNav,
   currentPath,
+  isSearching,
   files,
   folders,
   trashedFiles,
@@ -197,6 +199,7 @@ export function useSelectionAndClipboard({
     currentNav,
     clipboard,
     currentPath,
+    isSearching,
     isSharePoolActive,
     activePoolId,
     handleNavigate,
@@ -216,6 +219,7 @@ export function useSelectionAndClipboard({
     currentNav,
     clipboard,
     currentPath,
+    isSearching,
     isSharePoolActive,
     activePoolId,
     handleNavigate,
@@ -284,6 +288,7 @@ export function useSelectionAndClipboard({
         !e.altKey &&
         state.selectedIds.size === 0 &&
         state.currentNav === 'files' &&
+        !state.isSearching &&
         state.currentPath !== '/'
       ) {
         e.preventDefault();

@@ -25,6 +25,7 @@ import { useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll.js';
 interface ActionPortalProps {
   currentPath: string;
   onNavigatePath: (path: string) => void;
+  isSearching?: boolean;
   onUploadFiles: (files: FileList) => void;
   onCreateFolderPrompt: () => void;
   onSyncAll: () => void;
@@ -186,6 +187,7 @@ const styles = stylex.create({
 export function ActionPortal({
   currentPath,
   onNavigatePath,
+  isSearching = false,
   onUploadFiles,
   onCreateFolderPrompt,
   onSyncAll,
@@ -243,6 +245,7 @@ export function ActionPortal({
       .join(',') ?? '';
   const layoutSignature = [
     currentPath,
+    isSearching ? 1 : 0,
     selectedCount,
     selectedTotalBytes,
     accountGroupsKey,
@@ -562,7 +565,7 @@ export function ActionPortal({
           {...stylex.props(
             styles.crumbBtn,
             actionButtonStyles.focusRing,
-            !isTrashView && segments.length === 0 && styles.crumbActive,
+            !isTrashView && !isSearching && segments.length === 0 && styles.crumbActive,
             dragOverIndex === -1 && styles.crumbDragOver
           )}
           onClick={() => handleBreadcrumbClick(-1)}
@@ -586,6 +589,7 @@ export function ActionPortal({
         ) : (
           segments.map((segment, idx) => {
             const isLast = idx === segments.length - 1;
+            const isActiveCrumb = isLast && !isSearching;
             return (
               <React.Fragment key={segment + idx}>
                 <span {...stylex.props(styles.crumbSeparator)}>›</span>
@@ -594,14 +598,14 @@ export function ActionPortal({
                   {...stylex.props(
                     styles.crumbBtn,
                     actionButtonStyles.focusRing,
-                    isLast && styles.crumbActive,
+                    isActiveCrumb && styles.crumbActive,
                     dragOverIndex === idx && styles.crumbDragOver
                   )}
-                  onClick={() => !isLast && handleBreadcrumbClick(idx)}
+                  onClick={() => !isActiveCrumb && handleBreadcrumbClick(idx)}
                   onDragOver={(e) => handleBreadcrumbDragOver(e, idx)}
                   onDragLeave={(e) => handleBreadcrumbDragLeave(e, idx)}
                   onDrop={(e) => handleBreadcrumbDrop(e, idx)}
-                  aria-current={isLast ? 'page' : undefined}
+                  aria-current={isActiveCrumb ? 'page' : undefined}
                 >
                   {segment}
                 </button>

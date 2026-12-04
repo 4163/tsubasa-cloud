@@ -6,6 +6,7 @@ export interface WorkspaceTitleInput {
   isSharePool?: boolean;
   currentNav?: 'files' | 'trash';
   currentPath?: string | null;
+  searchQuery?: string | null;
 }
 
 function getDeepestPathSegment(currentPath?: string | null): string | null {
@@ -22,7 +23,24 @@ export function formatWorkspaceTitle({
   isSharePool = false,
   currentNav = 'files',
   currentPath,
+  searchQuery,
 }: WorkspaceTitleInput): string {
+  const trimmedSearch = searchQuery?.trim() || null;
+  const trimmedPoolName = poolName?.trim();
+
+  if (trimmedSearch) {
+    if (isSharePool) {
+      return `Search: ${trimmedSearch}${TITLE_SEPARATOR}Share Pool${TITLE_SEPARATOR}${BASE_WINDOW_TITLE}`;
+    }
+    if (!trimmedPoolName) {
+      return `Search: ${trimmedSearch}${TITLE_SEPARATOR}${BASE_WINDOW_TITLE}`;
+    }
+    if (currentNav === 'trash') {
+      return `Search: ${trimmedSearch}${TITLE_SEPARATOR}Trash${TITLE_SEPARATOR}${trimmedPoolName}${TITLE_SEPARATOR}${BASE_WINDOW_TITLE}`;
+    }
+    return `Search: ${trimmedSearch}${TITLE_SEPARATOR}${trimmedPoolName}${TITLE_SEPARATOR}${BASE_WINDOW_TITLE}`;
+  }
+
   const leaf = getDeepestPathSegment(currentPath);
 
   if (isSharePool) {
@@ -31,7 +49,6 @@ export function formatWorkspaceTitle({
       : `Share Pool${TITLE_SEPARATOR}${BASE_WINDOW_TITLE}`;
   }
 
-  const trimmedPoolName = poolName?.trim();
   if (!trimmedPoolName) {
     return BASE_WINDOW_TITLE;
   }

@@ -9,13 +9,25 @@ import {
   safeStorageSet,
 } from '../utils/workspaceHelpers.js';
 
-function getPathUrl(targetPath: string): string {
+interface NavigationHistoryState {
+  path: string;
+  search: string;
+  nav: 'files' | 'trash';
+}
+
+function getNavigationUrl(targetPath: string, targetSearch: string): string {
   if (typeof window === 'undefined') return '';
   const url = new URL(window.location.href);
   if (targetPath === '/' || !targetPath) {
     url.searchParams.delete('path');
   } else {
     url.searchParams.set('path', targetPath);
+  }
+  const normalizedSearch = targetSearch.trim();
+  if (normalizedSearch.length > 0) {
+    url.searchParams.set('q', normalizedSearch);
+  } else {
+    url.searchParams.delete('q');
   }
   return url.pathname + (url.search ? url.search : '') + url.hash;
 }
@@ -56,6 +68,19 @@ export function useWorkspaceNavigation({
   });
   const currentPathRef = useRef(currentPath);
   currentPathRef.current = currentPath;
+
+  const [searchQuery, setSearchQuery] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const urlParams = new URLSearchParams(window.location.search);
+      return urlParams.get('q') ?? '';
+    }
+    return '';
+  });
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  // Marks the current search entry as checkpointed (initial URL, Enter, or popstate)
+  // so subsequent query edits push a new history entry instead of overwriting it.
+  const searchEntryCommittedRef = useRef<boolean>(searchQuery.trim().length > 0);
 
   const [currentNav, setCurrentNav] = useState<'files' | 'trash'>(() => {
     if (typeof window !== 'undefined') {
@@ -127,6 +152,19 @@ export function useWorkspaceNavigation({
   const handleSelectNav = useCallback(
     (nav: 'files' | 'trash') => {
       setWorkspaceError(null);
+      currentNavRef.current = nav;
+      if (typeof window !== 'undefined') {
+        const nextState: NavigationHistoryState = {
+          path: currentPathRef.current,
+          search: searchQueryRef.current.trim(),
+          nav,
+        };
+        window.history.replaceState(
+          nextState,
+          '',
+          getNavigationUrl(nextState.path, nextState.search)
+        );
+      }
       runWithViewTransition(() => {
         flushSync(() => {
           setCurrentNav(nav);
@@ -136,22 +174,128 @@ export function useWorkspaceNavigation({
     [setWorkspaceError]
   );
 
+  const handleSearchChange = useCallback((nextQuery: string) => {
+    const prevNorm = searchQueryRef.current.trim();
+    const nextNorm = nextQuery.trim();
+    searchQueryRef.current = nextQuery;
+
+    if (typeof window !== 'undefined' && prevNorm !== nextNorm) {
+      const targetPath = currentPathRef.current;
+      const targetNav = currentNavRef.current;
+      const nextState: NavigationHistoryState = {
+        path: targetPath,
+        search: nextNorm,
+        nav: targetNav,
+      };
+      const nextUrl = getNavigationUrl(targetPath, nextNorm);
+
+      if (prevNorm === '' || nextNorm === '' || searchEntryCommittedRef.current) {
+        searchEntryCommittedRef.current = false;
+        window.history.pushState(nextState, '', nextUrl);
+      } else {
+        window.history.replaceState(nextState, '', nextUrl);
+      }
+    }
+
+    setSearchQuery(nextQuery);
+  }, []);
+
+  const handleSearchCommit = useCallback(() => {
+    if (searchQueryRef.current.trim().length > 0) {
+      searchEntryCommittedRef.current = true;
+    }
+  }, []);
+
+  const handleClearSearch = useCallback(() => {
+    const prevRaw = searchQueryRef.current;
+    if (prevRaw === '') return;
+    const prevNorm = prevRaw.trim();
+    searchQueryRef.current = '';
+    searchEntryCommittedRef.current = false;
+
+    if (typeof window !== 'undefined' && prevNorm !== '') {
+      const targetPath = currentPathRef.current;
+      const targetNav = currentNavRef.current;
+      const nextState: NavigationHistoryState = {
+        path: targetPath,
+        search: '',
+        nav: targetNav,
+      };
+      window.history.pushState(nextState, '', getNavigationUrl(targetPath, ''));
+    }
+
+    setSearchQuery('');
+  }, []);
+
   const handleNavigate = useCallback(
-    (newPath: string, options?: { selectedIds?: Set<string> }) => {
+    (
+      newPath: string,
+      options?: { selectedIds?: Set<string>; preserveSearch?: boolean; replace?: boolean }
+    ) => {
       setWorkspaceError(null);
-      if (typeof window !== 'undefined') {
-        const nextUrl = getPathUrl(newPath);
-        if (newPath !== currentPath) {
-          window.history.pushState({ path: newPath }, '', nextUrl);
+      const prevPath = currentPathRef.current;
+      const prevRawSearch = searchQueryRef.current;
+      const prevNorm = prevRawSearch.trim();
+      const preserveSearch = Boolean(options?.preserveSearch);
+      const nextRawSearch = preserveSearch ? prevRawSearch : '';
+      const nextNorm = nextRawSearch.trim();
+      const targetNav = currentNavRef.current;
+
+      currentPathRef.current = newPath;
+      if (!preserveSearch) {
+        searchQueryRef.current = '';
+        searchEntryCommittedRef.current = false;
+      }
+
+      if (typeof window !== 'undefined' && (newPath !== prevPath || nextNorm !== prevNorm)) {
+        const nextState: NavigationHistoryState = {
+          path: newPath,
+          search: nextNorm,
+          nav: targetNav,
+        };
+        const nextUrl = getNavigationUrl(newPath, nextNorm);
+        if (options?.replace) {
+          window.history.replaceState(nextState, '', nextUrl);
+        } else {
+          window.history.pushState(nextState, '', nextUrl);
         }
       }
+
       startTransition(() => {
         setCurrentPath(newPath);
+        if (!preserveSearch && prevRawSearch !== '') {
+          setSearchQuery('');
+        }
         setSelectedIds(options?.selectedIds ? new Set(options.selectedIds) : new Set());
       });
     },
-    [currentPath, setSelectedIds, setWorkspaceError]
+    [setSelectedIds, setWorkspaceError]
   );
+
+  const resetNavigationForPoolSwitch = useCallback((options?: { nav?: 'files' | 'trash' }) => {
+    const nextNav = options?.nav ?? currentNavRef.current;
+    currentPathRef.current = '/';
+    searchQueryRef.current = '';
+    searchEntryCommittedRef.current = false;
+    if (options?.nav) {
+      currentNavRef.current = nextNav;
+    }
+
+    if (typeof window !== 'undefined') {
+      const nextState: NavigationHistoryState = {
+        path: '/',
+        search: '',
+        nav: nextNav,
+      };
+      window.history.replaceState(nextState, '', getNavigationUrl('/', ''));
+    }
+
+    setCurrentPath('/');
+    setSearchQuery('');
+    if (options?.nav) {
+      setCurrentNav(nextNav);
+    }
+  }, []);
 
   const handleNavigatePath = useCallback(
     (path: string) => {
@@ -188,7 +332,7 @@ export function useWorkspaceNavigation({
           break;
         }
       }
-      handleNavigate(fallback);
+      handleNavigate(fallback, { preserveSearch: true, replace: true });
     }
   }, [folders, currentPath, handleNavigate]);
 
@@ -219,28 +363,67 @@ export function useWorkspaceNavigation({
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    const currentUrl = getPathUrl(currentPath);
-    if (!window.history.state || window.history.state.path !== currentPath) {
-      window.history.replaceState({ path: currentPath }, '', currentUrl);
+    const initialPath = currentPathRef.current;
+    const initialSearch = searchQueryRef.current.trim();
+    const initialNav = currentNavRef.current;
+    const currentUrl = getNavigationUrl(initialPath, initialSearch);
+    const existingState = window.history.state as Partial<NavigationHistoryState> | null;
+    if (
+      !existingState ||
+      existingState.path !== initialPath ||
+      (existingState.search ?? '') !== initialSearch ||
+      existingState.nav !== initialNav
+    ) {
+      window.history.replaceState(
+        {
+          path: initialPath,
+          search: initialSearch,
+          nav: initialNav,
+        } satisfies NavigationHistoryState,
+        '',
+        currentUrl
+      );
     }
 
     function handlePopState(e: PopStateEvent) {
       if (popStateGuardRef.current.isPopStateBlockedRef.current) {
-        window.history.pushState({ path: currentPath }, '', getPathUrl(currentPath));
+        const blockedPath = currentPathRef.current;
+        const blockedSearch = searchQueryRef.current.trim();
+        const blockedNav = currentNavRef.current;
+        window.history.pushState(
+          {
+            path: blockedPath,
+            search: blockedSearch,
+            nav: blockedNav,
+          } satisfies NavigationHistoryState,
+          '',
+          getNavigationUrl(blockedPath, blockedSearch)
+        );
         return;
       }
       const params = new URLSearchParams(window.location.search);
-      const targetPath = e.state?.path || params.get('path') || '/';
+      const popState = e.state as Partial<NavigationHistoryState> | null;
+      const targetPath =
+        typeof popState?.path === 'string' && popState.path ? popState.path : params.get('path') || '/';
+      const targetSearch =
+        typeof popState?.search === 'string' ? popState.search : params.get('q') ?? '';
+      const targetNav: 'files' | 'trash' = popState?.nav === 'trash' ? 'trash' : 'files';
+
+      currentPathRef.current = targetPath;
+      searchQueryRef.current = targetSearch;
+      currentNavRef.current = targetNav;
+      searchEntryCommittedRef.current = targetSearch.trim().length > 0;
 
       popStateGuardRef.current.onPopStateCloseModals();
-      setCurrentNav('files');
+      setCurrentNav(targetNav);
       setCurrentPath(targetPath);
+      setSearchQuery(targetSearch);
       setSelectedIds(new Set());
     }
 
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, [currentPath, setSelectedIds]);
+  }, [setSelectedIds]);
 
   // Prevent mouse back/forward buttons from triggering browser history navigation.
   useEffect(() => {
@@ -354,6 +537,11 @@ export function useWorkspaceNavigation({
     currentPath,
     setCurrentPath,
     currentPathRef,
+    searchQuery,
+    handleSearchChange,
+    handleSearchCommit,
+    handleClearSearch,
+    resetNavigationForPoolSwitch,
     currentNav,
     setCurrentNav,
     currentNavRef,

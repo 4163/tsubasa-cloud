@@ -220,3 +220,20 @@ export function syncOverflowTitle(
     el.removeAttribute('title');
   }
 }
+
+const OAUTH_RESULT_QUERY_PARAMS = ['auth', 'account', 'poolId', 'conflicts'] as const;
+
+export function stripOAuthSearchParams(): void {
+  if (typeof window === 'undefined') return;
+  const url = new URL(window.location.href);
+  let changed = false;
+  for (const key of OAUTH_RESULT_QUERY_PARAMS) {
+    if (url.searchParams.has(key)) {
+      url.searchParams.delete(key);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  const nextUrl = url.pathname + (url.search ? url.search : '') + url.hash;
+  window.history.replaceState(window.history.state, '', nextUrl);
+}

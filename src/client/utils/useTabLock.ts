@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { client } from '../api.js';
+import { stripOAuthSearchParams } from './workspaceHelpers.js';
 
 export type TabLockStatus = 'checking' | 'active' | 'blocked';
 export type TabOwnerKind = 'browser' | 'electron';
@@ -133,7 +134,7 @@ function notifyAuthCompletedIfNeeded(): AuthCompletedPayload | null {
     }
   }
 
-  window.history.replaceState({}, '', window.location.pathname);
+  stripOAuthSearchParams();
   return { account, poolId, conflicts };
 }
 

@@ -218,8 +218,6 @@ const EMPTY_SELECTED_IDS = new Set<string>();
 export function App() {
   const { themeChoice, effectiveTheme, handleThemeChange } = useThemeChoice();
 
-  const [searchQuery, setSearchQuery] = useState<string>('');
-  const deferredSearchQuery = useDeferredValue(searchQuery);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showElevatedWarning, setShowElevatedWarning] = useState(false);
 
@@ -384,8 +382,12 @@ export function App() {
 
   const {
     currentPath,
-    setCurrentPath,
     currentPathRef,
+    searchQuery,
+    handleSearchChange,
+    handleSearchCommit,
+    handleClearSearch,
+    resetNavigationForPoolSwitch,
     currentNav,
     setCurrentNav,
     currentNavRef,
@@ -414,6 +416,9 @@ export function App() {
     onPopStateCloseModals: handlePopStateCloseModals,
   });
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const isSearchActive = searchQuery.trim().length > 0;
+
   const {
     selectedIds,
     setSelectedIds,
@@ -435,6 +440,7 @@ export function App() {
     isSharePoolActive,
     currentNav,
     currentPath,
+    isSearching: isSearchActive,
     files,
     folders,
     trashedFiles,
@@ -703,7 +709,6 @@ export function App() {
     (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => {
       if (currentNavRef.current === 'trash') return;
       const targetPath = getParentDir(normalizeVirtualPath(item.virtualPath));
-      setSearchQuery('');
       handleNavigate(targetPath, { selectedIds: new Set([item.id]) });
       setScrollRequest((prev) => ({
         id: item.id,
@@ -773,7 +778,7 @@ export function App() {
       setClipboard(null);
     },
     onPoolSwitched: () => {
-      setCurrentPath('/');
+      resetNavigationForPoolSwitch();
       setWorkspaceError(null);
       clearSidebarError();
       setIsUploadDrawerOpen(false);
@@ -863,9 +868,10 @@ export function App() {
         isSharePool: isSharePoolActive,
         currentNav,
         currentPath,
+        searchQuery: deferredSearchQuery,
       })
     );
-  }, [activePool?.name, isSharePoolActive, currentNav, currentPath]);
+  }, [activePool?.name, isSharePoolActive, currentNav, currentPath, deferredSearchQuery]);
 
   useEffect(() => {
     if (currentNav === 'trash') {
@@ -1127,9 +1133,7 @@ export function App() {
       safeStorageSet(window.sessionStorage, 'tsubasa-active-pool-id', '1');
     }
     clearWorkspaceState();
-    setSearchQuery('');
-    setCurrentNav('files');
-    setCurrentPath('/');
+    resetNavigationForPoolSwitch({ nav: 'files' });
     setIsMobileOpen(false);
     setExternalChangesAccountId(undefined);
     setStagedFiles([]);
@@ -1154,9 +1158,8 @@ export function App() {
     clearWorkspaceState,
     loadClusterData,
     loadFiles,
+    resetNavigationForPoolSwitch,
     setActivePoolId,
-    setCurrentNav,
-    setCurrentPath,
     skipNextPoolEffectRef,
   ]);
 
@@ -1324,9 +1327,9 @@ export function App() {
       currentPath !== '/' &&
       folders.length === 0
     ) {
-      setCurrentPath('/');
+      handleNavigate('/', { preserveSearch: true, replace: true });
     }
-  }, [activePoolId, currentPath, failedFilesLoadPoolRef, folders.length, loadedFilesPoolId, setCurrentPath]);
+  }, [activePoolId, currentPath, failedFilesLoadPoolRef, folders.length, handleNavigate, loadedFilesPoolId]);
 
   return (
     <div
@@ -1398,7 +1401,9 @@ export function App() {
         <div {...stylex.props(styles.workspaceTopChrome)}>
           <Header
             searchQuery={searchQuery}
-            onSearchChange={setSearchQuery}
+            onSearchChange={handleSearchChange}
+            onSearchCommit={handleSearchCommit}
+            onSearchClear={handleClearSearch}
             theme={themeChoice}
             onThemeChange={handleThemeChange}
             onToggleMobileMenu={handleToggleMobileMenu}
@@ -1410,6 +1415,7 @@ export function App() {
           <ActionPortal
             currentPath={currentPath}
             onNavigatePath={handleNavigatePath}
+            isSearching={isSearchActive}
             onUploadFiles={handleUploadFiles}
             onCreateFolderPrompt={handleOpenNewFolder}
             onSyncAll={handleSyncAll}

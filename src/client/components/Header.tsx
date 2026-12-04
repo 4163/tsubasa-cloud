@@ -9,6 +9,8 @@ import { DEMO_EXTERNAL_LABEL, GITHUB_REPO_URL, getDemoExternalUrl, isEmbeddedDem
 interface HeaderProps {
   searchQuery: string;
   onSearchChange: (query: string) => void;
+  onSearchCommit?: () => void;
+  onSearchClear?: () => void;
   theme: ThemeChoice;
   onThemeChange: (theme: ThemeChoice) => void;
   onToggleMobileMenu?: () => void;
@@ -303,6 +305,8 @@ const styles = stylex.create({
 export function Header({
   searchQuery,
   onSearchChange,
+  onSearchCommit,
+  onSearchClear,
   theme,
   onThemeChange,
   onToggleMobileMenu,
@@ -339,13 +343,26 @@ export function Header({
             aria-label="Search pooled files and directories"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                onSearchCommit?.();
+              } else if (e.key === 'Escape' && searchQuery) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (onSearchClear) {
+                  onSearchClear();
+                } else {
+                  onSearchChange('');
+                }
+              }
+            }}
             {...stylex.props(styles.searchInput)}
           />
           {searchQuery && (
             <button
               type="button"
               {...stylex.props(styles.clearBtn)}
-              onClick={() => onSearchChange('')}
+              onClick={() => (onSearchClear ? onSearchClear() : onSearchChange(''))}
               aria-label="Clear search"
               title="Clear search"
             >

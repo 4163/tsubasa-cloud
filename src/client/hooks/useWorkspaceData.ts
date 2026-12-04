@@ -24,6 +24,7 @@ import {
   readResponseError,
   safeStorageGet,
   safeStorageSet,
+  stripOAuthSearchParams,
 } from '../utils/workspaceHelpers.js';
 
 const lastDiscrepancyScanByPool = new Map<number, number>();
@@ -698,7 +699,7 @@ export function useWorkspaceData({
         Number.isFinite(parsedConflicts) && parsedConflicts > 0 ? parsedConflicts : 0;
       const targetPool =
         Number.isFinite(poolIdParam) && poolIdParam > 0 ? poolIdParam : activePoolIdRef.current;
-      window.history.replaceState({}, '', window.location.pathname);
+      stripOAuthSearchParams();
       void presentAuthorizedAccount({
         accountFilterId: rawAccount,
         targetPool,
