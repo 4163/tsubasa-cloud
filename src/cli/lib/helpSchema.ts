@@ -33,6 +33,22 @@ export interface CliHelpSchema {
   commands: HelpCommandSchema[];
 }
 
+export type ScopedCliHelpSchema =
+  | CliHelpSchema
+  | {
+      name: string;
+      schemaVersion: number;
+      scope: 'command';
+      command: HelpCommandSchema;
+    }
+  | {
+      name: string;
+      schemaVersion: number;
+      scope: 'subcommand';
+      parent: string;
+      command: HelpCommandSchema;
+    };
+
 export const CLI_HELP_SCHEMA: CliHelpSchema = {
   name: 'tsubasa',
   schemaVersion: 1,
@@ -88,10 +104,20 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       flags: [
         { name: '--glob', arg: '<pattern>', description: 'Match item names or paths against a glob pattern.' },
         { name: '--path', arg: '<dir>', description: 'Restrict search to a virtual directory subtree.' },
+        { name: '--account', arg: '<selector>', description: 'Filter results to files stored on one account (auto-selects its pool when --pool is omitted).' },
         { name: '--no-recursive', description: 'Search only direct children of --path.' },
         { name: '--limit', arg: '<n>', description: 'Maximum number of entries to return.' },
         { name: '--cursor', arg: '<afterPath>', description: 'Resume search strictly after the given virtual path.' },
         { name: '--format', arg: '<table|json|jsonl>', description: 'Output format.' },
+      ],
+      notes: [
+        'Passing --account returns only files because folders have no owning account.',
+        'When --account is passed without --pool or <slug>:/path on --path, find targets that account\'s pool automatically.',
+        'Passing --account with a different explicit --pool or <slug>:/path exits 2.',
+      ],
+      examples: [
+        'tsubasa find --account user@example.com ".rar" --json',
+        'tsubasa find --pool archive --path /Music --glob "*.flac"',
       ],
     },
     {
@@ -150,6 +176,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         { name: '--chunk-size', arg: '<bytes>', description: '256 KiB-aligned chunk size for resumable uploads (default 8 MiB).' },
         { name: '--concurrency', arg: '<n>', description: 'Concurrent uploads keeping chunkSize * concurrency <= 32 MiB.' },
         { name: '--size', arg: '<bytes>', description: 'Required exact byte length when reading a single file from stdin (-).' },
+        { name: '--progress-interval', arg: '<ms|s>', description: 'Progress tick interval in ms or s (default 1000ms with --json, 150ms on TTY; 0 disables intermediate ticks).' },
       ],
     },
     {
@@ -157,7 +184,21 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       usage: 'tsubasa download <remote-path> [local-path|-]',
       description: 'Download files or folders with client-side .part resume and hash verification.',
       flags: [
-        { name: '--stdin', description: 'Read newline-delimited remote paths from standard input.' },
+        { name: '--stdin', description: 'Read newline-delimited remote paths from standard input with an optional [local-dir].' },
+        { name: '--progress-interval', arg: '<ms|s>', description: 'Progress tick interval in ms or s (default 1000ms with --json, 150ms on TTY; 0 disables intermediate ticks).' },
+      ],
+      notes: [
+        'Omitted [local-path] writes ./<filename> for a file or ./<folder-name>/ (./<pool-slug>/ for /) for a folder.',
+        'An existing directory, trailing / or \\, multiple sources, or --stdin [local-dir] treats the destination as a directory (default CWD), writing <dir>/<filename> or <dir>/<folder-name>/.',
+        'A single non-directory [local-path] writes a file directly to that path or a folder\'s contents under <local-path>/.',
+        'Folders download recursively by default (-r/--recursive is accepted as a no-op).',
+        'Writes <dest>.part and <dest>.part.meta.json, resumes matching .part files via HTTP Range, verifies byte count and MD5/SHA-256, then atomically renames to <dest> (overwriting any existing file).',
+        'Use - as [local-path] to stream one file to stdout (incompatible with --json, folders, or multiple sources). With --json, stderr emits NDJSON download_* and verify_* events including destPath and partPath.',
+      ],
+      examples: [
+        'tsubasa download archive:/Photos/cat.jpg',
+        'tsubasa download archive:/Backup.rar /mnt/downloads --json --progress-interval 5s',
+        'tsubasa download archive:/Docs/readme.txt -',
       ],
     },
     {
@@ -453,6 +494,44 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
   ],
 };
 
+export function resolveHelpSchema(
+  commandName?: string,
+  subcommandName?: string
+): ScopedCliHelpSchema {
+  if (commandName) {
+    const matched = CLI_HELP_SCHEMA.commands.find((c) => c.name === commandName);
+    if (matched) {
+      if (subcommandName && matched.subcommands) {
+        const sub = matched.subcommands.find((s) => s.name === subcommandName);
+        if (sub) {
+          return {
+            name: CLI_HELP_SCHEMA.name,
+            schemaVersion: CLI_HELP_SCHEMA.schemaVersion,
+            scope: 'subcommand',
+            parent: matched.name,
+            command: sub,
+          };
+        }
+      }
+      return {
+        name: CLI_HELP_SCHEMA.name,
+        schemaVersion: CLI_HELP_SCHEMA.schemaVersion,
+        scope: 'command',
+        command: matched,
+      };
+    }
+  }
+  return CLI_HELP_SCHEMA;
+}
+
 export function serializeHelpSchema(pretty = false): string {
   return JSON.stringify(CLI_HELP_SCHEMA, null, pretty ? 2 : undefined);
+}
+
+export function serializeScopedHelpSchema(
+  commandName?: string,
+  subcommandName?: string,
+  pretty = false
+): string {
+  return JSON.stringify(resolveHelpSchema(commandName, subcommandName), null, pretty ? 2 : undefined);
 }

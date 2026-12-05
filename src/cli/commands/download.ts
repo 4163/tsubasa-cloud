@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   emitSuccess,
+  readFlagValue,
   readStdinLines,
   resolveRemoteTarget,
   throwHttpError,
@@ -11,7 +12,14 @@ import {
 } from '../context.js';
 import { detectHashAlgorithm } from '../lib/chunks.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
-import { formatBytes, formatStderrEvent, renderProgressBar } from '../lib/format.js';
+import {
+  formatBytes,
+  formatDuration,
+  formatStderrEvent,
+  parseProgressIntervalMs,
+  renderProgressBar,
+  resolveProgressIntervalMs,
+} from '../lib/format.js';
 
 interface StatFileItem {
   id: string;
@@ -179,16 +187,49 @@ function metaMatches(meta: PartSidecarMeta, file: StatFileItem): boolean {
 
 async function computeFileHash(
   filePath: string,
-  algorithm: 'md5' | 'sha256'
+  algorithm: 'md5' | 'sha256',
+  onProgress?: (bytesRead: number) => void
 ): Promise<string> {
   const hash = createHash(algorithm);
+  let bytesRead = 0;
   await new Promise<void>((resolve, reject) => {
     const stream = fs.createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('data', (chunk) => {
+      hash.update(chunk);
+      bytesRead += chunk.length;
+      onProgress?.(bytesRead);
+    });
     stream.on('error', reject);
     stream.on('end', resolve);
   });
   return hash.digest('hex').toLowerCase();
+}
+
+function emitDownloadStart(
+  ctx: CliContext,
+  opts: {
+    fileId: string;
+    virtualPath: string;
+    destPath: string;
+    partPath: string;
+    totalBytes: number;
+    resumedFromBytes: number;
+  }
+): void {
+  if (ctx.flags.quiet || !ctx.flags.json) {
+    return;
+  }
+  ctx.stderr.write(
+    formatStderrEvent({
+      event: 'download_start',
+      fileId: opts.fileId,
+      virtualPath: opts.virtualPath,
+      destPath: opts.destPath,
+      partPath: opts.partPath,
+      totalBytes: opts.totalBytes,
+      resumedFromBytes: opts.resumedFromBytes,
+    })
+  );
 }
 
 function emitProgress(
@@ -196,6 +237,8 @@ function emitProgress(
   opts: {
     fileId: string;
     virtualPath: string;
+    destPath: string;
+    partPath: string;
     label: string;
     currentBytes: number;
     totalBytes: number;
@@ -212,6 +255,8 @@ function emitProgress(
         event: opts.done ? 'download_complete' : 'download_progress',
         fileId: opts.fileId,
         virtualPath: opts.virtualPath,
+        destPath: opts.destPath,
+        partPath: opts.partPath,
         currentBytes: opts.currentBytes,
         totalBytes: opts.totalBytes,
         speedBytesPerSec: Math.round(opts.speedBytesPerSec),
@@ -230,6 +275,139 @@ function emitProgress(
   } else if (opts.done) {
     ctx.stderr.write(
       `${opts.label}: ${formatBytes(opts.currentBytes)} (${Math.round(opts.speedBytesPerSec)} B/s)\n`
+    );
+  }
+}
+
+function emitVerifyStart(
+  ctx: CliContext,
+  opts: {
+    fileId: string;
+    virtualPath: string;
+    destPath: string;
+    partPath: string;
+    label: string;
+    algorithm: 'md5' | 'sha256' | null;
+    totalBytes: number;
+  }
+): void {
+  if (ctx.flags.quiet) {
+    return;
+  }
+  if (ctx.flags.json) {
+    ctx.stderr.write(
+      formatStderrEvent({
+        event: 'verify_start',
+        fileId: opts.fileId,
+        virtualPath: opts.virtualPath,
+        destPath: opts.destPath,
+        partPath: opts.partPath,
+        algorithm: opts.algorithm,
+        totalBytes: opts.totalBytes,
+      })
+    );
+    return;
+  }
+  if (!ctx.stderr.isTTY && opts.algorithm) {
+    ctx.stderr.write(`Verifying ${opts.label} (${opts.algorithm})...\n`);
+  }
+}
+
+function emitVerifyProgress(
+  ctx: CliContext,
+  opts: {
+    fileId: string;
+    virtualPath: string;
+    destPath: string;
+    partPath: string;
+    label: string;
+    algorithm: 'md5' | 'sha256';
+    currentBytes: number;
+    totalBytes: number;
+    speedBytesPerSec: number;
+  }
+): void {
+  if (ctx.flags.quiet) {
+    return;
+  }
+  if (ctx.flags.json) {
+    ctx.stderr.write(
+      formatStderrEvent({
+        event: 'verify_progress',
+        fileId: opts.fileId,
+        virtualPath: opts.virtualPath,
+        destPath: opts.destPath,
+        partPath: opts.partPath,
+        algorithm: opts.algorithm,
+        currentBytes: opts.currentBytes,
+        totalBytes: opts.totalBytes,
+        speedBytesPerSec: Math.round(opts.speedBytesPerSec),
+      })
+    );
+    return;
+  }
+  if (ctx.stderr.isTTY) {
+    const bar = renderProgressBar({
+      current: opts.currentBytes,
+      total: opts.totalBytes,
+      label: `Verifying ${opts.label}`,
+      speedBytesPerSec: opts.speedBytesPerSec,
+    });
+    ctx.stderr.write(`\r${bar}`);
+  }
+}
+
+function emitVerifyComplete(
+  ctx: CliContext,
+  opts: {
+    fileId: string;
+    virtualPath: string;
+    destPath: string;
+    partPath: string;
+    label: string;
+    algorithm: 'md5' | 'sha256' | null;
+    currentBytes: number;
+    totalBytes: number;
+    speedBytesPerSec: number;
+    hashVerified: boolean;
+    durationMs: number;
+  }
+): void {
+  if (ctx.flags.quiet) {
+    return;
+  }
+  if (ctx.flags.json) {
+    ctx.stderr.write(
+      formatStderrEvent({
+        event: 'verify_complete',
+        fileId: opts.fileId,
+        virtualPath: opts.virtualPath,
+        destPath: opts.destPath,
+        partPath: opts.partPath,
+        algorithm: opts.algorithm,
+        currentBytes: opts.currentBytes,
+        totalBytes: opts.totalBytes,
+        speedBytesPerSec: Math.round(opts.speedBytesPerSec),
+        hashVerified: opts.hashVerified,
+        durationMs: opts.durationMs,
+      })
+    );
+    return;
+  }
+  if (!opts.algorithm) {
+    return;
+  }
+  if (ctx.stderr.isTTY) {
+    const bar = renderProgressBar({
+      current: opts.currentBytes,
+      total: opts.totalBytes,
+      label: `Verifying ${opts.label}`,
+      speedBytesPerSec: opts.speedBytesPerSec,
+    });
+    ctx.stderr.write(`\r${bar}\n`);
+  } else {
+    ctx.stderr.write(
+      `Verified ${opts.label} (${opts.algorithm}, ${formatDuration(opts.durationMs)})\n`
     );
   }
 }
@@ -328,10 +506,12 @@ async function downloadToStdout(ctx: CliContext, file: StatFileItem): Promise<vo
 
 async function verifyCompletedPart(
   ctx: CliContext,
+  destPath: string,
   partPath: string,
   file: StatFileItem,
   expectedSize: number,
-  expectedHash: string | null
+  expectedHash: string | null,
+  progressIntervalMs: number
 ): Promise<boolean> {
   const actualSize = fs.statSync(partPath).size;
   if (actualSize !== expectedSize) {
@@ -343,11 +523,33 @@ async function verifyCompletedPart(
   }
 
   if (!expectedHash) {
-    if (!ctx.flags.quiet) {
+    emitVerifyStart(ctx, {
+      fileId: file.id,
+      virtualPath: file.virtualPath,
+      destPath,
+      partPath,
+      label: file.name,
+      algorithm: null,
+      totalBytes: actualSize,
+    });
+    if (!ctx.flags.quiet && !ctx.flags.json) {
       ctx.stderr.write(
         `Warning: '${file.virtualPath}' has no stored hash; verified byte count (${actualSize} B) only.\n`
       );
     }
+    emitVerifyComplete(ctx, {
+      fileId: file.id,
+      virtualPath: file.virtualPath,
+      destPath,
+      partPath,
+      label: file.name,
+      algorithm: null,
+      currentBytes: actualSize,
+      totalBytes: actualSize,
+      speedBytesPerSec: 0,
+      hashVerified: false,
+      durationMs: 0,
+    });
     return false;
   }
 
@@ -360,7 +562,43 @@ async function verifyCompletedPart(
     );
   }
 
-  const actualHash = await computeFileHash(partPath, algo);
+  const verifyStartedAt = Date.now();
+  let lastVerifyProgressAt = verifyStartedAt;
+
+  emitVerifyStart(ctx, {
+    fileId: file.id,
+    virtualPath: file.virtualPath,
+    destPath,
+    partPath,
+    label: file.name,
+    algorithm: algo,
+    totalBytes: expectedSize,
+  });
+
+  const actualHash = await computeFileHash(
+    partPath,
+    algo,
+    progressIntervalMs > 0 && expectedSize > 0
+      ? (verifiedBytes) => {
+          const now = Date.now();
+          if (now - lastVerifyProgressAt >= progressIntervalMs) {
+            const elapsedSec = Math.max(0.001, (now - verifyStartedAt) / 1000);
+            emitVerifyProgress(ctx, {
+              fileId: file.id,
+              virtualPath: file.virtualPath,
+              destPath,
+              partPath,
+              label: file.name,
+              algorithm: algo,
+              currentBytes: verifiedBytes,
+              totalBytes: expectedSize,
+              speedBytesPerSec: verifiedBytes / elapsedSec,
+            });
+            lastVerifyProgressAt = now;
+          }
+        }
+      : undefined
+  );
   if (actualHash !== expectedHash.toLowerCase()) {
     throw new CliError(
       'RUNTIME_ERROR',
@@ -369,12 +607,29 @@ async function verifyCompletedPart(
     );
   }
 
+  const durationMs = Math.max(0, Date.now() - verifyStartedAt);
+  const totalElapsedSec = Math.max(0.001, durationMs / 1000);
+  emitVerifyComplete(ctx, {
+    fileId: file.id,
+    virtualPath: file.virtualPath,
+    destPath,
+    partPath,
+    label: file.name,
+    algorithm: algo,
+    currentBytes: expectedSize,
+    totalBytes: expectedSize,
+    speedBytesPerSec: expectedSize / totalElapsedSec,
+    hashVerified: true,
+    durationMs,
+  });
+
   return true;
 }
 
 async function downloadFileResumable(
   ctx: CliContext,
-  task: DownloadTask
+  task: DownloadTask,
+  progressIntervalMs: number
 ): Promise<DownloadResultItem> {
   const { pool, file, destPath } = task;
   const destDir = path.dirname(destPath);
@@ -394,10 +649,12 @@ async function downloadFileResumable(
       try {
         const hashVerified = await verifyCompletedPart(
           ctx,
+          destPath,
           partPath,
           file,
           file.sizeBytes,
-          file.hash ?? null
+          file.hash ?? null,
+          progressIntervalMs
         );
         alreadyValid = true;
         fs.renameSync(partPath, destPath);
@@ -475,7 +732,16 @@ async function downloadFileResumable(
 
   let currentBytes = effectiveOffset;
   const startedAt = Date.now();
-  let lastProgressAt = 0;
+  let lastProgressAt = startedAt;
+
+  emitDownloadStart(ctx, {
+    fileId: file.id,
+    virtualPath: file.virtualPath,
+    destPath,
+    partPath,
+    totalBytes: expectedSize,
+    resumedFromBytes: effectiveOffset,
+  });
 
   const writeStream = fs.createWriteStream(partPath, {
     flags: appendMode ? 'a' : 'w',
@@ -491,19 +757,23 @@ async function downloadFileResumable(
           if (value && value.byteLength > 0) {
             await writeChunkToStream(writeStream, value);
             currentBytes += value.byteLength;
-            const now = Date.now();
-            if (now - lastProgressAt >= 150) {
-              const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-              const speed = (currentBytes - effectiveOffset) / elapsedSec;
-              emitProgress(ctx, {
-                fileId: file.id,
-                virtualPath: file.virtualPath,
-                label: file.name,
-                currentBytes,
-                totalBytes: expectedSize,
-                speedBytesPerSec: speed,
-              });
-              lastProgressAt = now;
+            if (progressIntervalMs > 0) {
+              const now = Date.now();
+              if (now - lastProgressAt >= progressIntervalMs) {
+                const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+                const speed = (currentBytes - effectiveOffset) / elapsedSec;
+                emitProgress(ctx, {
+                  fileId: file.id,
+                  virtualPath: file.virtualPath,
+                  destPath,
+                  partPath,
+                  label: file.name,
+                  currentBytes,
+                  totalBytes: expectedSize,
+                  speedBytesPerSec: speed,
+                });
+                lastProgressAt = now;
+              }
             }
           }
         }
@@ -526,6 +796,8 @@ async function downloadFileResumable(
   emitProgress(ctx, {
     fileId: file.id,
     virtualPath: file.virtualPath,
+    destPath,
+    partPath,
     label: file.name,
     currentBytes,
     totalBytes: expectedSize,
@@ -535,10 +807,12 @@ async function downloadFileResumable(
 
   const hashVerified = await verifyCompletedPart(
     ctx,
+    destPath,
     partPath,
     file,
     expectedSize,
-    expectedHash
+    expectedHash,
+    progressIntervalMs
   );
 
   fs.renameSync(partPath, destPath);
@@ -559,14 +833,31 @@ async function downloadFileResumable(
 
 export async function handleDownload(ctx: CliContext, args: string[]): Promise<void> {
   let useStdin = false;
+  let progressIntervalOverrideMs: number | undefined;
   const positionals: string[] = [];
 
-  for (const token of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
     if (token === '--stdin') {
       useStdin = true;
       continue;
     }
     if (token === '-r' || token === '--recursive') {
+      continue;
+    }
+    if (token === '--progress-interval') {
+      progressIntervalOverrideMs = parseProgressIntervalMs(
+        readFlagValue(args, i, '--progress-interval'),
+        '--progress-interval'
+      );
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--progress-interval=')) {
+      progressIntervalOverrideMs = parseProgressIntervalMs(
+        token.slice('--progress-interval='.length),
+        '--progress-interval'
+      );
       continue;
     }
     if (token.startsWith('-') && token !== '-') {
@@ -736,9 +1027,13 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
     return;
   }
 
+  const progressIntervalMs = resolveProgressIntervalMs(
+    { json: ctx.flags.json },
+    progressIntervalOverrideMs
+  );
   const downloaded: DownloadResultItem[] = [];
   for (const task of tasks) {
-    downloaded.push(await downloadFileResumable(ctx, task));
+    downloaded.push(await downloadFileResumable(ctx, task, progressIntervalMs));
   }
 
   const totalBytes = downloaded.reduce((sum, d) => sum + d.sizeBytes, 0);

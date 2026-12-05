@@ -1,3 +1,8 @@
+import { CliError, EXIT_CODES } from './errors.js';
+
+export const DEFAULT_JSON_PROGRESS_INTERVAL_MS = 1000;
+export const DEFAULT_TTY_PROGRESS_INTERVAL_MS = 150;
+
 export interface TableColumn<T> {
   key: string;
   header: string;
@@ -194,4 +199,38 @@ export function renderProgressBar(progress: {
 
 export function formatStderrEvent(event: Record<string, unknown>): string {
   return `${JSON.stringify({ ts: Date.now(), ...event })}\n`;
+}
+
+export function parseProgressIntervalMs(raw: string, flagName = '--progress-interval'): number {
+  const trimmed = raw.trim();
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|s)?$/i.exec(trimmed);
+  if (!match) {
+    throw new CliError(
+      'USAGE_ERROR',
+      `Invalid interval '${raw}' for ${flagName}. Expected non-negative <ms|s> (for example, 1000, 500ms, 5s, or 0).`,
+      { exitCode: EXIT_CODES.USAGE }
+    );
+  }
+  const num = Number(match[1]);
+  const unit = (match[2] ?? 'ms').toLowerCase();
+  const mult = unit === 's' ? 1000 : 1;
+  const ms = Math.round(num * mult);
+  if (!Number.isSafeInteger(ms) || ms < 0) {
+    throw new CliError(
+      'USAGE_ERROR',
+      `Invalid interval '${raw}' for ${flagName}. Expected non-negative <ms|s> (for example, 1000, 500ms, 5s, or 0).`,
+      { exitCode: EXIT_CODES.USAGE }
+    );
+  }
+  return ms;
+}
+
+export function resolveProgressIntervalMs(
+  opts: { json: boolean },
+  overrideMs?: number
+): number {
+  if (overrideMs !== undefined) {
+    return overrideMs;
+  }
+  return opts.json ? DEFAULT_JSON_PROGRESS_INTERVAL_MS : DEFAULT_TTY_PROGRESS_INTERVAL_MS;
 }

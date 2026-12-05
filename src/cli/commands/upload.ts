@@ -20,8 +20,10 @@ import { CliError, EXIT_CODES } from '../lib/errors.js';
 import {
   formatBytes,
   formatStderrEvent,
+  parseProgressIntervalMs,
   renderProgressBar,
   renderTable,
+  resolveProgressIntervalMs,
 } from '../lib/format.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 
@@ -444,8 +446,13 @@ async function streamLocalChunksForJob(
     totalBytes: number;
     chunkSizeBytes: number;
     initialOffset: number;
+    progressIntervalMs?: number;
   }
 ): Promise<ChunkUploadResponse> {
+  const progressIntervalMs = resolveProgressIntervalMs(
+    { json: ctx.flags.json },
+    opts.progressIntervalMs
+  );
   let offset = opts.initialOffset;
   let restartedOnce = false;
 
@@ -453,7 +460,7 @@ async function streamLocalChunksForJob(
     const hasher = await hashLocalFilePrefix(opts.localPath, offset);
     const startedAt = Date.now();
     const startOffset = offset;
-    let lastProgressAt = 0;
+    let lastProgressAt = startedAt;
 
     if (opts.totalBytes === 0) {
       const emptyHash = hasher.digest('hex').toLowerCase();
@@ -507,7 +514,7 @@ async function streamLocalChunksForJob(
 
         current = res.offsetBytes;
         const now = Date.now();
-        if (res.completed || now - lastProgressAt >= 150) {
+        if (res.completed || (progressIntervalMs > 0 && now - lastProgressAt >= progressIntervalMs)) {
           const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
           emitUploadProgress(ctx, {
             jobId: opts.jobId,
@@ -635,7 +642,8 @@ async function uploadResumableLocalFile(
   poolId: number,
   candidate: LocalUploadCandidate,
   conflictMode: UploadConflictPolicy,
-  chunkSizeBytes: number
+  chunkSizeBytes: number,
+  progressIntervalMs?: number
 ): Promise<UploadFileResult> {
   const initRes = await ctx.transport.requestJson<InitUploadResponse>('/api/transfers/upload', {
     method: 'POST',
@@ -673,6 +681,7 @@ async function uploadResumableLocalFile(
     totalBytes: candidate.sizeBytes,
     chunkSizeBytes: initRes.chunkSizeBytes ?? chunkSizeBytes,
     initialOffset: initRes.offsetBytes ?? 0,
+    progressIntervalMs,
   });
 
   const fileObj = chunkRes.file as { id?: string; virtualPath?: string; accountId?: string } | undefined;
@@ -696,7 +705,8 @@ async function uploadFromStdin(
   virtualPath: string,
   sizeBytes: number,
   conflictMode: UploadConflictPolicy,
-  chunkSizeBytes: number
+  chunkSizeBytes: number,
+  progressIntervalMs?: number
 ): Promise<UploadFileResult> {
   if (sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
     if (conflictMode === 'skip') {
@@ -778,6 +788,10 @@ async function uploadFromStdin(
     };
   }
 
+  const resolvedProgressIntervalMs = resolveProgressIntervalMs(
+    { json: ctx.flags.json },
+    progressIntervalMs
+  );
   const jobId = initRes.jobId as string;
   const effectiveChunk = initRes.chunkSizeBytes ?? chunkSizeBytes;
   const hasher = createHash('md5');
@@ -785,6 +799,7 @@ async function uploadFromStdin(
   let pendingLen = 0;
   let sentBytes = 0;
   const startedAt = Date.now();
+  let lastProgressAt = startedAt;
 
   const flushChunk = async (buf: Buffer, isFinal: boolean): Promise<ChunkUploadResponse> => {
     hasher.update(buf);
@@ -806,16 +821,23 @@ async function uploadFromStdin(
       }
     );
     sentBytes = res.offsetBytes;
-    const elapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
-    emitUploadProgress(ctx, {
-      jobId,
-      virtualPath: initRes.virtualPath,
-      label: path.posix.basename(virtualPath),
-      currentBytes: sentBytes,
-      totalBytes: sizeBytes,
-      speedBytesPerSec: sentBytes / elapsedSec,
-      done: res.completed,
-    });
+    const now = Date.now();
+    if (
+      res.completed ||
+      (resolvedProgressIntervalMs > 0 && now - lastProgressAt >= resolvedProgressIntervalMs)
+    ) {
+      const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+      emitUploadProgress(ctx, {
+        jobId,
+        virtualPath: initRes.virtualPath,
+        label: path.posix.basename(virtualPath),
+        currentBytes: sentBytes,
+        totalBytes: sizeBytes,
+        speedBytesPerSec: sentBytes / elapsedSec,
+        done: res.completed,
+      });
+      lastProgressAt = now;
+    }
     return res;
   };
 
@@ -938,6 +960,7 @@ async function runUploadImpl(
   let chunkSizeBytes = DEFAULT_CHUNK_SIZE_BYTES;
   let concurrency = 2;
   let declaredSize: number | undefined;
+  let progressIntervalOverrideMs: number | undefined;
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
@@ -996,6 +1019,21 @@ async function runUploadImpl(
     }
     if (token.startsWith('--size=')) {
       declaredSize = parseByteSizeFlag(token.slice('--size='.length), '--size');
+      continue;
+    }
+    if (token === '--progress-interval') {
+      progressIntervalOverrideMs = parseProgressIntervalMs(
+        readFlagValue(args, i, '--progress-interval'),
+        '--progress-interval'
+      );
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--progress-interval=')) {
+      progressIntervalOverrideMs = parseProgressIntervalMs(
+        token.slice('--progress-interval='.length),
+        '--progress-interval'
+      );
       continue;
     }
     if (token.startsWith('-') && token !== '-') {
@@ -1081,7 +1119,8 @@ async function runUploadImpl(
       destVirtualBase,
       declaredSize,
       conflictMode,
-      chunkSizeBytes
+      chunkSizeBytes,
+      progressIntervalOverrideMs
     );
     emitSuccess(
       ctx,
@@ -1150,7 +1189,8 @@ async function runUploadImpl(
             pool.id,
             candidate,
             conflictMode,
-            chunkSizeBytes
+            chunkSizeBytes,
+            progressIntervalOverrideMs
           );
         }
       }

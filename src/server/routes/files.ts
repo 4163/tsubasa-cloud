@@ -736,6 +736,7 @@ const router = new Hono()
 
     const q = c.req.query('q')?.trim() ?? '';
     const glob = c.req.query('glob')?.trim() ?? '';
+    const accountId = c.req.query('accountId')?.trim() || '';
     const rawPath = c.req.query('path')?.trim() || '/';
     const normPath = normalizeVirtualPath(rawPath);
     const recursive = c.req.query('recursive') !== 'false' && c.req.query('recursive') !== '0';
@@ -802,26 +803,28 @@ const router = new Hono()
     const sqlLimit = hasTextFilter ? null : limit + 1;
     const limitClause = sqlLimit !== null ? ' LIMIT ?' : '';
 
-    let folderStmt: ReturnType<typeof sqlite.prepare<unknown[], FolderFindRow>>;
-    let folderParams: unknown[];
+    let folderStmt: ReturnType<typeof sqlite.prepare<unknown[], FolderFindRow>> | null = null;
+    let folderParams: unknown[] = [];
     let fileStmt: ReturnType<typeof sqlite.prepare<unknown[], FileFindRow>>;
     let fileParams: unknown[];
 
     if (!recursive) {
       const targetFolderId = normPath === '/' ? null : formatFolderId(poolId, normPath);
-      folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
-        `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
-         FROM folders
-         WHERE pool_id = ? AND ${targetFolderId === null ? 'parent_folder_id IS NULL' : 'parent_folder_id = ?'}
-           ${afterPath ? 'AND virtual_path > ?' : ''}
-         ORDER BY virtual_path ASC${limitClause}`
-      );
-      folderParams = [
-        poolId,
-        ...(targetFolderId !== null ? [targetFolderId] : []),
-        ...(afterPath ? [afterPath] : []),
-        ...(sqlLimit !== null ? [sqlLimit] : []),
-      ];
+      if (!accountId) {
+        folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
+          `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
+           FROM folders
+           WHERE pool_id = ? AND ${targetFolderId === null ? 'parent_folder_id IS NULL' : 'parent_folder_id = ?'}
+             ${afterPath ? 'AND virtual_path > ?' : ''}
+           ORDER BY virtual_path ASC${limitClause}`
+        );
+        folderParams = [
+          poolId,
+          ...(targetFolderId !== null ? [targetFolderId] : []),
+          ...(afterPath ? [afterPath] : []),
+          ...(sqlLimit !== null ? [sqlLimit] : []),
+        ];
+      }
 
       // Use files_folder_idx directly when listing a non-root directory (+pool_id prevents
       // SQLite from scanning the entire pool via files_pool_trashed_path_idx to avoid a small sort).
@@ -830,11 +833,13 @@ const router = new Hono()
           ? `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
              FROM files
              WHERE folder_id = ? AND +pool_id = ? AND is_trashed = 0
+               ${accountId ? 'AND account_id = ?' : ''}
                ${afterPath ? 'AND virtual_path > ?' : ''}
              ORDER BY virtual_path ASC${limitClause}`
           : `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
              FROM files
              WHERE pool_id = ? AND is_trashed = 0 AND folder_id IS NULL
+               ${accountId ? 'AND account_id = ?' : ''}
                ${afterPath ? 'AND virtual_path > ?' : ''}
              ORDER BY virtual_path ASC${limitClause}`
       );
@@ -843,11 +848,13 @@ const router = new Hono()
           ? [
               targetFolderId,
               poolId,
+              ...(accountId ? [accountId] : []),
               ...(afterPath ? [afterPath] : []),
               ...(sqlLimit !== null ? [sqlLimit] : []),
             ]
           : [
               poolId,
+              ...(accountId ? [accountId] : []),
               ...(afterPath ? [afterPath] : []),
               ...(sqlLimit !== null ? [sqlLimit] : []),
             ];
@@ -856,37 +863,52 @@ const router = new Hono()
       const effectiveLower = afterPath && afterPath > lower ? afterPath : lower;
       const cmp = afterPath && afterPath >= lower ? '>' : '>=';
 
-      folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
-        `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
-         FROM folders
-         WHERE pool_id = ? AND virtual_path ${cmp} ? AND virtual_path < ?
-         ORDER BY virtual_path ASC${limitClause}`
-      );
-      folderParams = [poolId, effectiveLower, upper, ...(sqlLimit !== null ? [sqlLimit] : [])];
+      if (!accountId) {
+        folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
+          `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
+           FROM folders
+           WHERE pool_id = ? AND virtual_path ${cmp} ? AND virtual_path < ?
+           ORDER BY virtual_path ASC${limitClause}`
+        );
+        folderParams = [poolId, effectiveLower, upper, ...(sqlLimit !== null ? [sqlLimit] : [])];
+      }
 
       fileStmt = sqlite.prepare<unknown[], FileFindRow>(
         `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
          FROM files
-         WHERE pool_id = ? AND is_trashed = 0 AND virtual_path ${cmp} ? AND virtual_path < ?
+         WHERE pool_id = ? AND is_trashed = 0 ${accountId ? 'AND account_id = ?' : ''} AND virtual_path ${cmp} ? AND virtual_path < ?
          ORDER BY virtual_path ASC${limitClause}`
       );
-      fileParams = [poolId, effectiveLower, upper, ...(sqlLimit !== null ? [sqlLimit] : [])];
+      fileParams = [
+        poolId,
+        ...(accountId ? [accountId] : []),
+        effectiveLower,
+        upper,
+        ...(sqlLimit !== null ? [sqlLimit] : []),
+      ];
     } else {
-      folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
-        `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
-         FROM folders
-         WHERE pool_id = ? ${afterPath ? 'AND virtual_path > ?' : ''}
-         ORDER BY virtual_path ASC${limitClause}`
-      );
-      folderParams = [poolId, ...(afterPath ? [afterPath] : []), ...(sqlLimit !== null ? [sqlLimit] : [])];
+      if (!accountId) {
+        folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
+          `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt
+           FROM folders
+           WHERE pool_id = ? ${afterPath ? 'AND virtual_path > ?' : ''}
+           ORDER BY virtual_path ASC${limitClause}`
+        );
+        folderParams = [poolId, ...(afterPath ? [afterPath] : []), ...(sqlLimit !== null ? [sqlLimit] : [])];
+      }
 
       fileStmt = sqlite.prepare<unknown[], FileFindRow>(
         `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
          FROM files
-         WHERE pool_id = ? AND is_trashed = 0 ${afterPath ? 'AND virtual_path > ?' : ''}
+         WHERE pool_id = ? AND is_trashed = 0 ${accountId ? 'AND account_id = ?' : ''} ${afterPath ? 'AND virtual_path > ?' : ''}
          ORDER BY virtual_path ASC${limitClause}`
       );
-      fileParams = [poolId, ...(afterPath ? [afterPath] : []), ...(sqlLimit !== null ? [sqlLimit] : [])];
+      fileParams = [
+        poolId,
+        ...(accountId ? [accountId] : []),
+        ...(afterPath ? [afterPath] : []),
+        ...(sqlLimit !== null ? [sqlLimit] : []),
+      ];
     }
 
     const merged: FindItem[] = [];
@@ -894,23 +916,25 @@ const router = new Hono()
 
     // Stream both sorted iterators and collect at most limit + 1 matching items per table
     // so large catalogs are never materialized in memory.
-    let folderMatches = 0;
-    for (const raw of folderStmt.iterate(...folderParams)) {
-      const f = raw as FolderFindRow;
-      if (matchesFilter(f.name, f.virtualPath)) {
-        merged.push({
-          kind: 'folder',
-          id: f.id,
-          poolId: f.poolId,
-          virtualPath: f.virtualPath,
-          name: f.name,
-          sizeBytes: null,
-          mimeType: null,
-          accountId: null,
-          updatedAt: f.updatedAt,
-        });
-        folderMatches += 1;
-        if (folderMatches >= maxCollect) break;
+    if (folderStmt) {
+      let folderMatches = 0;
+      for (const raw of folderStmt.iterate(...folderParams)) {
+        const f = raw as FolderFindRow;
+        if (matchesFilter(f.name, f.virtualPath)) {
+          merged.push({
+            kind: 'folder',
+            id: f.id,
+            poolId: f.poolId,
+            virtualPath: f.virtualPath,
+            name: f.name,
+            sizeBytes: null,
+            mimeType: null,
+            accountId: null,
+            updatedAt: f.updatedAt,
+          });
+          folderMatches += 1;
+          if (folderMatches >= maxCollect) break;
+        }
       }
     }
 
@@ -947,6 +971,7 @@ const router = new Hono()
     return c.json({
       poolId,
       path: normPath,
+      ...(accountId ? { accountId } : {}),
       items,
       nextCursor,
       hasMore,

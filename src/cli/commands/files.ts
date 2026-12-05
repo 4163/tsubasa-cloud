@@ -25,6 +25,7 @@ import {
 } from '../lib/jobWaiter.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 import { parseRemoteSelector } from '../lib/selectors.js';
+import { resolveAccountArg } from './accounts.js';
 
 interface AccountListItem {
   accountId: string;
@@ -526,6 +527,7 @@ export async function handleStat(ctx: CliContext, args: string[]): Promise<void>
 export async function handleFind(ctx: CliContext, args: string[]): Promise<void> {
   let glob: string | undefined;
   let scopePath = '/';
+  let accountSelector: string | undefined;
   let limit = 100;
   let cursor: string | undefined;
   let recursive = true;
@@ -534,6 +536,27 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
+    if (token === '--account') {
+      const value = readFlagValue(args, i, '--account').trim();
+      if (!value) {
+        throw new CliError('USAGE_ERROR', 'Flag --account requires a non-empty value.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      accountSelector = value;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--account=')) {
+      const value = token.slice('--account='.length).trim();
+      if (!value) {
+        throw new CliError('USAGE_ERROR', 'Flag --account requires a non-empty value.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      accountSelector = value;
+      continue;
+    }
     if (token === '--glob') {
       glob = readFlagValue(args, i, '--glob');
       i += 1;
@@ -610,7 +633,21 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
   }
 
   const query = positionals[0] ?? '';
-  const { pool, path: virtualPath } = await resolveRemoteTarget(ctx, scopePath);
+  const resolvedAccount = accountSelector ? await resolveAccountArg(ctx, accountSelector) : null;
+  const parsedScope = parseRemoteSelector(scopePath);
+  const hasExplicitPool = Boolean(parsedScope.isRemote && parsedScope.pool) || Boolean(ctx.flags.pool?.trim());
+  const { pool, path: virtualPath } =
+    resolvedAccount && !hasExplicitPool
+      ? await resolveRemoteTarget(ctx, scopePath, { explicitPool: String(resolvedAccount.poolId) })
+      : await resolveRemoteTarget(ctx, scopePath);
+
+  if (resolvedAccount && resolvedAccount.poolId !== pool.id) {
+    throw new CliError(
+      'VALIDATION_ERROR',
+      `Account ${resolvedAccount.accountRef} belongs to pool ${resolvedAccount.poolId}, not pool '${pool.slug}' (${pool.id}).`,
+      { exitCode: EXIT_CODES.USAGE }
+    );
+  }
 
   const params = new URLSearchParams({
     poolId: String(pool.id),
@@ -620,6 +657,7 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
   });
   if (query) params.set('q', query);
   if (glob) params.set('glob', glob);
+  if (resolvedAccount) params.set('accountId', resolvedAccount.accountId);
   if (cursor) params.set('afterPath', cursor);
 
   const res = await ctx.transport.requestJson<FindResponse>(`/api/items/find?${params.toString()}`);
@@ -633,6 +671,9 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
   const payload = {
     poolId: pool.id,
     poolSlug: pool.slug,
+    ...(resolvedAccount
+      ? { accountId: resolvedAccount.accountId, accountRef: resolvedAccount.accountRef }
+      : {}),
     query: query || null,
     glob: glob ?? null,
     path: virtualPath,

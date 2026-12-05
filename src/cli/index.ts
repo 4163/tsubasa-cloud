@@ -9,7 +9,7 @@ import { createCliTransport, createProbeOnlyTransport } from './transport.js';
 import { CliError, EXIT_CODES, formatCliError } from './lib/errors.js';
 import {
   CLI_HELP_SCHEMA,
-  serializeHelpSchema,
+  serializeScopedHelpSchema,
   type HelpCommandSchema,
   type HelpFlagSchema,
 } from './lib/helpSchema.js';
@@ -249,7 +249,7 @@ async function main(): Promise<void> {
 
     if (flags.help || args.length === 0) {
       if (flags.json) {
-        process.stdout.write(`${serializeHelpSchema(true)}\n`);
+        process.stdout.write(`${serializeScopedHelpSchema(args[0], args[1], true)}\n`);
       } else {
         process.stdout.write(renderHumanHelp(args[0], args[1]));
       }

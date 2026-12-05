@@ -29,7 +29,7 @@ tsubasa <command>
 | `import` | `drive`, `tokens list`, `tokens clear` |
 | `plan` | `upload`, `import-drive` |
 
-> **Command help and schema:** Run `tsubasa <command> --help` or `tsubasa <command> <subcommand> --help` for flags, notes, and examples. Run `tsubasa --help --json` for the static JSON schema of all commands, flags, and exit codes.
+> **Command help and schema.** Run `tsubasa <command> --help` or `tsubasa <command> <subcommand> --help` for flags, notes, and examples. Add `--json` to scope the JSON schema to that command or subcommand, or run `tsubasa --help --json` for the full schema.
 
 ## Global flags and selectors
 
@@ -60,12 +60,14 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 - **Folder moves.** `mv` nests a folder inside an existing destination folder by default. Pass `--merge` to merge a single folder into an existing destination folder, or target the parent folder. Pass `--dry-run` to preview descendant counts, resolved paths, headroom, collisions, and self-nesting warnings.
 - **Account evacuation.** `account evacuate <account>` moves all files off an account and disables it by default. Pass `--to <account>` to target one active account in the same pool, `--keep-enabled` to keep the source enabled, or `--dry-run` to preview receiving headroom.
 - **Job inspection and retry.** `job status <job-id>` prints per-target account totals, failed items, and paginated rows via `--limit`, `--offset`, `--status`, `--failed`, and `--follow`. Run `job resume <job-id>` to retry failed or paused items.
+- **Account-scoped search.** `find --account <selector>` returns only files stored on that account and selects its pool automatically when `--pool` and `<slug>:/path` are omitted.
 - **Scoped audits.** `audit --pool <id|slug>` isolates both `--local` and `--remote` checks to that pool.
 
 ## Transfers and external import
 
-- **Uploads.** Files `<= 5 MiB` use single-shot `POST /api/files/upload` with MD5 verification. Larger files use resumable chunks (default `8 MiB`, `--chunk-size` in `256 KiB` multiples, `chunkSize * concurrency <= 32 MiB`) with full-file MD5 verification before SQLite commit. Single files can stream from stdin (`-`) with `--size <bytes>`.
-- **Downloads.** Resume client-side using `<dest>.part` and `<dest>.part.meta.json`. Zero-byte files omit `Range`, HTTP `200` responses truncate `.part`, and byte length plus MD5/SHA-256 verification run before atomic rename. Single files can stream to stdout (`-`).
+- **Uploads.** Files `<= 5 MiB` use single-shot `POST /api/files/upload`; larger files use resumable chunks (default `8 MiB`, `--chunk-size` in `256 KiB` multiples, `chunkSize * concurrency <= 32 MiB`) with MD5 verification. Single files can stream from stdin (`-`) with `--size <bytes>`.
+- **Downloads.** Omitting `[local-path]` writes `./<filename>` (or `./<folder-name>/`); an existing directory or trailing slash writes `<dir>/<filename>`. Transfers resume via `<dest>.part` and `<dest>.part.meta.json`, verify byte count and MD5/SHA-256, and atomically rename to `<dest>` (overwriting existing files). Single files can stream to stdout (`-`).
+- **Transfer progress.** `--progress-interval <ms|s>` tunes `download` and `upload` ticks (default `1000ms` with `--json`, `150ms` on TTY; `0` disables intermediate ticks). With `--json`, `download` emits NDJSON `download_*` and `verify_*` events on stderr with `destPath` and `partPath`.
 - **External Drive import (`tsubasa import drive`).** Imports external Google Drive trees with `--source-auth <cred.json>` and caches source OAuth tokens in `data/source-tokens/` outside `.oauths/`. Default `--mode copy` uses temporary folder-level reader shares; `--mode stream` streams under 50 MB RAM with `drive.readonly` scope.
 
 ## Transport and locking
