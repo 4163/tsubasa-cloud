@@ -223,6 +223,8 @@
 .xbyyjgo{opacity:.5}
 .xwq05k6{opacity:.55}
 .x1667htg{opacity:.78}
+.xg01cxk{opacity:0}
+.x1hc1fzr{opacity:1}
 .xj0a0fe{overflow-wrap:anywhere}
 .x47corl{pointer-events:none}
 .x10l6tqk{position:absolute}
@@ -238,6 +240,7 @@
 .xuuh30{transform:translateX(-50%)}
 .x1cb1t30{transform:translateY(-50%)}
 .xsqj5wx{transform:var(--x-transform)}
+.x9i6iqp{transition-duration:.16s}
 .x4auxbf{transition-duration:var(--xr595v9)}
 .x1qsmvhx{transition-property:background-color,border-color,color,opacity}
 .x16ab8w3{transition-property:background-color,border-color,opacity}
@@ -247,6 +250,8 @@
 .x1e8aii2{transition-property:background-color,opacity}
 .xuo13n2{transition-property:background-color,transform}
 .x13wuo2s{transition-property:border-color,opacity}
+.x19991ni{transition-property:opacity}
+.x1pbvl4h{transition-timing-function:cubic-bezier(.16,1,.3,1)}
 .x1efut9z{transition-timing-function:var(--xajkak9)}
 .x87ps6o{user-select:none}
 .x1hx0egp{user-select:text}
