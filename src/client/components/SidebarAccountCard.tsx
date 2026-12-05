@@ -6,6 +6,7 @@ import { AccountTransferGauge } from './AccountTransferGauge.js';
 import { IconFolder, IconFunnel, IconFunnelX, IconRefreshCw } from './Icons.js';
 import { RedactedEmail } from './RedactedEmail.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
+import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 
 export interface SidebarAccountCardProps {
   account: AccountItem;
@@ -610,7 +611,7 @@ export function SidebarAccountCard({
               Disabled
             </span>
           ) : isBreached ? (
-            <span {...stylex.props(styles.fullPill)} title="750 MB buffer breached">
+            <span {...stylex.props(styles.fullPill)} title={`${SAFETY_BUFFER_LABEL} buffer breached`}>
               Full
             </span>
           ) : acc.authorized ? (
@@ -801,7 +802,7 @@ export function SidebarAccountCard({
 
           {isBreached && hasPoolFiles && (
             <div {...stylex.props(styles.breachNotice)}>
-              750 MB buffer breached ({driveUsedGb} GB).
+              {SAFETY_BUFFER_LABEL} buffer breached ({driveUsedGb} GB).
             </div>
           )}
         </>

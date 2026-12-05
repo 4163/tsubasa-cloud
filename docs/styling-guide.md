@@ -123,7 +123,7 @@ Native `title` tooltips appear only on desktop pointer hover (never touch or key
 |---|---|---|
 | **Hidden label** | Exact hidden label, sentence case, no period | `Upload file`, `Paste (2)`, `Download` |
 | **Overflowing text** | Exact raw string, no prefix | `/Projects/2026/archive.tar.gz` |
-| **Non-obvious state / blocker** | Short fragment, no `"Click to..."`, no period | `Move selected files to another account`, `750 MB buffer breached`, `No account with enough headroom` |
+| **Non-obvious state / blocker** | Short fragment, no `"Click to..."`, no period | `Move selected files to another account`, `512 MB buffer breached`, `No account with enough headroom` |
 
 ## 7. Touch physics (`@media (pointer: coarse)`)
 

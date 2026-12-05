@@ -1,4 +1,5 @@
 import { DAILY_UPLOAD_LIMIT_BYTES, evaluateAccountTransferCandidate } from './accountTransfer.js';
+import { MAX_SINGLE_FILE_BYTES } from '../../shared/storageLimits.js';
 import type {
   AccountItem,
   ExistingPoolFile,
@@ -8,8 +9,6 @@ import type {
   UploadConflictAction,
   UploadContentMatchStatus,
 } from '../types.js';
-
-export const CEILING_14_25_GB = 14.25 * 1024 * 1024 * 1024;
 
 export interface NormalizedUploadItem {
   file: File;
@@ -137,7 +136,7 @@ export function computeUploadByteStats(
     }
   }
   const allRejected =
-    normalizedItems.length > 0 && normalizedItems.every((it) => it.file.size > CEILING_14_25_GB);
+    normalizedItems.length > 0 && normalizedItems.every((it) => it.file.size > MAX_SINGLE_FILE_BYTES);
 
   return {
     totalBytes,
@@ -378,7 +377,7 @@ export function computeFolderSummaries(params: {
 
     for (const item of group.items) {
       const preview = previewByPath.get(item.virtualPath);
-      const isRejected = item.file.size > CEILING_14_25_GB || Boolean(preview?.rejected);
+      const isRejected = item.file.size > MAX_SINGLE_FILE_BYTES || Boolean(preview?.rejected);
       if (isRejected) {
         rejectedCount += 1;
         continue;
@@ -503,7 +502,7 @@ export function computeBatchFit(params: {
   let canHoldAllKeepBoth = true;
 
   for (const it of normalizedItems) {
-    if (it.file.size > CEILING_14_25_GB) continue;
+    if (it.file.size > MAX_SINGLE_FILE_BYTES) continue;
     if (fileProgress[it.key]?.status === 'complete') continue;
     const existing = conflictsByPath[it.virtualPath];
     if (existing) {

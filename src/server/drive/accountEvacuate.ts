@@ -417,7 +417,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           return;
         }
 
-        // Re-verify live headroom (750 MB reserve), 24h cap, and disabled status right before copy,
+        // Re-verify live headroom (512 MB reserve), 24h cap, and disabled status right before copy,
         // and reserve target capacity in-flight until commit finishes.
         await validateTargetPlacement(item.targetAccountId, currentFile.sizeBytes, Date.now(), poolId);
         releaseCapacity = reserveAccountCapacity(item.targetAccountId, currentFile.sizeBytes);

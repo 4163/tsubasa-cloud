@@ -7,7 +7,11 @@ import {
   simulateBatchPlacement,
   type CandidateAccount,
 } from './placement.js';
-import { MAX_SINGLE_FILE_BYTES } from './quota.js';
+import {
+  MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_LABEL,
+  SAFETY_BUFFER_LABEL,
+} from './quota.js';
 
 export type UploadPlanConflictPolicy = 'reject' | 'replace' | 'keep_both' | 'skip';
 
@@ -160,7 +164,7 @@ export async function planDryRunUpload(
         sizeBytes: item.sizeBytes,
         status: 'reject_ceiling',
         accountId: null,
-        reason: `File exceeds 14.25 GB single-file ceiling (${item.sizeBytes} bytes).`,
+        reason: `File exceeds ${MAX_SINGLE_FILE_LABEL} single-file ceiling (${item.sizeBytes} bytes).`,
       };
       continue;
     }
@@ -282,7 +286,7 @@ export async function planDryRunUpload(
             sizeBytes: item.sizeBytes,
             status: 'reject_headroom',
             accountId: null,
-            reason: 'No eligible account has sufficient 750 MB reserve headroom.',
+            reason: `No eligible account has sufficient ${SAFETY_BUFFER_LABEL} reserve headroom.`,
             existingFileId: existing?.id,
             existingSizeBytes: existing?.sizeBytes,
           };

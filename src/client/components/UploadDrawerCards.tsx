@@ -7,10 +7,14 @@ import { evaluateAccountTransferCandidate } from '../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import { DrawerButton } from './DrawerPrimitives.js';
 import {
-  CEILING_14_25_GB,
-  type NormalizedUploadItem,
-  type UploadFolderGroup,
-  type UploadFolderSummary,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_LABEL,
+  SAFETY_BUFFER_LABEL,
+} from '../../shared/storageLimits.js';
+import type {
+  NormalizedUploadItem,
+  UploadFolderGroup,
+  UploadFolderSummary,
 } from '../utils/uploadQueueModel.js';
 import type {
   AccountItem,
@@ -324,7 +328,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
   onSelectAccount,
   onSelectConflictAction,
 }: UploadFileCardProps) {
-  const isRejected = item.file.size > CEILING_14_25_GB || preview?.rejected;
+  const isRejected = item.file.size > MAX_SINGLE_FILE_BYTES || preview?.rejected;
   const pct = progress && progress.total > 0 ? Math.round((progress.loaded / progress.total) * 100) : 0;
   const chosenAccountId = selectedAccountId || preview?.targetAccountId || '';
   const effectiveConflictAction: UploadConflictAction | undefined = existingFile
@@ -381,7 +385,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
 
         {isRejected ? (
           <span {...stylex.props(styles.badge, styles.badgeError)}>
-            &gt; 14.25 GB Ceiling
+            &gt; {MAX_SINGLE_FILE_LABEL} Ceiling
           </span>
         ) : isComplete ? (
           <span {...stylex.props(styles.badge, styles.badgeSuccess)}>
@@ -403,7 +407,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
       {isRejected && (
         <div {...stylex.props(styles.fileCeilingWarning)}>
           <IconAlertTriangle size={12} />
-          Single file ceiling exceeded. Files must fit within 14.25 GB to preserve 750 MB reserve.
+          Single file ceiling exceeded. Files must fit within {MAX_SINGLE_FILE_LABEL} to preserve {SAFETY_BUFFER_LABEL} reserve.
         </div>
       )}
 
@@ -601,7 +605,7 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
 
         {allRejected ? (
           <span {...stylex.props(styles.badge, styles.badgeError)}>
-            &gt; 14.25 GB Ceiling
+            &gt; {MAX_SINGLE_FILE_LABEL} Ceiling
           </span>
         ) : allComplete ? (
           <span {...stylex.props(styles.badge, styles.badgeSuccess)}>

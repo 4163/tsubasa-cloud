@@ -649,7 +649,7 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
           return;
         }
 
-        // Re-verify live headroom (750 MB reserve), 24h cap, and disabled status right before copy,
+        // Re-verify live headroom (512 MB reserve), 24h cap, and disabled status right before copy,
         // and hold an in-flight capacity reservation until commit completes.
         await validateTargetPlacement(item.targetAccountId, currentSource.sizeBytes, Date.now(), job.destPoolId);
         releaseCapacity = reserveAccountCapacity(item.targetAccountId, currentSource.sizeBytes);

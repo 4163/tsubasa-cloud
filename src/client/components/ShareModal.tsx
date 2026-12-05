@@ -18,6 +18,7 @@ import {
 } from '../utils/format.js';
 import { useMediaQuery } from '../utils/useBeforeUnload.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
+import { MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
 import { ModalDialog } from './ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from './ModalChrome.js';
 import type { ShareTargetItem, ShareExecuteResult } from '../types.js';
@@ -1007,7 +1008,7 @@ export function ShareModal({
                 <div {...stylex.props(styles.dangerBanner)}>
                   <div {...stylex.props(styles.dangerBannerHeader)}>
                     <IconAlertTriangle size={15} />
-                    <span>Exceeds 14.25 GB single-drive limit</span>
+                    <span>Exceeds {MAX_SINGLE_FILE_LABEL} single-drive limit</span>
                   </div>
                   <p {...stylex.props(styles.dangerBannerText)}>
                     {inspectData.overCeilingFiles

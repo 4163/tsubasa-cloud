@@ -41,7 +41,7 @@ Everyday orientation. Rules plus layout plus who owns what.
 
 - Build on the lower tiers. Docs holds the guidelines, skim holds the layout, configs, and entry points.
 - Read top-level client and server definitions only as far as skim has not covered.
-- Note the conventions in place: local-first SQLite reads, zero-copy streaming, compile-time StyleX styling, TanStack Virtual lists, and 750 MB buffer headroom. New work fits the codebase, not the other way around.
+- Note the conventions in place: local-first SQLite reads, zero-copy streaming, compile-time StyleX styling, TanStack Virtual lists, and 512 MB buffer headroom. New work fits the codebase, not the other way around.
 - Stop at module doors. Do not open individual placement algorithms (`placement.ts`), delta sync routines (`delta.ts`), or database init scripts (`init.ts`). Do not trace call chains or data flow. Depth beyond this is task-scoped.
 
 ## Subagents

@@ -8,6 +8,8 @@ import {
   getAccountTransferStats,
   getTransferStatsByAccountMap,
   MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_LABEL,
+  SAFETY_BUFFER_LABEL,
   type AccountTransferStats,
 } from './quota.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
@@ -15,7 +17,7 @@ import { normalizeVirtualPath } from '../virtualPath.js';
 export class FileExceedsCeilingError extends Error {
   constructor(sizeBytes: number) {
     const sizeGb = (sizeBytes / (1024 * 1024 * 1024)).toFixed(2);
-    super(`File size (${sizeGb} GB) exceeds single-account ceiling of 14.25 GB`);
+    super(`File size (${sizeGb} GB) exceeds single-account ceiling of ${MAX_SINGLE_FILE_LABEL}`);
     this.name = 'FileExceedsCeilingError';
   }
 }
@@ -782,7 +784,7 @@ export async function planUploadBatchWithConflicts(
 
 /**
  * Validates whether a specific target account can accept a file of sizeBytes.
- * Enforces the strict 750 MB reserve ceiling and 24-hour rolling transfer window.
+ * Enforces the strict 512 MB reserve ceiling and 24-hour rolling transfer window.
  */
 export async function validateTargetPlacement(
   accountId: string,
@@ -835,7 +837,7 @@ export async function validateTargetPlacement(
 
   if (headroom < sizeBytes) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" has insufficient headroom (${(headroom / (1024 * 1024 * 1024)).toFixed(2)} GB available, needs ${(sizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB to preserve 750 MB reserve ceiling)`
+      `Drive "${account.displayName || accountId}" has insufficient headroom (${(headroom / (1024 * 1024 * 1024)).toFixed(2)} GB available, needs ${(sizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB to preserve ${SAFETY_BUFFER_LABEL} reserve ceiling)`
     );
   }
 

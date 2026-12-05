@@ -1,8 +1,8 @@
 import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
 import { client } from '../api.js';
 import { verifyFileMatchesHash } from '../utils/fileHash.js';
+import { MAX_SINGLE_FILE_BYTES, MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
 import {
-  CEILING_14_25_GB,
   normalizeStagedFiles,
   computePoolTransferBudgets,
   computeUploadByteStats,
@@ -96,7 +96,7 @@ export function useUploadQueue({
 
   const conflictItems = useMemo(() => {
     return normalizedItems.filter(
-      (it) => it.file.size <= CEILING_14_25_GB && Boolean(conflictsByPath[it.virtualPath])
+      (it) => it.file.size <= MAX_SINGLE_FILE_BYTES && Boolean(conflictsByPath[it.virtualPath])
     );
   }, [normalizedItems, conflictsByPath]);
 
@@ -112,7 +112,7 @@ export function useUploadQueue({
 
   const actionableItems = useMemo(() => {
     return normalizedItems.filter((it) => {
-      if (it.file.size > CEILING_14_25_GB) return false;
+      if (it.file.size > MAX_SINGLE_FILE_BYTES) return false;
       const hasConflict = Boolean(conflictsByPath[it.virtualPath]);
       if (hasConflict && (conflictActions[it.key] ?? 'skip') === 'skip') {
         return false;
@@ -228,17 +228,17 @@ export function useUploadQueue({
     setPlanError(null);
 
     const items: PlacementItemPreview[] = normalizedItems.map((it) => {
-      const isOverCeiling = it.file.size > CEILING_14_25_GB;
+      const isOverCeiling = it.file.size > MAX_SINGLE_FILE_BYTES;
       return {
         virtualPath: it.virtualPath,
         sizeBytes: it.file.size,
         rejected: isOverCeiling,
-        rejectReason: isOverCeiling ? 'Exceeds 14.25 GB single-account ceiling' : undefined,
+        rejectReason: isOverCeiling ? `Exceeds ${MAX_SINGLE_FILE_LABEL} single-account ceiling` : undefined,
       };
     });
 
     const eligibleRequestItems = normalizedItems
-      .filter((it) => it.file.size <= CEILING_14_25_GB)
+      .filter((it) => it.file.size <= MAX_SINGLE_FILE_BYTES)
       .map((it) => ({
         virtualPath: it.virtualPath,
         sizeBytes: it.file.size,
@@ -428,7 +428,7 @@ export function useUploadQueue({
         const next = { ...prev };
         for (const it of group.items) {
           if (
-            it.file.size <= CEILING_14_25_GB &&
+            it.file.size <= MAX_SINGLE_FILE_BYTES &&
             conflictsByPath[it.virtualPath] &&
             fileProgress[it.key]?.status !== 'complete'
           ) {

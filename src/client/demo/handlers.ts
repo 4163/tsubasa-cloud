@@ -56,6 +56,7 @@ import {
   DEFAULT_ACCOUNT_QUOTA_BYTES,
   MAX_SINGLE_FILE_BYTES,
 } from './quota.js';
+import { MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
 import { DEMO_ROSTER } from './roster.js';
 
 export const SHARE_POOL_RESERVE_ID = 1_000_000;
@@ -3943,7 +3944,7 @@ function validateShareAgainstTargets(
     return {
       validation: {
         valid: false,
-        reason: `${targets.overCeilingFiles[0].name} exceeds the 14.25 GB single-account ceiling`,
+        reason: `${targets.overCeilingFiles[0].name} exceeds the ${MAX_SINGLE_FILE_LABEL} single-account ceiling`,
         totalAvailableHeadroomBytes,
         requiredBytes: targets.totalBytes,
       },
@@ -4049,7 +4050,7 @@ export async function handleShareInspect(
     existingSharePoolHeadroomBytes = existingCandidates.reduce((s, c) => s + c.headroomBytes, 0);
 
     if (targets.overCeilingFiles.length > 0) {
-      fitReason = `${targets.overCeilingFiles.length} file(s) exceed the 14.25 GB single-account ceiling`;
+      fitReason = `${targets.overCeilingFiles.length} file(s) exceed the ${MAX_SINGLE_FILE_LABEL} single-account ceiling`;
     } else if (targets.files.length === 0 && targets.folders.length > 0) {
       sharePoolFitsWithoutExpansion = existingCandidates.length >= 1;
       if (!sharePoolFitsWithoutExpansion) {

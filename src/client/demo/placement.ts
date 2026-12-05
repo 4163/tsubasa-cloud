@@ -1,5 +1,6 @@
 import type { AccountTransferStats, ExistingPoolFile, UploadConflictAction } from '../types.js';
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
+import { MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
 import type { DemoAccountRecord, DemoFileRecord, DemoTransferLogRecord } from './db.js';
 import {
   buildEmptyTransferStats,
@@ -15,7 +16,7 @@ export class DemoFileExceedsCeilingError extends Error {
 
   constructor(sizeBytes: number) {
     const sizeGb = (sizeBytes / (1024 * 1024 * 1024)).toFixed(2);
-    super(`File size (${sizeGb} GB) exceeds single-account ceiling of 14.25 GB`);
+    super(`File size (${sizeGb} GB) exceeds single-account ceiling of ${MAX_SINGLE_FILE_LABEL}`);
     this.name = 'DemoFileExceedsCeilingError';
   }
 }

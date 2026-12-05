@@ -1,7 +1,8 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { client } from '../api.js';
 import { runDemoUpload } from '../demo/index.js';
-import { CEILING_14_25_GB, type NormalizedUploadItem } from '../utils/uploadQueueModel.js';
+import { MAX_SINGLE_FILE_BYTES } from '../../shared/storageLimits.js';
+import type { NormalizedUploadItem } from '../utils/uploadQueueModel.js';
 import { extractErrorMessage } from '../utils/workspaceHelpers.js';
 import type {
   UploadConflictAction,
@@ -162,7 +163,7 @@ export function useUploadRunner({
               : {
                   loaded: 0,
                   total: it.file.size,
-                  status: it.file.size > CEILING_14_25_GB ? 'error' : 'pending',
+                  status: it.file.size > MAX_SINGLE_FILE_BYTES ? 'error' : 'pending',
                 };
           }
           progressRef.current = nextProgress;
@@ -170,7 +171,7 @@ export function useUploadRunner({
 
           if (!wasAborted) {
             const eligibleQueue = itemsToUpload.filter((it) => {
-              if (it.file.size > CEILING_14_25_GB) return false;
+              if (it.file.size > MAX_SINGLE_FILE_BYTES) return false;
               if (conflictsByPath[it.virtualPath] && (conflictActions[it.key] ?? 'skip') === 'skip') {
                 return false;
               }

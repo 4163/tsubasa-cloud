@@ -11,6 +11,7 @@ import { sortPools } from '../utils/format.js';
 import { useMediaQuery } from '../utils/useBeforeUnload.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../utils/virtualPath.js';
 import { formatGbCompact } from '../utils/accountTransfer.js';
+import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 import brandLogo from '../assets/svg-r44.svg';
 import type {
   ClusterTransferOverview,
@@ -988,7 +989,7 @@ export function Sidebar({
             {tsubasaUsedGb} GB used of {poolCapacityGb} GB ({poolPercentage}%)
           </div>
           <div {...stylex.props(styles.footerHeadroom)}>
-            {poolHeadroomGb} GB free across {authorizedCount} {authorizedCount === 1 ? 'account' : 'accounts'} (each account has a safety buffer of 750 MB)
+            {poolHeadroomGb} GB free across {authorizedCount} {authorizedCount === 1 ? 'account' : 'accounts'} (each account has a safety buffer of {SAFETY_BUFFER_LABEL})
           </div>
           {clusterTransfer && clusterTransfer.totalUploadedBytes24h > 0 && (
             <div {...stylex.props(styles.footerTransfer)}>

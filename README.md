@@ -18,7 +18,7 @@
 - **External Drive changes and recovery.** Detect edits made directly on drive.google.com to accept them, move over-limit files to Drive root, or rebalance files across accounts. On a new machine, Tsubasa rebuilds your file list directly from your Google Drive accounts.
 - **Desktop app, localhost web app, and CLI.** Run the Windows desktop app, open it in a browser on localhost, or use the `tsubasa` CLI for resumable transfers, Google Drive folder imports, and extensions.
 
-> **14.25 GB direct upload limit.** Free Google Drive accounts have 15 GB of storage, and Tsubasa reserves 750 MB for Gmail and Google Photos.
+> **14.5 GB direct upload limit.** Free Google Drive accounts have 15 GB of storage, and Tsubasa reserves 512 MB for Gmail and Google Photos.
 
 > **750 GB daily upload tracking.** Google Drive caps uploads and server-side copies at 750 GB per account every 24 hours, and Tsubasa tracks usage against that limit.
 

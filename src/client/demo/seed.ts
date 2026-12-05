@@ -267,7 +267,7 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
   },
 ];
 
-// External non-Tsubasa Drive usage on Account #3 so total quota reaches ~14.70 GB (> 14.25 GB usable, <= 15 GB limit).
+// External non-Tsubasa Drive usage on Account #3 so total quota reaches ~14.70 GB (> 14.5 GB usable, <= 15 GB limit).
 const ACCOUNT_3_EXTERNAL_BYTES = Math.round(11.3 * GB);
 
 function getParentDir(virtualPath: string): string {
@@ -441,7 +441,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     addUsedBytes(accountId, item.sizeBytes);
   });
 
-  // Account #3 external Drive usage triggers buffer breach (~14.70 GB <= 15 GB, > 14.25 GB usable)
+  // Account #3 external Drive usage triggers buffer breach (~14.70 GB <= 15 GB, > 14.5 GB usable)
   const account3Id = makeAccountId(DEMO_ACCOUNT_ROSTER[2]);
   const account3Tsubasa = usedBytesByAccount.get(account3Id) ?? 0;
   const account3QuotaUsed = Math.min(DEFAULT_QUOTA_LIMIT_BYTES, account3Tsubasa + ACCOUNT_3_EXTERNAL_BYTES);
@@ -512,7 +512,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
           driveFileId: 'demo-drive-3-over-ceiling',
           name: 'raw-camera-dump-4k.mov',
           virtualPath: '/Media/raw-camera-dump-4k.mov',
-          sizeBytes: Math.round(14.52 * GB), // 15,590,731,940 B (> 14.25 GB ceiling; not double-counted in quotaUsedBytes)
+          sizeBytes: Math.round(14.52 * GB), // 15,590,731,940 B (> 14.5 GB ceiling; not double-counted in quotaUsedBytes)
           mimeType: 'video/quicktime',
           hash: makeDemoHash('3:/Media/raw-camera-dump-4k.mov:over'),
           accountId: account3Id,

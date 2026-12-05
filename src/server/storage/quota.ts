@@ -2,15 +2,27 @@ import { db, sqlite, buildDirectoryPrefixBounds, chunkArray } from '../db/index.
 import { accounts, files, pools, transferLogs } from '../db/schema.js';
 import { eq, and, gte, lt, or, sql, asc, inArray } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
+import {
+  DAILY_UPLOAD_LIMIT_BYTES,
+  DAILY_UPLOAD_LIMIT_GB,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_GB,
+  MAX_SINGLE_FILE_LABEL,
+  SAFETY_BUFFER_BYTES,
+  SAFETY_BUFFER_LABEL,
+  SAFETY_BUFFER_MB,
+} from '../../shared/storageLimits.js';
 
-// Safety reserve strictly set aside to protect Gmail, Google Photos, and system metadata
-export const SAFETY_BUFFER_BYTES = 750 * 1024 * 1024; // 750 MB
-
-// Hard single-file upload ceiling per account
-export const MAX_SINGLE_FILE_BYTES = 14.25 * 1024 * 1024 * 1024; // 14.25 GB
-
-// Google Drive per-account rolling 24-hour upload limit
-export const DAILY_UPLOAD_LIMIT_BYTES = 750 * 1024 * 1024 * 1024; // 750 GB
+export {
+  DAILY_UPLOAD_LIMIT_BYTES,
+  DAILY_UPLOAD_LIMIT_GB,
+  MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_GB,
+  MAX_SINGLE_FILE_LABEL,
+  SAFETY_BUFFER_BYTES,
+  SAFETY_BUFFER_LABEL,
+  SAFETY_BUFFER_MB,
+};
 
 export const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
 

@@ -1,3 +1,4 @@
+import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 import {
   emitSuccess,
   readFlagValue,
@@ -270,7 +271,7 @@ export async function handleAccountShow(ctx: CliContext, args: string[]): Promis
     `Sync State:     ${payload.syncState}`,
     `Empty (Switch): ${payload.canSwitchPool ? 'yes' : 'no'}`,
     `Quota Used:     ${formatBytes(payload.quotaUsedBytes)} / ${formatBytes(payload.quotaLimitBytes)}`,
-    `Usable Limit:   ${formatBytes(payload.usableLimitBytes)} (750 MB reserve)`,
+    `Usable Limit:   ${formatBytes(payload.usableLimitBytes)} (${SAFETY_BUFFER_LABEL} reserve)`,
     `Headroom:       ${formatBytes(payload.headroomBytes)}`,
     `Tsubasa Used:   ${formatBytes(payload.tsubasaUsedBytes)}`,
     `24h Uploaded:   ${formatBytes(stats.uploadedBytes24h)} / ${formatBytes(stats.dailyUploadLimitBytes)}`,

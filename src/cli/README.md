@@ -50,7 +50,7 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 | `0` | `success` | Completed without errors. |
 | `1` | `runtime_error` | Internal or runtime failure. |
 | `2` | `usage_or_validation_error` | Invalid arguments, ambiguous selector, or missing `--yes` in non-TTY mode. |
-| `3` | `quota_or_ceiling_exceeded` | 750 MB reserve headroom, 14.25 GB file ceiling, or 750 GB 24-hour upload cap exceeded. |
+| `3` | `quota_or_ceiling_exceeded` | 512 MB reserve headroom, 14.5 GB file ceiling, or 750 GB 24-hour upload cap exceeded. |
 | `4` | `conflict_or_lock_held` | Path conflict, writer lock held, pool not empty, or Share Pool read-only. |
 | `5` | `auth_or_upstream_error` | OAuth failure, Drive upstream error, or unreachable explicit server. |
 | `6` | `not_found` | Requested path, pool, account, job, or extension does not exist. |

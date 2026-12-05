@@ -1,3 +1,5 @@
+import { MAX_SINGLE_FILE_LABEL, SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
+
 export interface HelpFlagSchema {
   name: string;
   alias?: string;
@@ -52,7 +54,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     { code: 0, name: 'success', description: 'Command completed without errors.' },
     { code: 1, name: 'runtime_error', description: 'Unexpected internal or runtime execution failure.' },
     { code: 2, name: 'usage_or_validation_error', description: 'Invalid arguments, ambiguous selector, or missing --yes in non-TTY mode.' },
-    { code: 3, name: 'quota_or_ceiling_exceeded', description: '750 MB reserve headroom, 14.25 GB file ceiling, or 750 GB 24-hour upload cap exceeded.' },
+    { code: 3, name: 'quota_or_ceiling_exceeded', description: `${SAFETY_BUFFER_LABEL} reserve headroom, ${MAX_SINGLE_FILE_LABEL} file ceiling, or 750 GB 24-hour upload cap exceeded.` },
     { code: 4, name: 'conflict_or_lock_held', description: 'Path conflict, writer lock held, pool not empty, or Share Pool read-only.' },
     { code: 5, name: 'auth_or_upstream_error', description: 'OAuth failure, Google Drive upstream error, or unreachable explicit server.' },
     { code: 6, name: 'not_found', description: 'Requested path, pool, account, job, or extension was not found.' },
@@ -219,7 +221,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         {
           name: 'rebalance',
           usage: 'tsubasa pool rebalance [pool] [--account <selector>]',
-          description: 'Move files off over-ceiling accounts exceeding the 750 MB safety reserve.',
+          description: `Move files off over-ceiling accounts exceeding the ${SAFETY_BUFFER_LABEL} safety reserve.`,
           flags: [{ name: '--account', arg: '<selector>', description: 'Restrict rebalance to one over-ceiling account.' }],
         },
       ],
@@ -234,7 +236,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         {
           name: 'quota',
           usage: 'tsubasa account quota <account> [--refresh]',
-          description: 'Display strict 750 MB reserve headroom, optionally refreshing live from Drive.',
+          description: `Display strict ${SAFETY_BUFFER_LABEL} reserve headroom, optionally refreshing live from Drive.`,
           flags: [{ name: '--refresh', description: 'Fetch live storageQuota from Google Drive before displaying.' }],
         },
         { name: 'enable', usage: 'tsubasa account enable <account>', description: 'Enable an account for new file placements.' },

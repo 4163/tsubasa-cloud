@@ -12,7 +12,8 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "isolatedModules": true,
-    "outDir": "./dist/server"
+    "rootDir": "./src",
+    "outDir": "./dist"
   },
   "include": ["src/server/**/*", "src/shared/**/*"],
   "exclude": ["node_modules", "dist"]

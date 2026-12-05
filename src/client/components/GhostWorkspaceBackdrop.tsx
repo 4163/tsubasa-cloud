@@ -2,6 +2,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, layout, spacing, radius, typography } from '../tokens.stylex.js';
 import type { EffectiveTheme, ThemeChoice } from '../utils/theme.js';
 import { DEMO_EXTERNAL_LABEL, isEmbeddedDemo } from '../utils/demoLink.js';
+import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 import {
   IconChevronDown,
   IconChevronRight,
@@ -1153,7 +1154,7 @@ export function GhostWorkspaceBackdrop({
           </div>
           <div {...stylex.props(styles.footerHeadroom)}>
             <span {...stylex.props(styles.footerInlineBarSm)} /> GB free across{' '}
-            <span {...stylex.props(styles.footerInlineBarXs)} /> accounts (each account has a safety buffer of 750 MB)
+            <span {...stylex.props(styles.footerInlineBarXs)} /> accounts (each account has a safety buffer of {SAFETY_BUFFER_LABEL})
           </div>
           <div {...stylex.props(styles.footerTransfer)}>
             24h cluster transfers: <span {...stylex.props(styles.footerInlineBarSm)} /> /{' '}

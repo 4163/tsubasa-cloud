@@ -1,4 +1,6 @@
-export const DAILY_UPLOAD_LIMIT_BYTES = 750 * 1024 * 1024 * 1024;
+import { DAILY_UPLOAD_LIMIT_BYTES } from '../../shared/storageLimits.js';
+
+export { DAILY_UPLOAD_LIMIT_BYTES };
 
 export interface AccountTransferCandidateInput {
   id: string;

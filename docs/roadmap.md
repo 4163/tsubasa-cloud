@@ -49,17 +49,17 @@ graph TD
 ### 3.1 Pools, headroom, and safety reserve
 
 - **Multi-pool and Share Pool.** Standard pools mirror under `_Tsubasa~ Pool <N>` per account. The Share Pool uses reserved ID `1_000_000` and `_Tsubasa~ Pool share`, rejects direct uploads, and records public batch folders in `share_links`.
-- **Per-account ceiling.** 14.25 GB usable on a 15 GB account.
-- **Safety reserve.** 750 MB reserved per account so Gmail, Google Photos, and account metadata do not hit quota limits.
-- **Formula.** $\text{Headroom}_i = \max(0, \text{limit}_i - 750\text{ MB} - \text{usage}_i)$
+- **Per-account ceiling.** 14.5 GB usable on a 15 GB account. Subtracting 512 MiB from 15 GiB lands on 14.5 GiB exactly, giving clean half-GB increments for bulk planning with no binary rounding drift.
+- **Safety reserve.** 512 MB, or 3.3% of a 15 GiB account, stays reserved per account for Gmail, Google Photos, and Drive quota reporting lag. Both the reserve and single-file cap are fixed constants so cold recovery and `overCeiling` validation stay deterministic across machines.
+- **Formula.** $\text{Headroom}_i = \max(0, \text{limit}_i - 512\text{ MB} - \text{usage}_i)$
 - **System storage.** Snapshots, manifests, and mirrors under `/.tsubasa` are counted in account and pool metrics.
 
 ### 3.2 Folder-cohesion best-fit placement
 
 ```mermaid
 flowchart TD
-    Upload["Upload File or Folder"] --> SizeCheck{"File > 14.25 GB?"}
-    SizeCheck -- Yes --> Reject["Reject: Exceeds 14.25 GB single-file ceiling"]
+    Upload["Upload File or Folder"] --> SizeCheck{"File > 14.5 GB?"}
+    SizeCheck -- Yes --> Reject["Reject: Exceeds 14.5 GB single-file ceiling"]
     SizeCheck -- No --> HasParent{"Parent folder exists on account with headroom?"}
     HasParent -- Yes --> PlaceAffinity["Place on sibling account (folder affinity)"]
     HasParent -- No --> BatchCheck{"Multi-file folder upload?"}
@@ -70,7 +70,7 @@ flowchart TD
     PlaceAffinity --> Mirror
 ```
 
-1. **Single-file limit.** Any file over 14.25 GB fails validation immediately.
+1. **Single-file limit.** Any file over 14.5 GB fails validation immediately.
 2. **Folder affinity.** If the parent directory already has files on an account with enough headroom and daily transfer quota, new files land on that account.
 3. **Bottom-up branch sizing.** Folder uploads sum subtree sizes bottom-up, placing whole subfolders by best-fit and splitting at subfolder boundaries only when a branch exceeds single-account headroom.
 4. **Physical mirroring.** Directories mirror inside each account's `_Tsubasa~ Pool <N>` folder, or `_Tsubasa~ Pool share` for the Share Pool.
@@ -86,7 +86,7 @@ flowchart TD
 
 - **Soft delete and purge.** Deleting marks files trashed in SQLite and enqueues `trashed: true` in `drive_outbox`. Quota reclaims only on permanent purge (`DELETE /api/trash/empty` or single-file purge).
 - **External changes.** The discrepancy scanner classifies five states: `overCeiling`, `conflicts`, `unindexed`, `modified`, and `missingRemote`. You can accept valid changes, resolve path conflicts, rebuild via cold sync, or rebalance over-ceiling accounts via cloud-to-cloud copy (`drive.files.copy`).
-- **Over-ceiling files.** Files over 14.25 GB inside `_Tsubasa~ Pool <N>` are rejected by `acceptExternalFile`, cold sync, and delta sync (`FileExceedsCeilingError`). Resolve them with **Move to root** (`POST /api/sync/resolve/move-to-root`), which moves the file to `My Drive` root with zero extra bytes, clears its Tsubasa `appProperties`, and removes it from SQLite.
+- **Over-ceiling files.** Files over 14.5 GB inside `_Tsubasa~ Pool <N>` are rejected by `acceptExternalFile`, cold sync, and delta sync (`FileExceedsCeilingError`). Resolve them with **Move to root** (`POST /api/sync/resolve/move-to-root`), which moves the file to `My Drive` root with zero extra bytes, clears its Tsubasa `appProperties`, and removes it from SQLite.
 
 ### 3.5 Cold recovery
 
@@ -138,8 +138,8 @@ flowchart LR
 |---|---|
 | **1. Foundations** | TypeScript, Vite, StyleX (`unplugin-stylex`), Hono (`@hono/node-server`), and SQLite WAL (`better-sqlite3`, Drizzle ORM, runtime migrations in `src/server/db/init.ts`). Tables: `pools`, `accounts`, `folders`, `files`, `transfer_logs`, `share_links`, `pending_drive_sync`, `drive_outbox`, `transfer_jobs`, `transfer_job_items`, `transfer_job_shares`. |
 | **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from mirrored folders and `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup documented in `README.md` (Desktop app client type and production consent screen, linking to `temp/` for the full walkthrough). |
-| **3. Pool & placement** | Dynamic 750 MB reserve headroom calculator, `/.tsubasa` system storage accounting, Folder-Cohesion Best-Fit placement with bottom-up branch sizing, Drive directory mirroring, and 24-hour rolling `transfer_logs` aggregation for the 750 GB daily cap. |
-| **4. Transfers & discrepancies** | Streaming upload (`<= 5 MiB` verified single-shot multipart, `> 5 MiB` resumable streaming in UI and chunked persisted resumable in CLI) with 14.25 GB rejection, `Range`-capable download proxy, soft-trash/restore/purge (`DELETE /api/trash/empty`), discrepancy scanner (`overCeiling`, `conflicts`, `unindexed`, `modified`, `missingRemote`), Move to root for over-ceiling files, and cloud-to-cloud account rebalance. |
+| **3. Pool & placement** | Dynamic 512 MB reserve headroom calculator, `/.tsubasa` system storage accounting, Folder-Cohesion Best-Fit placement with bottom-up branch sizing, Drive directory mirroring, and 24-hour rolling `transfer_logs` aggregation for the 750 GB daily cap. |
+| **4. Transfers & discrepancies** | Streaming upload (`<= 5 MiB` verified single-shot multipart, `> 5 MiB` resumable streaming in UI and chunked persisted resumable in CLI) with 14.5 GB rejection, `Range`-capable download proxy, soft-trash/restore/purge (`DELETE /api/trash/empty`), discrepancy scanner (`overCeiling`, `conflicts`, `unindexed`, `modified`, `missingRemote`), Move to root for over-ceiling files, and cloud-to-cloud account rebalance. |
 | **5. React + StyleX UI** | Design teardowns (`docs/teardowns/`) and reference tokens (`docs/reference-tokens/`) for Google Drive, MEGA, Dropbox, Hanekawa, and QuiviT Sage Mint. Responsive workspace shell, multi-pool sidebar, Share Pool workflow, pooled storage and headroom cards with masked emails, 24-hour transfer gauges, TanStack Virtual file table, upload queue drawer, external changes drawer, buffer-breach alerts, and Trash view. |
 | **6. Durability & tuning** | Benchmarked local SQLite query latency at 100,000 file records, verified cold recovery after wiping `tsubasa.db`, and verified expired tokens, revoked access, quota limits, and virtualized scrolling frame rates. |
 | **7. Electron desktop** | Electron main process hosting local Hono and the compiled Vite bundle, `app.requestSingleInstanceLock()`, backend `electron` vs `browser` instance lease priority (separate origins isolate `BroadcastChannel` and `navigator.locks`), tray icon and custom tray menu, `Start with Windows` with NSIS uninstall cleanup, close-to-tray, native title bar theme, inset rounded window rim (`BaseWindow` + `WebContentsView`), dynamic window title, elevated-session UIPI drag-and-drop warning on Windows, and Windows NSIS installer plus portable `.zip` builds with `.portable` marker injection. |

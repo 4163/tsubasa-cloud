@@ -8,6 +8,7 @@ import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   getEmptyAccountsAcrossAllPools,
   MAX_SINGLE_FILE_BYTES,
+  MAX_SINGLE_FILE_LABEL,
   type EmptyShareAccount,
 } from '../storage/quota.js';
 import {
@@ -544,7 +545,7 @@ export async function inspectSharePlan(
     existingSharePoolHeadroomBytes = existingCandidates.reduce((sum, c) => sum + c.headroomBytes, 0);
 
     if (targets.overCeilingFiles.length > 0) {
-      fitReason = `${targets.overCeilingFiles.length} file(s) exceed the 14.25 GB single-account ceiling`;
+      fitReason = `${targets.overCeilingFiles.length} file(s) exceed the ${MAX_SINGLE_FILE_LABEL} single-account ceiling`;
     } else if (targets.files.length === 0 && targets.folders.length > 0) {
       sharePoolFitsWithoutExpansion = existingCandidates.length >= 1;
       if (!sharePoolFitsWithoutExpansion) {
@@ -688,7 +689,7 @@ export async function validateShareSelectionAgainstTargets(
     return {
       validation: {
         valid: false,
-        reason: `${targets.overCeilingFiles[0].name} exceeds the 14.25 GB single-account ceiling`,
+        reason: `${targets.overCeilingFiles[0].name} exceeds the ${MAX_SINGLE_FILE_LABEL} single-account ceiling`,
         totalAvailableHeadroomBytes,
         requiredBytes: targets.totalBytes,
       },

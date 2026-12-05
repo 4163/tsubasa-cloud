@@ -6,6 +6,7 @@ import { IconAlertTriangle, FileTypeIcon, IconCheck, IconChevronDown, IconFolder
 import { DrawerSheet, DrawerSectionHeader, DrawerButton } from './DrawerPrimitives.js';
 import { formatBytes } from '../utils/format.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
+import { MAX_SINGLE_FILE_LABEL, SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 import { useExternalChanges } from '../hooks/useExternalChanges.js';
 import { useScrollableKeyboardNav } from '../hooks/useScrollableKeyboardNav.js';
 import type {
@@ -674,7 +675,7 @@ export function ExternalChangesDrawer({
         return (
           <DrawerSectionHeader
             icon={<IconAlertTriangle size={14} color={colors.danger} />}
-            title="Over-ceiling files (> 14.25 GB)"
+            title={`Over-ceiling files (> ${MAX_SINGLE_FILE_LABEL})`}
             count={row.count.toLocaleString()}
           />
         );
@@ -682,7 +683,7 @@ export function ExternalChangesDrawer({
         return (
           <div {...stylex.props(styles.sectionSubBar)}>
             <p {...stylex.props(styles.cardDesc)}>
-              Files over 14.25 GB exceed the single-file ceiling and cannot be indexed into Tsubasa. Eject them to Drive root to keep them outside the pool folder.
+              Files over {MAX_SINGLE_FILE_LABEL} exceed the single-file ceiling and cannot be indexed into Tsubasa. Eject them to Drive root to keep them outside the pool folder.
             </p>
           </div>
         );
@@ -1118,7 +1119,7 @@ export function ExternalChangesDrawer({
               Auto-rebalance files
             </div>
             <p {...stylex.props(styles.cardDesc)}>
-              This account breached its 750 MB safety buffer. Auto-rebalance moves Tsubasa files to an emptier account in your pool to restore safe headroom.
+              This account breached its {SAFETY_BUFFER_LABEL} safety buffer. Auto-rebalance moves Tsubasa files to an emptier account in your pool to restore safe headroom.
             </p>
             <div>
               <DrawerButton
