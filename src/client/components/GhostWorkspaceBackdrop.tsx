@@ -618,13 +618,20 @@ const styles = stylex.create({
     paddingLeft: spacing.space4,
     paddingRight: spacing.space3,
     height: layout.searchHeight,
-    width: '100%',
+    flex: 1,
     minWidth: 0,
     boxSizing: 'border-box',
-    color: colors.dimText,
-    fontSize: typography.fontSizeBody,
-    whiteSpace: 'nowrap',
+  },
+  searchPlaceholder: {
+    flex: 1,
+    minWidth: 0,
     overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    color: colors.dimText,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBody,
+    lineHeight: typography.lineHeightBody,
   },
   searchIcon: {
     width: '14px',
@@ -1166,7 +1173,7 @@ export function GhostWorkspaceBackdrop({
             </span>
             <div {...stylex.props(styles.searchBar)}>
               <IconSearch size={14} {...stylex.props(styles.searchIcon)} />
-              <span>Search pooled files and directories...</span>
+              <span {...stylex.props(styles.searchPlaceholder)}>Search pooled files and directories...</span>
             </div>
           </div>
           <div {...stylex.props(styles.headerRightGroup)}>
