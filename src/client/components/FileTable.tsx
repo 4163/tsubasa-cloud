@@ -27,8 +27,11 @@ import {
 import {
   sortFolders,
   sortFiles,
+  getNextSortDirection,
   SESSION_SORT_COL_KEY,
   SESSION_SORT_DIR_KEY,
+  SESSION_TRASH_SORT_COL_KEY,
+  SESSION_TRASH_SORT_DIR_KEY,
   getSessionSortColumn,
   getSessionSortDirection,
 } from '../utils/fileTableSort.js';
@@ -51,7 +54,10 @@ import type {
   SortColumn,
   SortDirection,
 } from '../types.js';
-import type { SingleAccountFolderInfo } from '../utils/folderAccounts.js';
+import {
+  forEachFolderFileHit,
+  type SingleAccountFolderInfo,
+} from '../utils/folderAccounts.js';
 
 const TABLE_ROW_HEIGHT_DESKTOP = 36;
 const TABLE_ROW_HEIGHT_COARSE = 44;
@@ -482,89 +488,67 @@ export function FileTable({
     };
   }, []);
 
-  const folderSizeMap = useMemo(() => {
-    const folderIdsByPath = new Map<string, string[]>();
-    const map = new Map<string, number>();
+  const folderMetrics = useMemo(() => {
+    const sizeMap = new Map<string, number>();
+    const modifiedMap = new Map<string, number>();
 
     for (const folder of folders) {
-      map.set(folder.id, 0);
-      const canonical = folder.virtualPath === '/'
-        ? '/'
-        : folder.virtualPath.endsWith('/')
-          ? folder.virtualPath.slice(0, -1)
-          : folder.virtualPath;
-      const existing = folderIdsByPath.get(canonical);
-      if (existing) {
-        existing.push(folder.id);
-      } else {
-        folderIdsByPath.set(canonical, [folder.id]);
-      }
+      sizeMap.set(folder.id, 0);
     }
 
-    for (const file of files) {
-      if (file.isTrashed) continue;
+    forEachFolderFileHit(folders, files, (folderId, file) => {
       const size = file.sizeBytes || 0;
-      if (size === 0) continue;
-
-      const vPath = file.virtualPath.startsWith('/') ? file.virtualPath : '/' + file.virtualPath;
-      const touchedFolderIds = new Set<string>();
-
-      const rootIds = folderIdsByPath.get('/');
-      if (rootIds) {
-        for (const id of rootIds) {
-          map.set(id, (map.get(id) || 0) + size);
-          touchedFolderIds.add(id);
-        }
+      if (size > 0) {
+        sizeMap.set(folderId, (sizeMap.get(folderId) || 0) + size);
       }
-
-      let slashIdx = vPath.indexOf('/', 1);
-      while (slashIdx !== -1) {
-        const subPath = vPath.slice(0, slashIdx);
-        const ids = folderIdsByPath.get(subPath);
-        if (ids) {
-          for (const id of ids) {
-            map.set(id, (map.get(id) || 0) + size);
-            touchedFolderIds.add(id);
-          }
-        }
-        slashIdx = vPath.indexOf('/', slashIdx + 1);
+      const fileTime = new Date(file.updatedAt).getTime() || 0;
+      const prevTime = modifiedMap.get(folderId);
+      if (prevTime === undefined || fileTime > prevTime) {
+        modifiedMap.set(folderId, fileTime);
       }
+    });
 
-      if (file.folderId && !touchedFolderIds.has(file.folderId) && map.has(file.folderId)) {
-        map.set(file.folderId, (map.get(file.folderId) || 0) + size);
+    // Empty folders fall back to their own updatedAt; non-empty folders use newest active descendant.
+    for (const folder of folders) {
+      if (!modifiedMap.has(folder.id)) {
+        modifiedMap.set(folder.id, new Date(folder.updatedAt).getTime() || 0);
       }
     }
 
-    return map;
+    return { sizeMap, modifiedMap };
   }, [folders, files]);
 
-  const [internalSortColumn, setInternalSortColumn] = useState<SortColumn>(() => getSessionSortColumn('name'));
-  const [internalSortDirection, setInternalSortDirection] = useState<SortDirection>(() => getSessionSortDirection('asc'));
+  const defaultSortColumn: SortColumn = isTrashView ? 'date' : 'name';
+  const defaultSortDirection: SortDirection = isTrashView ? 'desc' : 'asc';
+
+  const [internalSortColumn, setInternalSortColumn] = useState<SortColumn>(() =>
+    getSessionSortColumn(defaultSortColumn, isTrashView)
+  );
+  const [internalSortDirection, setInternalSortDirection] = useState<SortDirection>(() =>
+    getSessionSortDirection(defaultSortDirection, isTrashView)
+  );
 
   const currentSortColumn = sortColumnProp ?? internalSortColumn;
   const currentSortDirection = sortDirectionProp ?? internalSortDirection;
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const colKey = isTrashView ? SESSION_TRASH_SORT_COL_KEY : SESSION_SORT_COL_KEY;
+    const dirKey = isTrashView ? SESSION_TRASH_SORT_DIR_KEY : SESSION_SORT_DIR_KEY;
     try {
-      window.sessionStorage.setItem(SESSION_SORT_COL_KEY, currentSortColumn);
-      window.sessionStorage.setItem(SESSION_SORT_DIR_KEY, currentSortDirection);
+      window.sessionStorage.setItem(colKey, currentSortColumn);
+      window.sessionStorage.setItem(dirKey, currentSortDirection);
     } catch {
       // ignore storage errors
     }
-  }, [currentSortColumn, currentSortDirection]);
+  }, [isTrashView, currentSortColumn, currentSortDirection]);
 
   const handleSort = (column: SortColumn) => {
-    let newDirection: SortDirection = 'asc';
-    if (currentSortColumn === column) {
-      newDirection = currentSortDirection === 'asc' ? 'desc' : 'asc';
-    } else {
-      if (column === 'date' || column === 'size') {
-        newDirection = 'desc';
-      } else {
-        newDirection = 'asc';
-      }
-    }
+    const newDirection = getNextSortDirection(
+      column,
+      currentSortColumn === column,
+      currentSortDirection
+    );
     if (sortColumnProp === undefined) {
       setInternalSortColumn(column);
     }
@@ -625,6 +609,18 @@ export function FileTable({
     [processDropTarget]
   );
 
+  const accountById = useMemo(() => {
+    const map = new Map<string, AccountItem>();
+    for (const acc of accounts) {
+      map.set(acc.id, acc);
+    }
+    return map;
+  }, [accounts]);
+
+  const canTransferAccounts = Boolean(!isSharePoolActive && !isTrashView && accounts && accounts.length > 1);
+  const canTransferFiles = canTransferAccounts && Boolean(onTransferFile);
+  const canTransferFolders = canTransferAccounts && Boolean(onTransferFolder);
+
   const isSearching = searchQuery.trim().length > 0;
   const searchLower = searchQuery.toLowerCase();
 
@@ -640,13 +636,24 @@ export function FileTable({
           )
         : files;
 
-      const sortedList = sortFiles(list, currentSortColumn, currentSortDirection, true);
+      const sortedList = sortFiles(list, currentSortColumn, currentSortDirection, true, {
+        accountById,
+        canTransfer: false,
+        useVirtualPathName: true,
+      });
       sortedList.forEach((f) => result.push({ kind: 'trash', data: f }));
     } else if (isSearching) {
       const matchedFolders = folders.filter(
         (f) => f.name.toLowerCase().includes(searchLower) || f.virtualPath.toLowerCase().includes(searchLower)
       );
-      const sortedFoldersList = sortFolders(matchedFolders, currentSortColumn, currentSortDirection);
+      const sortedFoldersList = sortFolders(matchedFolders, currentSortColumn, currentSortDirection, {
+        folderSizeMap: folderMetrics.sizeMap,
+        folderModifiedMap: folderMetrics.modifiedMap,
+        singleAccountFolders,
+        accountById,
+        canTransfer: canTransferFolders,
+        useVirtualPathName: true,
+      });
       sortedFoldersList.forEach((f) => result.push({ kind: 'folder', data: f }));
 
       const matchedFiles = files.filter(
@@ -654,7 +661,11 @@ export function FileTable({
           !f.isTrashed &&
           (f.name.toLowerCase().includes(searchLower) || f.virtualPath.toLowerCase().includes(searchLower))
       );
-      const sortedFilesList = sortFiles(matchedFiles, currentSortColumn, currentSortDirection, false);
+      const sortedFilesList = sortFiles(matchedFiles, currentSortColumn, currentSortDirection, false, {
+        accountById,
+        canTransfer: canTransferFiles,
+        useVirtualPathName: true,
+      });
       sortedFilesList.forEach((f) => result.push({ kind: 'file', data: f }));
     } else {
       if (cleanPath !== '/') {
@@ -662,16 +673,41 @@ export function FileTable({
       }
 
       const dirFolders = folders.filter((f) => getParentDir(f.virtualPath) === cleanPath);
-      const sortedFoldersList = sortFolders(dirFolders, currentSortColumn, currentSortDirection);
+      const sortedFoldersList = sortFolders(dirFolders, currentSortColumn, currentSortDirection, {
+        folderSizeMap: folderMetrics.sizeMap,
+        folderModifiedMap: folderMetrics.modifiedMap,
+        singleAccountFolders,
+        accountById,
+        canTransfer: canTransferFolders,
+        useVirtualPathName: false,
+      });
       sortedFoldersList.forEach((f) => result.push({ kind: 'folder', data: f }));
 
       const dirFiles = files.filter((f) => !f.isTrashed && getParentDir(f.virtualPath) === cleanPath);
-      const sortedFilesList = sortFiles(dirFiles, currentSortColumn, currentSortDirection, false);
+      const sortedFilesList = sortFiles(dirFiles, currentSortColumn, currentSortDirection, false, {
+        accountById,
+        canTransfer: canTransferFiles,
+        useVirtualPathName: false,
+      });
       sortedFilesList.forEach((f) => result.push({ kind: 'file', data: f }));
     }
 
     return result;
-  }, [isTrashView, isSearching, searchLower, cleanPath, files, folders, currentSortColumn, currentSortDirection]);
+  }, [
+    isTrashView,
+    isSearching,
+    searchLower,
+    cleanPath,
+    files,
+    folders,
+    currentSortColumn,
+    currentSortDirection,
+    folderMetrics,
+    singleAccountFolders,
+    accountById,
+    canTransferFolders,
+    canTransferFiles,
+  ]);
 
   const selectableItems = useMemo(
     () =>
@@ -688,14 +724,6 @@ export function FileTable({
   );
   const isAllSelected = selectableIds.length > 0 && selectedInViewCount === selectableIds.length;
   const isIndeterminate = selectedInViewCount > 0 && !isAllSelected;
-
-  const accountById = useMemo(() => {
-    const map = new Map<string, AccountItem>();
-    for (const acc of accounts) {
-      map.set(acc.id, acc);
-    }
-    return map;
-  }, [accounts]);
 
   const clipboardCutIds = useMemo(() => {
     const set = new Set<string>();
@@ -990,9 +1018,6 @@ export function FileTable({
     [hideMarqueeBox, isTrashView, onSelect]
   );
 
-  const canTransferAccounts = Boolean(!isSharePoolActive && !isTrashView && accounts && accounts.length > 1);
-  const canTransferFiles = canTransferAccounts && Boolean(onTransferFile);
-  const canTransferFolders = canTransferAccounts && Boolean(onTransferFolder);
   const isSearchActionsExpanded = isSearching && !isTrashView && Boolean(onOpenFileLocation);
 
   return (
@@ -1043,6 +1068,7 @@ export function FileTable({
           const isActive = currentSortColumn === col.column;
           const label = isTrashView && col.trashLabel ? col.trashLabel : col.label;
           const subject = isTrashView && col.trashSortSubject ? col.trashSortSubject : col.sortSubject;
+          const nextDirection = getNextSortDirection(col.column, isActive, currentSortDirection);
 
           return (
             <div
@@ -1055,7 +1081,7 @@ export function FileTable({
                 type="button"
                 {...stylex.props(styles.headerBtn, styles.headerBtnLeft, isActive && styles.headerBtnActive)}
                 onClick={() => handleSort(col.column)}
-                aria-label={`Sort by ${subject} in ${isActive && currentSortDirection === 'asc' ? 'descending' : 'ascending'} order`}
+                aria-label={`Sort by ${subject} in ${nextDirection === 'asc' ? 'ascending' : 'descending'} order`}
               >
                 <span>{label}</span>
                 <span {...stylex.props(styles.sortSlot)}>
@@ -1265,7 +1291,8 @@ export function FileTable({
                       isSelected={selectedIds.has(folder.id)}
                       isDragOver={dragOverRowId === folder.id}
                       isCut={clipboardCutIds.has(folder.id)}
-                      folderSize={folderSizeMap.get(folder.id) || 0}
+                      folderSize={folderMetrics.sizeMap.get(folder.id) || 0}
+                      folderModifiedAt={folderMetrics.modifiedMap.get(folder.id)}
                       singleAccount={singleAccount}
                       folderAcc={singleAccount ? accountById.get(singleAccount.accountId) : undefined}
                       accounts={accounts}

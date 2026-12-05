@@ -805,6 +805,7 @@ interface MemoFolderRowProps {
   isDragOver: boolean;
   isCut: boolean;
   folderSize: number;
+  folderModifiedAt?: number;
   singleAccount?: SingleAccountFolderInfo;
   folderAcc?: AccountItem;
   accounts?: AccountItem[];
@@ -843,6 +844,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   isDragOver,
   isCut,
   folderSize,
+  folderModifiedAt,
   singleAccount,
   folderAcc,
   accounts,
@@ -981,7 +983,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
           {activeMoveJob && activeMoveJob.status !== 'done' && onOpenMoveJob ? (
             renderFolderMoveChip(activeMoveJob, activeMoveTargetName, onOpenMoveJob)
-          ) : singleAccount && canTransfer && accounts && onTransferFolder ? (
+          ) : singleAccount && folderAcc && canTransfer && accounts && onTransferFolder ? (
             <AccountTransferSelect
               ariaLabel={`Move all files in ${folder.name} to another account`}
               currentAccountId={singleAccount.accountId}
@@ -993,6 +995,11 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               )}
               busyTransferAccountIds={busyTransferAccountIds}
               onSelectTarget={(id) => onTransferFolder(folder, id)}
+            />
+          ) : singleAccount ? (
+            <RedactedEmail
+              email={folderAcc?.email || singleAccount.accountId}
+              style={rowStyles.accountPill}
             />
           ) : (
             <span {...stylex.props(rowStyles.accountPill)}>Cluster folder</span>
@@ -1006,7 +1013,7 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
           {folderSize > 0 ? formatBytes(folderSize) : '—'}
         </div>
         <div role="gridcell" {...stylex.props(rowStyles.tabularCell, rowStyles.dateCell)}>
-          {formatDate(folder.updatedAt)}
+          {formatDate(folderModifiedAt ?? folder.updatedAt)}
         </div>
         <div role="gridcell" {...stylex.props(rowStyles.actionsCell)}>
           {isSearching && !isTrashView && onOpenFileLocation && (

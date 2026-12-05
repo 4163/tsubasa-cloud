@@ -6,7 +6,7 @@ export interface SingleAccountFolderInfo {
   totalBytes: number;
 }
 
-function forEachFolderFileHit(
+export function forEachFolderFileHit(
   targetFolders: ClientFolder[],
   files: ClientFileRecord[],
   onHit: (folderId: string, file: ClientFileRecord) => void

@@ -313,11 +313,16 @@ function ensureFolderChain(
   }
 
   const folderId = makeFolderId(poolId, dirPath);
-  if (folderMap.has(folderId)) {
+  const parentDir = getParentDir(dirPath);
+  const existing = folderMap.get(folderId);
+  if (existing) {
+    if (timestampIso > existing.updatedAt) {
+      existing.updatedAt = timestampIso;
+      ensureFolderChain(folderMap, poolId, parentDir, timestampIso);
+    }
     return folderId;
   }
 
-  const parentDir = getParentDir(dirPath);
   const parentFolderId = ensureFolderChain(folderMap, poolId, parentDir, timestampIso);
 
   folderMap.set(folderId, {
