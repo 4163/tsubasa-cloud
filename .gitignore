@@ -29,7 +29,7 @@ venv/
 
 .agents/frontend-audit/**/*.png
 .agents/frontend-audit/*.json
-.agents/cli-experience-report.md
+.agents/cli-experience-report.local.md
 
 # Static website lives on the dedicated orphan 'site' branch.
 # Ignore the local site/ worktree so it stays untracked on application branches.
