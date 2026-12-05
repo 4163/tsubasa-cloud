@@ -73,7 +73,7 @@ export async function resolveRemoteFolderTree(
         const res: any = await withDriveRetry(() =>
           drive.files.list({
             q: query,
-            fields: 'nextPageToken, files(id, name, parents, appProperties)',
+            fields: 'nextPageToken, files(id, name, parents)',
             pageSize: 1000,
             pageToken,
             spaces: 'drive',
@@ -93,12 +93,8 @@ export async function resolveRemoteFolderTree(
 
           folderIds.add(child.id);
           const parentVirtualPath = folderPathById.get(parentId)!;
-          const computedPath =
-            parentVirtualPath === '/'
-              ? `/${child.name}`
-              : `${parentVirtualPath}/${child.name}`;
           const virtualPath = normalizeFolderPath(
-            child.appProperties?.tsubasa_folder_path || computedPath
+            parentVirtualPath === '/' ? `/${child.name}` : `${parentVirtualPath}/${child.name}`
           );
 
           folderPathById.set(child.id, virtualPath);
@@ -174,7 +170,7 @@ export async function resolveRemoteParentPath(
     const res = await withDriveRetry(() =>
       drive.files.get({
         fileId: parentFolderId,
-        fields: 'id, name, parents, appProperties, trashed',
+        fields: 'id, name, parents, trashed',
         supportsAllDrives: false,
       })
     );
@@ -198,9 +194,9 @@ export async function resolveRemoteParentPath(
       return { isInsidePool: false, path: '/' };
     }
 
-    const fallbackPath =
-      parentResult.path === '/' ? `/${folder.name}` : `${parentResult.path}/${folder.name}`;
-    const computedPath = normalizeFolderPath(folder.appProperties?.tsubasa_folder_path || fallbackPath);
+    const computedPath = normalizeFolderPath(
+      parentResult.path === '/' ? `/${folder.name}` : `${parentResult.path}/${folder.name}`
+    );
 
     setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId, cacheGeneration);
     cache.set(parentFolderId, computedPath);

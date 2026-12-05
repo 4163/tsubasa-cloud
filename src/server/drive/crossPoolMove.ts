@@ -13,9 +13,7 @@ import {
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
-  assertVirtualPathAppPropertyLimits,
   buildTsubasaAppProperties,
-  collectVirtualPathLimitViolations,
   type VirtualPathLimitViolation,
 } from './appProperties.js';
 import { getDriveClient } from './client.js';
@@ -668,7 +666,6 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         );
 
         const appProperties = buildTsubasaAppProperties({
-          virtualPath: item.destVirtualPath,
           virtualId: item.sourceFileId,
           checksum: currentSource.hash ?? item.expectedHash ?? undefined,
           includeChecksum: true,
@@ -1005,7 +1002,7 @@ export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<
   const activeEntries = plannedEntries.filter((e) => e.action !== 'skip' && e.action !== 'conflict');
   const skippedFiles = plannedEntries.filter((e) => e.action === 'skip').length;
   const totalBytes = activeEntries.reduce((sum, e) => sum + e.file.sizeBytes, 0);
-  const pathLimitViolations = collectVirtualPathLimitViolations(activeEntries.map((e) => e.finalDestPath));
+  const pathLimitViolations: VirtualPathLimitViolation[] = [];
 
   const candidates = await getEligibleAccounts(destPoolId, Date.now());
   const availablePoolHeadroomBytes = candidates.reduce((sum, c) => sum + c.headroomBytes, 0);
@@ -1061,8 +1058,6 @@ export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<
   let blockedReason: string | null = null;
   if (conflicts.length > 0) {
     blockedReason = `${conflicts.length} destination conflict(s) found under conflictMode="${conflictMode}".`;
-  } else if (pathLimitViolations.length > 0) {
-    blockedReason = `${pathLimitViolations.length} destination path(s) exceed Google Drive's 104-byte UTF-8 virtual path limit.`;
   } else if (placementError) {
     blockedReason = placementError;
   }
@@ -1206,7 +1201,6 @@ export async function startCrossPoolMove(options: CrossPoolMoveOptions): Promise
   }
 
   const activeEntries = plannedEntries.filter((e) => !e.skipped);
-  assertVirtualPathAppPropertyLimits(activeEntries.map((e) => e.finalDestPath));
   const placementByPath = new Map<string, string>();
   if (activeEntries.length > 0) {
     const batchPlan = await planBatchPlacement(

@@ -128,7 +128,7 @@ export async function resolvePathConflict(
   }
   const remoteId = remote.id;
 
-  let rawPath = targetVirtualPath || remote.appProperties?.tsubasa_virtual_path;
+  let rawPath = targetVirtualPath;
   if (!rawPath) {
     if (account.rootFolderId && remote.parents?.length) {
       const parentCache = new Map<string, string | null>();
@@ -179,7 +179,6 @@ export async function resolvePathConflict(
         requestBody: {
           name: newFileName,
           appProperties: buildTsubasaAppProperties({
-            virtualPath: newVirtualPath,
             virtualId: fileId,
             checksum,
           }),
@@ -276,7 +275,6 @@ export async function resolvePathConflict(
       requestBody: {
         name: fileName,
         appProperties: buildTsubasaAppProperties({
-          virtualPath: baseVirtualPath,
           virtualId: fileId,
           checksum,
         }),
@@ -409,7 +407,7 @@ export async function resolvePathConflictsBatch(
             throw new Error(`File ${entry.driveFileId} not found in Google Drive`);
           }
 
-          let rawPath = entry.targetVirtualPath || remote.appProperties?.tsubasa_virtual_path;
+          let rawPath = entry.targetVirtualPath;
           if (!rawPath) {
             if (account.rootFolderId && remote.parents?.length) {
               const parentResult = await resolveRemoteParentPath(
@@ -507,7 +505,6 @@ export async function resolvePathConflictsBatch(
             requestBody: {
               name: item.newFileName,
               appProperties: buildTsubasaAppProperties({
-                virtualPath: item.newVirtualPath,
                 virtualId: item.fileId,
                 checksum: item.checksum,
               }),

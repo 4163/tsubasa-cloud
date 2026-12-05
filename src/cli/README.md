@@ -49,7 +49,7 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 |---|---|---|
 | `0` | `success` | Completed without errors. |
 | `1` | `runtime_error` | Internal or runtime failure. |
-| `2` | `usage_or_validation_error` | Invalid arguments, ambiguous selector, missing `--yes` in non-TTY mode, or a virtual path exceeding Google Drive's 104-byte UTF-8 `appProperties` limit. |
+| `2` | `usage_or_validation_error` | Invalid arguments, ambiguous selector, or missing `--yes` in non-TTY mode. |
 | `3` | `quota_or_ceiling_exceeded` | 750 MB reserve headroom, 14.25 GB file ceiling, or 750 GB 24-hour upload cap exceeded. |
 | `4` | `conflict_or_lock_held` | Path conflict, writer lock held, pool not empty, or Share Pool read-only. |
 | `5` | `auth_or_upstream_error` | OAuth failure, Drive upstream error, or unreachable explicit server. |
@@ -57,7 +57,7 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 
 ## Operations and jobs
 
-- **Folder moves.** `mv` nests a folder inside an existing destination folder by default. Pass `--merge` to merge a single folder into an existing destination folder, or target the parent folder. Pass `--dry-run` to preview descendant counts, resolved paths, headroom, collisions, self-nesting warnings, and 104-byte UTF-8 `virtualPath` checks.
+- **Folder moves.** `mv` nests a folder inside an existing destination folder by default. Pass `--merge` to merge a single folder into an existing destination folder, or target the parent folder. Pass `--dry-run` to preview descendant counts, resolved paths, headroom, collisions, and self-nesting warnings.
 - **Account evacuation.** `account evacuate <account>` moves all files off an account and disables it by default. Pass `--to <account>` to target one active account in the same pool, `--keep-enabled` to keep the source enabled, or `--dry-run` to preview receiving headroom.
 - **Job inspection and retry.** `job status <job-id>` prints per-target account totals, failed items, and paginated rows via `--limit`, `--offset`, `--status`, `--failed`, and `--follow`. Run `job resume <job-id>` to retry failed or paused items.
 - **Scoped audits.** `audit --pool <id|slug>` isolates both `--local` and `--remote` checks to that pool.

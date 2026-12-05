@@ -435,7 +435,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
             const parentFolderPath =
               item.parents?.map((p: string) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
             const computedPath = parentFolderPath === '/' ? `/${item.name}` : `${parentFolderPath}/${item.name}`;
-            const virtualPath = normalizeVirtualPath(item.appProperties?.tsubasa_virtual_path || computedPath);
+            const virtualPath = normalizeVirtualPath(computedPath);
             const fileId = item.appProperties?.tsubasa_virtual_id || item.id;
             const hash = item.appProperties?.tsubasa_checksum || item.md5Checksum || item.sha256Checksum || null;
 

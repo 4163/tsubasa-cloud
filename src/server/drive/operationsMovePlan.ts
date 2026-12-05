@@ -3,10 +3,7 @@ import { db, buildDirectoryPrefixBounds } from '../db/index.js';
 import { files, folders } from '../db/schema.js';
 import { eq, or, and } from 'drizzle-orm';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import {
-  collectVirtualPathLimitViolations,
-  type VirtualPathLimitViolation,
-} from './appProperties.js';
+import type { VirtualPathLimitViolation } from './appProperties.js';
 import {
   evaluateFileContentMatch,
   type FileContentMatchStatus,
@@ -882,30 +879,6 @@ export async function planMoveItems(
   };
 }
 
-export function collectPlannedMoveDestinationPaths(plannedOps: readonly PlannedMoveOp[]): string[] {
-  const paths: string[] = [];
-  for (const op of plannedOps) {
-    if (op.kind === 'file') {
-      paths.push(op.newVirtualPath);
-    } else if (op.kind === 'folder') {
-      for (const f of op.descendantFiles) {
-        const fileNewPath = f.virtual_path.startsWith(`${op.oldFolderPath}/`)
-          ? op.newFolderPath + f.virtual_path.slice(op.oldFolderPath.length)
-          : path.posix.join(op.newFolderPath, f.name);
-        paths.push(normalizeVirtualPath(fileNewPath));
-      }
-    } else {
-      for (const fm of op.fileMoves) {
-        paths.push(fm.newVirtualPath);
-      }
-      for (const tfm of op.trashedFileMoves) {
-        paths.push(tfm.newVirtualPath);
-      }
-    }
-  }
-  return paths;
-}
-
 export interface SamePoolMovePlanResult {
   canProceed: boolean;
   blockedReason: string | null;
@@ -933,8 +906,7 @@ export async function planSamePoolMovePreview(
   const destFolder = normalizeVirtualPath(targetFolderPath);
   const plan = await planMoveItems(items, destFolder, poolId, conflictMode, mergeIntoTarget);
 
-  const destPaths = collectPlannedMoveDestinationPaths(plan.plannedOps);
-  const pathLimitViolations = collectVirtualPathLimitViolations(destPaths);
+  const pathLimitViolations: VirtualPathLimitViolation[] = [];
 
   const conflicts: SamePoolMovePlanResult['conflicts'] = plan.conflicts.map((c) => ({
     sourcePath: c.sourcePath,
@@ -992,8 +964,6 @@ export async function planSamePoolMovePreview(
   let blockedReason: string | null = null;
   if (conflicts.length > 0) {
     blockedReason = `${conflicts.length} destination conflict(s) found under conflictMode="${conflictMode}".`;
-  } else if (pathLimitViolations.length > 0) {
-    blockedReason = `${pathLimitViolations.length} destination path(s) exceed Google Drive's 104-byte UTF-8 virtual path limit.`;
   } else if (failedResults.length > 0) {
     blockedReason = failedResults[0].error ?? `${failedResults.length} item(s) cannot be moved.`;
   }

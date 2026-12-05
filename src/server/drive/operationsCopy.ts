@@ -6,7 +6,7 @@ import { eq, or, and } from 'drizzle-orm';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { runBoundedConcurrency } from './errors.js';
 import { getDriveClient } from './client.js';
-import { assertVirtualPathAppPropertyLimits, buildTsubasaAppProperties } from './appProperties.js';
+import { buildTsubasaAppProperties } from './appProperties.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { copyDriveFileCrossAccount } from './crossAccountCopy.js';
 import { ensureRemoteFolderHierarchy } from './mirror.js';
@@ -336,8 +336,6 @@ export async function copyItems(
     }
   }
 
-  assertVirtualPathAppPropertyLimits(fileCopyTasks.map((task) => task.destVirtualPath));
-
   for (const folderPath of foldersToEnsure) {
     assertFolderPathNotOccupiedByFile(folderPath, poolId);
     ensureLocalFolderPath(folderPath, poolId);
@@ -459,7 +457,6 @@ export async function copyItems(
           targetRemoteFolderId,
           destFileName: task.destFileName,
           appProperties: buildTsubasaAppProperties({
-            virtualPath: task.destVirtualPath,
             virtualId: newFileId,
             checksum: task.hash,
             includeChecksum: true,

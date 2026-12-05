@@ -113,7 +113,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         'Folder nesting follows POSIX mv rules: moving /Photos to an existing folder /Photos nests it at /Photos/Photos.',
         'To merge /Photos into an existing /Photos folder in another pool, pass --merge or target the parent folder (for example, destPool:/).',
         'Cross-pool moves wait by default and stream progress to stderr. Pass --detach in HTTP mode to return the job ID immediately.',
-        'Use --dry-run to preview descendant counts, destination paths, headroom, conflicts, and Google Drive 104-byte virtualPath limits.',
+        'Use --dry-run to preview descendant counts, destination paths, headroom, and conflicts.',
       ],
       examples: [
         'tsubasa mv poolA:/Photos poolB:/Photos --merge --dry-run',

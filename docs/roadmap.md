@@ -95,13 +95,12 @@ Every managed file stores Drive `appProperties`:
 ```json
 {
   "tsubasa_managed": "true",
-  "tsubasa_virtual_path": "/Backups/archive.tar.gz",
   "tsubasa_virtual_id": "c4b9-...",
   "tsubasa_checksum": "<md5-hex>"
 }
 ```
 
-On a new machine, import Desktop OAuth JSON or `.env` credentials via the sidebar, `.oauths/`, or `tsubasa auth add`, then run a cold sync to rebuild `data/tsubasa.db` from Drive metadata.
+Virtual paths derive from the mirrored Drive folder tree and file names. On a new machine, import Desktop OAuth JSON or `.env` credentials via the sidebar, `.oauths/`, or `tsubasa auth add`, then run a cold sync to rebuild `data/tsubasa.db` from Drive folders and `appProperties`.
 
 ## 4. Static site and live demo
 
@@ -138,7 +137,7 @@ flowchart LR
 | Phase | Shipped scope |
 |---|---|
 | **1. Foundations** | TypeScript, Vite, StyleX (`unplugin-stylex`), Hono (`@hono/node-server`), and SQLite WAL (`better-sqlite3`, Drizzle ORM, runtime migrations in `src/server/db/init.ts`). Tables: `pools`, `accounts`, `folders`, `files`, `transfer_logs`, `share_links`, `pending_drive_sync`, `drive_outbox`, `transfer_jobs`, `transfer_job_items`, `transfer_job_shares`. |
-| **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup documented in `README.md` (Desktop app client type and production consent screen, linking to `temp/` for the full walkthrough). |
+| **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from mirrored folders and `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup documented in `README.md` (Desktop app client type and production consent screen, linking to `temp/` for the full walkthrough). |
 | **3. Pool & placement** | Dynamic 750 MB reserve headroom calculator, `/.tsubasa` system storage accounting, Folder-Cohesion Best-Fit placement with bottom-up branch sizing, Drive directory mirroring, and 24-hour rolling `transfer_logs` aggregation for the 750 GB daily cap. |
 | **4. Transfers & discrepancies** | Streaming upload (`<= 5 MiB` verified single-shot multipart, `> 5 MiB` resumable streaming in UI and chunked persisted resumable in CLI) with 14.25 GB rejection, `Range`-capable download proxy, soft-trash/restore/purge (`DELETE /api/trash/empty`), discrepancy scanner (`overCeiling`, `conflicts`, `unindexed`, `modified`, `missingRemote`), Move to root for over-ceiling files, and cloud-to-cloud account rebalance. |
 | **5. React + StyleX UI** | Design teardowns (`docs/teardowns/`) and reference tokens (`docs/reference-tokens/`) for Google Drive, MEGA, Dropbox, Hanekawa, and QuiviT Sage Mint. Responsive workspace shell, multi-pool sidebar, Share Pool workflow, pooled storage and headroom cards with masked emails, 24-hour transfer gauges, TanStack Virtual file table, upload queue drawer, external changes drawer, buffer-breach alerts, and Trash view. |

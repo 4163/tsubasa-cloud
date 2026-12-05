@@ -246,7 +246,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
             const newFileId = randomUUID();
             const destFileName = path.posix.basename(decision.virtualPath);
             const appProperties = buildTsubasaAppProperties({
-              virtualPath: decision.virtualPath,
               virtualId: newFileId,
               checksum: sourceFile.hash,
               includeChecksum: true,

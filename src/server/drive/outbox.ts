@@ -218,7 +218,6 @@ async function drainPendingDriveSync(): Promise<void> {
           fileId: row.drive_file_id,
           requestBody: {
             appProperties: buildTsubasaAppProperties({
-              virtualPath: currentFile.virtual_path,
               virtualId: currentFile.id,
             }),
           },

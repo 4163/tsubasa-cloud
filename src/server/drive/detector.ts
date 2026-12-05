@@ -75,7 +75,7 @@ export async function acceptExternalFile(
 
     pendingAppPropertyDriveIds.add(driveFileId);
     void stampAcceptedAppProperties(accountId, [
-      { driveFileId, virtualPath, fileId: committedFileId },
+      { driveFileId, fileId: committedFileId },
     ]);
     removeDriveIdFromCachedReport(accountId, driveFileId);
     bumpScanGeneration(accountId);
@@ -102,7 +102,7 @@ export async function acceptExternalFile(
   }
   const remoteId = remote.id;
 
-  let finalVirtualPath = targetVirtualPath || remote.appProperties?.tsubasa_virtual_path;
+  let finalVirtualPath = targetVirtualPath;
   if (!finalVirtualPath) {
     if (account?.rootFolderId && remote.parents?.length) {
       const parentCache = new Map<string, string | null>();
@@ -150,7 +150,7 @@ export async function acceptExternalFile(
   }
 
   pendingAppPropertyDriveIds.add(remoteId);
-  void stampAcceptedAppProperties(accountId, [{ driveFileId: remoteId, virtualPath, fileId: committedFileId }]);
+  void stampAcceptedAppProperties(accountId, [{ driveFileId: remoteId, fileId: committedFileId }]);
   removeDriveIdFromCachedReport(accountId, driveFileId);
   bumpScanGeneration(accountId);
 
@@ -264,7 +264,7 @@ export async function acceptAllExternalFiles(
           markPendingDriveSync: true,
         });
 
-        stamps.push({ driveFileId: item.driveFileId, virtualPath, fileId });
+        stamps.push({ driveFileId: item.driveFileId, fileId });
       } catch (err) {
         if (err instanceof ItemConflictError) {
           skippedConflicts.push({

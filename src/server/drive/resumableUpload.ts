@@ -13,7 +13,7 @@ import {
   validateTargetPlacement,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import { assertVirtualPathAppPropertyLimits, buildTsubasaAppProperties } from './appProperties.js';
+import { buildTsubasaAppProperties } from './appProperties.js';
 import { getAccessToken, getDriveClient } from './client.js';
 import { ItemNotFoundError, validateItemName } from './errors.js';
 import { normalizeMd5 } from './jobHelpers.js';
@@ -613,8 +613,6 @@ export async function executeVerifiedSmallUpload(
     }
   }
 
-  assertVirtualPathAppPropertyLimits([virtualPath]);
-
   const inFlightKey = `${poolId}:${virtualPath}`;
   const uploadToken = randomUUID();
   inFlightUploadPaths.set(inFlightKey, uploadToken);
@@ -686,7 +684,6 @@ export async function executeVerifiedSmallUpload(
       name: fileName,
       parents: [remoteParentFolderId],
       appProperties: buildTsubasaAppProperties({
-        virtualPath,
         virtualId: fileId,
         checksum: hash || localMd5,
       }),
@@ -776,7 +773,6 @@ async function openDriveResumableSession(params: {
   remoteParentFolderId: string;
   fileName: string;
   fileId: string;
-  virtualPath: string;
   sizeBytes: number;
   mimeType: string;
   expectedMd5: string | null;
@@ -787,7 +783,6 @@ async function openDriveResumableSession(params: {
     name: params.fileName,
     parents: [params.remoteParentFolderId],
     appProperties: buildTsubasaAppProperties({
-      virtualPath: params.virtualPath,
       virtualId: params.fileId,
       checksum: params.expectedMd5 ?? undefined,
     }),
@@ -902,8 +897,6 @@ export async function initChunkedResumableUpload(
     }
   }
 
-  assertVirtualPathAppPropertyLimits([virtualPath]);
-
   const inFlightKey = `${poolId}:${virtualPath}`;
   const jobId = randomUUID();
   inFlightUploadPaths.set(inFlightKey, jobId);
@@ -940,7 +933,6 @@ export async function initChunkedResumableUpload(
       remoteParentFolderId,
       fileName,
       fileId,
-      virtualPath,
       sizeBytes,
       mimeType,
       expectedMd5,
@@ -1573,7 +1565,6 @@ export async function probeOrResumeUploadJob(
       remoteParentFolderId,
       fileName: loaded.metadata.fileName,
       fileId: loaded.metadata.fileId,
-      virtualPath: loaded.metadata.virtualPath,
       sizeBytes: loaded.sizeBytes,
       mimeType: loaded.metadata.mimeType,
       expectedMd5: loaded.metadata.expectedMd5,

@@ -12,9 +12,7 @@ import {
   validateTargetPlacement,
 } from '../storage/index.js';
 import {
-  assertVirtualPathAppPropertyLimits,
   buildTsubasaAppProperties,
-  collectVirtualPathLimitViolations,
   type VirtualPathLimitViolation,
 } from './appProperties.js';
 import { authPool } from './auth.js';
@@ -435,7 +433,6 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
         );
 
         const appProperties = buildTsubasaAppProperties({
-          virtualPath: currentFile.virtualPath,
           virtualId: currentFile.id,
           checksum: currentFile.hash,
           includeChecksum: true,
@@ -680,7 +677,7 @@ export async function planAccountEvacuation(
   const totalItems = accountFiles.length;
   const totalBytes = accountFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
   const willDisableSource = !removeAfterEvacuate && !keepEnabled && !account.isDisabled;
-  const pathLimitViolations = collectVirtualPathLimitViolations(accountFiles.map((f) => f.virtualPath));
+  const pathLimitViolations: VirtualPathLimitViolation[] = [];
 
   if (totalItems === 0) {
     if (targetAccountId) {
@@ -756,10 +753,6 @@ export async function planAccountEvacuation(
         throw err;
       }
     }
-  }
-
-  if (!blockedReason && pathLimitViolations.length > 0) {
-    blockedReason = `${pathLimitViolations.length} file path(s) exceed Google Drive's 104-byte UTF-8 virtual path limit.`;
   }
 
   return {
@@ -865,8 +858,6 @@ export async function startAccountEvacuation(
       queued: false,
     };
   }
-
-  assertVirtualPathAppPropertyLimits(accountFiles.map((f) => f.virtualPath));
 
   const otherEligible = await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
 

@@ -179,54 +179,6 @@ async function pruneEmptyRemoteFolders(
   }
 }
 
-async function syncDescendantFolderAndFilePaths(
-  drive: ReturnType<typeof getDriveClient>,
-  rootFolderId: string,
-  tree: Awaited<ReturnType<typeof resolveRemoteFolderTree>>,
-  oldFolderPath: string,
-  newFolderPath: string,
-  files: Array<{ id: string; driveFileId: string; newVirtualPath: string }>
-): Promise<void> {
-  const normalizedOldPath = normalizeFolderPath(oldFolderPath);
-  const normalizedNewPath = normalizeFolderPath(newFolderPath);
-  const descendantFolders = tree.folders.filter((sub) =>
-    normalizeFolderPath(sub.virtualPath).startsWith(`${normalizedOldPath}/`)
-  );
-  await runBoundedConcurrency(descendantFolders, ITEM_BATCH_CONCURRENCY, async (sub) => {
-    const subNewPath = normalizedNewPath + normalizeFolderPath(sub.virtualPath).slice(normalizedOldPath.length);
-    await withDriveRetry(() =>
-      drive.files.update({
-        fileId: sub.id,
-        requestBody: {
-          appProperties: {
-            tsubasa_managed: 'true',
-            tsubasa_folder_path: subNewPath,
-          },
-        },
-        supportsAllDrives: false,
-      })
-    );
-  });
-
-  clearRemoteFolderCache(rootFolderId);
-
-  await runBoundedConcurrency(files, ITEM_BATCH_CONCURRENCY, async (f) => {
-    if (!f.driveFileId) return;
-    await withDriveRetry(() =>
-      drive.files.update({
-        fileId: f.driveFileId,
-        requestBody: {
-          appProperties: buildTsubasaAppProperties({
-            virtualPath: f.newVirtualPath,
-            virtualId: f.id,
-          }),
-        },
-        supportsAllDrives: false,
-      })
-    );
-  });
-}
-
 export async function executeOutboxItem(row: OutboxRow): Promise<void> {
   const payload = JSON.parse(row.payload_json) as unknown;
   const drive = getDriveClient(row.account_id);
@@ -254,7 +206,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
               ...(p.wasTrashed ? { trashed: false } : {}),
               ...(p.newName ? { name: p.newName } : {}),
               appProperties: buildTsubasaAppProperties({
-                virtualPath: p.newVirtualPath,
                 virtualId: p.fileId,
               }),
             },
@@ -277,7 +228,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
             requestBody: {
               name: p.newName,
               appProperties: buildTsubasaAppProperties({
-                virtualPath: p.newVirtualPath,
                 virtualId: p.fileId,
               }),
             },
@@ -313,22 +263,21 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
 
         if (targetPath) {
           const parentDir = path.posix.dirname(targetPath);
-          if (parentDir !== '/' && parentDir !== '.') {
-            const rootFolderId = await getAccountRootFolderId(row.account_id);
-            const targetRemoteFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, parentDir);
-            const fileRes = await withDriveRetry(() =>
-              drive.files.get({
-                fileId: p.driveFileId,
-                fields: 'parents',
-                supportsAllDrives: false,
-              })
-            );
-            const currentParents = fileRes.data.parents || [];
-            if (!(currentParents.length === 1 && currentParents[0] === targetRemoteFolderId)) {
-              addParents = targetRemoteFolderId;
-              if (currentParents.length > 0) {
-                removeParents = currentParents.join(',');
-              }
+          const targetFolder = parentDir === '.' ? '/' : parentDir;
+          const rootFolderId = await getAccountRootFolderId(row.account_id);
+          const targetRemoteFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, targetFolder);
+          const fileRes = await withDriveRetry(() =>
+            drive.files.get({
+              fileId: p.driveFileId,
+              fields: 'parents',
+              supportsAllDrives: false,
+            })
+          );
+          const currentParents = fileRes.data.parents || [];
+          if (!(currentParents.length === 1 && currentParents[0] === targetRemoteFolderId)) {
+            addParents = targetRemoteFolderId;
+            if (currentParents.length > 0) {
+              removeParents = currentParents.join(',');
             }
           }
         }
@@ -341,14 +290,9 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
             requestBody: {
               trashed: false,
               ...(p.newName ? { name: p.newName } : {}),
-              ...(targetPath
-                ? {
-                    appProperties: buildTsubasaAppProperties({
-                      virtualPath: targetPath,
-                      virtualId: p.fileId,
-                    }),
-                  }
-                : {}),
+              appProperties: buildTsubasaAppProperties({
+                virtualId: p.fileId,
+              }),
             },
             supportsAllDrives: false,
           })
@@ -371,7 +315,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       const p = payload as FolderRenameAccountOutboxPayload;
       const rootFolderId = await getAccountRootFolderId(row.account_id);
       const oldFolderPath = normalizeFolderPath(p.oldFolderPath);
-      const newFolderPath = normalizeFolderPath(p.newFolderPath);
       const tree = await resolveRemoteFolderTree(drive, rootFolderId);
 
       try {
@@ -386,7 +329,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
                 name: p.newName,
                 appProperties: {
                   tsubasa_managed: 'true',
-                  tsubasa_folder_path: newFolderPath,
                 },
               },
               supportsAllDrives: false,
@@ -397,15 +339,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
           await trashDriveFileIgnoreNotFound(drive, duplicateId);
         });
-
-        await syncDescendantFolderAndFilePaths(
-          drive,
-          rootFolderId,
-          tree,
-          oldFolderPath,
-          newFolderPath,
-          p.files
-        );
       } finally {
         clearRemoteFolderCache(rootFolderId);
       }
@@ -416,7 +349,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       const p = payload as FolderMoveAccountOutboxPayload;
       const rootFolderId = await getAccountRootFolderId(row.account_id);
       const oldFolderPath = normalizeFolderPath(p.oldFolderPath);
-      const newFolderPath = normalizeFolderPath(p.newFolderPath);
       const tree = await resolveRemoteFolderTree(drive, rootFolderId);
 
       try {
@@ -442,7 +374,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
                 requestBody: {
                   appProperties: {
                     tsubasa_managed: 'true',
-                    tsubasa_folder_path: newFolderPath,
                   },
                 },
                 supportsAllDrives: false,
@@ -454,15 +385,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
           await trashDriveFileIgnoreNotFound(drive, duplicateId);
         });
-
-        await syncDescendantFolderAndFilePaths(
-          drive,
-          rootFolderId,
-          tree,
-          oldFolderPath,
-          newFolderPath,
-          p.files
-        );
       } finally {
         clearRemoteFolderCache(rootFolderId);
       }
@@ -493,7 +415,6 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
               ...(f.wasTrashed ? { trashed: false } : {}),
               ...(f.newName ? { name: f.newName } : {}),
               appProperties: buildTsubasaAppProperties({
-                virtualPath: f.newVirtualPath,
                 virtualId: f.id,
               }),
             },

@@ -205,10 +205,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
               );
               if (parentRes.isInsidePool) {
                 const folderPath = normalizeFolderPath(
-                  file.appProperties?.tsubasa_folder_path ||
-                    (parentRes.path === '/'
-                      ? `/${file.name}`
-                      : `${parentRes.path}/${file.name}`)
+                  parentRes.path === '/' ? `/${file.name}` : `${parentRes.path}/${file.name}`
                 );
                 if (isFolderPathSuppressed(folderPath, suppressedFolders)) {
                   evictRemoteFolderByDriveId(rootFolderId, change.fileId);
@@ -299,7 +296,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
 
           const computedPath =
             parentFolderPath === '/' ? `/${file.name}` : `${parentFolderPath}/${file.name}`;
-          const virtualPath = normalizeVirtualPath(file.appProperties.tsubasa_virtual_path || computedPath);
+          const virtualPath = normalizeVirtualPath(computedPath);
           const fileId = file.appProperties.tsubasa_virtual_id || file.id || change.fileId;
           const hash =
             file.appProperties.tsubasa_checksum || file.md5Checksum || file.sha256Checksum || null;

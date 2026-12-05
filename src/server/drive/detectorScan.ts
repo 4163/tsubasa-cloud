@@ -106,7 +106,6 @@ export interface PreScannedExternalFile {
 
 export interface AppPropertyStamp {
   driveFileId: string;
-  virtualPath: string;
   fileId: string;
 }
 
@@ -335,7 +334,6 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
             fileId: stamp.driveFileId,
             requestBody: {
               appProperties: buildTsubasaAppProperties({
-                virtualPath: stamp.virtualPath,
                 virtualId: stamp.fileId,
               }),
             },
@@ -575,9 +573,7 @@ export async function scanAccountDiscrepancies(
               const parentFolderPath =
                 remote.parents?.map((p: string) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
               const computedPath = parentFolderPath === '/' ? `/${remote.name}` : `${parentFolderPath}/${remote.name}`;
-              const virtualPath = normalizeVirtualPath(
-                remote.appProperties?.tsubasa_virtual_path || computedPath
-              );
+              const virtualPath = normalizeVirtualPath(computedPath);
               const isOverCeiling = sizeBytes > MAX_SINGLE_FILE_BYTES;
               const rawChecksums = [
                 remote.appProperties?.tsubasa_checksum,

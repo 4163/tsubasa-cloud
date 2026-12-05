@@ -188,7 +188,6 @@ export async function ensureRemoteFolderHierarchy(
                   trashed: false,
                   appProperties: {
                     tsubasa_managed: 'true',
-                    tsubasa_folder_path: pathForSegment,
                   },
                 },
                 supportsAllDrives: false,
@@ -205,7 +204,6 @@ export async function ensureRemoteFolderHierarchy(
                   parents: [parentIdForSegment],
                   appProperties: {
                     tsubasa_managed: 'true',
-                    tsubasa_folder_path: pathForSegment,
                   },
                 },
                 fields: 'id',

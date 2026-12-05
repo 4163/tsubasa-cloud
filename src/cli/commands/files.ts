@@ -841,8 +841,6 @@ interface CrossPoolMoveResponse {
   failedItemsTotal?: number;
 }
 
-const MAX_VIRTUAL_PATH_UTF8_BYTES = 104;
-
 function renderPlanWarningsAndErrors(
   lines: string[],
   data: {
@@ -875,7 +873,7 @@ function renderPlanWarningsAndErrors(
     );
   }
   if (data.pathLimitViolations && data.pathLimitViolations.length > 0) {
-    lines.push('', `Path Limit Violations (${data.pathLimitViolations.length}, max ${MAX_VIRTUAL_PATH_UTF8_BYTES} UTF-8 bytes):`);
+    lines.push('', `Path Limit Violations (${data.pathLimitViolations.length}):`);
     lines.push(
       renderTable(
         data.pathLimitViolations.slice(0, 20).map((v) => ({ ...v })),
@@ -1303,18 +1301,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
 
     if (isSameParentRename) {
       if (ctx.flags.dryRun) {
-        const byteLength = Buffer.byteLength(destPath, 'utf8');
-        const pathLimitViolations: PathLimitViolation[] =
-          byteLength > MAX_VIRTUAL_PATH_UTF8_BYTES
-            ? [
-                {
-                  virtualPath: destPath,
-                  byteLength,
-                  maxBytes: MAX_VIRTUAL_PATH_UTF8_BYTES,
-                  excessBytes: byteLength - MAX_VIRTUAL_PATH_UTF8_BYTES,
-                },
-              ]
-            : [];
+        const pathLimitViolations: PathLimitViolation[] = [];
         const conflicts: PlanConflictEntry[] = destStat
           ? [{ sourcePath: srcPath, destPath, existingKind: destStat.kind }]
           : [];

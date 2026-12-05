@@ -15,9 +15,7 @@ import {
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
-  assertVirtualPathAppPropertyLimits,
   buildTsubasaAppProperties,
-  collectVirtualPathLimitViolations,
   type VirtualPathLimitViolation,
 } from './appProperties.js';
 import { authPool } from './auth.js';
@@ -562,9 +560,7 @@ export async function planImportDrive(
     0
   );
 
-  const pathLimitViolations = collectVirtualPathLimitViolations(
-    discovered.filter((item) => !item.skipReason).map((item) => item.destVirtualPath)
-  );
+  const pathLimitViolations: VirtualPathLimitViolation[] = [];
 
   return {
     sourceFolderId,
@@ -1172,7 +1168,6 @@ async function executeImportDriveJobInternal(
 
         const fileId = randomUUID();
         const appProperties = buildTsubasaAppProperties({
-          virtualPath: item.destVirtualPath,
           virtualId: fileId,
           checksum: item.expectedHash ?? undefined,
           includeChecksum: Boolean(item.expectedHash),
@@ -1484,7 +1479,6 @@ export async function startImportDrive(
 
   const jobId = randomUUID();
   const importable = discovered.filter((d) => !d.skipReason);
-  assertVirtualPathAppPropertyLimits(importable.map((item) => item.destVirtualPath));
   const skippedCount = discovered.length - importable.length;
   const totalBytes = importable.reduce((sum, item) => sum + item.sizeBytes, 0);
 
