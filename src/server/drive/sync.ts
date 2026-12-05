@@ -60,7 +60,11 @@ export function getInsertFolderStmt() {
       ON CONFLICT(pool_id, virtual_path) DO UPDATE SET
         name = excluded.name,
         parent_folder_id = excluded.parent_folder_id,
-        updated_at = unixepoch()
+        updated_at = CASE
+          WHEN folders.name != excluded.name OR folders.parent_folder_id IS NOT excluded.parent_folder_id
+            THEN unixepoch()
+          ELSE folders.updated_at
+        END
     `);
   }
   return _insertFolderStmt;
@@ -78,8 +82,15 @@ export function getUpsertFileStmt() {
     _upsertFileStmt = sqlite.prepare(`
       INSERT INTO files (
         id, pool_id, virtual_path, name, size_bytes, mime_type, hash,
-        account_id, drive_file_id, folder_id, is_trashed, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+        account_id, drive_file_id, folder_id, is_trashed, trashed_at, updated_at
+      )
+      SELECT
+        column1, column2, column3, column4, column5, column6, column7,
+        column8, column9, column10, column11,
+        CASE WHEN column11 = 1 THEN unixepoch() ELSE NULL END,
+        unixepoch()
+      FROM (VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?))
+      WHERE true
       ON CONFLICT(pool_id, virtual_path) DO UPDATE SET
         name = excluded.name,
         size_bytes = excluded.size_bytes,
