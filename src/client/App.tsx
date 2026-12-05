@@ -264,6 +264,7 @@ export function App() {
   const [isUploadDrawerOpen, setIsUploadDrawerOpen] = useState<boolean>(false);
 
   const [isExternalChangesOpen, setIsExternalChangesOpen] = useState<boolean>(false);
+  const [isExternalChangesClosing, setIsExternalChangesClosing] = useState<boolean>(false);
   const [externalChangesAccountId, setExternalChangesAccountId] = useState<string | undefined>(undefined);
 
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState<boolean>(false);
@@ -803,6 +804,7 @@ export function App() {
       clearSidebarError();
       setIsUploadDrawerOpen(false);
       setIsExternalChangesOpen(false);
+      setIsExternalChangesClosing(false);
       setShareModalState(null);
       setIsClearSharePoolOpen(false);
       setMoveFilesModalGroup(null);
@@ -818,6 +820,7 @@ export function App() {
       if (accountFilterId) {
         setExternalChangesAccountId(accountFilterId);
       }
+      setIsExternalChangesClosing(false);
       setIsExternalChangesOpen(true);
     },
     onPopStateCloseModals: () => {
@@ -830,7 +833,10 @@ export function App() {
       }
       if (pendingMoveConflict) setPendingMoveConflict(null);
       if (isUploadDrawerOpen) setIsUploadDrawerOpen(false);
-      if (isExternalChangesOpen) setIsExternalChangesOpen(false);
+      if (isExternalChangesOpen) {
+        setIsExternalChangesOpen(false);
+        setIsExternalChangesClosing(false);
+      }
       if (isNewFolderOpen) setIsNewFolderOpen(false);
       if (confirmEmptyTrash) setConfirmEmptyTrash(false);
       if (pendingPurgeFiles) setPendingPurgeFiles(null);
@@ -867,6 +873,7 @@ export function App() {
         setIsMobileOpen(false);
       }
       setIsExternalChangesOpen(false);
+      setIsExternalChangesClosing(false);
       setExternalChangesAccountId(undefined);
     }
   }, [isMobileViewport]);
@@ -1091,7 +1098,12 @@ export function App() {
 
   const handleOpenExternalChanges = useCallback((accId?: string) => {
     setExternalChangesAccountId(accId);
+    setIsExternalChangesClosing(false);
     setIsExternalChangesOpen(true);
+  }, []);
+
+  const handleCloseStartExternalChanges = useCallback(() => {
+    setIsExternalChangesClosing(true);
   }, []);
 
   const handleCloseMobile = useCallback(() => {
@@ -1492,7 +1504,7 @@ export function App() {
         sidebarError={sidebarError}
         onDismissSidebarError={clearSidebarError}
         isMobileOpen={isMobileOpen}
-        isDimmed={isExternalChangesOpen}
+        isDimmed={isExternalChangesOpen && !isExternalChangesClosing}
         onCloseMobile={handleCloseMobile}
         onDropItemsToRoot={isSharePoolActive ? undefined : handleDropItemsToRoot}
         onDropItemsToTrash={handleTrashItems}
@@ -1737,8 +1749,10 @@ export function App() {
         isExternalChangesOpen={isExternalChangesOpen}
         onCloseExternalChanges={() => {
           setIsExternalChangesOpen(false);
+          setIsExternalChangesClosing(false);
           setExternalChangesAccountId(undefined);
         }}
+        onCloseStartExternalChanges={handleCloseStartExternalChanges}
         externalChangesAccounts={externalChangesAccounts}
         externalChangesAccountId={externalChangesAccountId}
         isMobileSidebarOpen={isMobileViewport && isMobileOpen}

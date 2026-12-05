@@ -112,6 +112,13 @@ const styles = stylex.create({
     backgroundColor: colors.modalBackdrop,
     pointerEvents: 'none',
     zIndex: 10000,
+    opacity: 0,
+    transitionProperty: 'opacity',
+    transitionDuration: '160ms',
+    transitionTimingFunction: 'cubic-bezier(0.16, 1, 0.3, 1)',
+  },
+  mobileDimScrimVisible: {
+    opacity: 1,
   },
   brandHeader: {
     padding: spacing.space6,
@@ -1013,7 +1020,10 @@ export function Sidebar({
         >
           {sidebarContent}
         </aside>
-        {isDimmed && <div aria-hidden="true" {...stylex.props(styles.mobileDimScrim)} />}
+        <div
+          aria-hidden="true"
+          {...stylex.props(styles.mobileDimScrim, isDimmed && styles.mobileDimScrimVisible)}
+        />
       </dialog>
     );
   }

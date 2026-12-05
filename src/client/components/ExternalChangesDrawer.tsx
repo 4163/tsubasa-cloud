@@ -17,6 +17,7 @@ import type {
 interface ExternalChangesDrawerProps {
   isOpen: boolean;
   onClose: () => void;
+  onCloseStart?: () => void;
   accounts: Array<{
     id: string;
     displayName: string;
@@ -503,6 +504,7 @@ const styles = stylex.create({
 export function ExternalChangesDrawer({
   isOpen,
   onClose,
+  onCloseStart,
   accounts,
   initialAccountId,
   isMobileSidebarOpen = false,
@@ -1139,6 +1141,7 @@ export function ExternalChangesDrawer({
       isOpen={isOpen}
       isLocked={isLocked}
       onClose={onClose}
+      onCloseStart={onCloseStart}
       ariaLabel="External modifications"
       title="External changes"
       icon={<IconAlertTriangle size={16} />}

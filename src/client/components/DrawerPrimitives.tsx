@@ -345,6 +345,7 @@ export interface DrawerSheetProps {
   isOpen: boolean;
   isLocked?: boolean;
   onClose: () => void;
+  onCloseStart?: () => void;
   ariaLabel: string;
   title: string;
   icon: React.ReactNode;
@@ -358,6 +359,7 @@ export function DrawerSheet({
   isOpen,
   isLocked = false,
   onClose,
+  onCloseStart,
   ariaLabel,
   title,
   icon,
@@ -379,6 +381,7 @@ export function DrawerSheet({
     isOpen,
     isLocked,
     onClose,
+    onCloseStart,
   });
 
   useEffect(() => {

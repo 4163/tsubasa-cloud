@@ -65,6 +65,7 @@ export interface WorkspaceOverlaysProps {
 
   isExternalChangesOpen: boolean;
   onCloseExternalChanges: () => void;
+  onCloseStartExternalChanges?: () => void;
   externalChangesAccounts: ExternalChangesAccountOption[];
   externalChangesAccountId: string | undefined;
   isMobileSidebarOpen: boolean;
@@ -143,6 +144,7 @@ export function WorkspaceOverlays({
   onClearUploadFiles,
   isExternalChangesOpen,
   onCloseExternalChanges,
+  onCloseStartExternalChanges,
   externalChangesAccounts,
   externalChangesAccountId,
   isMobileSidebarOpen,
@@ -212,6 +214,7 @@ export function WorkspaceOverlays({
         <ExternalChangesDrawer
           isOpen={isExternalChangesOpen}
           onClose={onCloseExternalChanges}
+          onCloseStart={onCloseStartExternalChanges}
           accounts={externalChangesAccounts}
           initialAccountId={externalChangesAccountId}
           isMobileSidebarOpen={isMobileSidebarOpen}
