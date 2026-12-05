@@ -561,7 +561,11 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         }
       }
 
+      // Only pre-insert Tsubasa-managed folders; unmanaged folders are created below only when a file inside them is indexed.
       for (const folder of folderTree.folders) {
+        if (!folder.isManaged) {
+          continue;
+        }
         const normalizedFolderPath = normalizeVirtualPath(folder.virtualPath);
         if (
           normalizedFolderPath === '/' ||
@@ -569,6 +573,18 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
           isFolderPathSuppressed(normalizedFolderPath, suppressedFolders)
         ) {
           continue;
+        }
+        const ancestorPaths = extractFolderPaths(normalizedFolderPath);
+        for (let i = ancestorPaths.length - 1; i >= 0; i--) {
+          const ancestorPath = ancestorPaths[i];
+          if (
+            indexedFolderPaths.has(ancestorPath) ||
+            isFolderPathSuppressed(ancestorPath, suppressedFolders)
+          ) {
+            continue;
+          }
+          insertFolderRecord(ancestorPath, poolId);
+          indexedFolderPaths.add(ancestorPath);
         }
         insertFolderRecord(normalizedFolderPath, poolId);
         indexedFolderPaths.add(normalizedFolderPath);

@@ -177,6 +177,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         }
 
         if (change.removed) {
+          folderPathCache.delete(change.fileId);
           evictRemoteFolderByDriveId(rootFolderId, change.fileId);
           batchOperations.push(() => {
             deleteFileStmt.run(change.fileId, accountId);
@@ -189,34 +190,40 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         if (!file) continue;
 
         if (file.mimeType === 'application/vnd.google-apps.folder') {
+          // Defer unmanaged Drive folders until the user accepts external files inside them.
+          const isManagedFolder = file.appProperties?.tsubasa_managed === 'true';
+          if (!isManagedFolder) {
+            folderPathCache.delete(change.fileId);
+            evictRemoteFolderByDriveId(rootFolderId, change.fileId);
+            continue;
+          }
+
           let folderInsidePool = false;
           if (!file.trashed && file.parents && file.parents.length > 0) {
             for (const parentId of file.parents) {
-              const resolvedAncestors: string[] = [];
               const parentRes = await resolveRemoteParentPath(
                 drive,
                 rootFolderId,
                 parentId,
                 folderPathCache,
-                {
-                  onResolvedFolder: (virtualPath) => resolvedAncestors.push(virtualPath),
-                  cacheGeneration: cacheGenerationBefore,
-                }
+                { cacheGeneration: cacheGenerationBefore }
               );
               if (parentRes.isInsidePool) {
                 const folderPath = normalizeFolderPath(
                   parentRes.path === '/' ? `/${file.name}` : `${parentRes.path}/${file.name}`
                 );
                 if (isFolderPathSuppressed(folderPath, suppressedFolders)) {
+                  folderPathCache.delete(change.fileId);
                   evictRemoteFolderByDriveId(rootFolderId, change.fileId);
                   evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
                   folderInsidePool = true;
                   break;
                 }
-                for (const ancestorPath of resolvedAncestors) {
-                  const normalizedAncestor = normalizeFolderPath(ancestorPath);
-                  if (!isFolderPathSuppressed(normalizedAncestor, suppressedFolders)) {
-                    batchFolderPaths.add(normalizedAncestor);
+                const ancestorPaths = extractFolderPaths(folderPath);
+                for (let i = ancestorPaths.length - 1; i >= 0; i--) {
+                  const ancestor = ancestorPaths[i];
+                  if (!isFolderPathSuppressed(ancestor, suppressedFolders)) {
+                    batchFolderPaths.add(ancestor);
                   }
                 }
                 batchFolderPaths.add(folderPath);
@@ -236,6 +243,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
             }
           }
           if (!folderInsidePool) {
+            folderPathCache.delete(change.fileId);
             evictRemoteFolderByDriveId(rootFolderId, change.fileId);
           }
           continue;
@@ -305,7 +313,8 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
           const immediateParent = fileParentFolders[0];
           const driveFileId = file.id || change.fileId;
 
-          for (const folder of fileParentFolders) {
+          for (let i = fileParentFolders.length - 1; i >= 0; i--) {
+            const folder = fileParentFolders[i];
             if (!isFolderPathSuppressed(folder, suppressedFolders)) {
               batchFolderPaths.add(folder);
             }

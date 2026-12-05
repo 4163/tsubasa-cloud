@@ -24,6 +24,7 @@ export interface RemoteFolderItem {
   virtualPath: string;
   name: string;
   parentId: string | null;
+  isManaged: boolean;
 }
 
 export interface RemoteFolderTree {
@@ -73,7 +74,7 @@ export async function resolveRemoteFolderTree(
         const res: any = await withDriveRetry(() =>
           drive.files.list({
             q: query,
-            fields: 'nextPageToken, files(id, name, parents)',
+            fields: 'nextPageToken, files(id, name, parents, appProperties)',
             pageSize: 1000,
             pageToken,
             spaces: 'drive',
@@ -112,6 +113,7 @@ export async function resolveRemoteFolderTree(
             virtualPath,
             name: child.name,
             parentId: parentVirtualPath === '/' ? null : parentVirtualPath,
+            isManaged: child.appProperties?.tsubasa_managed === 'true',
           });
           nextFrontier.push(child.id);
         }
@@ -138,7 +140,6 @@ export async function resolveRemoteParentPath(
   parentFolderId: string,
   cache: Map<string, string | null>,
   options?: {
-    onResolvedFolder?: (virtualPath: string) => void;
     visiting?: Set<string>;
     cacheGeneration?: number;
   }
@@ -186,7 +187,7 @@ export async function resolveRemoteParentPath(
       rootFolderId,
       folder.parents[0],
       cache,
-      { onResolvedFolder: options?.onResolvedFolder, visiting, cacheGeneration }
+      { visiting, cacheGeneration }
     );
 
     if (!parentResult.isInsidePool) {
@@ -200,7 +201,6 @@ export async function resolveRemoteParentPath(
 
     setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId, cacheGeneration);
     cache.set(parentFolderId, computedPath);
-    options?.onResolvedFolder?.(computedPath);
 
     return { isInsidePool: true, path: computedPath };
   } catch (err) {
