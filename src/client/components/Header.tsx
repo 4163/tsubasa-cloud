@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import { IconMenu, IconSearch, IconClose, IconMonitor, IconSun, IconMoon, IconGitHub, IconExternalLink, IconRefreshCw } from './Icons';
@@ -42,6 +42,7 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space4,
     flex: 1,
+    minWidth: 0,
     maxWidth: layout.searchMaxWidth,
   },
   mobileMenuBtn: {
@@ -83,7 +84,8 @@ const styles = stylex.create({
     paddingLeft: spacing.space4,
     paddingRight: spacing.space3,
     height: layout.searchHeight,
-    width: '100%',
+    flex: 1,
+    minWidth: 0,
     boxSizing: 'border-box',
     transition: motion.transitionFast,
     ':focus-within': {
@@ -101,6 +103,14 @@ const styles = stylex.create({
     marginRight: spacing.space2,
     flexShrink: 0,
   },
+  searchInputWrap: {
+    position: 'relative',
+    display: 'flex',
+    alignItems: 'center',
+    flex: 1,
+    minWidth: 0,
+    height: '100%',
+  },
   searchInput: {
     backgroundColor: 'transparent',
     borderWidth: '0px',
@@ -108,11 +118,27 @@ const styles = stylex.create({
     color: colors.primaryText,
     fontFamily: typography.fontFamilyBody,
     fontSize: typography.fontSizeBody,
+    lineHeight: typography.lineHeightBody,
     width: '100%',
+    height: '100%',
+    minWidth: 0,
     padding: '0',
-    '::placeholder': {
-      color: colors.dimText,
-    },
+  },
+  searchPlaceholder: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    top: '50%',
+    transform: 'translateY(-50%)',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    pointerEvents: 'none',
+    userSelect: 'none',
+    color: colors.dimText,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBody,
+    lineHeight: typography.lineHeightBody,
   },
   clearBtn: {
     display: 'inline-flex',
@@ -145,6 +171,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space4,
+    flexShrink: 0,
   },
   themeSelector: {
     display: 'inline-flex',
@@ -317,6 +344,7 @@ export function Header({
 }: HeaderProps) {
   const isGitHubIconOnly = useMediaQuery('(max-width: 600px)');
   const showExternalDemoLink = isEmbeddedDemo();
+  const [isComposing, setIsComposing] = useState(false);
 
   return (
     <header {...stylex.props(styles.header)}>
@@ -337,27 +365,35 @@ export function Header({
 
         <div {...stylex.props(styles.searchContainer)}>
           <IconSearch {...stylex.props(styles.searchIcon)} />
-          <input
-            type="text"
-            placeholder="Search pooled files and directories..."
-            aria-label="Search pooled files and directories"
-            value={searchQuery}
-            onChange={(e) => onSearchChange(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                onSearchCommit?.();
-              } else if (e.key === 'Escape' && searchQuery) {
-                e.preventDefault();
-                e.stopPropagation();
-                if (onSearchClear) {
-                  onSearchClear();
-                } else {
-                  onSearchChange('');
+          <div {...stylex.props(styles.searchInputWrap)}>
+            {searchQuery.length === 0 && !isComposing && (
+              <span aria-hidden="true" {...stylex.props(styles.searchPlaceholder)}>
+                Search pooled files and directories...
+              </span>
+            )}
+            <input
+              type="text"
+              aria-label="Search pooled files and directories"
+              value={searchQuery}
+              onChange={(e) => onSearchChange(e.target.value)}
+              onCompositionStart={() => setIsComposing(true)}
+              onCompositionEnd={() => setIsComposing(false)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  onSearchCommit?.();
+                } else if (e.key === 'Escape' && searchQuery) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (onSearchClear) {
+                    onSearchClear();
+                  } else {
+                    onSearchChange('');
+                  }
                 }
-              }
-            }}
-            {...stylex.props(styles.searchInput)}
-          />
+              }}
+              {...stylex.props(styles.searchInput)}
+            />
+          </div>
           {searchQuery && (
             <button
               type="button"
