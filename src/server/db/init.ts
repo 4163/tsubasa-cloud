@@ -8,6 +8,7 @@ import {
 
 // init.ts owns runtime DDL and migrations; keep all table, column, and index definitions synchronized with src/server/db/schema.ts.
 export const CURRENT_SCHEMA_VERSION = 6;
+const SHARE_POOL_RESERVE_ID = 1_000_000;
 
 export function initializeDatabase(): void {
   const currentVersion = sqlite.pragma('user_version', { simple: true }) as number;
@@ -15,17 +16,24 @@ export function initializeDatabase(): void {
     return;
   }
 
-  sqlite.exec(`
-    CREATE TABLE IF NOT EXISTS pools (
-      id INTEGER PRIMARY KEY NOT NULL,
-      name TEXT NOT NULL,
-      slug TEXT,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      drive_folder_name TEXT NOT NULL UNIQUE,
-      is_share_pool INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
-    );
+  const fkWasEnabled = Boolean(sqlite.pragma('foreign_keys', { simple: true }));
+  // SQLite ignores PRAGMA foreign_keys toggles inside a transaction, so disable before the
+  // atomic migration transaction and run PRAGMA foreign_key_check prior to commit.
+  sqlite.pragma('foreign_keys = OFF');
+
+  try {
+    sqlite.transaction(() => {
+      sqlite.exec(`
+        CREATE TABLE IF NOT EXISTS pools (
+          id INTEGER PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          drive_folder_name TEXT NOT NULL UNIQUE,
+          is_share_pool INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
 
     CREATE TABLE IF NOT EXISTS accounts (
       id TEXT PRIMARY KEY NOT NULL,
@@ -220,174 +228,185 @@ export function initializeDatabase(): void {
   const hasSlug = poolColumns.some((col) => col.name === 'slug');
   const hasSortOrder = poolColumns.some((col) => col.name === 'sort_order');
 
-  if (!hasIsSharePool) {
-    sqlite.exec('ALTER TABLE pools ADD COLUMN is_share_pool INTEGER NOT NULL DEFAULT 0;');
-  }
-  if (!hasSlug) {
-    sqlite.exec('ALTER TABLE pools ADD COLUMN slug TEXT;');
-  }
-  if (!hasSortOrder) {
-    sqlite.exec('ALTER TABLE pools ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;');
-  }
-
-  // Move any Share Pool created with a low sequential ID (< 1_000_000) to reserved ID 1_000_000
-  // so regular pools keep consecutive numbering (Pool 2, Pool 3, ...) and match Drive cold recovery.
-  const SHARE_POOL_RESERVE_ID = 1_000_000;
-  const legacySharePool = sqlite
-    .prepare('SELECT id FROM pools WHERE is_share_pool = 1 AND id < ? LIMIT 1')
-    .get(SHARE_POOL_RESERVE_ID) as { id: number } | undefined;
-
-  if (legacySharePool) {
-    const reserveTaken = sqlite
-      .prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1')
-      .get(SHARE_POOL_RESERVE_ID);
-
-    if (!reserveTaken) {
-      const oldId = legacySharePool.id;
-      const oldPrefix = `${oldId}:`;
-      const newPrefix = `${SHARE_POOL_RESERVE_ID}:`;
-      const fkWasEnabled = Boolean(sqlite.pragma('foreign_keys', { simple: true }));
-
-      sqlite.pragma('foreign_keys = OFF');
-      try {
-        sqlite.transaction(() => {
-          sqlite
-            .prepare(
-              `UPDATE folders
-               SET id = ? || substr(id, ?),
-                   pool_id = ?,
-                   parent_folder_id = CASE
-                     WHEN parent_folder_id IS NOT NULL AND parent_folder_id LIKE ?
-                     THEN ? || substr(parent_folder_id, ?)
-                     ELSE parent_folder_id
-                   END
-               WHERE pool_id = ? AND id LIKE ?`
-            )
-            .run(
-              newPrefix,
-              oldPrefix.length + 1,
-              SHARE_POOL_RESERVE_ID,
-              `${oldPrefix}%`,
-              newPrefix,
-              oldPrefix.length + 1,
-              oldId,
-              `${oldPrefix}%`
-            );
-
-          sqlite
-            .prepare('UPDATE folders SET pool_id = ? WHERE pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare(
-              `UPDATE files
-               SET pool_id = ?,
-                   folder_id = CASE
-                     WHEN folder_id IS NOT NULL AND folder_id LIKE ?
-                     THEN ? || substr(folder_id, ?)
-                     ELSE folder_id
-                   END
-               WHERE pool_id = ?`
-            )
-            .run(
-              SHARE_POOL_RESERVE_ID,
-              `${oldPrefix}%`,
-              newPrefix,
-              oldPrefix.length + 1,
-              oldId
-            );
-
-          sqlite
-            .prepare('UPDATE accounts SET pool_id = ? WHERE pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare('UPDATE share_links SET pool_id = ? WHERE pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare('UPDATE drive_outbox SET pool_id = ? WHERE pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare('UPDATE transfer_jobs SET pool_id = ? WHERE pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare('UPDATE transfer_jobs SET source_pool_id = ? WHERE source_pool_id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-
-          sqlite
-            .prepare('UPDATE pools SET id = ? WHERE id = ?')
-            .run(SHARE_POOL_RESERVE_ID, oldId);
-        }).immediate();
-      } finally {
-        sqlite.pragma(`foreign_keys = ${fkWasEnabled ? 'ON' : 'OFF'}`);
+      if (!hasIsSharePool) {
+        sqlite.exec('ALTER TABLE pools ADD COLUMN is_share_pool INTEGER NOT NULL DEFAULT 0;');
       }
-    } else {
-      console.warn(
-        `[db/init] Legacy share pool ${legacySharePool.id} could not be migrated because reserved pool ID ${SHARE_POOL_RESERVE_ID} already exists.`
-      );
-    }
-  }
+      if (!hasSlug) {
+        sqlite.exec("ALTER TABLE pools ADD COLUMN slug TEXT NOT NULL DEFAULT '';");
+      }
+      if (!hasSortOrder) {
+        sqlite.exec('ALTER TABLE pools ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;');
+      }
 
-  sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO pools (id, name, slug, sort_order, drive_folder_name)
-       VALUES (1, 'Pool 1', 'pool-1', 1, '_Tsubasa~ Pool 1')`
-    )
-    .run();
+      // Move any legacy low-ID Share Pool (< 1_000_000) to reserved ID 1_000_000 so regular
+      // pools keep consecutive numbering and match Drive cold recovery.
+      const legacySharePools = sqlite
+        .prepare('SELECT id FROM pools WHERE is_share_pool = 1 AND id < ? ORDER BY id ASC')
+        .all(SHARE_POOL_RESERVE_ID) as Array<{ id: number }>;
 
-  // Backfill pool slugs and sort_order inside a single transaction before creating the unique slug index.
-  sqlite.transaction(() => {
-    const rows = sqlite
-      .prepare(
-        `SELECT id, name, slug, sort_order as sortOrder, is_share_pool as isSharePool
-         FROM pools
-         ORDER BY is_share_pool DESC, id ASC`
-      )
-      .all() as Array<{
-      id: number;
-      name: string;
-      slug: string | null;
-      sortOrder: number;
-      isSharePool: number;
-    }>;
+      if (legacySharePools.length > 1) {
+        throw new Error(
+          `Cannot migrate multiple legacy share pools (${legacySharePools.map((p) => p.id).join(', ')}) to reserved pool ID ${SHARE_POOL_RESERVE_ID}.`
+        );
+      }
 
-    const usedSlugs = new Set<string>();
-    const updatePoolStmt = sqlite.prepare('UPDATE pools SET slug = ?, sort_order = ? WHERE id = ?');
+      const legacySharePool = legacySharePools[0];
+      if (legacySharePool) {
+        const reserveTaken = sqlite
+          .prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1')
+          .get(SHARE_POOL_RESERVE_ID);
 
-    for (const row of rows) {
-      if (Boolean(row.isSharePool)) {
-        const nextSlug = SHARE_POOL_SLUG;
-        const nextSortOrder = SHARE_POOL_SORT_ORDER;
+        if (reserveTaken) {
+          throw new Error(
+            `Cannot migrate legacy share pool ${legacySharePool.id} because reserved pool ID ${SHARE_POOL_RESERVE_ID} already exists.`
+          );
+        }
+
+        const oldId = legacySharePool.id;
+        const oldPrefix = `${oldId}:`;
+        const newPrefix = `${SHARE_POOL_RESERVE_ID}:`;
+
+        sqlite
+          .prepare(
+            `UPDATE folders
+             SET id = CASE
+                   WHEN id LIKE ? THEN ? || substr(id, ?)
+                   ELSE id
+                 END,
+                 pool_id = ?,
+                 parent_folder_id = CASE
+                   WHEN parent_folder_id IS NOT NULL AND parent_folder_id LIKE ?
+                   THEN ? || substr(parent_folder_id, ?)
+                   ELSE parent_folder_id
+                 END
+             WHERE pool_id = ?`
+          )
+          .run(
+            `${oldPrefix}%`,
+            newPrefix,
+            oldPrefix.length + 1,
+            SHARE_POOL_RESERVE_ID,
+            `${oldPrefix}%`,
+            newPrefix,
+            oldPrefix.length + 1,
+            oldId
+          );
+
+        sqlite
+          .prepare(
+            `UPDATE files
+             SET pool_id = ?,
+                 folder_id = CASE
+                   WHEN folder_id IS NOT NULL AND folder_id LIKE ?
+                   THEN ? || substr(folder_id, ?)
+                   ELSE folder_id
+                 END
+             WHERE pool_id = ?`
+          )
+          .run(
+            SHARE_POOL_RESERVE_ID,
+            `${oldPrefix}%`,
+            newPrefix,
+            oldPrefix.length + 1,
+            oldId
+          );
+
+        sqlite
+          .prepare('UPDATE accounts SET pool_id = ? WHERE pool_id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+
+        sqlite
+          .prepare('UPDATE share_links SET pool_id = ? WHERE pool_id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+
+        sqlite
+          .prepare('UPDATE drive_outbox SET pool_id = ? WHERE pool_id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+
+        sqlite
+          .prepare('UPDATE transfer_jobs SET pool_id = ? WHERE pool_id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+
+        sqlite
+          .prepare('UPDATE transfer_jobs SET source_pool_id = ? WHERE source_pool_id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+
+        sqlite
+          .prepare('UPDATE pools SET id = ? WHERE id = ?')
+          .run(SHARE_POOL_RESERVE_ID, oldId);
+      }
+
+      // Drop pools_slug_idx before seeding Pool 1 and backfilling slugs so transient slug swaps
+      // (such as a regular pool holding 'share') do not trigger unique constraint failures.
+      sqlite.exec('DROP INDEX IF EXISTS pools_slug_idx;');
+
+      sqlite
+        .prepare(
+          `INSERT OR IGNORE INTO pools (id, name, slug, sort_order, drive_folder_name)
+           VALUES (1, 'Pool 1', 'pool-1', 1, '_Tsubasa~ Pool 1')`
+        )
+        .run();
+
+      const rows = sqlite
+        .prepare(
+          `SELECT id, name, slug, sort_order as sortOrder, is_share_pool as isSharePool
+           FROM pools
+           ORDER BY is_share_pool DESC, id ASC`
+        )
+        .all() as Array<{
+        id: number;
+        name: string;
+        slug: string | null;
+        sortOrder: number;
+        isSharePool: number;
+      }>;
+
+      const usedSlugs = new Set<string>();
+      const updatePoolStmt = sqlite.prepare('UPDATE pools SET slug = ?, sort_order = ? WHERE id = ?');
+
+      for (const row of rows) {
+        if (Boolean(row.isSharePool)) {
+          const nextSlug = SHARE_POOL_SLUG;
+          const nextSortOrder = SHARE_POOL_SORT_ORDER;
+          usedSlugs.add(nextSlug);
+          if (row.slug !== nextSlug || row.sortOrder !== nextSortOrder) {
+            updatePoolStmt.run(nextSlug, nextSortOrder, row.id);
+          }
+          continue;
+        }
+
+        const existingSlug = row.slug?.trim();
+        const nextSlug =
+          existingSlug && isValidPoolSlug(existingSlug) && !usedSlugs.has(existingSlug)
+            ? existingSlug
+            : deriveUniquePoolSlug(row.name, usedSlugs, row.id);
         usedSlugs.add(nextSlug);
+
+        const nextSortOrder =
+          (!hasSortOrder || currentVersion < 6) && row.sortOrder === 0 ? row.id : row.sortOrder;
+
         if (row.slug !== nextSlug || row.sortOrder !== nextSortOrder) {
           updatePoolStmt.run(nextSlug, nextSortOrder, row.id);
         }
-        continue;
       }
 
-      const existingSlug = row.slug?.trim();
-      const nextSlug =
-        existingSlug && isValidPoolSlug(existingSlug) && !usedSlugs.has(existingSlug)
-          ? existingSlug
-          : deriveUniquePoolSlug(row.name, usedSlugs, row.id);
-      usedSlugs.add(nextSlug);
+      sqlite.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS pools_slug_idx ON pools(slug);
+        CREATE INDEX IF NOT EXISTS pools_sort_order_idx ON pools(is_share_pool, sort_order, id);
+      `);
 
-      const nextSortOrder =
-        (!hasSortOrder || currentVersion < 6) && row.sortOrder === 0 ? row.id : row.sortOrder;
-
-      if (row.slug !== nextSlug || row.sortOrder !== nextSortOrder) {
-        updatePoolStmt.run(nextSlug, nextSortOrder, row.id);
+      if (fkWasEnabled) {
+        const fkViolations = sqlite.pragma('foreign_key_check') as Array<unknown>;
+        if (fkViolations.length > 0) {
+          throw new Error(
+            `Database migration failed foreign key integrity check (${fkViolations.length} violation(s)).`
+          );
+        }
       }
-    }
-  }).immediate();
 
-  sqlite.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS pools_slug_idx ON pools(slug);
-    CREATE INDEX IF NOT EXISTS pools_sort_order_idx ON pools(is_share_pool, sort_order, id);
-  `);
-
-  sqlite.pragma(`user_version = ${CURRENT_SCHEMA_VERSION}`);
+      sqlite.pragma(`user_version = ${CURRENT_SCHEMA_VERSION}`);
+    }).immediate();
+  } finally {
+    sqlite.pragma(`foreign_keys = ${fkWasEnabled ? 'ON' : 'OFF'}`);
+  }
 }

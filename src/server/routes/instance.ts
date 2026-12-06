@@ -14,6 +14,33 @@ interface ActiveInstanceLease {
 
 let activeInstanceLease: ActiveInstanceLease | null = null;
 
+export interface LastAuthCompletedSnapshot {
+  seq: number;
+  account: string;
+  poolId: number;
+  conflicts: number;
+}
+
+let authCompletedSeq = 0;
+let lastAuthCompleted: LastAuthCompletedSnapshot | null = null;
+
+export function recordAuthCompleted(
+  event: Omit<LastAuthCompletedSnapshot, 'seq'>
+): LastAuthCompletedSnapshot {
+  authCompletedSeq += 1;
+  lastAuthCompleted = {
+    seq: authCompletedSeq,
+    account: event.account,
+    poolId: event.poolId,
+    conflicts: event.conflicts,
+  };
+  return { ...lastAuthCompleted };
+}
+
+export function getLastAuthCompletedSnapshot(): LastAuthCompletedSnapshot | null {
+  return lastAuthCompleted ? { ...lastAuthCompleted } : null;
+}
+
 export interface ActiveInstanceLeaseSnapshot {
   instanceId: string;
   ownerKind: 'browser' | 'electron';
@@ -43,6 +70,8 @@ export function getActiveInstanceLeaseSnapshot(now = Date.now()): ActiveInstance
 
 export function resetActiveInstanceLeaseForTests(): void {
   activeInstanceLease = null;
+  lastAuthCompleted = null;
+  authCompletedSeq = 0;
 }
 
 function canSupersedeLease(live: ActiveInstanceLease, ownerKind: InstanceOwnerKind): boolean {
@@ -130,6 +159,7 @@ const router = new Hono()
           acquired: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200
       );
@@ -186,6 +216,7 @@ const router = new Hono()
           active: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200
       );

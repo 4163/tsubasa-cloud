@@ -1,6 +1,6 @@
 import { db, sqlite, buildDirectoryPrefixBounds, chunkArray } from '../db/index.js';
 import { accounts, files, pools, transferLogs } from '../db/schema.js';
-import { eq, and, gte, lt, or, sql, asc, inArray } from 'drizzle-orm';
+import { eq, and, gt, gte, lt, or, sql, asc, inArray } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import {
   DAILY_UPLOAD_LIMIT_BYTES,
@@ -92,6 +92,45 @@ export function calculateHeadroom(quotaLimitBytes: number, quotaUsedBytes: numbe
   return Math.max(0, usable - quotaUsedBytes);
 }
 
+export function isOverCeiling(quotaLimitBytes: number, quotaUsedBytes: number): boolean {
+  return quotaUsedBytes > calculateUsableLimit(quotaLimitBytes);
+}
+
+const inFlightAccountReservations = new Map<string, number>();
+
+export function getInFlightAccountReservation(accountId: string): number {
+  return inFlightAccountReservations.get(accountId) ?? 0;
+}
+
+export function getInFlightAccountReservationsSnapshot(): Record<string, number> {
+  return Object.fromEntries(inFlightAccountReservations);
+}
+
+export function resetInFlightAccountReservationsForTests(): void {
+  inFlightAccountReservations.clear();
+}
+
+export function reserveAccountCapacity(accountId: string, bytes: number): () => void {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return () => {};
+  }
+
+  inFlightAccountReservations.set(accountId, (inFlightAccountReservations.get(accountId) ?? 0) + bytes);
+  let released = false;
+
+  return () => {
+    if (released) return;
+    released = true;
+    const current = inFlightAccountReservations.get(accountId) ?? 0;
+    const next = current - bytes;
+    if (next <= 0) {
+      inFlightAccountReservations.delete(accountId);
+    } else {
+      inFlightAccountReservations.set(accountId, next);
+    }
+  };
+}
+
 function buildAccountTransferStatsFromAggregates(
   accountId: string,
   uploadedBytes24h: number,
@@ -136,7 +175,7 @@ function buildEmptyTransferStats(accountId: string): AccountTransferStats {
   return buildAccountTransferStatsFromAggregates(accountId, 0, 0, null, null, null, 0, 0);
 }
 
-function getTransferStatsByAccountMapSync(
+export function getTransferStatsByAccountMapSync(
   accountIds: string[],
   nowMs = Date.now()
 ): Map<string, AccountTransferStats> {
@@ -172,7 +211,7 @@ function getTransferStatsByAccountMapSync(
         and(
           inArray(transferLogs.accountId, idChunk),
           eq(transferLogs.transferType, 'upload'),
-          gte(transferLogs.timestamp, windowStart)
+          gt(transferLogs.timestamp, windowStart)
         )
       )
       .groupBy(transferLogs.accountId)
@@ -223,7 +262,7 @@ function getTransferStatsByAccountMapSync(
         and(
           inArray(transferLogs.accountId, idChunk),
           eq(transferLogs.transferType, 'download'),
-          gte(transferLogs.timestamp, windowStart)
+          gt(transferLogs.timestamp, windowStart)
         )
       )
       .groupBy(transferLogs.accountId)
@@ -357,12 +396,14 @@ export function recordTransferSync(
   invalidatePooledStorageOverview(poolId);
 
   insertsSincePrune++;
-  const nowMs = Date.now();
-  if (nowMs - lastPruneAtMs >= PRUNE_COOLDOWN_MS || insertsSincePrune >= PRUNE_INSERT_THRESHOLD) {
-    lastPruneAtMs = nowMs;
+  if (
+    Math.abs(timestamp - lastPruneAtMs) >= PRUNE_COOLDOWN_MS ||
+    insertsSincePrune >= PRUNE_INSERT_THRESHOLD
+  ) {
+    lastPruneAtMs = timestamp;
     insertsSincePrune = 0;
     // Prune entries older than 7 days in the background
-    pruneOldTransferLogs(nowMs).catch((err) => {
+    pruneOldTransferLogs(timestamp).catch((err) => {
       console.warn('Transfer logs pruning warning:', err instanceof Error ? err.message : String(err));
     });
   }
@@ -408,7 +449,71 @@ export async function getSystemStorageBreakdown(poolId = 1): Promise<SystemStora
   return getSystemStorageBreakdownSync(poolId);
 }
 
-export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): Promise<PooledStorageOverview> {
+function projectOverviewAtTime(base: PooledStorageOverview, nowMs: number): PooledStorageOverview {
+  let totalHeadroom = 0;
+  let totalUploaded24h = 0;
+  let totalRemainingDailyTransfer = 0;
+  let rateLimitedCount = 0;
+  let activeAccountsCount = 0;
+
+  const projectedAccounts = base.accounts.map((acc) => {
+    const reserved = getInFlightAccountReservation(acc.id);
+    const headroomBytes = Math.max(0, acc.headroomBytes - reserved);
+    const rawStats = acc.transferStats;
+
+    let nextResetMs = rawStats.nextResetMs;
+    let fullResetMs = rawStats.fullResetMs;
+    if (
+      rawStats.activeTransferCount24h > 0 &&
+      rawStats.oldestTransferTimestamp !== null &&
+      rawStats.latestTransferTimestamp !== null
+    ) {
+      nextResetMs = Math.max(0, rawStats.oldestTransferTimestamp + ROLLING_WINDOW_MS - nowMs);
+      fullResetMs = Math.max(0, rawStats.latestTransferTimestamp + ROLLING_WINDOW_MS - nowMs);
+    }
+
+    const remainingUploadBytes24h = Math.max(0, rawStats.remainingUploadBytes24h - reserved);
+    const isUploadRateLimited = remainingUploadBytes24h <= 0;
+    const transferStats: AccountTransferStats = {
+      ...rawStats,
+      remainingUploadBytes24h,
+      isUploadRateLimited,
+      nextResetMs,
+      fullResetMs,
+    };
+
+    const isActiveAccount = !acc.isDisabled && acc.syncState !== 'error';
+    if (isActiveAccount) {
+      activeAccountsCount++;
+      totalHeadroom += headroomBytes;
+      totalUploaded24h += transferStats.uploadedBytes24h;
+      totalRemainingDailyTransfer += remainingUploadBytes24h;
+      if (isUploadRateLimited) {
+        rateLimitedCount++;
+      }
+    }
+
+    return {
+      ...acc,
+      headroomBytes,
+      transferStats,
+    };
+  });
+
+  return {
+    ...base,
+    totalHeadroomBytes: totalHeadroom,
+    clusterTransfer: {
+      totalUploadedBytes24h: totalUploaded24h,
+      totalRemainingUploadBytes24h: totalRemainingDailyTransfer,
+      dailyUploadLimitBytes: activeAccountsCount * DAILY_UPLOAD_LIMIT_BYTES,
+      rateLimitedAccountsCount: rateLimitedCount,
+    },
+    accounts: projectedAccounts,
+  };
+}
+
+export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): PooledStorageOverview {
   const dbVersion = getDbTotalChanges();
   const cached = overviewCache.get(poolId);
   if (
@@ -417,7 +522,7 @@ export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): 
     nowMs >= cached.cachedAtMs &&
     nowMs < cached.earliestExpiryMs
   ) {
-    return cached.value;
+    return projectOverviewAtTime(cached.value, nowMs);
   }
 
   const startDbVersion = getDbTotalChanges();
@@ -533,7 +638,7 @@ export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): 
 
   const clusterDailyCapacity = activeAccountsCount * DAILY_UPLOAD_LIMIT_BYTES;
 
-  const overview: PooledStorageOverview = {
+  const baseOverview: PooledStorageOverview = {
     poolId,
     totalAccounts: allAccounts.length,
     totalLimitBytes: totalLimit,
@@ -555,11 +660,15 @@ export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): 
       dbVersion: startDbVersion,
       cachedAtMs: nowMs,
       earliestExpiryMs,
-      value: overview,
+      value: baseOverview,
     });
   }
 
-  return overview;
+  return projectOverviewAtTime(baseOverview, nowMs);
+}
+
+export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): Promise<PooledStorageOverview> {
+  return getPooledStorageOverviewSync(poolId, nowMs);
 }
 
 export interface EmptyShareAccount {

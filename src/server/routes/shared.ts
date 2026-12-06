@@ -76,11 +76,27 @@ export function parseConflictMode<T extends string>(
   return { ok: true, value: raw as T };
 }
 
+function normalizeWeakEtag(tag: string): string {
+  return tag.startsWith('W/') || tag.startsWith('w/') ? tag.slice(2) : tag;
+}
+
 export function checkPoolEtag(c: Context, key: string, poolId: number): boolean {
   const etag = `W/"${encodeURIComponent(key)}-r${getPoolRevision(poolId)}"`;
   c.header('ETag', etag);
   c.header('Cache-Control', 'no-cache');
-  return c.req.header('if-none-match') === etag;
+  const ifNoneMatch = c.req.header('if-none-match');
+  if (!ifNoneMatch) {
+    return false;
+  }
+  const target = normalizeWeakEtag(etag);
+  for (const part of ifNoneMatch.split(',')) {
+    const candidate = part.trim();
+    if (!candidate) continue;
+    if (candidate === '*' || normalizeWeakEtag(candidate) === target) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function mapDomainErrorToResponse(c: Context, err: unknown) {

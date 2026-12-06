@@ -12,6 +12,7 @@ import {
   getDownloadArchiveTicket,
   openDownloadArchiveStream,
 } from '../drive/index.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   INVALID_POOL_ID_ERROR,
   parseOptionalPoolId,
@@ -77,7 +78,7 @@ const router = new Hono()
       try {
         const result = await planSamePoolMovePreview(
           items,
-          targetFolderPath,
+          normalizeVirtualPath(targetFolderPath),
           poolId,
           conflictMode ?? 'reject',
           mergeIntoTarget
@@ -139,7 +140,13 @@ const router = new Hono()
         return c.json(sharePoolReadOnlyError('Moving items inside Share Pool is disabled'), 403);
       }
       try {
-        const result = await moveItems(items, targetFolderPath, poolId, conflictMode ?? 'reject', mergeIntoTarget);
+        const result = await moveItems(
+          items,
+          normalizeVirtualPath(targetFolderPath),
+          poolId,
+          conflictMode ?? 'reject',
+          mergeIntoTarget
+        );
         return c.json(result);
       } catch (err) {
         return mapDomainErrorToResponse(c, err);
@@ -179,7 +186,7 @@ const router = new Hono()
         return c.json(sharePoolReadOnlyError('Copying items inside Share Pool is disabled'), 403);
       }
       try {
-        const result = await copyItems(items, targetFolderPath, poolId);
+        const result = await copyItems(items, normalizeVirtualPath(targetFolderPath), poolId);
         return c.json(result);
       } catch (err) {
         return mapDomainErrorToResponse(c, err);

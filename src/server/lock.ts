@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveWriterLockPath } from './paths.js';
@@ -14,11 +15,26 @@ export interface WriterLockMetadata {
   hostname?: string;
 }
 
+export interface WriterLockClock {
+  now(): number;
+  sleep(ms: number): void;
+}
+
+export interface WriterLockProcessProbe {
+  isProcessAlive(pid: number): boolean;
+  getProcessExecName(pid: number): string | null | undefined;
+  getProcessStartTimeMs(pid: number): number | null | undefined;
+}
+
 export interface AcquireWriterLockOptions {
   lockPath?: string;
   homeDir?: string;
   command?: string;
   cwd?: string;
+  probe?: Partial<WriterLockProcessProbe>;
+  clock?: Partial<WriterLockClock>;
+  acquireTimeoutMs?: number;
+  retryDelayMs?: number;
 }
 
 export interface WriterLockHandle {
@@ -44,12 +60,19 @@ export class WriterLockError extends Error {
   }
 }
 
-const MAX_ACQUIRE_ATTEMPTS = 20;
 const PARTIAL_WRITE_GRACE_MS = 1_000;
 const RECOVER_LOCK_STALE_MS = 5_000;
-const RETRY_DELAY_MS = 25;
+const DEFAULT_ACQUIRE_TIMEOUT_MS = 6_500;
+const DEFAULT_RETRY_DELAY_MS = 25;
+const MAX_ACQUIRE_LOOP_ITERATIONS = 1_000;
 const PROCESS_PROBE_TIMEOUT_MS = 2_000;
+const WINDOWS_POWERSHELL_PROBE_TIMEOUT_MS = 5_000;
 const START_TIME_SKEW_MS = 5_000;
+const RENAME_MAX_ATTEMPTS = 5;
+const RENAME_RETRY_DELAY_MS = 5;
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+let tempWriteSequence = 0;
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
 
@@ -144,19 +167,20 @@ function getWindowsProcessImageName(pid: number): string | null | undefined {
   }
 }
 
-function getWindowsProcessStartTimeMs(pid: number): number | undefined {
+function getWindowsProcessStartTimeMs(pid: number): number | null | undefined {
   try {
     const output = execFileSync(
       'powershell.exe',
       [
+        '-NoLogo',
         '-NoProfile',
         '-NonInteractive',
         '-Command',
-        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToUniversalTime().ToString('o') }`,
+        `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue; if ($p) { $p.StartTime.ToUniversalTime().ToString('o') } else { '__MISSING__' }`,
       ],
       {
         encoding: 'utf8',
-        timeout: PROCESS_PROBE_TIMEOUT_MS,
+        timeout: WINDOWS_POWERSHELL_PROBE_TIMEOUT_MS,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'ignore'],
       }
@@ -164,6 +188,9 @@ function getWindowsProcessStartTimeMs(pid: number): number | undefined {
 
     if (!output) {
       return undefined;
+    }
+    if (output === '__MISSING__') {
+      return null;
     }
     const parsed = Date.parse(output);
     return Number.isFinite(parsed) ? parsed : undefined;
@@ -201,53 +228,90 @@ function getPosixProcessExecName(pid: number): string | null | undefined {
       timeout: PROCESS_PROBE_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    return output ? path.posix.basename(output) : undefined;
-  } catch {
-    return undefined;
+    return output ? path.posix.basename(output) : null;
+  } catch (err) {
+    const status = (err as { status?: number | null })?.status;
+    return status === 1 ? null : undefined;
   }
 }
 
+function getPosixProcessStartTimeMs(pid: number): number | null | undefined {
+  try {
+    const output = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8',
+      timeout: PROCESS_PROBE_TIMEOUT_MS,
+      env: { ...process.env, LC_ALL: 'C' },
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+
+    if (!output) {
+      return null;
+    }
+    const parsed = Date.parse(output);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  } catch (err) {
+    const status = (err as { status?: number | null })?.status;
+    return status === 1 ? null : undefined;
+  }
+}
+
+const DEFAULT_PROCESS_PROBE: WriterLockProcessProbe = {
+  isProcessAlive,
+  getProcessExecName(pid: number): string | null | undefined {
+    return process.platform === 'win32'
+      ? getWindowsProcessImageName(pid)
+      : getPosixProcessExecName(pid);
+  },
+  getProcessStartTimeMs(pid: number): number | null | undefined {
+    return process.platform === 'win32'
+      ? getWindowsProcessStartTimeMs(pid)
+      : getPosixProcessStartTimeMs(pid);
+  },
+};
+
+const DEFAULT_CLOCK: WriterLockClock = {
+  now: () => Date.now(),
+  sleep: sleepSync,
+};
+
 // Fail-closed: returns true unless the OS proves the PID is dead, belongs to a different
 // executable (PID reuse), or started after the lockfile was written.
-function isLockHolderAlive(holder: WriterLockMetadata): boolean {
-  if (!isProcessAlive(holder.pid)) {
+function isLockHolderAlive(
+  holder: WriterLockMetadata,
+  probe: WriterLockProcessProbe,
+  hasCustomProbe: boolean
+): boolean {
+  if (!probe.isProcessAlive(holder.pid)) {
     return false;
   }
-  if (holder.pid === process.pid) {
+  if (!hasCustomProbe && holder.pid === process.pid) {
     return true;
   }
 
   const expectedExecName = extractExpectedExecName(holder);
-
-  if (process.platform === 'win32') {
-    const actualImageName = getWindowsProcessImageName(holder.pid);
-    if (actualImageName === null) {
-      return false;
-    }
-    if (
-      actualImageName &&
-      expectedExecName &&
-      actualImageName.toLowerCase() !== expectedExecName.toLowerCase()
-    ) {
-      return false;
-    }
-
-    const lockStartedAtMs = Date.parse(holder.startedAt);
-    if (Number.isFinite(lockStartedAtMs)) {
-      const processStartMs = getWindowsProcessStartTimeMs(holder.pid);
-      if (processStartMs !== undefined && processStartMs > lockStartedAtMs + START_TIME_SKEW_MS) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  const actualExecName = getPosixProcessExecName(holder.pid);
+  const actualExecName = probe.getProcessExecName(holder.pid);
   if (actualExecName === null) {
     return false;
   }
-  if (actualExecName && expectedExecName && actualExecName !== expectedExecName) {
-    return false;
+  if (actualExecName && expectedExecName) {
+    const matches =
+      process.platform === 'win32'
+        ? actualExecName.toLowerCase() === expectedExecName.toLowerCase()
+        : actualExecName === expectedExecName;
+    if (!matches) {
+      return false;
+    }
+  }
+
+  const lockStartedAtMs = Date.parse(holder.startedAt);
+  if (Number.isFinite(lockStartedAtMs)) {
+    const processStartMs = probe.getProcessStartTimeMs(holder.pid);
+    if (processStartMs === null) {
+      return false;
+    }
+    if (processStartMs !== undefined && processStartMs > lockStartedAtMs + START_TIME_SKEW_MS) {
+      return false;
+    }
   }
 
   return true;
@@ -334,7 +398,12 @@ type InspectLockResult =
   | { state: 'fresh_partial' }
   | { state: 'stale'; holder: WriterLockMetadata | null };
 
-function inspectExistingLock(lockPath: string): InspectLockResult {
+function inspectExistingLock(
+  lockPath: string,
+  probe: WriterLockProcessProbe,
+  clock: WriterLockClock,
+  hasCustomProbe: boolean
+): InspectLockResult {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(lockPath);
@@ -357,37 +426,45 @@ function inspectExistingLock(lockPath: string): InspectLockResult {
 
   const holder = parseLockMetadata(raw);
   if (!holder) {
-    const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
+    const ageMs = Math.max(0, clock.now() - stat.mtimeMs);
     if (ageMs < PARTIAL_WRITE_GRACE_MS) {
       return { state: 'fresh_partial' };
     }
     return { state: 'stale', holder: null };
   }
 
-  if (isLockHolderAlive(holder)) {
+  if (isLockHolderAlive(holder, probe, hasCustomProbe)) {
     return { state: 'live', holder };
   }
 
   return { state: 'stale', holder };
 }
 
-function tryCleanupStaleRecoveryLock(recoverPath: string): void {
+function tryCleanupStaleRecoveryLock(
+  recoverPath: string,
+  probe: WriterLockProcessProbe,
+  clock: WriterLockClock,
+  hasCustomProbe: boolean
+): boolean {
   try {
     const stat = fs.statSync(recoverPath);
     const raw = fs.readFileSync(recoverPath, 'utf8');
     const holder = parseLockMetadata(raw);
-    const ageMs = Math.max(0, Date.now() - stat.mtimeMs);
+    const ageMs = Math.max(0, clock.now() - stat.mtimeMs);
 
-    if ((holder && !isLockHolderAlive(holder)) || ageMs >= RECOVER_LOCK_STALE_MS) {
+    if ((holder && !isLockHolderAlive(holder, probe, hasCustomProbe)) || ageMs >= RECOVER_LOCK_STALE_MS) {
       fs.unlinkSync(recoverPath);
+      return true;
     }
   } catch {
     // Already removed or unreadable; next acquire attempt will observe current state.
   }
+  return false;
 }
 
-function writeLockPayloadSafely(lockPath: string, payload: string): void {
-  const tmpPath = `${lockPath}.${process.pid}.${Date.now()}.tmp`;
+function writeLockPayloadSafely(lockPath: string, payload: string, clock: WriterLockClock): boolean {
+  const uniqueSuffix = `${process.pid}.${clock.now()}.${++tempWriteSequence}.${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = `${lockPath}.${uniqueSuffix}.tmp`;
   let tmpCreated = false;
   try {
     const fd = fs.openSync(
@@ -407,8 +484,20 @@ function writeLockPayloadSafely(lockPath: string, payload: string): void {
       fs.closeSync(fd);
     }
 
-    fs.renameSync(tmpPath, lockPath);
-    tmpCreated = false;
+    for (let attempt = 0; attempt < RENAME_MAX_ATTEMPTS; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, lockPath);
+        tmpCreated = false;
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (!code || !RETRYABLE_RENAME_CODES.has(code) || attempt === RENAME_MAX_ATTEMPTS - 1) {
+          throw err;
+        }
+        clock.sleep(RENAME_RETRY_DELAY_MS);
+      }
+    }
+    return false;
   } catch (renameErr) {
     if (tmpCreated) {
       try {
@@ -417,15 +506,16 @@ function writeLockPayloadSafely(lockPath: string, payload: string): void {
         // Best-effort cleanup of temp file.
       }
     }
-    try {
-      fs.writeFileSync(lockPath, payload, { encoding: 'utf8', mode: 0o600 });
-    } catch (fallbackErr) {
-      console.warn(`Failed to update writer lock ${lockPath}:`, fallbackErr ?? renameErr);
-    }
+    console.warn(`Failed to atomically update writer lock ${lockPath}:`, renameErr);
+    return false;
   }
 }
 
-function createLockHandle(lockPath: string, metadata: WriterLockMetadata): WriterLockHandle {
+function createLockHandle(
+  lockPath: string,
+  metadata: WriterLockMetadata,
+  clock: WriterLockClock
+): WriterLockHandle {
   let released = false;
 
   return {
@@ -445,15 +535,19 @@ function createLockHandle(lockPath: string, metadata: WriterLockMetadata): Write
         return;
       }
 
+      const nextMetadata: WriterLockMetadata = { ...metadata };
       if (isValidPort(patch.port)) {
-        metadata.port = patch.port;
+        nextMetadata.port = patch.port;
       }
       if (typeof patch.hostname === 'string' && patch.hostname.trim().length > 0) {
-        metadata.hostname = patch.hostname.trim();
+        nextMetadata.hostname = patch.hostname.trim();
       }
 
-      const payload = `${JSON.stringify(metadata, null, 2)}\n`;
-      writeLockPayloadSafely(lockPath, payload);
+      const payload = `${JSON.stringify(nextMetadata, null, 2)}\n`;
+      if (writeLockPayloadSafely(lockPath, payload, clock)) {
+        metadata.port = nextMetadata.port;
+        metadata.hostname = nextMetadata.hostname;
+      }
     },
     release(): void {
       if (released) {
@@ -464,8 +558,9 @@ function createLockHandle(lockPath: string, metadata: WriterLockMetadata): Write
       try {
         const current = readWriterLock(lockPath);
         if (
-          current &&
-          (current.pid !== metadata.pid || current.startedAt !== metadata.startedAt)
+          !current ||
+          current.pid !== metadata.pid ||
+          current.startedAt !== metadata.startedAt
         ) {
           return;
         }
@@ -482,21 +577,45 @@ function createLockHandle(lockPath: string, metadata: WriterLockMetadata): Write
 export function acquireWriterLock(options: AcquireWriterLockOptions = {}): WriterLockHandle {
   const lockPath = options.lockPath ?? resolveWriterLockPath(options.homeDir);
   const recoverPath = `${lockPath}.recover`;
+  const hasCustomProbe = Boolean(
+    options.probe?.isProcessAlive ||
+      options.probe?.getProcessExecName ||
+      options.probe?.getProcessStartTimeMs
+  );
+  const probe: WriterLockProcessProbe = {
+    isProcessAlive: options.probe?.isProcessAlive ?? DEFAULT_PROCESS_PROBE.isProcessAlive,
+    getProcessExecName:
+      options.probe?.getProcessExecName ?? DEFAULT_PROCESS_PROBE.getProcessExecName,
+    getProcessStartTimeMs:
+      options.probe?.getProcessStartTimeMs ?? DEFAULT_PROCESS_PROBE.getProcessStartTimeMs,
+  };
+  const clock: WriterLockClock = {
+    now: options.clock?.now ?? DEFAULT_CLOCK.now,
+    sleep: options.clock?.sleep ?? DEFAULT_CLOCK.sleep,
+  };
+  const acquireTimeoutMs = Math.max(0, options.acquireTimeoutMs ?? DEFAULT_ACQUIRE_TIMEOUT_MS);
+  const retryDelayMs = Math.max(1, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const maxIterations = Math.max(
+    MAX_ACQUIRE_LOOP_ITERATIONS,
+    Math.ceil(acquireTimeoutMs / retryDelayMs) + 50
+  );
+  const deadlineMs = clock.now() + acquireTimeoutMs;
+
   const metadata: WriterLockMetadata = {
     pid: process.pid,
-    startedAt: new Date().toISOString(),
+    startedAt: new Date(clock.now()).toISOString(),
     command: options.command ?? process.argv.join(' '),
     cwd: options.cwd ?? process.cwd(),
     execName: path.basename(process.execPath),
   };
   const payload = `${JSON.stringify(metadata, null, 2)}\n`;
 
-  for (let attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt += 1) {
+  for (let attempt = 0; attempt < maxIterations; attempt += 1) {
     if (tryCreateExclusiveLockFile(lockPath, payload)) {
-      return createLockHandle(lockPath, metadata);
+      return createLockHandle(lockPath, metadata, clock);
     }
 
-    const inspection = inspectExistingLock(lockPath);
+    const inspection = inspectExistingLock(lockPath, probe, clock, hasCustomProbe);
     if (inspection.state === 'missing') {
       continue;
     }
@@ -506,25 +625,37 @@ export function acquireWriterLock(options: AcquireWriterLockOptions = {}): Write
     }
 
     if (inspection.state === 'fresh_partial') {
-      sleepSync(RETRY_DELAY_MS);
+      if (clock.now() >= deadlineMs) {
+        break;
+      }
+      clock.sleep(retryDelayMs);
       continue;
     }
 
     // Serialize stale-lock reaping with a secondary atomic O_EXCL recovery lock so two
     // contenders cannot both unlink the file and clobber each other's fresh acquisition.
     if (!tryCreateExclusiveLockFile(recoverPath, payload)) {
-      tryCleanupStaleRecoveryLock(recoverPath);
-      sleepSync(RETRY_DELAY_MS);
+      const cleaned = tryCleanupStaleRecoveryLock(recoverPath, probe, clock, hasCustomProbe);
+      if (cleaned) {
+        continue;
+      }
+      if (clock.now() >= deadlineMs) {
+        break;
+      }
+      clock.sleep(retryDelayMs);
       continue;
     }
 
     try {
-      const recheck = inspectExistingLock(lockPath);
+      const recheck = inspectExistingLock(lockPath, probe, clock, hasCustomProbe);
       if (recheck.state === 'live') {
         throw new WriterLockError(lockPath, recheck.holder);
       }
       if (recheck.state === 'fresh_partial') {
-        sleepSync(RETRY_DELAY_MS);
+        if (clock.now() >= deadlineMs) {
+          break;
+        }
+        clock.sleep(retryDelayMs);
         continue;
       }
 
@@ -539,8 +670,12 @@ export function acquireWriterLock(options: AcquireWriterLockOptions = {}): Write
       }
 
       if (tryCreateExclusiveLockFile(lockPath, payload)) {
-        return createLockHandle(lockPath, metadata);
+        return createLockHandle(lockPath, metadata, clock);
       }
+      if (clock.now() >= deadlineMs) {
+        break;
+      }
+      clock.sleep(retryDelayMs);
     } finally {
       try {
         fs.unlinkSync(recoverPath);

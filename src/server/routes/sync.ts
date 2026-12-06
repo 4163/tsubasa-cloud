@@ -8,7 +8,7 @@ import {
   getOutboxStatusSummary,
   retryOutboxEntries,
 } from '../drive/index.js';
-import { calculateUsableLimit } from '../storage/index.js';
+import { calculateUsableLimit, isOverCeiling } from '../storage/index.js';
 import {
   INVALID_POOL_ID_ERROR,
   parseOptionalPoolId,
@@ -290,7 +290,7 @@ const router = new Hono()
         indexedBytes: Number(row.indexedBytes),
         driftBytes: row.quotaUsedBytes - Number(row.indexedBytes),
         overCeilingBytes,
-        isOverCeiling: overCeilingBytes > 0,
+        isOverCeiling: isOverCeiling(row.quotaLimitBytes, row.quotaUsedBytes),
       };
     });
 

@@ -30,8 +30,10 @@ import {
   parseOptionalPoolId,
   mapDomainErrorToResponse,
 } from './shared.js';
+import { recordAuthCompleted } from './instance.js';
 
 export interface AuthCompletedEvent {
+  seq?: number;
   account: string;
   poolId: number;
   conflicts: number;
@@ -194,6 +196,12 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
     try {
       const updatedUsage = await refreshAccountLiveQuota(accountId);
       if (updatedUsage === null) {
+        const stillExists = sqlite
+          .prepare('SELECT 1 FROM accounts WHERE id = ? LIMIT 1')
+          .get(accountId);
+        if (!stillExists) {
+          return c.json({ error: `Account '${accountId}' not found`, code: 'NOT_FOUND' }, 404);
+        }
         return c.json(
           { error: `Failed to refresh live quota for account '${accountId}'`, code: 'UPSTREAM_ERROR' },
           502
@@ -206,14 +214,20 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
           `SELECT id, email, pool_id as poolId, quota_limit_bytes as quotaLimitBytes, quota_used_bytes as quotaUsedBytes, sync_state as syncState
            FROM accounts WHERE id = ? LIMIT 1`
         )
-        .get(accountId) as {
-        id: string;
-        email: string;
-        poolId: number;
-        quotaLimitBytes: number;
-        quotaUsedBytes: number;
-        syncState: string;
-      };
+        .get(accountId) as
+        | {
+            id: string;
+            email: string;
+            poolId: number;
+            quotaLimitBytes: number;
+            quotaUsedBytes: number;
+            syncState: string;
+          }
+        | undefined;
+
+      if (!refreshed) {
+        return c.json({ error: `Account '${accountId}' not found`, code: 'NOT_FOUND' }, 404);
+      }
 
       const usableLimitBytes = calculateUsableLimit(refreshed.quotaLimitBytes);
       const headroomBytes = calculateHeadroom(refreshed.quotaLimitBytes, refreshed.quotaUsedBytes);
@@ -412,13 +426,15 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         startBackgroundJob('oauth_cold_sync', hydRes.accountId, () => runColdReconciliation(hydRes.accountId));
       }
 
+      const authEvent = recordAuthCompleted({
+        account: hydRes.accountId,
+        poolId: hydRes.poolId,
+        conflicts: conflictsCount,
+      });
+
       if (options.onAuthCompleted) {
         try {
-          options.onAuthCompleted({
-            account: hydRes.accountId,
-            poolId: hydRes.poolId,
-            conflicts: conflictsCount,
-          });
+          options.onAuthCompleted(authEvent);
         } catch (callbackErr) {
           console.warn(
             'onAuthCompleted listener error:',

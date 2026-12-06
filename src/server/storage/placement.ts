@@ -1,18 +1,27 @@
 import path from 'node:path';
 import { db, buildDirectoryPrefixBounds, chunkArray } from '../db/index.js';
 import { accounts, files } from '../db/schema.js';
-import { eq, and, gte, lt, sql, not, inArray } from 'drizzle-orm';
+import { eq, and, gte, lt, sql, not, inArray, asc } from 'drizzle-orm';
 import {
   calculateHeadroom,
-  calculateUsableLimit,
-  getAccountTransferStats,
-  getTransferStatsByAccountMap,
+  getInFlightAccountReservation,
+  getInFlightAccountReservationsSnapshot,
+  getTransferStatsByAccountMapSync,
+  isOverCeiling,
   MAX_SINGLE_FILE_BYTES,
   MAX_SINGLE_FILE_LABEL,
+  reserveAccountCapacity,
+  resetInFlightAccountReservationsForTests,
   SAFETY_BUFFER_LABEL,
   type AccountTransferStats,
 } from './quota.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+
+export {
+  getInFlightAccountReservationsSnapshot,
+  reserveAccountCapacity,
+  resetInFlightAccountReservationsForTests,
+};
 
 export class FileExceedsCeilingError extends Error {
   constructor(sizeBytes: number) {
@@ -80,16 +89,6 @@ export interface UploadBatchPlacementPlan extends BatchPlacementPlan {
   conflicts: Record<string, ExistingPoolFileSummary>;
 }
 
-const inFlightAccountReservations = new Map<string, number>();
-
-export function getInFlightAccountReservationsSnapshot(): Record<string, number> {
-  return Object.fromEntries(inFlightAccountReservations);
-}
-
-export function resetInFlightAccountReservationsForTests(): void {
-  inFlightAccountReservations.clear();
-}
-
 export function assertValidFileSize(sizeBytes: number): void {
   if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
     throw new Error(`Invalid file size: ${sizeBytes}`);
@@ -99,33 +98,12 @@ export function assertValidFileSize(sizeBytes: number): void {
   }
 }
 
-export function reserveAccountCapacity(accountId: string, bytes: number): () => void {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return () => {};
-  }
-
-  inFlightAccountReservations.set(accountId, (inFlightAccountReservations.get(accountId) ?? 0) + bytes);
-  let released = false;
-
-  return () => {
-    if (released) return;
-    released = true;
-    const current = inFlightAccountReservations.get(accountId) ?? 0;
-    const next = current - bytes;
-    if (next <= 0) {
-      inFlightAccountReservations.delete(accountId);
-    } else {
-      inFlightAccountReservations.set(accountId, next);
-    }
-  };
-}
-
 function applyInFlightReservation(
   accountId: string,
   rawHeadroom: number,
   rawTransferStats: AccountTransferStats
 ): { headroomBytes: number; transferStats: AccountTransferStats } {
-  const reserved = inFlightAccountReservations.get(accountId) ?? 0;
+  const reserved = getInFlightAccountReservation(accountId);
   if (reserved <= 0) {
     return { headroomBytes: rawHeadroom, transferStats: rawTransferStats };
   }
@@ -142,14 +120,11 @@ function applyInFlightReservation(
   };
 }
 
-/**
- * Returns candidate accounts with their current headroom and 24h upload stats.
- */
-export async function getEligibleAccounts(
+export function getEligibleAccountsSync(
   poolId = 1,
   nowMs = Date.now()
-): Promise<CandidateAccount[]> {
-  const allAccounts = await db
+): CandidateAccount[] {
+  const allAccounts = db
     .select()
     .from(accounts)
     .where(
@@ -158,9 +133,11 @@ export async function getEligibleAccounts(
         not(eq(accounts.syncState, 'error')),
         eq(accounts.isDisabled, false)
       )
-    );
+    )
+    .orderBy(asc(accounts.id))
+    .all();
 
-  const transferStatsByAccount = await getTransferStatsByAccountMap(
+  const transferStatsByAccount = getTransferStatsByAccountMapSync(
     allAccounts.map((acc) => acc.id),
     nowMs
   );
@@ -175,20 +152,24 @@ export async function getEligibleAccounts(
       rawHeadroom,
       rawTransferStats
     );
-    const isOverCeiling =
-      acc.quotaUsedBytes >= acc.quotaLimitBytes ||
-      acc.quotaUsedBytes > calculateUsableLimit(acc.quotaLimitBytes);
 
     candidates.push({
       id: acc.id,
       email: acc.email,
       headroomBytes,
       transferStats,
-      isOverCeiling,
+      isOverCeiling: isOverCeiling(acc.quotaLimitBytes, acc.quotaUsedBytes),
     });
   }
 
   return candidates;
+}
+
+export async function getEligibleAccounts(
+  poolId = 1,
+  nowMs = Date.now()
+): Promise<CandidateAccount[]> {
+  return getEligibleAccountsSync(poolId, nowMs);
 }
 
 export interface PoolFolderAffinityMap {
@@ -212,7 +193,7 @@ function getAffinityAccountsForDirectory(
     const accountCounts = dirCounts.get(currentDir);
     if (accountCounts && accountCounts.size > 0) {
       return Array.from(accountCounts.entries())
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
         .map(([accountId]) => accountId);
     }
     currentDir = path.posix.dirname(currentDir);
@@ -265,17 +246,17 @@ export async function buildPoolFolderAffinityMap(poolId: number): Promise<PoolFo
   };
 }
 
-export async function findFolderAffinityAccountsForDirectory(
+function findFolderAffinityAccountsForDirectorySync(
   startDir: string,
   poolId = 1
-): Promise<string[]> {
+): string[] {
   let currentDir = normalizeAffinityDirectory(startDir);
 
   // Stop before '/' to avoid full-pool prefix scans and keep root/new top-level folders on Best-Fit.
   while (currentDir && currentDir !== '.' && currentDir !== '/') {
     const { lower, upper } = buildDirectoryPrefixBounds(currentDir);
 
-    const affinityRows = await db
+    const affinityRows = db
       .select({
         accountId: files.accountId,
         fileCount: sql<number>`count(*)`,
@@ -290,7 +271,8 @@ export async function findFolderAffinityAccountsForDirectory(
         )
       )
       .groupBy(files.accountId)
-      .orderBy(sql`count(*) DESC`);
+      .orderBy(sql`count(*) DESC`, asc(files.accountId))
+      .all();
 
     if (affinityRows.length > 0) {
       return affinityRows.map((r) => r.accountId);
@@ -302,12 +284,19 @@ export async function findFolderAffinityAccountsForDirectory(
   return [];
 }
 
-/**
- * Finds accounts holding files in parent or ancestor paths of the virtual target.
- * Returns accounts ordered by number of co-located files descending.
- */
+export async function findFolderAffinityAccountsForDirectory(
+  startDir: string,
+  poolId = 1
+): Promise<string[]> {
+  return findFolderAffinityAccountsForDirectorySync(startDir, poolId);
+}
+
+function findFolderAffinityAccountsSync(normalizedPath: string, poolId = 1): string[] {
+  return findFolderAffinityAccountsForDirectorySync(path.posix.dirname(normalizedPath), poolId);
+}
+
 export async function findFolderAffinityAccounts(normalizedPath: string, poolId = 1): Promise<string[]> {
-  return findFolderAffinityAccountsForDirectory(path.posix.dirname(normalizedPath), poolId);
+  return findFolderAffinityAccountsSync(normalizedPath, poolId);
 }
 
 function pickBestFitCandidate(
@@ -321,7 +310,7 @@ function pickBestFitCandidate(
   for (let i = 1; i < eligible.length; i++) {
     const cand = eligible[i];
     const diff = getEffectiveHeadroom(cand.id, cand.headroomBytes) - requiredBytes;
-    if (diff < minDifference) {
+    if (diff < minDifference || (diff === minDifference && cand.id < bestCandidate.id)) {
       minDifference = diff;
       bestCandidate = cand;
     }
@@ -360,14 +349,14 @@ function commitCandidateDecision(
   };
 }
 
-async function selectPlacementFromCandidates(
+function selectPlacementFromCandidatesSync(
   item: PlacementItem,
   candidates: CandidateAccount[],
   simulatedHeadrooms?: Map<string, number>,
   simulatedTransferBudgets?: Map<string, number>,
   poolId?: number,
   affinityMap?: PoolFolderAffinityMap
-): Promise<PlacementDecision> {
+): PlacementDecision {
   assertValidFileSize(item.sizeBytes);
   const normalizedPath = normalizeVirtualPath(item.virtualPath);
 
@@ -408,14 +397,13 @@ async function selectPlacementFromCandidates(
     );
   }
 
-  // Check 1: Folder Affinity (Existing path priority, restricted to provided candidates)
   // Skip affinity lookup when only one candidate is eligible since it cannot change the selection.
   const affinityAccountIds =
     eligible.length > 1
       ? affinityMap
         ? affinityMap.getAffinityAccounts(normalizedPath)
         : poolId !== undefined
-          ? await findFolderAffinityAccounts(normalizedPath, poolId)
+          ? findFolderAffinityAccountsSync(normalizedPath, poolId)
           : []
       : [];
   for (const affId of affinityAccountIds) {
@@ -434,7 +422,6 @@ async function selectPlacementFromCandidates(
     }
   }
 
-  // Check 2: Best-Fit (Minimize headroom - sizeBytes among eligible accounts)
   const bestCandidate = pickBestFitCandidate(eligible, item.sizeBytes, getEffectiveHeadroom);
   return commitCandidateDecision(
     bestCandidate,
@@ -448,9 +435,18 @@ async function selectPlacementFromCandidates(
   );
 }
 
-/**
- * Selects an account for a single file upload using Folder-Cohesion Best-Fit.
- */
+export function selectAndReservePlacementForFile(
+  item: PlacementItem,
+  nowMs = Date.now(),
+  poolId = 1
+): { decision: PlacementDecision; release: () => void } {
+  assertValidFileSize(item.sizeBytes);
+  const candidates = getEligibleAccountsSync(poolId, nowMs);
+  const decision = selectPlacementFromCandidatesSync(item, candidates, undefined, undefined, poolId);
+  const release = reserveAccountCapacity(decision.accountId, item.sizeBytes);
+  return { decision, release };
+}
+
 export async function selectPlacementForFile(
   item: PlacementItem,
   simulatedHeadrooms?: Map<string, number>,
@@ -460,8 +456,8 @@ export async function selectPlacementForFile(
 ): Promise<PlacementDecision> {
   assertValidFileSize(item.sizeBytes);
 
-  const candidates = await getEligibleAccounts(poolId, nowMs);
-  return selectPlacementFromCandidates(
+  const candidates = getEligibleAccountsSync(poolId, nowMs);
+  return selectPlacementFromCandidatesSync(
     item,
     candidates,
     simulatedHeadrooms,
@@ -470,10 +466,15 @@ export async function selectPlacementForFile(
   );
 }
 
+interface IndexedPlacementItem {
+  inputIndex: number;
+  item: PlacementItem;
+}
+
 interface TreeNode {
   name: string;
   fullPath: string;
-  files: PlacementItem[];
+  files: IndexedPlacementItem[];
   subdirs: Map<string, TreeNode>;
   totalBranchBytes: number;
 }
@@ -487,7 +488,8 @@ function buildDirectoryTree(items: PlacementItem[]): TreeNode {
     totalBranchBytes: 0,
   };
 
-  for (const item of items) {
+  for (let inputIndex = 0; inputIndex < items.length; inputIndex++) {
+    const item = items[inputIndex];
     const norm = normalizeVirtualPath(item.virtualPath);
     const dir = path.posix.dirname(norm);
     const segments = dir === '/' ? [] : dir.split('/').filter(Boolean);
@@ -509,14 +511,13 @@ function buildDirectoryTree(items: PlacementItem[]): TreeNode {
       current = current.subdirs.get(seg)!;
     }
 
-    current.files.push({ ...item, virtualPath: norm });
+    current.files.push({ inputIndex, item: { ...item, virtualPath: norm } });
   }
 
-  // Calculate bottom-up branch sizes
   function computeBranchSize(node: TreeNode): number {
     let size = 0;
     for (const f of node.files) {
-      size += f.sizeBytes;
+      size += f.item.sizeBytes;
     }
     for (const child of node.subdirs.values()) {
       size += computeBranchSize(child);
@@ -529,15 +530,15 @@ function buildDirectoryTree(items: PlacementItem[]): TreeNode {
   return root;
 }
 
-/**
- * Simulates batch upload placements against an explicit candidate list
- * using bottom-up branch sizing and Folder-Cohesion Best-Fit.
- */
-export async function simulateBatchPlacement(
+export interface IndexedBatchPlacementPlan extends BatchPlacementPlan {
+  decisionByInputIndex: PlacementDecision[];
+}
+
+export async function simulateBatchPlacementIndexed(
   items: PlacementItem[],
   candidates: CandidateAccount[],
   poolId?: number
-): Promise<BatchPlacementPlan> {
+): Promise<IndexedBatchPlacementPlan> {
   for (const item of items) {
     assertValidFileSize(item.sizeBytes);
   }
@@ -558,10 +559,12 @@ export async function simulateBatchPlacement(
     poolId !== undefined && candidates.length > 1 ? await buildPoolFolderAffinityMap(poolId) : undefined;
 
   const decisions: PlacementDecision[] = [];
+  const decisionByInputIndex: PlacementDecision[] = new Array(items.length);
   const accountAllocations: Record<string, { filesCount: number; bytesAllocated: number }> = {};
 
-  const recordDecision = (decision: PlacementDecision) => {
+  const recordDecision = (inputIndex: number, decision: PlacementDecision) => {
     decisions.push(decision);
+    decisionByInputIndex[inputIndex] = decision;
     if (!accountAllocations[decision.accountId]) {
       accountAllocations[decision.accountId] = { filesCount: 0, bytesAllocated: 0 };
     }
@@ -572,8 +575,8 @@ export async function simulateBatchPlacement(
 
   const tree = buildDirectoryTree(items);
 
-  async function placeNode(node: TreeNode): Promise<void> {
-    function collectFiles(n: TreeNode): PlacementItem[] {
+  function placeNode(node: TreeNode): void {
+    function collectFiles(n: TreeNode): IndexedPlacementItem[] {
       const list = [...n.files];
       for (const child of n.subdirs.values()) {
         list.push(...collectFiles(child));
@@ -592,13 +595,12 @@ export async function simulateBatchPlacement(
     });
 
     if (eligibleForBranch.length > 0 && node.fullPath !== '/') {
-      // Find affinity or best-fit for the branch as a whole (restricted to provided candidates)
       const affinityIds =
         eligibleForBranch.length > 1
           ? affinityMap
             ? affinityMap.getAffinityAccountsForDirectory(node.fullPath)
             : poolId !== undefined
-              ? await findFolderAffinityAccountsForDirectory(node.fullPath, poolId)
+              ? findFolderAffinityAccountsForDirectorySync(node.fullPath, poolId)
               : []
           : [];
       let targetAccount: CandidateAccount | undefined;
@@ -620,12 +622,13 @@ export async function simulateBatchPlacement(
         );
       }
 
-      for (const f of branchFiles) {
+      for (const entry of branchFiles) {
         recordDecision(
+          entry.inputIndex,
           commitCandidateDecision(
             targetAccount,
-            f.virtualPath,
-            f.sizeBytes,
+            entry.item.virtualPath,
+            entry.item.sizeBytes,
             reason,
             getEffectiveHeadroom,
             getEffectiveBudget,
@@ -637,30 +640,45 @@ export async function simulateBatchPlacement(
       return;
     }
 
-    // Branch exceeds single account headroom or is root: split at subfolder boundaries
     for (const child of node.subdirs.values()) {
-      await placeNode(child);
+      placeNode(child);
     }
 
-    for (const f of node.files) {
-      const decision = await selectPlacementFromCandidates(
-        f,
+    for (const entry of node.files) {
+      const decision = selectPlacementFromCandidatesSync(
+        entry.item,
         candidates,
         simulatedHeadrooms,
         simulatedTransferBudgets,
         poolId,
         affinityMap
       );
-      recordDecision(decision);
+      recordDecision(entry.inputIndex, decision);
     }
   }
 
-  await placeNode(tree);
+  placeNode(tree);
 
   const totalBytes = items.reduce((sum, item) => sum + item.sizeBytes, 0);
 
   return {
     totalFiles: items.length,
+    totalBytes,
+    decisions,
+    accountAllocations,
+    decisionByInputIndex,
+  };
+}
+
+export async function simulateBatchPlacement(
+  items: PlacementItem[],
+  candidates: CandidateAccount[],
+  poolId?: number
+): Promise<BatchPlacementPlan> {
+  const { totalFiles, totalBytes, decisions, accountAllocations } =
+    await simulateBatchPlacementIndexed(items, candidates, poolId);
+  return {
+    totalFiles,
     totalBytes,
     decisions,
     accountAllocations,
@@ -794,24 +812,29 @@ export async function planUploadBatchWithConflicts(
  * Validates whether a specific target account can accept a file of sizeBytes.
  * Enforces the strict 512 MB reserve ceiling and 24-hour rolling transfer window.
  */
-export async function validateTargetPlacement(
+function validateTargetPlacementSync(
   accountId: string,
   sizeBytes: number,
   nowMs = Date.now(),
   expectedPoolId?: number
-): Promise<CandidateAccount> {
+): CandidateAccount {
   assertValidFileSize(sizeBytes);
 
-  const account = await db.query.accounts.findFirst({
-    where: eq(accounts.id, accountId),
-  });
+  const account = db
+    .select()
+    .from(accounts)
+    .where(eq(accounts.id, accountId))
+    .limit(1)
+    .all()[0];
 
   if (!account) {
     throw new Error(`Target account ${accountId} not found in database`);
   }
 
   if (expectedPoolId !== undefined && account.poolId !== expectedPoolId) {
-    throw new InsufficientStorageError(`Drive "${account.displayName || accountId}" does not belong to Pool ${expectedPoolId}`);
+    throw new InsufficientStorageError(
+      `Drive "${account.displayName || accountId}" does not belong to Pool ${expectedPoolId}`
+    );
   }
 
   if (account.isDisabled) {
@@ -826,17 +849,14 @@ export async function validateTargetPlacement(
     );
   }
 
-  if (
-    account.quotaUsedBytes >= account.quotaLimitBytes ||
-    account.quotaUsedBytes > calculateUsableLimit(account.quotaLimitBytes)
-  ) {
+  if (isOverCeiling(account.quotaLimitBytes, account.quotaUsedBytes)) {
     throw new InsufficientStorageError(
       `Drive "${account.displayName || accountId}" has exceeded its usable storage ceiling`
     );
   }
 
   const rawHeadroom = calculateHeadroom(account.quotaLimitBytes, account.quotaUsedBytes);
-  const rawTransferStats = await getAccountTransferStats(accountId, nowMs);
+  const rawTransferStats = getTransferStatsByAccountMapSync([accountId], nowMs).get(accountId)!;
   const { headroomBytes: headroom, transferStats } = applyInFlightReservation(
     accountId,
     rawHeadroom,
@@ -860,7 +880,28 @@ export async function validateTargetPlacement(
     email: account.email,
     headroomBytes: headroom,
     transferStats,
+    isOverCeiling: false,
   };
+}
+
+export function validateAndReserveTargetPlacement(
+  accountId: string,
+  sizeBytes: number,
+  nowMs = Date.now(),
+  expectedPoolId?: number
+): { account: CandidateAccount; release: () => void } {
+  const account = validateTargetPlacementSync(accountId, sizeBytes, nowMs, expectedPoolId);
+  const release = reserveAccountCapacity(account.id, sizeBytes);
+  return { account, release };
+}
+
+export async function validateTargetPlacement(
+  accountId: string,
+  sizeBytes: number,
+  nowMs = Date.now(),
+  expectedPoolId?: number
+): Promise<CandidateAccount> {
+  return validateTargetPlacementSync(accountId, sizeBytes, nowMs, expectedPoolId);
 }
 
 

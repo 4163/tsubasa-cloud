@@ -2,8 +2,8 @@ import path from 'node:path';
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
 import { eq, and } from 'drizzle-orm';
-import { db, bumpPoolRevision } from '../db/index.js';
-import { files, folders } from '../db/schema.js';
+import { db, sqlite, bumpPoolRevision } from '../db/index.js';
+import { folders } from '../db/schema.js';
 import {
   validateItemName,
   trashFolder,
@@ -79,13 +79,28 @@ const router = new Hono()
         return c.json({ error: 'Folder name does not match the basename of virtualPath' }, 400);
       }
       try {
-        const existing = await db.query.folders.findFirst({
-          where: and(
-            eq(folders.poolId, poolId),
-            eq(folders.virtualPath, normalizedPath)
-          ),
-        });
-        if (existing) {
+        const outcome = sqlite
+          .transaction(() => {
+            const existing = sqlite
+              .prepare('SELECT id FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1')
+              .get(poolId, normalizedPath) as { id: string } | undefined;
+            if (existing) {
+              return { status: 'folder_exists' as const };
+            }
+            const collidingFile = sqlite
+              .prepare(
+                'SELECT id FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
+              )
+              .get(poolId, normalizedPath) as { id: string } | undefined;
+            if (collidingFile) {
+              return { status: 'file_exists' as const };
+            }
+            ensureLocalFolderPath(normalizedPath, poolId);
+            return { status: 'created' as const };
+          })
+          .immediate();
+
+        if (outcome.status === 'folder_exists') {
           return c.json(
             {
               error: `A folder named "${trimmedName}" already exists in this directory`,
@@ -94,14 +109,7 @@ const router = new Hono()
             409
           );
         }
-        const collidingFile = await db.query.files.findFirst({
-          where: and(
-            eq(files.poolId, poolId),
-            eq(files.virtualPath, normalizedPath),
-            eq(files.isTrashed, false)
-          ),
-        });
-        if (collidingFile) {
+        if (outcome.status === 'file_exists') {
           return c.json(
             {
               error: `A file named "${trimmedName}" already exists in this directory`,
@@ -110,7 +118,6 @@ const router = new Hono()
             409
           );
         }
-        ensureLocalFolderPath(normalizedPath, poolId);
         bumpPoolRevision(poolId);
         return c.json(
           { id: formatFolderId(poolId, normalizedPath), poolId, virtualPath: normalizedPath, name: trimmedName },

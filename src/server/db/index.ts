@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { computeDbFingerprint, resolveDbPath } from '../paths.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 
 export const dbPath = resolveDbPath();
 export const dbFingerprint = computeDbFingerprint(dbPath);
@@ -28,6 +29,15 @@ sqlite.pragma('journal_size_limit = 67108864');
 
 export const db = drizzle(sqlite, { schema });
 export type DatabaseInstance = typeof db;
+
+export function openReadOnlySnapshot(): Database.Database | null {
+  if (dbPath === ':memory:') {
+    return null;
+  }
+  const snapshot = new Database(dbPath, { readonly: true });
+  snapshot.pragma('busy_timeout = 5000');
+  return snapshot;
+}
 
 let globalPoolRevisionEpoch = Date.now() * 1000 + crypto.randomInt(1000);
 const poolRevisions = new Map<number, number>();
@@ -70,7 +80,8 @@ export function chunkArray<T>(items: readonly T[], chunkSize = 400): T[][] {
 }
 
 export function buildDirectoryPrefixBounds(dirPath: string): { lower: string; upper: string } {
-  const cleanDir = dirPath.replace(/\/+$/, '');
+  const normalized = normalizeVirtualPath(dirPath);
+  const cleanDir = normalized === '/' ? '' : normalized.replace(/\/+$/, '');
   if (!cleanDir) {
     return { lower: '/', upper: '0' };
   }
@@ -131,6 +142,17 @@ function prepareRenameStatements() {
              AND target.drive_file_id = pending_drive_sync.drive_file_id
          )`
     ),
+    hasAnyChildRowsForAccount: sqlite.prepare(
+      `SELECT 1 WHERE
+         EXISTS (SELECT 1 FROM files WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_logs WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM share_links WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM pending_drive_sync WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM drive_outbox WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_jobs WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_job_items WHERE source_account_id = ? OR target_account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_job_shares WHERE source_account_id = ? OR target_account_id = ?)`
+    ),
   };
 }
 
@@ -161,8 +183,16 @@ function reassignAccountRows(stmts: RenameStatements, oldId: string, targetId: s
   return filesRes.changes;
 }
 
-export function renameAccountInDb(oldId: string, newId: string): void {
-  if (!oldId || !newId || oldId === newId) {
+export interface RenameAccountOptions {
+  newEmail?: string;
+}
+
+export function renameAccountInDb(
+  oldId: string,
+  newId: string,
+  options?: RenameAccountOptions
+): void {
+  if (!oldId || !newId || !oldId.trim() || !newId.trim() || oldId === newId) {
     return;
   }
 
@@ -174,21 +204,53 @@ export function renameAccountInDb(oldId: string, newId: string): void {
 
     const existingWithOld = stmts.getAccountById.get(oldId) as { id: string; email: string } | undefined;
     const existingWithNewId = stmts.getAccountById.get(newId) as { id: string; email: string } | undefined;
-    const existingWithNewEmail = stmts.getAccountByEmailExcludingId.get(newId, oldId) as
+
+    const explicitEmail = options?.newEmail?.trim();
+    const nextEmail =
+      explicitEmail && explicitEmail.length > 0
+        ? explicitEmail
+        : existingWithOld
+          ? newId.includes('@')
+            ? newId
+            : existingWithOld.email
+          : newId;
+
+    const existingWithNewEmail = stmts.getAccountByEmailExcludingId.get(nextEmail, oldId) as
       | { id: string; email: string }
       | undefined;
 
     if (existingWithOld) {
       if (existingWithNewId || existingWithNewEmail) {
-        const targetId = existingWithNewId?.id ?? existingWithNewEmail?.id ?? newId;
+        const targetId = existingWithNewId?.id ?? existingWithNewEmail!.id;
         filesChanged = reassignAccountRows(stmts, oldId, targetId);
         stmts.deleteAccountById.run(oldId);
       } else {
-        stmts.updateAccountIdAndEmail.run(newId, newId, oldId);
+        stmts.updateAccountIdAndEmail.run(newId, nextEmail, oldId);
         filesChanged = reassignAccountRows(stmts, oldId, newId);
       }
     } else {
-      filesChanged = reassignAccountRows(stmts, oldId, newId);
+      const targetAccount = existingWithNewId ?? existingWithNewEmail;
+      if (targetAccount) {
+        filesChanged = reassignAccountRows(stmts, oldId, targetAccount.id);
+      } else {
+        const hasChildRows = stmts.hasAnyChildRowsForAccount.get(
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId
+        );
+        if (hasChildRows) {
+          throw new Error(
+            `Cannot reassign account rows from "${oldId}" to missing target account "${newId}"`
+          );
+        }
+      }
     }
   }).immediate();
 

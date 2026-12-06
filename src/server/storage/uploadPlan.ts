@@ -4,7 +4,7 @@ import {
   buildPoolFolderAffinityMap,
   getEligibleAccounts,
   InsufficientStorageError,
-  simulateBatchPlacement,
+  simulateBatchPlacementIndexed,
   type CandidateAccount,
 } from './placement.js';
 import {
@@ -104,7 +104,7 @@ function pickBestFit(
   for (let i = 1; i < candidates.length; i += 1) {
     const cand = candidates[i];
     const slack = (headroomMap.get(cand.id) ?? 0) - sizeBytes;
-    if (slack < bestSlack) {
+    if (slack < bestSlack || (slack === bestSlack && cand.id < best.id)) {
       best = cand;
       bestSlack = slack;
     }
@@ -138,10 +138,12 @@ export async function planDryRunUpload(
   interface PendingPlacement {
     index: number;
     item: (typeof normalizedItems)[number];
+    conflictPolicy: UploadPlanConflictPolicy;
     existing?: ExistingFileRow;
   }
 
   const pendingPlacements: PendingPlacement[] = [];
+  const plannedBatchPaths = new Map<string, { sizeBytes: number }>();
   let plannedFiles = 0;
   let skippedFiles = 0;
   let rejectedFiles = 0;
@@ -155,6 +157,7 @@ export async function planDryRunUpload(
     totalBytes += item.sizeBytes;
     const conflictPolicy = item.conflict ?? defaultConflict;
     const existing = existingByPath.get(item.virtualPath);
+    const batchDuplicate = plannedBatchPaths.get(item.virtualPath);
 
     if (item.sizeBytes > MAX_SINGLE_FILE_BYTES) {
       rejectedFiles += 1;
@@ -169,7 +172,7 @@ export async function planDryRunUpload(
       continue;
     }
 
-    if (existing) {
+    if (existing || batchDuplicate) {
       if (conflictPolicy === 'skip') {
         skippedFiles += 1;
         decisions[i] = {
@@ -177,10 +180,12 @@ export async function planDryRunUpload(
           virtualPath: item.virtualPath,
           sizeBytes: item.sizeBytes,
           status: 'skip',
-          accountId: existing.accountId,
-          reason: 'Existing file at target path skipped per conflict policy.',
-          existingFileId: existing.id,
-          existingSizeBytes: existing.sizeBytes,
+          accountId: existing?.accountId ?? null,
+          reason: existing
+            ? 'Existing file at target path skipped per conflict policy.'
+            : 'Duplicate target path in upload batch skipped per conflict policy.',
+          existingFileId: existing?.id,
+          existingSizeBytes: existing?.sizeBytes ?? batchDuplicate?.sizeBytes,
         };
         continue;
       }
@@ -193,48 +198,59 @@ export async function planDryRunUpload(
           sizeBytes: item.sizeBytes,
           status: 'conflict',
           accountId: null,
-          reason: 'Target path already exists.',
-          existingFileId: existing.id,
-          existingSizeBytes: existing.sizeBytes,
+          reason: existing
+            ? 'Target path already exists.'
+            : 'Duplicate target path in upload batch.',
+          existingFileId: existing?.id,
+          existingSizeBytes: existing?.sizeBytes ?? batchDuplicate?.sizeBytes,
         };
         continue;
       }
-
-      // Do not credit existing.sizeBytes back to headroom: real uploads hold both old and
-      // new objects on Drive until async post-commit deletion completes.
-      if (conflictPolicy === 'replace') {
-        replacedBytes += existing.sizeBytes;
-      }
     }
 
-    pendingPlacements.push({ index: i, item, existing });
+    if (!batchDuplicate || conflictPolicy === 'replace') {
+      plannedBatchPaths.set(item.virtualPath, { sizeBytes: item.sizeBytes });
+    }
+    pendingPlacements.push({ index: i, item, conflictPolicy, existing });
   }
 
   if (pendingPlacements.length > 0) {
+    const activeSizeByPath = new Map<string, number>();
+    for (const [vp, row] of existingByPath) {
+      activeSizeByPath.set(vp, row.sizeBytes);
+    }
+
+    const creditReplacedBytesIfApplicable = (pending: PendingPlacement) => {
+      if (pending.conflictPolicy === 'replace') {
+        const prevSize = activeSizeByPath.get(pending.item.virtualPath);
+        if (prevSize !== undefined) {
+          replacedBytes += prevSize;
+        }
+        activeSizeByPath.set(pending.item.virtualPath, pending.item.sizeBytes);
+      } else if (!activeSizeByPath.has(pending.item.virtualPath)) {
+        activeSizeByPath.set(pending.item.virtualPath, pending.item.sizeBytes);
+      }
+    };
+
     // Reuse placement.ts bottom-up branch sizing so dry runs match real uploads.
     let batchSucceeded = false;
     try {
-      const batchPlan = await simulateBatchPlacement(
+      const batchPlan = await simulateBatchPlacementIndexed(
         pendingPlacements.map((p) => ({ virtualPath: p.item.virtualPath, sizeBytes: p.item.sizeBytes })),
         candidates,
         poolId
       );
 
-      const decisionQueueByPath = new Map<string, (typeof batchPlan.decisions)[number][]>();
-      for (const decision of batchPlan.decisions) {
-        const list = decisionQueueByPath.get(decision.virtualPath) ?? [];
-        list.push(decision);
-        decisionQueueByPath.set(decision.virtualPath, list);
-      }
-
-      for (const pending of pendingPlacements) {
-        const matched = decisionQueueByPath.get(pending.item.virtualPath)?.shift();
+      for (let pendingIdx = 0; pendingIdx < pendingPlacements.length; pendingIdx += 1) {
+        const pending = pendingPlacements[pendingIdx];
+        const matched = batchPlan.decisionByInputIndex[pendingIdx];
         if (!matched) {
           throw new InsufficientStorageError(`Missing placement decision for ${pending.item.virtualPath}`);
         }
 
         plannedFiles += 1;
         plannedBytes += pending.item.sizeBytes;
+        creditReplacedBytesIfApplicable(pending);
         const alloc = accountAllocations[matched.accountId] ?? { filesCount: 0, bytesAllocated: 0 };
         alloc.filesCount += 1;
         alloc.bytesAllocated += pending.item.sizeBytes;
@@ -336,6 +352,7 @@ export async function planDryRunUpload(
 
         plannedFiles += 1;
         plannedBytes += item.sizeBytes;
+        creditReplacedBytesIfApplicable(pending);
         const alloc = accountAllocations[chosen.id] ?? { filesCount: 0, bytesAllocated: 0 };
         alloc.filesCount += 1;
         alloc.bytesAllocated += item.sizeBytes;

@@ -274,6 +274,7 @@ const router = new Hono()
         | undefined;
 
       if (!zeroByteCandidate && fileId.startsWith('/')) {
+        const normalizedFilePath = normalizeVirtualPath(fileId);
         zeroByteCandidate = (
           parsedPool.poolId !== undefined
             ? sqlite
@@ -283,7 +284,7 @@ const router = new Hono()
                    WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0
                    LIMIT 1`
                 )
-                .get(parsedPool.poolId, fileId)
+                .get(parsedPool.poolId, normalizedFilePath)
             : sqlite
                 .prepare(
                   `SELECT id, name, size_bytes as sizeBytes, mime_type as mimeType, hash
@@ -291,7 +292,7 @@ const router = new Hono()
                    WHERE virtual_path = ? AND is_trashed = 0
                    LIMIT 1`
                 )
-                .get(fileId)
+                .get(normalizedFilePath)
         ) as
           | { id: string; name: string; sizeBytes: number; mimeType: string; hash: string | null }
           | undefined;
@@ -979,8 +980,26 @@ const router = new Hono()
   });
 
 function compileGlobRegex(pattern: string): RegExp {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  const regexBody = escaped.replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+  let regexBody = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        regexBody += '.*';
+        while (pattern[i + 1] === '*') {
+          i += 1;
+        }
+      } else {
+        regexBody += '[^/]*';
+      }
+    } else if (ch === '?') {
+      regexBody += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      regexBody += `\\${ch}`;
+    } else {
+      regexBody += ch;
+    }
+  }
   return new RegExp(`^${regexBody}$`, 'i');
 }
 

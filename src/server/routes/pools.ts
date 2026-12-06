@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { sqlite } from '../db/index.js';
+import { bumpPoolRevision, sqlite } from '../db/index.js';
 import { getPoolDriveFolderName } from '../drive/index.js';
 import {
   executeAutoRebalance,
@@ -251,48 +251,73 @@ const router = new Hono()
       return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
     }
 
-    const existing = sqlite
-      .prepare('SELECT id, name, drive_folder_name as driveFolderName, is_share_pool as isSharePool FROM pools WHERE id = ?')
-      .get(poolId) as { id: number; name: string; driveFolderName: string; isSharePool: number } | undefined;
-    if (!existing) {
+    const result = sqlite
+      .transaction(() => {
+        const existing = sqlite
+          .prepare('SELECT id, name, drive_folder_name as driveFolderName, is_share_pool as isSharePool FROM pools WHERE id = ?')
+          .get(poolId) as { id: number; name: string; driveFolderName: string; isSharePool: number } | undefined;
+        if (!existing) {
+          return { status: 'not_found' as const };
+        }
+
+        if (Boolean(existing.isSharePool)) {
+          return { status: 'share_protected' as const };
+        }
+
+        const totalPoolsRow = sqlite.prepare('SELECT count(*) as count FROM pools WHERE is_share_pool = 0').get() as
+          | { count: number }
+          | undefined;
+        if ((totalPoolsRow?.count ?? 0) <= 1) {
+          return { status: 'last_pool' as const };
+        }
+
+        const accCountRow = sqlite
+          .prepare('SELECT count(*) as count FROM accounts WHERE pool_id = ?')
+          .get(poolId) as { count: number } | undefined;
+        if ((accCountRow?.count ?? 0) > 0) {
+          return { status: 'has_accounts' as const };
+        }
+
+        const fileCountRow = sqlite
+          .prepare('SELECT count(*) as count FROM files WHERE pool_id = ?')
+          .get(poolId) as { count: number } | undefined;
+        if ((fileCountRow?.count ?? 0) > 0) {
+          return { status: 'has_files' as const };
+        }
+
+        sqlite.prepare('DELETE FROM folders WHERE pool_id = ?').run(poolId);
+        sqlite.prepare('DELETE FROM pools WHERE id = ?').run(poolId);
+
+        return { status: 'deleted' as const, name: existing.name };
+      })
+      .immediate();
+
+    if (result.status === 'not_found') {
       return c.json({ error: `Pool ${poolId} not found` }, 404);
     }
-
-    if (Boolean(existing.isSharePool)) {
+    if (result.status === 'share_protected') {
       return c.json(
         { error: 'Share Pool cannot be deleted', code: 'SHARE_POOL_PROTECTED' },
         403
       );
     }
-
-    const totalPoolsRow = sqlite.prepare('SELECT count(*) as count FROM pools WHERE is_share_pool = 0').get() as
-      | { count: number }
-      | undefined;
-    if ((totalPoolsRow?.count ?? 0) <= 1) {
+    if (result.status === 'last_pool') {
       return c.json({ error: 'Cannot delete the only remaining storage pool', code: 'LAST_POOL' }, 409);
     }
-
-    const accCountRow = sqlite
-      .prepare('SELECT count(*) as count FROM accounts WHERE pool_id = ?')
-      .get(poolId) as { count: number } | undefined;
-    if ((accCountRow?.count ?? 0) > 0) {
+    if (result.status === 'has_accounts') {
       return c.json({ error: 'Cannot delete pool: pool contains accounts', code: 'POOL_NOT_EMPTY' }, 409);
     }
-
-    const fileCountRow = sqlite
-      .prepare('SELECT count(*) as count FROM files WHERE pool_id = ?')
-      .get(poolId) as { count: number } | undefined;
-    if ((fileCountRow?.count ?? 0) > 0) {
+    if (result.status === 'has_files') {
       return c.json({ error: 'Cannot delete pool: pool contains files', code: 'POOL_NOT_EMPTY' }, 409);
     }
 
-    sqlite.prepare('DELETE FROM folders WHERE pool_id = ?').run(poolId);
-    sqlite.prepare('DELETE FROM pools WHERE id = ?').run(poolId);
+    invalidatePooledStorageOverview(poolId);
+    bumpPoolRevision(poolId);
 
     return c.json({
       success: true,
       id: poolId,
-      name: existing.name,
+      name: result.name,
     });
   })
   .post(

@@ -1,10 +1,10 @@
-import { sqlite, buildDirectoryPrefixBounds } from '../db/index.js';
+import { sqlite, buildDirectoryPrefixBounds, chunkArray, openReadOnlySnapshot } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   calculateHeadroom,
   calculateUsableLimit,
-  getPooledStorageOverview,
-  getTransferStatsByAccountMap,
+  DAILY_UPLOAD_LIMIT_BYTES,
+  ROLLING_WINDOW_MS,
 } from './quota.js';
 import {
   AmbiguousAccountSelectorError,
@@ -109,19 +109,21 @@ function resolveEntities(preset: ExportPreset, include?: readonly ExportEntityNa
   return [...BASE_ENTITIES];
 }
 
-function resolvePoolFilter(rawPool?: string | number): number | null {
+type SqliteConnection = typeof sqlite;
+
+function resolvePoolFilter(conn: SqliteConnection, rawPool?: string | number): number | null {
   if (rawPool === undefined || rawPool === null || String(rawPool).trim() === '') {
     return null;
   }
   const selector = String(rawPool).trim();
   if (/^\d+$/.test(selector)) {
     const id = Number(selector);
-    const row = sqlite.prepare('SELECT id FROM pools WHERE id = ? LIMIT 1').get(id) as
+    const row = conn.prepare('SELECT id FROM pools WHERE id = ? LIMIT 1').get(id) as
       | { id: number }
       | undefined;
     if (row) return row.id;
   }
-  const bySlug = sqlite
+  const bySlug = conn
     .prepare('SELECT id FROM pools WHERE LOWER(slug) = LOWER(?) LIMIT 1')
     .get(selector) as { id: number } | undefined;
   if (bySlug) return bySlug.id;
@@ -129,11 +131,11 @@ function resolvePoolFilter(rawPool?: string | number): number | null {
   throw new ExportValidationError('POOL_NOT_FOUND', `Pool '${selector}' not found`, 404);
 }
 
-function resolveAccountFilter(rawAccount?: string): string | null {
+function resolveAccountFilter(conn: SqliteConnection, rawAccount?: string): string | null {
   if (!rawAccount || !rawAccount.trim()) {
     return null;
   }
-  const rows = sqlite
+  const rows = conn
     .prepare('SELECT id, email FROM accounts ORDER BY id ASC')
     .all() as Array<{ id: string; email: string }>;
 
@@ -152,7 +154,7 @@ function resolveAccountFilter(rawAccount?: string): string | null {
   throw new ExportValidationError('ACCOUNT_NOT_FOUND', `Account '${rawAccount}' not found`, 404);
 }
 
-function resolvePlan(options: ExportOptions): ResolvedExportPlan {
+function resolvePlan(conn: SqliteConnection, options: ExportOptions): ResolvedExportPlan {
   const preset: ExportPreset = options.preset ?? 'standard';
   if (preset !== 'minimal' && preset !== 'standard' && preset !== 'full') {
     throw new ExportValidationError(
@@ -169,9 +171,10 @@ function resolvePlan(options: ExportOptions): ResolvedExportPlan {
   }
 
   const entities = resolveEntities(preset, options.include);
-  const poolId = resolvePoolFilter(options.pool);
-  const accountId = resolveAccountFilter(options.account);
-  const pathPrefix = options.path?.trim() ? normalizeVirtualPath(options.path) : null;
+  const poolId = resolvePoolFilter(conn, options.pool);
+  const accountId = resolveAccountFilter(conn, options.account);
+  const trimmedPath = options.path?.trim();
+  const pathPrefix = trimmedPath ? normalizeVirtualPath(trimmedPath) : null;
 
   return {
     preset,
@@ -185,10 +188,51 @@ function resolvePlan(options: ExportOptions): ResolvedExportPlan {
   };
 }
 
-async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<string, unknown>[]> {
+function loadTransferTotalsForSnapshot(
+  conn: SqliteConnection,
+  accountIds: readonly string[],
+  nowMs: number
+): Map<string, { uploadedBytes24h: number; downloadedBytes24h: number }> {
+  const result = new Map<string, { uploadedBytes24h: number; downloadedBytes24h: number }>();
+  const uniqueIds = Array.from(new Set(accountIds));
+  if (uniqueIds.length === 0) {
+    return result;
+  }
+
+  const windowStart = nowMs - ROLLING_WINDOW_MS;
+  for (const chunk of chunkArray(uniqueIds, 400)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = conn
+      .prepare(
+        `SELECT account_id as accountId, transfer_type as transferType, COALESCE(SUM(byte_count), 0) as totalBytes
+         FROM transfer_logs
+         WHERE account_id IN (${placeholders}) AND timestamp > ?
+         GROUP BY account_id, transfer_type`
+      )
+      .all(...chunk, windowStart) as Array<{
+      accountId: string;
+      transferType: string;
+      totalBytes: number;
+    }>;
+
+    for (const row of rows) {
+      const entry = result.get(row.accountId) ?? { uploadedBytes24h: 0, downloadedBytes24h: 0 };
+      if (row.transferType === 'upload') {
+        entry.uploadedBytes24h = Number(row.totalBytes || 0);
+      } else if (row.transferType === 'download') {
+        entry.downloadedBytes24h = Number(row.totalBytes || 0);
+      }
+      result.set(row.accountId, entry);
+    }
+  }
+
+  return result;
+}
+
+function loadPoolsForExport(conn: SqliteConnection, plan: ResolvedExportPlan): Record<string, unknown>[] {
   const rows = (
     plan.poolId !== null
-      ? sqlite
+      ? conn
           .prepare(
             `SELECT id, name, slug, sort_order as sortOrder, drive_folder_name as driveFolderName,
                     is_share_pool as isSharePool, created_at as createdAt, updated_at as updatedAt
@@ -196,7 +240,7 @@ async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<stri
              ORDER BY is_share_pool ASC, sort_order ASC, id ASC`
           )
           .all(plan.poolId)
-      : sqlite
+      : conn
           .prepare(
             `SELECT id, name, slug, sort_order as sortOrder, drive_folder_name as driveFolderName,
                     is_share_pool as isSharePool, created_at as createdAt, updated_at as updatedAt
@@ -215,9 +259,57 @@ async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<stri
     updatedAt: number;
   }>;
 
+  if (rows.length === 0) {
+    return [];
+  }
+
+  const poolAccountsStmt = conn.prepare(
+    `SELECT id, quota_limit_bytes as quotaLimitBytes, quota_used_bytes as quotaUsedBytes,
+            sync_state as syncState, is_disabled as isDisabled
+     FROM accounts
+     WHERE pool_id = ?`
+  );
+  const poolUsedStmt = conn.prepare(
+    `SELECT COALESCE(SUM(size_bytes), 0) as totalBytes
+     FROM files
+     WHERE pool_id = ? AND is_trashed = 0`
+  );
+
   const out: Record<string, unknown>[] = [];
   for (const row of rows) {
-    const overview = await getPooledStorageOverview(row.id, plan.exportedAt);
+    const poolAccounts = poolAccountsStmt.all(row.id) as Array<{
+      id: string;
+      quotaLimitBytes: number;
+      quotaUsedBytes: number;
+      syncState: string;
+      isDisabled: number;
+    }>;
+    const usedRow = poolUsedStmt.get(row.id) as { totalBytes: number } | undefined;
+    const totalTsubasaUsedBytes = Number(usedRow?.totalBytes || 0);
+    const transferTotals = loadTransferTotalsForSnapshot(
+      conn,
+      poolAccounts.map((acc) => acc.id),
+      plan.exportedAt
+    );
+
+    let totalLimitBytes = 0;
+    let totalUsedBytes = 0;
+    let totalHeadroomBytes = 0;
+    let uploadedBytes24h = 0;
+    let remainingUploadBytes24h = 0;
+
+    for (const acc of poolAccounts) {
+      totalLimitBytes += acc.quotaLimitBytes;
+      totalUsedBytes += acc.quotaUsedBytes;
+      const isActiveAccount = !acc.isDisabled && acc.syncState !== 'error';
+      if (isActiveAccount) {
+        totalHeadroomBytes += calculateHeadroom(acc.quotaLimitBytes, acc.quotaUsedBytes);
+        const accUploaded = transferTotals.get(acc.id)?.uploadedBytes24h ?? 0;
+        uploadedBytes24h += accUploaded;
+        remainingUploadBytes24h += Math.max(0, DAILY_UPLOAD_LIMIT_BYTES - accUploaded);
+      }
+    }
+
     if (plan.preset === 'minimal') {
       out.push({
         id: row.id,
@@ -225,9 +317,9 @@ async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<stri
         slug: row.slug,
         sortOrder: row.sortOrder,
         isSharePool: Boolean(row.isSharePool),
-        totalAccounts: overview.totalAccounts,
-        totalHeadroomBytes: overview.totalHeadroomBytes,
-        totalTsubasaUsedBytes: overview.totalTsubasaUsedBytes,
+        totalAccounts: poolAccounts.length,
+        totalHeadroomBytes,
+        totalTsubasaUsedBytes,
       });
     } else {
       out.push({
@@ -237,13 +329,13 @@ async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<stri
         sortOrder: row.sortOrder,
         driveFolderName: row.driveFolderName,
         isSharePool: Boolean(row.isSharePool),
-        totalAccounts: overview.totalAccounts,
-        totalLimitBytes: overview.totalLimitBytes,
-        totalUsedBytes: overview.totalUsedBytes,
-        totalHeadroomBytes: overview.totalHeadroomBytes,
-        totalTsubasaUsedBytes: overview.totalTsubasaUsedBytes,
-        uploadedBytes24h: overview.clusterTransfer?.totalUploadedBytes24h ?? 0,
-        remainingUploadBytes24h: overview.clusterTransfer?.totalRemainingUploadBytes24h ?? 0,
+        totalAccounts: poolAccounts.length,
+        totalLimitBytes,
+        totalUsedBytes,
+        totalHeadroomBytes,
+        totalTsubasaUsedBytes,
+        uploadedBytes24h,
+        remainingUploadBytes24h,
         createdAt: secondsToMs(row.createdAt),
         updatedAt: secondsToMs(row.updatedAt),
       });
@@ -252,7 +344,7 @@ async function loadPoolsForExport(plan: ResolvedExportPlan): Promise<Record<stri
   return out;
 }
 
-async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<string, unknown>[]> {
+function loadAccountsForExport(conn: SqliteConnection, plan: ResolvedExportPlan): Record<string, unknown>[] {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -265,7 +357,7 @@ async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<s
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  const rows = sqlite
+  const rows = conn
     .prepare(
       `SELECT id, email, display_name as displayName, pool_id as poolId,
               quota_limit_bytes as quotaLimitBytes, quota_used_bytes as quotaUsedBytes,
@@ -288,7 +380,8 @@ async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<s
     updatedAt: number;
   }>;
 
-  const statsMap = await getTransferStatsByAccountMap(
+  const transferTotals = loadTransferTotalsForSnapshot(
+    conn,
     rows.map((r) => r.id),
     plan.exportedAt
   );
@@ -299,7 +392,10 @@ async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<s
     const email = plan.redacted ? maskEmail(row.email) : row.email;
     const usableLimitBytes = calculateUsableLimit(row.quotaLimitBytes);
     const headroomBytes = calculateHeadroom(row.quotaLimitBytes, row.quotaUsedBytes);
-    const transferStats = statsMap.get(row.id);
+    const totals = transferTotals.get(row.id);
+    const uploadedBytes24h = totals?.uploadedBytes24h ?? 0;
+    const remainingUploadBytes24h = Math.max(0, DAILY_UPLOAD_LIMIT_BYTES - uploadedBytes24h);
+    const downloadedBytes24h = totals?.downloadedBytes24h ?? 0;
 
     if (plan.preset === 'minimal') {
       return {
@@ -324,9 +420,9 @@ async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<s
       quotaUsedBytes: row.quotaUsedBytes,
       usableLimitBytes,
       headroomBytes,
-      uploadedBytes24h: transferStats?.uploadedBytes24h ?? 0,
-      remainingUploadBytes24h: transferStats?.remainingUploadBytes24h ?? 0,
-      downloadedBytes24h: transferStats?.downloadedBytes24h ?? 0,
+      uploadedBytes24h,
+      remainingUploadBytes24h,
+      downloadedBytes24h,
       syncState: row.syncState,
       isDisabled: Boolean(row.isDisabled),
       createdAt: secondsToMs(row.createdAt),
@@ -335,7 +431,7 @@ async function loadAccountsForExport(plan: ResolvedExportPlan): Promise<Record<s
   });
 }
 
-function* iterateFolders(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateFolders(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -348,7 +444,7 @@ function* iterateFolders(plan: ResolvedExportPlan): Generator<Record<string, unk
     params.push(plan.pathPrefix, lower, upper);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT id, pool_id as poolId, virtual_path as virtualPath, name,
             parent_folder_id as parentFolderId, created_at as createdAt, updated_at as updatedAt
      FROM folders
@@ -387,7 +483,7 @@ function* iterateFolders(plan: ResolvedExportPlan): Generator<Record<string, unk
   }
 }
 
-function* iterateFiles(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateFiles(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -411,7 +507,7 @@ function* iterateFiles(plan: ResolvedExportPlan): Generator<Record<string, unkno
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
   // files.updatedAt reflects local SQLite index time because Drive modifiedTime is not synced.
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT id, pool_id as poolId, virtual_path as virtualPath, name,
             size_bytes as sizeBytes, mime_type as mimeType, hash,
             account_id as accountId, drive_file_id as driveFileId, folder_id as folderId,
@@ -476,7 +572,7 @@ function* iterateFiles(plan: ResolvedExportPlan): Generator<Record<string, unkno
   }
 }
 
-function* iterateTransferLogs(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateTransferLogs(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.accountId !== null) {
@@ -488,7 +584,7 @@ function* iterateTransferLogs(plan: ResolvedExportPlan): Generator<Record<string
     params.push(plan.poolId);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT t.id, t.account_id as accountId, t.transfer_type as transferType,
             t.byte_count as byteCount, t.timestamp
      FROM transfer_logs t
@@ -516,7 +612,7 @@ function* iterateTransferLogs(plan: ResolvedExportPlan): Generator<Record<string
   }
 }
 
-function* iterateShareLinks(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateShareLinks(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -528,7 +624,7 @@ function* iterateShareLinks(plan: ResolvedExportPlan): Generator<Record<string, 
     params.push(plan.accountId);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT id, pool_id as poolId, batch_folder_name as batchFolderName,
             account_id as accountId, drive_folder_id as driveFolderId,
             web_view_link as webViewLink, files_count as filesCount,
@@ -565,7 +661,7 @@ function* iterateShareLinks(plan: ResolvedExportPlan): Generator<Record<string, 
   }
 }
 
-function* iterateOutbox(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateOutbox(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -577,7 +673,7 @@ function* iterateOutbox(plan: ResolvedExportPlan): Generator<Record<string, unkn
     params.push(plan.accountId);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT id, account_id as accountId, pool_id as poolId, op_type as opType,
             drive_file_id as driveFileId, status, attempts, next_retry_at as nextRetryAt,
             last_error as lastError, created_at as createdAt, updated_at as updatedAt
@@ -617,7 +713,7 @@ function* iterateOutbox(plan: ResolvedExportPlan): Generator<Record<string, unkn
   }
 }
 
-function* iterateTransferJobs(plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
+function* iterateTransferJobs(conn: SqliteConnection, plan: ResolvedExportPlan): Generator<Record<string, unknown>> {
   const conditions: string[] = [];
   const params: unknown[] = [];
   if (plan.poolId !== null) {
@@ -629,7 +725,7 @@ function* iterateTransferJobs(plan: ResolvedExportPlan): Generator<Record<string
     params.push(plan.accountId);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-  const stmt = sqlite.prepare(
+  const stmt = conn.prepare(
     `SELECT id, kind, status, pool_id as poolId, source_pool_id as sourcePoolId,
             account_id as accountId, conflict_policy as conflictPolicy, mode,
             total_items as totalItems, completed_items as completedItems,
@@ -693,6 +789,42 @@ function* iterateTransferJobs(plan: ResolvedExportPlan): Generator<Record<string
   }
 }
 
+function* iterateEntityRecords(
+  conn: SqliteConnection,
+  plan: ResolvedExportPlan,
+  entity: ExportEntityName
+): Generator<Record<string, unknown>> {
+  if (entity === 'pools') {
+    yield* loadPoolsForExport(conn, plan);
+    return;
+  }
+  if (entity === 'accounts') {
+    yield* loadAccountsForExport(conn, plan);
+    return;
+  }
+  if (entity === 'folders') {
+    yield* iterateFolders(conn, plan);
+    return;
+  }
+  if (entity === 'files') {
+    yield* iterateFiles(conn, plan);
+    return;
+  }
+  if (entity === 'transferLogs') {
+    yield* iterateTransferLogs(conn, plan);
+    return;
+  }
+  if (entity === 'shareLinks') {
+    yield* iterateShareLinks(conn, plan);
+    return;
+  }
+  if (entity === 'outbox') {
+    yield* iterateOutbox(conn, plan);
+    return;
+  }
+  yield* iterateTransferJobs(conn, plan);
+}
+
 function buildMetaRecord(plan: ResolvedExportPlan): Record<string, unknown> {
   return {
     schemaVersion: EXPORT_SCHEMA_VERSION,
@@ -710,40 +842,51 @@ function buildMetaRecord(plan: ResolvedExportPlan): Record<string, unknown> {
 }
 
 export async function* iterateExportJsonl(options: ExportOptions = {}): AsyncGenerator<string> {
-  const plan = resolvePlan(options);
-  yield `${JSON.stringify({ _type: 'meta', ...buildMetaRecord(plan) })}\n`;
-
-  for (const entity of plan.entities) {
-    if (entity === 'pools') {
-      const pools = await loadPoolsForExport(plan);
-      for (const record of pools) {
-        yield `${JSON.stringify({ _type: 'pools', ...record })}\n`;
+  const snapshot = openReadOnlySnapshot();
+  if (!snapshot) {
+    const lines = sqlite.transaction(() => {
+      const plan = resolvePlan(sqlite, options);
+      const out: string[] = [`${JSON.stringify({ _type: 'meta', ...buildMetaRecord(plan) })}\n`];
+      for (const entity of plan.entities) {
+        for (const record of iterateEntityRecords(sqlite, plan, entity)) {
+          out.push(`${JSON.stringify({ _type: entity, ...record })}\n`);
+        }
       }
-      continue;
+      return out;
+    })();
+    for (const line of lines) {
+      yield line;
     }
-    if (entity === 'accounts') {
-      const accounts = await loadAccountsForExport(plan);
-      for (const record of accounts) {
-        yield `${JSON.stringify({ _type: 'accounts', ...record })}\n`;
+    return;
+  }
+
+  try {
+    snapshot.exec('BEGIN DEFERRED');
+    // Pin the WAL read snapshot before any yield so concurrent writes cannot tear the stream.
+    snapshot.prepare('SELECT 1 FROM sqlite_master LIMIT 1').get();
+
+    const plan = resolvePlan(snapshot, options);
+    yield `${JSON.stringify({ _type: 'meta', ...buildMetaRecord(plan) })}\n`;
+
+    for (const entity of plan.entities) {
+      for (const record of iterateEntityRecords(snapshot, plan, entity)) {
+        yield `${JSON.stringify({ _type: entity, ...record })}\n`;
       }
-      continue;
     }
-
-    const iterator =
-      entity === 'folders'
-        ? iterateFolders(plan)
-        : entity === 'files'
-          ? iterateFiles(plan)
-          : entity === 'transferLogs'
-            ? iterateTransferLogs(plan)
-            : entity === 'shareLinks'
-              ? iterateShareLinks(plan)
-              : entity === 'outbox'
-                ? iterateOutbox(plan)
-                : iterateTransferJobs(plan);
-
-    for (const record of iterator) {
-      yield `${JSON.stringify({ _type: entity, ...record })}\n`;
+  } finally {
+    try {
+      if (snapshot.inTransaction) {
+        snapshot.exec('ROLLBACK');
+      }
+    } catch {
+      // Ignore rollback errors during teardown
+    }
+    try {
+      if (snapshot.open) {
+        snapshot.close();
+      }
+    } catch {
+      // Ignore close errors during teardown
     }
   }
 }
@@ -751,28 +894,14 @@ export async function* iterateExportJsonl(options: ExportOptions = {}): AsyncGen
 export async function buildCanonicalExport(
   options: ExportOptions = {}
 ): Promise<Record<string, unknown>> {
-  const plan = resolvePlan(options);
-  const payload: Record<string, unknown> = buildMetaRecord(plan);
+  return sqlite.transaction(() => {
+    const plan = resolvePlan(sqlite, options);
+    const payload: Record<string, unknown> = buildMetaRecord(plan);
 
-  for (const entity of plan.entities) {
-    if (entity === 'pools') {
-      payload.pools = await loadPoolsForExport(plan);
-    } else if (entity === 'accounts') {
-      payload.accounts = await loadAccountsForExport(plan);
-    } else if (entity === 'folders') {
-      payload.folders = Array.from(iterateFolders(plan));
-    } else if (entity === 'files') {
-      payload.files = Array.from(iterateFiles(plan));
-    } else if (entity === 'transferLogs') {
-      payload.transferLogs = Array.from(iterateTransferLogs(plan));
-    } else if (entity === 'shareLinks') {
-      payload.shareLinks = Array.from(iterateShareLinks(plan));
-    } else if (entity === 'outbox') {
-      payload.outbox = Array.from(iterateOutbox(plan));
-    } else if (entity === 'transferJobs') {
-      payload.transferJobs = Array.from(iterateTransferJobs(plan));
+    for (const entity of plan.entities) {
+      payload[entity] = Array.from(iterateEntityRecords(sqlite, plan, entity));
     }
-  }
 
-  return payload;
+    return payload;
+  })();
 }

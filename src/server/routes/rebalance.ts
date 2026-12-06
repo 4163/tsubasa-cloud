@@ -114,7 +114,19 @@ const router = new Hono()
       }
 
       const encoder = new TextEncoder();
+      const abortController = new AbortController();
       let streamClosed = false;
+      const requestSignal = c.req.raw.signal;
+      const onRequestAbort = () => {
+        streamClosed = true;
+        abortController.abort();
+      };
+      if (requestSignal.aborted) {
+        onRequestAbort();
+      } else {
+        requestSignal.addEventListener('abort', onRequestAbort, { once: true });
+      }
+
       try {
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -124,6 +136,7 @@ const router = new Hono()
                 controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
               } catch {
                 streamClosed = true;
+                abortController.abort();
               }
             };
 
@@ -140,16 +153,19 @@ const router = new Hono()
             void executePreparedRebalanceBatch(prepared, {
               continueOnError: true,
               onProgress: enqueueEvent,
+              signal: abortController.signal,
             })
               .catch((err) => {
                 console.error('Unexpected error in rebalance batch stream:', err);
               })
               .finally(() => {
+                requestSignal.removeEventListener('abort', onRequestAbort);
                 closeStream();
               });
           },
           cancel() {
             streamClosed = true;
+            abortController.abort();
           },
         });
 
@@ -162,6 +178,8 @@ const router = new Hono()
           },
         });
       } catch (err) {
+        requestSignal.removeEventListener('abort', onRequestAbort);
+        abortController.abort();
         prepared.release();
         throw err;
       }

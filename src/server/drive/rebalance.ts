@@ -82,6 +82,7 @@ export type RebalanceProgressEvent =
 export interface RebalanceBatchOptions {
   onProgress?: (event: RebalanceProgressEvent) => void;
   continueOnError?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface PreparedRebalanceBatch {
@@ -282,12 +283,23 @@ export async function executePreparedRebalanceBatch(
   } = prepared;
   const onProgress = options?.onProgress;
   const continueOnError = options?.continueOnError ?? false;
+  const signal = options?.signal;
 
   const results: RebalanceOperationResult[] = [];
   let totalBytesMoved = 0;
   let failedCount = 0;
 
   try {
+    if (signal?.aborted) {
+      return {
+        sourceAccountId,
+        targetAccountId,
+        totalFiles: 0,
+        totalBytesMoved: 0,
+        results,
+      };
+    }
+
     onProgress?.({
       type: 'start',
       totalFiles: batchFiles.length,
@@ -298,6 +310,9 @@ export async function executePreparedRebalanceBatch(
       batchFiles,
       5,
       async (file) => {
+        if (signal?.aborted) {
+          return;
+        }
         onProgress?.({
           type: 'file_start',
           fileId: file.id,
@@ -311,6 +326,9 @@ export async function executePreparedRebalanceBatch(
             targetRootFolderId,
             parentDir
           );
+          if (signal?.aborted) {
+            return;
+          }
 
           const newDriveFileId = await copyDriveFileCrossAccount({
             sourceAccountId,
@@ -329,12 +347,14 @@ export async function executePreparedRebalanceBatch(
 
           if (file.isTrashed) {
             try {
-              await withDriveRetry(() =>
-                driveTarget.files.update({
-                  fileId: newDriveFileId,
-                  requestBody: { trashed: true },
-                  supportsAllDrives: false,
-                })
+              await withDriveRetry(
+                () =>
+                  driveTarget.files.update({
+                    fileId: newDriveFileId,
+                    requestBody: { trashed: true },
+                    supportsAllDrives: false,
+                  }),
+                { signal }
               );
             } catch (err) {
               console.warn(`Failed to preserve trashed state on copied file ${newDriveFileId}:`, err);
@@ -390,6 +410,9 @@ export async function executePreparedRebalanceBatch(
             newDriveFileId,
           });
         } catch (err) {
+          if (signal?.aborted) {
+            return;
+          }
           failedCount += 1;
           onProgress?.({
             type: 'file_error',
@@ -414,12 +437,14 @@ export async function executePreparedRebalanceBatch(
     }
   }
 
-  onProgress?.({
-    type: 'complete',
-    movedCount: results.length,
-    failedCount,
-    movedBytes: totalBytesMoved,
-  });
+  if (!signal?.aborted) {
+    onProgress?.({
+      type: 'complete',
+      movedCount: results.length,
+      failedCount,
+      movedBytes: totalBytesMoved,
+    });
+  }
 
   return {
     sourceAccountId,

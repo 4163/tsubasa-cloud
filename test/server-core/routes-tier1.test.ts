@@ -1,0 +1,1119 @@
+import assert from 'node:assert/strict';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import {
+  createServerTestEnv,
+  type ServerTestEnv,
+} from '../helpers/serverTestEnv.js';
+import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
+
+const SHARE_POOL_ID = 1_000_000;
+const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
+
+describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, export, sync/jobs', () => {
+  let env: ServerTestEnv;
+  let fakeDrive: FakeDriveServer;
+  let resetDriveRuntimeStateForTests: () => void;
+  let bumpPoolRevision: (poolId?: number) => number;
+  let recordAuthCompleted: (ev: {
+    account: string;
+    poolId: number;
+    conflicts: number;
+  }) => { seq: number; account: string; poolId: number; conflicts: number };
+  let calculateUsableLimit: (limit: number) => number;
+  let toAccountRef: (accountId: string) => string;
+  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+
+  before(async () => {
+    fakeDrive = await startFakeDriveServer();
+    env = await createServerTestEnv({
+      debug: true,
+      env: {
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      },
+    });
+
+    const [dbMod, driveMod, instanceMod, storageMod, redactMod] = await Promise.all([
+      import('../../src/server/db/index.js'),
+      import('../../src/server/drive/index.js'),
+      import('../../src/server/routes/instance.js'),
+      import('../../src/server/storage/index.js'),
+      import('../../src/server/storage/redact.js'),
+    ]);
+
+    bumpPoolRevision = dbMod.bumpPoolRevision;
+    resetDriveRuntimeStateForTests = driveMod.resetDriveRuntimeStateForTests;
+    authPool = driveMod.authPool;
+    recordAuthCompleted = instanceMod.recordAuthCompleted;
+    calculateUsableLimit = storageMod.calculateUsableLimit;
+    toAccountRef = redactMod.toAccountRef;
+  });
+
+  beforeEach(() => {
+    fakeDrive.reset();
+    env.reset(resetDriveRuntimeStateForTests);
+  });
+
+  after(async () => {
+    await env.cleanup();
+    await fakeDrive.close();
+  });
+
+  function seedAccount(
+    id: string,
+    email: string,
+    poolId = 1,
+    quotaLimitBytes = QUOTA_15GB,
+    quotaUsedBytes = 0
+  ) {
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'idle')`
+      )
+      .run(id, email, email.split('@')[0], poolId, quotaLimitBytes, quotaUsedBytes, `root-${id}`);
+  }
+
+  function seedSharePool() {
+    env.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
+         VALUES (?, 'Share Pool', 'share', 1000000, 'Tsubasa_Share_Pool', 1)`
+      )
+      .run(SHARE_POOL_ID);
+  }
+
+  function seedFolder(poolId: number, virtualPath: string, parentFolderId: string | null = null) {
+    const id = `${poolId}:${virtualPath}`;
+    const name = virtualPath.split('/').filter(Boolean).at(-1) ?? '';
+    env.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, poolId, virtualPath, name, parentFolderId);
+    return id;
+  }
+
+  function seedFile(opts: {
+    id: string;
+    poolId?: number;
+    virtualPath: string;
+    sizeBytes?: number;
+    mimeType?: string;
+    accountId: string;
+    driveFileId?: string;
+    folderId?: string | null;
+    isTrashed?: boolean;
+    hash?: string | null;
+  }) {
+    const poolId = opts.poolId ?? 1;
+    const name = opts.virtualPath.split('/').filter(Boolean).at(-1) ?? 'file';
+    env.sqlite
+      .prepare(
+        `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, hash, account_id, drive_file_id, folder_id, is_trashed, trashed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        opts.id,
+        poolId,
+        opts.virtualPath,
+        name,
+        opts.sizeBytes ?? 100,
+        opts.mimeType ?? 'text/plain',
+        opts.hash ?? null,
+        opts.accountId,
+        opts.driveFileId ?? `drv-${opts.id}`,
+        opts.folderId ?? null,
+        opts.isTrashed ? 1 : 0,
+        opts.isTrashed ? Math.floor(Date.now() / 1000) : null
+      );
+  }
+
+  describe('virtual path normalization and glob search', () => {
+    it('normalizes trailing slashes, backslashes, repeated slashes, dot segments, and traversal across dir, stat, find, folders, export, and zero-byte download', async () => {
+      seedAccount('acc-1', 'alpha@example.com');
+      const docsId = seedFolder(1, '/docs', null);
+      const subId = seedFolder(1, '/docs/sub', docsId);
+      seedFile({
+        id: 'f-note',
+        virtualPath: '/docs/sub/notes.md',
+        sizeBytes: 42,
+        accountId: 'acc-1',
+        folderId: subId,
+      });
+      seedFile({
+        id: 'f-zero',
+        virtualPath: '/docs/empty.txt',
+        sizeBytes: 0,
+        accountId: 'acc-1',
+        folderId: docsId,
+        hash: 'd41d8cd98f00b204e9800998ecf8427e',
+      });
+      seedFile({
+        id: 'f-top',
+        virtualPath: '/docs/readme.txt',
+        sizeBytes: 10,
+        accountId: 'acc-1',
+        folderId: docsId,
+      });
+
+      const app = env.createApp({ enableHttpLogger: false });
+
+      // GET /api/files?mode=dir with trailing slash, backslash, repeated slashes, and ..
+      for (const rawPath of ['/docs/', 'docs\\', '//docs///', '/docs/./sub/..', '../../docs/']) {
+        const res = await app.request(`/api/files?mode=dir&path=${encodeURIComponent(rawPath)}`);
+        assert.equal(res.status, 200, `dir failed for ${rawPath}`);
+        const body = (await res.json()) as {
+          currentPath: string;
+          folders: Array<{ virtualPath: string }>;
+          files: Array<{ virtualPath: string }>;
+        };
+        assert.equal(body.currentPath, '/docs');
+        assert.deepEqual(
+          body.folders.map((f) => f.virtualPath),
+          ['/docs/sub']
+        );
+        assert.equal(body.files.length, 2);
+      }
+
+      // GET /api/items/stat with trailing slashes and traversal clamping
+      for (const rawPath of ['/docs/sub/notes.md/', 'docs\\sub\\notes.md', '../../docs/sub/./notes.md/']) {
+        const res = await app.request(`/api/items/stat?path=${encodeURIComponent(rawPath)}`);
+        assert.equal(res.status, 200, `stat failed for ${rawPath}`);
+        const body = (await res.json()) as { kind: string; item: { id: string; virtualPath: string } };
+        assert.equal(body.kind, 'file');
+        assert.equal(body.item.id, 'f-note');
+      }
+
+      const folderStatRes = await app.request(`/api/items/stat?path=${encodeURIComponent('/docs/sub/')}`);
+      assert.equal(folderStatRes.status, 200);
+      const folderStatBody = (await folderStatRes.json()) as { kind: string; item: { virtualPath: string } };
+      assert.equal(folderStatBody.kind, 'folder');
+      assert.equal(folderStatBody.item.virtualPath, '/docs/sub');
+
+      // GET /api/items/find with ** glob across path separators, *, ?, and afterPath pagination
+      const globDeepRes = await app.request(
+        `/api/items/find?path=${encodeURIComponent('/docs/')}&glob=${encodeURIComponent('/docs/**/*.md')}`
+      );
+      assert.equal(globDeepRes.status, 200);
+      const globDeep = (await globDeepRes.json()) as {
+        path: string;
+        items: Array<{ virtualPath: string }>;
+      };
+      assert.equal(globDeep.path, '/docs');
+      assert.deepEqual(
+        globDeep.items.map((i) => i.virtualPath),
+        ['/docs/sub/notes.md']
+      );
+
+      const globStarRes = await app.request(
+        `/api/items/find?glob=${encodeURIComponent('/docs/*.txt')}`
+      );
+      assert.equal(globStarRes.status, 200);
+      const globStar = (await globStarRes.json()) as { items: Array<{ virtualPath: string }> };
+      assert.deepEqual(
+        globStar.items.map((i) => i.virtualPath),
+        ['/docs/empty.txt', '/docs/readme.txt']
+      );
+
+      const globQuestionRes = await app.request(
+        `/api/items/find?glob=${encodeURIComponent('empt?.txt')}`
+      );
+      assert.equal(globQuestionRes.status, 200);
+      const globQuestion = (await globQuestionRes.json()) as { items: Array<{ virtualPath: string }> };
+      assert.deepEqual(
+        globQuestion.items.map((i) => i.virtualPath),
+        ['/docs/empty.txt']
+      );
+
+      // Pagination via afterPath
+      const page1Res = await app.request('/api/items/find?path=/docs&limit=2');
+      assert.equal(page1Res.status, 200);
+      const page1 = (await page1Res.json()) as {
+        items: Array<{ virtualPath: string }>;
+        nextCursor: string | null;
+        hasMore: boolean;
+      };
+      assert.equal(page1.items.length, 2);
+      assert.equal(page1.hasMore, true);
+      assert.ok(page1.nextCursor);
+
+      const page2Res = await app.request(
+        `/api/items/find?path=/docs&limit=2&afterPath=${encodeURIComponent(page1.nextCursor!)}`
+      );
+      assert.equal(page2Res.status, 200);
+      const page2 = (await page2Res.json()) as { items: Array<{ virtualPath: string }> };
+      assert.ok(page2.items.length >= 1);
+      assert.ok(page2.items.every((item) => item.virtualPath > page1.nextCursor!));
+
+      // POST /api/folders with trailing slash & transactional duplicate/file collision checks
+      const createFolderRes = await app.request('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ virtualPath: '/projects/alpha/', name: 'alpha' }),
+      });
+      assert.equal(createFolderRes.status, 201);
+      const createdFolder = (await createFolderRes.json()) as { virtualPath: string };
+      assert.equal(createdFolder.virtualPath, '/projects/alpha');
+
+      const dupFolderRes = await app.request('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ virtualPath: '/projects/alpha', name: 'alpha' }),
+      });
+      assert.equal(dupFolderRes.status, 409);
+      assert.equal(((await dupFolderRes.json()) as { code: string }).code, 'FOLDER_EXISTS');
+
+      const fileCollisionRes = await app.request('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ virtualPath: '/docs/readme.txt', name: 'readme.txt' }),
+      });
+      assert.equal(fileCollisionRes.status, 409);
+      assert.equal(((await fileCollisionRes.json()) as { code: string }).code, 'ITEM_EXISTS');
+
+      // GET /api/export?path=/docs/ normalizes trailing slash
+      const exportRes = await app.request(`/api/export?path=${encodeURIComponent('/docs/')}&include=files`);
+      assert.equal(exportRes.status, 200);
+      const exportBody = (await exportRes.json()) as {
+        filters: { path: string };
+        files: Array<{ virtualPath: string }>;
+      };
+      assert.equal(exportBody.filters.path, '/docs');
+      assert.equal(exportBody.files.length, 3);
+
+      // Zero-byte download fast path with trailing slash & repeated slash
+      const zeroRes = await app.request(
+        `/api/files/${encodeURIComponent('//docs/empty.txt/')}/download`
+      );
+      assert.equal(zeroRes.status, 200);
+      assert.equal(zeroRes.headers.get('content-length'), '0');
+      assert.equal(zeroRes.headers.get('x-tsubasa-file-id'), 'f-zero');
+      assert.equal(await zeroRes.text(), '');
+    });
+  });
+
+  describe('Share Pool 403 guards across mutating routers', () => {
+    it('rejects mutations against Share Pool across folders, files, items, pools, sync, rebalance, discrepancies, transfers, and share', async () => {
+      seedSharePool();
+      seedAccount('share-acc', 'share@example.com', SHARE_POOL_ID);
+      seedFile({
+        id: 'share-file-1',
+        poolId: SHARE_POOL_ID,
+        virtualPath: '/shared.bin',
+        accountId: 'share-acc',
+      });
+
+      const app = env.createApp({ enableHttpLogger: false });
+
+      const cases: Array<{ label: string; req: RequestInit & { url: string }; expectedCode?: string }> = [
+        {
+          label: 'POST /api/folders',
+          req: {
+            url: '/api/folders',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ virtualPath: '/nope', name: 'nope', poolId: SHARE_POOL_ID }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/files/upload',
+          req: {
+            url: `/api/files/upload?poolId=${SHARE_POOL_ID}&virtualPath=/a.bin&sizeBytes=0`,
+            method: 'POST',
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/files/upload/session',
+          req: {
+            url: '/api/files/upload/session',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ virtualPath: '/a.bin', sizeBytes: 10, poolId: SHARE_POOL_ID }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/items/move/plan',
+          req: {
+            url: '/api/items/move/plan',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: [{ kind: 'file', id: 'share-file-1' }],
+              targetFolderPath: '/dest',
+              poolId: SHARE_POOL_ID,
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/items/move',
+          req: {
+            url: '/api/items/move',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: [{ kind: 'file', id: 'share-file-1' }],
+              targetFolderPath: '/dest',
+              poolId: SHARE_POOL_ID,
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/items/copy',
+          req: {
+            url: '/api/items/copy',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              items: [{ kind: 'file', id: 'share-file-1' }],
+              targetFolderPath: '/dest',
+              poolId: SHARE_POOL_ID,
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/items/rename',
+          req: {
+            url: '/api/items/rename',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'file',
+              id: 'share-file-1',
+              name: 'renamed.bin',
+              poolId: SHARE_POOL_ID,
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'PATCH /api/pools/:shareId',
+          req: {
+            url: `/api/pools/${SHARE_POOL_ID}`,
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'Renamed' }),
+          },
+          expectedCode: 'SHARE_POOL_PROTECTED',
+        },
+        {
+          label: 'DELETE /api/pools/:shareId',
+          req: { url: `/api/pools/${SHARE_POOL_ID}`, method: 'DELETE' },
+          expectedCode: 'SHARE_POOL_PROTECTED',
+        },
+        {
+          label: 'POST /api/pools/reorder with Share Pool',
+          req: {
+            url: '/api/pools/reorder',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ order: [1, SHARE_POOL_ID] }),
+          },
+          expectedCode: 'SHARE_POOL_PROTECTED',
+        },
+        {
+          label: 'POST /api/pools/:shareId/rebalance',
+          req: { url: `/api/pools/${SHARE_POOL_ID}/rebalance`, method: 'POST' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/all',
+          req: { url: `/api/sync/all?poolId=${SHARE_POOL_ID}`, method: 'POST' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/:shareAccId',
+          req: { url: '/api/sync/share-acc', method: 'POST' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/:shareAccId/cold',
+          req: { url: '/api/sync/share-acc/cold', method: 'POST' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/rebalance/file',
+          req: {
+            url: '/api/sync/rebalance/file',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fileId: 'share-file-1', targetAccountId: 'share-acc' }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/rebalance/batch',
+          req: {
+            url: '/api/sync/rebalance/batch',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fileIds: ['share-file-1'], targetAccountId: 'share-acc' }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/rebalance/batch/stream',
+          req: {
+            url: '/api/sync/rebalance/batch/stream',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fileIds: ['share-file-1'], targetAccountId: 'share-acc' }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/rebalance/auto/:shareAccId',
+          req: { url: '/api/sync/rebalance/auto/share-acc', method: 'POST' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'GET /api/sync/external-changes/:shareAccId',
+          req: { url: '/api/sync/external-changes/share-acc', method: 'GET' },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/sync/resolve/accept',
+          req: {
+            url: '/api/sync/resolve/accept',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: 'share-acc', driveFileId: 'drv-1' }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/transfers/upload/plan',
+          req: {
+            url: '/api/transfers/upload/plan',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              poolId: SHARE_POOL_ID,
+              items: [{ virtualPath: '/a.bin', sizeBytes: 10 }],
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/share/inspect',
+          req: {
+            url: '/api/share/inspect',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourcePoolId: SHARE_POOL_ID,
+              items: [{ kind: 'file', id: 'share-file-1' }],
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/share/validate',
+          req: {
+            url: '/api/share/validate',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourcePoolId: SHARE_POOL_ID,
+              items: [{ kind: 'file', id: 'share-file-1' }],
+              selectedAccountIds: [],
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+        {
+          label: 'POST /api/share/execute',
+          req: {
+            url: '/api/share/execute',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourcePoolId: SHARE_POOL_ID,
+              items: [{ kind: 'file', id: 'share-file-1' }],
+              selectedAccountIds: [],
+            }),
+          },
+          expectedCode: 'SHARE_POOL_READ_ONLY',
+        },
+      ];
+
+      for (const tc of cases) {
+        const { url, ...init } = tc.req;
+        const res = await app.request(url, init);
+        assert.equal(res.status, 403, `Expected 403 for ${tc.label}, got ${res.status}`);
+        const body = (await res.json()) as { code?: string };
+        if (tc.expectedCode) {
+          assert.equal(body.code, tc.expectedCode, `Wrong error code for ${tc.label}`);
+        }
+      }
+    });
+  });
+
+  describe('ETag / 304 and If-None-Match list and wildcard', () => {
+    it('returns 304 for exact, comma-separated list, and * on /api/files, /api/folders, /api/trash and invalidates on pool revision bump', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+
+      for (const endpoint of ['/api/files', '/api/folders', '/api/trash']) {
+        const first = await app.request(endpoint);
+        assert.equal(first.status, 200);
+        const etag = first.headers.get('etag');
+        assert.ok(etag && etag.startsWith('W/"'), `Missing weak ETag on ${endpoint}`);
+
+        const exact304 = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
+        assert.equal(exact304.status, 304);
+
+        const list304 = await app.request(endpoint, {
+          headers: { 'If-None-Match': `W/"stale-1", ${etag}, "stale-2"` },
+        });
+        assert.equal(list304.status, 304, `Comma list failed on ${endpoint}`);
+
+        const wildcard304 = await app.request(endpoint, { headers: { 'If-None-Match': '*' } });
+        assert.equal(wildcard304.status, 304, `Wildcard * failed on ${endpoint}`);
+
+        bumpPoolRevision(1);
+        const afterBump = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
+        assert.equal(afterBump.status, 200);
+        assert.notEqual(afterBump.headers.get('etag'), etag);
+      }
+    });
+  });
+
+  describe('/api/instance lease and lastAuthCompleted monotonic seq', () => {
+    it('enforces 409 conflicts, electron preemption, replaceInstanceId, TTL expiry, release ownership, and lastAuthCompleted seq', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+
+      const claim1 = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-a', ownerKind: 'browser' }),
+      });
+      assert.equal(claim1.status, 200);
+      const claim1Body = (await claim1.json()) as {
+        acquired: boolean;
+        ownerKind: string;
+        lastAuthCompleted: unknown;
+      };
+      assert.equal(claim1Body.acquired, true);
+      assert.equal(claim1Body.ownerKind, 'browser');
+      assert.equal(claim1Body.lastAuthCompleted, null);
+
+      // Browser B conflict on claim and heartbeat
+      const conflictClaim = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-b', ownerKind: 'browser' }),
+      });
+      assert.equal(conflictClaim.status, 409);
+
+      const conflictHb = await app.request('/api/instance/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-b', ownerKind: 'browser' }),
+      });
+      assert.equal(conflictHb.status, 409);
+
+      // replaceInstanceId allows tab-b to take over tab-a
+      const replaceRes = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          instanceId: 'tab-b',
+          ownerKind: 'browser',
+          replaceInstanceId: 'tab-a',
+        }),
+      });
+      assert.equal(replaceRes.status, 200);
+
+      // Record auth completion #1 and verify heartbeat returns seq=1
+      const ev1 = recordAuthCompleted({ account: 'acc-1', poolId: 1, conflicts: 0 });
+      assert.equal(ev1.seq, 1);
+
+      const hbWithAuth1 = await app.request('/api/instance/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-b', ownerKind: 'browser' }),
+      });
+      assert.equal(hbWithAuth1.status, 200);
+      assert.deepEqual(
+        ((await hbWithAuth1.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
+        { seq: 1, account: 'acc-1', poolId: 1, conflicts: 0 }
+      );
+
+      // Electron preemption on claim
+      const electronClaim = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'desktop-1', ownerKind: 'electron' }),
+      });
+      assert.equal(electronClaim.status, 200);
+      const electronClaimBody = (await electronClaim.json()) as {
+        ownerKind: string;
+        lastAuthCompleted: { seq: number; account: string };
+      };
+      assert.equal(electronClaimBody.ownerKind, 'electron');
+      assert.equal(electronClaimBody.lastAuthCompleted.seq, 1);
+
+      // Browser cannot heartbeat while electron holds lease
+      const blockedBrowserHb = await app.request('/api/instance/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-b', ownerKind: 'browser' }),
+      });
+      assert.equal(blockedBrowserHb.status, 409);
+      assert.equal(((await blockedBrowserHb.json()) as { ownerKind: string }).ownerKind, 'electron');
+
+      // Release ownership check: wrong ID fails, owner ID succeeds
+      const wrongRelease = await app.request('/api/instance/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-b' }),
+      });
+      assert.equal(((await wrongRelease.json()) as { released: boolean }).released, false);
+
+      const rightRelease = await app.request('/api/instance/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'desktop-1' }),
+      });
+      assert.equal(((await rightRelease.json()) as { released: boolean }).released, true);
+
+      // Browser claims, then electron preempts via heartbeat
+      const browserAgain = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-c', ownerKind: 'browser' }),
+      });
+      assert.equal(browserAgain.status, 200);
+
+      const ev2 = recordAuthCompleted({ account: 'acc-2', poolId: 2, conflicts: 3 });
+      assert.equal(ev2.seq, 2);
+
+      const electronHbPreempt = await app.request('/api/instance/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'desktop-2', ownerKind: 'electron' }),
+      });
+      assert.equal(electronHbPreempt.status, 200);
+      assert.deepEqual(
+        ((await electronHbPreempt.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
+        { seq: 2, account: 'acc-2', poolId: 2, conflicts: 3 }
+      );
+
+      // TTL expiry allows a new browser to claim without release
+      const realNow = Date.now;
+      Date.now = () => realNow() + 20_000;
+      try {
+        const afterTtl = await app.request('/api/instance/claim', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ instanceId: 'tab-d', ownerKind: 'browser' }),
+        });
+        assert.equal(afterTtl.status, 200);
+      } finally {
+        Date.now = realNow;
+      }
+
+      // resetServerCoreStateForTests resets lease and monotonic seq cleanly
+      env.resetServerCoreStateForTests();
+      const postResetClaim = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'tab-e', ownerKind: 'browser' }),
+      });
+      assert.equal(postResetClaim.status, 200);
+      assert.equal(
+        ((await postResetClaim.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
+        null
+      );
+      assert.equal(recordAuthCompleted({ account: 'acc-3', poolId: 1, conflicts: 0 }).seq, 1);
+    });
+  });
+
+  describe('/api/pools CRUD, slugs, reorder, and atomic delete guards', () => {
+    it('validates slugs, deduplicates auto slugs, enforces reorder completeness, LAST_POOL, and POOL_NOT_EMPTY', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+
+      // Cannot delete the only standard pool
+      const lastPoolRes = await app.request('/api/pools/1', { method: 'DELETE' });
+      assert.equal(lastPoolRes.status, 409);
+      assert.equal(((await lastPoolRes.json()) as { code: string }).code, 'LAST_POOL');
+
+      // Invalid/reserved slugs rejected
+      for (const badSlug of ['share', '123', 'Bad Slug!']) {
+        const badRes = await app.request('/api/pools', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Test', slug: badSlug }),
+        });
+        assert.equal(badRes.status, 400, `Expected 400 for slug '${badSlug}'`);
+      }
+
+      // Create two pools with same name -> unique auto-derived slugs
+      const p2Res = await app.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Media Vault' }),
+      });
+      assert.equal(p2Res.status, 201);
+      const p2 = (await p2Res.json()) as { id: number; slug: string };
+      assert.equal(p2.slug, 'media-vault');
+
+      const p3Res = await app.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Media Vault' }),
+      });
+      assert.equal(p3Res.status, 201);
+      const p3 = (await p3Res.json()) as { id: number; slug: string };
+      assert.notEqual(p3.slug, p2.slug);
+
+      // Duplicate explicit slug -> 409
+      const dupSlugRes = await app.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Other', slug: p2.slug }),
+      });
+      assert.equal(dupSlugRes.status, 409);
+
+      // GET /api/pools lists all pools
+      const listPoolsRes = await app.request('/api/pools');
+      assert.equal(listPoolsRes.status, 200);
+      const listedPools = (await listPoolsRes.json()) as {
+        pools: Array<{ id: number; name: string; slug: string }>;
+      };
+      assert.deepEqual(
+        listedPools.pools.map((p) => p.id),
+        [1, p2.id, p3.id]
+      );
+
+      // PATCH /api/pools/:id renames and updates slug, and rejects conflicting slug with 409
+      const patchOkRes = await app.request(`/api/pools/${p2.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Media Archive', slug: 'media-archive' }),
+      });
+      assert.equal(patchOkRes.status, 200);
+      const patched = (await patchOkRes.json()) as { id: number; name: string; slug: string };
+      assert.equal(patched.name, 'Media Archive');
+      assert.equal(patched.slug, 'media-archive');
+
+      const patchConflictRes = await app.request(`/api/pools/${p2.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Conflict', slug: p3.slug }),
+      });
+      assert.equal(patchConflictRes.status, 409);
+      assert.equal(((await patchConflictRes.json()) as { code: string }).code, 'ITEM_EXISTS');
+
+      // Reorder requires every standard pool
+      const incompleteReorder = await app.request('/api/pools/reorder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: [p2.id, 1] }),
+      });
+      assert.equal(incompleteReorder.status, 400);
+
+      const fullReorder = await app.request('/api/pools/reorder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order: [p3.slug, p2.id, 1] }),
+      });
+      assert.equal(fullReorder.status, 200);
+      const reordered = (await fullReorder.json()) as { pools: Array<{ id: number; sortOrder: number }> };
+      assert.deepEqual(
+        reordered.pools.map((p) => p.id),
+        [p3.id, p2.id, 1]
+      );
+
+      // POOL_NOT_EMPTY when account exists in p2
+      seedAccount('acc-p2', 'p2@example.com', p2.id);
+      const nonEmptyRes = await app.request(`/api/pools/${p2.id}`, { method: 'DELETE' });
+      assert.equal(nonEmptyRes.status, 409);
+      assert.equal(((await nonEmptyRes.json()) as { code: string }).code, 'POOL_NOT_EMPTY');
+
+      // Delete empty p3 (with a folder inside) succeeds atomically and bumps revision
+      seedFolder(p3.id, '/empty-dir', null);
+      const beforeRev = env.buildDebugState().serverCore.poolRevisions[p3.id] ?? 0;
+      const delRes = await app.request(`/api/pools/${p3.id}`, { method: 'DELETE' });
+      assert.equal(delRes.status, 200);
+      const afterRev = env.buildDebugState().serverCore.poolRevisions[p3.id] ?? 0;
+      assert.ok(afterRev > beforeRev);
+
+      const remainingFolders = env.sqlite
+        .prepare('SELECT COUNT(*) as cnt FROM folders WHERE pool_id = ?')
+        .get(p3.id) as { cnt: number };
+      assert.equal(remainingFolders.cnt, 0);
+    });
+  });
+
+  describe('/api/accounts/:id/quota/refresh mid-flight deletion guard', () => {
+    it('returns 404 instead of crashing if the account row is deleted while live quota refresh is in flight', async () => {
+      const fakeAcc = fakeDrive.addAccount({
+        accountId: 'midflight-acc',
+        email: 'midflight@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+        quotaUsedBytes: 1024,
+      });
+      const credsJson = JSON.stringify({
+        installed: {
+          client_id: fakeAcc.clientId,
+          client_secret: fakeAcc.clientSecret,
+          redirect_uris: ['http://localhost'],
+          access_token: fakeAcc.accessToken,
+          refresh_token: fakeAcc.refreshToken,
+          expiry_date: Date.now() + 3600_000,
+        },
+      });
+      const imported = await authPool.importCredentials('midflight-acc.json', credsJson, 1);
+      assert.equal(imported.success, true);
+      seedAccount(imported.accountId!, fakeAcc.email, 1, QUOTA_15GB, 0);
+
+      const barrierId = fakeDrive.addBarrier({
+        match: { method: 'GET', pathPrefix: '/drive/v3/about' },
+        once: true,
+      });
+
+      const app = env.createApp({ enableHttpLogger: false });
+      const refreshPromise = app.request(
+        `/api/accounts/${encodeURIComponent(imported.accountId!)}/quota/refresh`,
+        { method: 'POST' }
+      );
+
+      await fakeDrive.waitForBarrierHit(barrierId, 5000);
+      // Delete the account from SQLite while /drive/v3/about is paused
+      env.sqlite.prepare('DELETE FROM accounts WHERE id = ?').run(imported.accountId!);
+      fakeDrive.releaseBarrier(barrierId);
+
+      const res = await refreshPromise;
+      assert.equal(res.status, 404);
+      assert.equal(((await res.json()) as { code: string }).code, 'NOT_FOUND');
+    });
+  });
+
+  describe('/api/export JSON vs JSONL parity and redaction', () => {
+    it('maintains JSON/JSONL parity across all 8 entities, 3 presets, filters, and email redaction', async () => {
+      seedAccount('acc-export', 'secret.user@example.com', 1, QUOTA_15GB, 5000);
+      const folderId = seedFolder(1, '/work', null);
+      seedFile({
+        id: 'exp-file-1',
+        virtualPath: '/work/doc.pdf',
+        sizeBytes: 1000,
+        accountId: 'acc-export',
+        folderId,
+      });
+      seedFile({
+        id: 'exp-file-trash',
+        virtualPath: '/work/old.pdf',
+        sizeBytes: 250,
+        accountId: 'acc-export',
+        folderId,
+        isTrashed: true,
+      });
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
+           VALUES ('tl-1', 'acc-export', 'upload', 1000, ?)`
+        )
+        .run(Date.now());
+      env.sqlite
+        .prepare(
+          `INSERT INTO share_links (id, pool_id, batch_folder_name, account_id, drive_folder_id, web_view_link, files_count, bytes_allocated)
+           VALUES ('sl-1', 1, 'share-batch-1', 'acc-export', 'drv-sl-1', 'https://drive.google.com/drive/folders/drv-sl-1', 1, 1000)`
+        )
+        .run();
+      env.sqlite
+        .prepare(
+          `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status, last_error)
+           VALUES ('ob-1', 'acc-export', 1, 'file_move', '{"from":"/work/doc.pdf"}', 'failed', 'Auth error for secret.user@example.com')`
+        )
+        .run();
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, last_error)
+           VALUES ('job-1', 'evacuate', 'failed', 1, 'acc-export', 'Failed moving secret.user@example.com')`
+        )
+        .run();
+
+      const app = env.createApp({ enableHttpLogger: false });
+
+      // Check all 3 presets and JSON vs JSONL parity
+      const expectedPresetEntities: Record<string, string[]> = {
+        minimal: ['pools', 'accounts', 'folders', 'files'],
+        standard: ['pools', 'accounts', 'folders', 'files'],
+        full: ['pools', 'accounts', 'folders', 'files', 'transferLogs', 'shareLinks', 'outbox', 'transferJobs'],
+      };
+
+      for (const preset of ['minimal', 'standard', 'full'] as const) {
+        const jsonRes = await app.request(`/api/export?preset=${preset}&trashed=include`);
+        assert.equal(jsonRes.status, 200);
+        const jsonText = await jsonRes.text();
+        assert.equal(jsonText.includes('secret.user@example.com'), false, `Raw email leaked in ${preset} JSON`);
+        const jsonDoc = JSON.parse(jsonText) as Record<string, unknown>;
+
+        const jsonlRes = await app.request(`/api/export?format=jsonl&preset=${preset}&trashed=include`);
+        assert.equal(jsonlRes.status, 200);
+        const jsonlText = await jsonlRes.text();
+        assert.equal(jsonlText.includes('secret.user@example.com'), false, `Raw email leaked in ${preset} JSONL`);
+
+        const lines = jsonlText
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as Record<string, unknown>);
+        const metaLine = lines[0];
+        assert.equal(metaLine._type, 'meta');
+        assert.deepEqual(metaLine.entities, expectedPresetEntities[preset]);
+
+        for (const entity of expectedPresetEntities[preset]) {
+          const fromJson = jsonDoc[entity] as Array<Record<string, unknown>>;
+          const fromJsonl = lines
+            .filter((l) => l._type === entity)
+            .map(({ _type: _ignored, ...rest }) => rest);
+          assert.deepEqual(fromJsonl, fromJson, `JSON vs JSONL mismatch for ${preset}:${entity}`);
+        }
+      }
+
+      // Stable acc_<8hex> ref and SCRUB_TEXT_KEYS scrubbing
+      const fullRedactedRes = await app.request('/api/export?preset=full');
+      const fullRedacted = (await fullRedactedRes.json()) as {
+        accounts: Array<{ accountRef: string; email?: string }>;
+        outbox: Array<{ lastError: string }>;
+        transferJobs: Array<{ lastError: string }>;
+      };
+      const expectedRef = toAccountRef('acc-export');
+      assert.match(expectedRef, /^acc_[0-9a-f]{8}$/);
+      assert.equal(fullRedacted.accounts[0].accountRef, expectedRef);
+      assert.notEqual(fullRedacted.accounts[0].email, 'secret.user@example.com');
+      assert.ok(fullRedacted.accounts[0].email?.includes('***'));
+      assert.equal(fullRedacted.outbox[0].lastError.includes('secret.user@example.com'), false);
+      assert.equal(fullRedacted.transferJobs[0].lastError.includes('secret.user@example.com'), false);
+
+      // showEmails=true preserves raw emails
+      const unredactedRes = await app.request('/api/export?preset=full&showEmails=true');
+      assert.equal(unredactedRes.status, 200);
+      const unredactedText = await unredactedRes.text();
+      assert.equal(unredactedText.includes('secret.user@example.com'), true);
+
+      // trashed=only filter
+      const trashedOnlyRes = await app.request('/api/export?include=files&trashed=only');
+      const trashedOnly = (await trashedOnlyRes.json()) as { files: Array<{ id: string }> };
+      assert.deepEqual(
+        trashedOnly.files.map((f) => f.id),
+        ['exp-file-trash']
+      );
+
+      // AmbiguousAccountSelectorError masks candidate emails and exposes acc_<8hex> refs
+      seedAccount('amb-1', 'alice.one@example.com', 1);
+      seedAccount('amb-2', 'alice.two@example.com', 1);
+      const ambigRes = await app.request('/api/export?account=alice');
+      assert.equal(ambigRes.status, 400);
+      const ambigText = await ambigRes.text();
+      assert.equal(ambigText.includes('alice.one@example.com'), false);
+      assert.equal(ambigText.includes('alice.two@example.com'), false);
+      const ambigBody = JSON.parse(ambigText) as { code: string; error: string };
+      assert.equal(ambigBody.code, 'AMBIGUOUS_ACCOUNT_SELECTOR');
+      assert.ok(ambigBody.error.includes(toAccountRef('amb-1')));
+      assert.ok(ambigBody.error.includes(toAccountRef('amb-2')));
+      assert.ok(ambigBody.error.includes('***'));
+    });
+  });
+
+  describe('/api/sync/audit/local, /api/sync/outbox, and /api/jobs', () => {
+    it('aligns isOverCeiling boundary, preserves driftBytes including trash, and manages outbox & jobs', async () => {
+      const usableLimit = calculateUsableLimit(QUOTA_15GB);
+      // Account 1: exactly at usableLimit -> NOT over ceiling; has active + trashed files
+      seedAccount('acc-ok', 'ok@example.com', 1, QUOTA_15GB, usableLimit);
+      // Account 2: usableLimit + 1 -> over ceiling
+      seedAccount('acc-over', 'over@example.com', 1, QUOTA_15GB, usableLimit + 1);
+
+      seedFile({ id: 'f-act', virtualPath: '/a.bin', sizeBytes: 300, accountId: 'acc-ok', isTrashed: false });
+      seedFile({ id: 'f-tr', virtualPath: '/b.bin', sizeBytes: 200, accountId: 'acc-ok', isTrashed: true });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status)
+           VALUES ('ob-pend', 'acc-ok', 1, 'file_move', '{}', 'pending'),
+                  ('ob-dead', 'acc-over', 1, 'file_delete', '{}', 'dead')`
+        )
+        .run();
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, total_items, completed_items)
+           VALUES ('tj-1', 'evacuate', 'paused', 1, 'acc-ok', 5, 2)`
+        )
+        .run();
+
+      const app = env.createApp({ enableHttpLogger: false });
+
+      // Audit local
+      const auditRes = await app.request('/api/sync/audit/local?poolId=1');
+      assert.equal(auditRes.status, 200);
+      const audit = (await auditRes.json()) as {
+        ok: boolean;
+        accountQuotaChecks: Array<{
+          accountId: string;
+          indexedBytes: number;
+          driftBytes: number;
+          isOverCeiling: boolean;
+        }>;
+        overCeilingAccounts: Array<{ accountId: string }>;
+      };
+      assert.equal(audit.ok, false);
+
+      const okAcc = audit.accountQuotaChecks.find((a) => a.accountId === 'acc-ok')!;
+      const overAcc = audit.accountQuotaChecks.find((a) => a.accountId === 'acc-over')!;
+      assert.equal(okAcc.isOverCeiling, false);
+      assert.equal(okAcc.indexedBytes, 500, 'indexedBytes must include trashed files');
+      assert.equal(okAcc.driftBytes, usableLimit - 500);
+      assert.equal(overAcc.isOverCeiling, true);
+      assert.deepEqual(
+        audit.overCeilingAccounts.map((a) => a.accountId),
+        ['acc-over']
+      );
+
+      // Outbox listing & filtering
+      const outboxRes = await app.request('/api/sync/outbox?status=dead');
+      assert.equal(outboxRes.status, 200);
+      const outboxBody = (await outboxRes.json()) as { entries: Array<{ id: string }> };
+      assert.deepEqual(
+        outboxBody.entries.map((e) => e.id),
+        ['ob-dead']
+      );
+
+      // Deleting pending outbox entry without force -> 409; with force -> 200 + warning
+      const delNoForce = await app.request('/api/sync/outbox/ob-pend', { method: 'DELETE' });
+      assert.equal(delNoForce.status, 409);
+
+      const delForce = await app.request('/api/sync/outbox/ob-pend?force=true', { method: 'DELETE' });
+      assert.equal(delForce.status, 200);
+      const delForceBody = (await delForce.json()) as { deleted: boolean; warning: string | null };
+      assert.equal(delForceBody.deleted, true);
+      assert.ok(delForceBody.warning);
+
+      // Bulk delete clears dead
+      const bulkDel = await app.request('/api/sync/outbox', { method: 'DELETE' });
+      assert.equal(bulkDel.status, 200);
+      assert.equal(((await bulkDel.json()) as { deletedCount: number }).deletedCount, 1);
+
+      // Jobs list & detail
+      const jobsRes = await app.request('/api/jobs');
+      assert.equal(jobsRes.status, 200);
+      const jobsBody = (await jobsRes.json()) as { jobs: Array<{ id: string; kind: string }> };
+      assert.ok(jobsBody.jobs.some((j) => j.id === 'tj-1' && j.kind === 'evacuate'));
+
+      const jobDetailRes = await app.request('/api/jobs/tj-1');
+      assert.equal(jobDetailRes.status, 200);
+      assert.equal(((await jobDetailRes.json()) as { job: { id: string } }).job.id, 'tj-1');
+
+      const missingJobRes = await app.request('/api/jobs/does-not-exist');
+      assert.equal(missingJobRes.status, 404);
+    });
+  });
+});

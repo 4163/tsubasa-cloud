@@ -106,7 +106,7 @@ function attachStaticFrontend(
       return c.text('Bad Request', 400);
     }
 
-    if (decodedPath.includes('\0')) {
+    if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
       return c.notFound();
     }
 
@@ -139,6 +139,22 @@ function attachStaticFrontend(
   });
 }
 
+function shouldBypassCompression(reqPath: string, formatQuery: string | undefined): boolean {
+  if (reqPath === '/api/sync/rebalance/batch/stream') {
+    return true;
+  }
+  if (reqPath === '/api/export' && (formatQuery ?? '').trim().toLowerCase() === 'jsonl') {
+    return true;
+  }
+  if (reqPath.startsWith('/api/files/') && reqPath.endsWith('/download')) {
+    return true;
+  }
+  if (reqPath.startsWith('/api/items/download/')) {
+    return true;
+  }
+  return false;
+}
+
 export function createApp(options: CreateAppOptions = {}) {
   const {
     enableHttpLogger = true,
@@ -149,7 +165,13 @@ export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono();
 
   if (enableCompress) {
-    app.use('*', compress());
+    const compressMiddleware = compress();
+    app.use('*', async (c, next) => {
+      if (shouldBypassCompression(c.req.path, c.req.query('format'))) {
+        return next();
+      }
+      return compressMiddleware(c, next);
+    });
   }
 
   if (enableHttpLogger) {
