@@ -1,0 +1,156 @@
+So, this inverse pyramid is how I think
+about where to spend time on your
+agent's environment.
+
+The first two layers are deterministic,
+so using your code itself. So, things
+like good API design, architecture,
+refactoring, or using lint rules, type
+systems, compilers, or you know,
+different kinds of testing.
+
+Verification, both runtime and formal,
+are great tools to layer on to find bugs
+and check properties and the invariance
+in your system that you want to hold
+true
+and also help you check whether or not
+the agent understood your goals and your
+intent.
+
+And then finally, you want to layer with
+a little bit of prose. So, things like
+rules, skills, agents.md, things that
+require judgment.
+
+==========================================
+
+Another interesting pattern that we use
+is context through directory structure.
+
+Uh so one anti-pattern that we saw with
+Cursor, which is an Electron app, is
+that agents would often
+import main thread code into the
+renderer thread, which would cause long
+tasks and jank.
+
+So in uh Grok bot and in Dune apps, we've
+made this very very conventional.
+Uh we have these two top-level
+directories literally called Electron
+renderer and Electron main,
+and imports between them are forbidden
+or banned by our dependency graph
+analyzer and some lint rules.
+
+====================
+
+And here's another example from Cursor.
+So agents really loved using imperative
+timers, so things like set timeout,
+request animation frame, request idle
+callback. And they were using these as
+quick fixes because
+they were really patching over an
+architecture clash between
+uh VS Code's imperative style and
+React's declarative style.
+
+And if you've ever done any performance
+work in JavaScript, you'll know that
+when you have tons of timers being
+rapidly created and destroyed, causes a
+lot of uh major garbage collection,
+which causes a lot of lag and jank.
+
+Uh but the worst part is that agents
+wrote a a of code comments, explaining why this
+quick fix was justified.
+And before you know it, we had timers
+spreading everywhere and the you know
+the performance of the app really
+suffered.
+
+Now in Grokbot, uh we learned our lesson
+there and we decided to just ban 99% of
+comments
+uh because they go stale easily. Uh you
+know humans just really don't bother
+reading the comment slot anyway.
+And again it gives an agent the an
+escape hatch to justify not doing the
+right thing because it's hard.
+
+So
+in Grokbot and Dune and in Dune uh we now
+have lint rules that give uh
+good and very helpful error messages
+telling the agent to fix the root cause,
+the real problem uh rather than just
+patch around it.
+
+==========================================
+
+All right. Uh moving on, verification is
+also a really big part of how we make
+our agent more autonomous and also
+increase our confidence and trust in
+their work.
+
+Um and the most basic example of this is
+runtime verification
+uh which is just a fancy way of saying
+giving your agent a way to run the code
+for itself and use debugging tools that,
+you know, human developers use as well,
+like the Chrome DevTools protocol.
+Um, in our runtime verification skills,
+we have this thing that we call a
+feature map.
+
+And that's basically kind of like a site
+map of all of the features that are
+available in your application from the
+user's point of view.
+
+And so with this, agents don't need to
+guess when you say, you know, the thingy
+in the left sidebar, it gives you some
+shared vocabulary.
+
+==========================================
+
+Um, and then recently we've also started
+looking at formal verification.
+
+Uh, so we now use TLA Plus to do some
+model checking of major user flows such
+as notifications across multiple devices
+and platforms.
+
+Uh, we use lean as well for proving
+certain algorithms.
+Uh, for example, we have our own we
+wrote our own custom virtualization
+library and we use lean there to check
+that we don't have, you know, flickering
+or jittering problems.
+
+Um, and we're still experimenting with
+this approach overall. It seems very
+promising. Uh, we've already found quite
+a few bugs with formal verification.
+
+Uh, but it's certainly not a silver
+bullet and we're treating it as another
+tool, another layer in our agents'
+environment.
+
+but another thing that we just started
+looking at is property-based testing as
+well for UIs.
+Uh, so we use this library called
+Bombadil (https://github.com/antithesishq/bombadil).
+Um, and this has also caught a few UI
+bugs for us already.
