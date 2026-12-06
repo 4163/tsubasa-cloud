@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { dbFingerprint, sqlite } from '../db/index.js';
+import { dbFingerprint, journalMode } from '../db/index.js';
 
 const INSTANCE_LEASE_TTL_MS = 15_000;
 
@@ -14,6 +14,12 @@ interface ActiveInstanceLease {
 
 let activeInstanceLease: ActiveInstanceLease | null = null;
 
+export interface ActiveInstanceLeaseSnapshot {
+  instanceId: string;
+  ownerKind: 'browser' | 'electron';
+  expiresAtMs: number;
+}
+
 function getLiveInstanceLease(now = Date.now()): ActiveInstanceLease | null {
   if (!activeInstanceLease) return null;
   if (activeInstanceLease.expiresAt <= now) {
@@ -21,6 +27,22 @@ function getLiveInstanceLease(now = Date.now()): ActiveInstanceLease | null {
     return null;
   }
   return activeInstanceLease;
+}
+
+export function getActiveInstanceLeaseSnapshot(now = Date.now()): ActiveInstanceLeaseSnapshot | null {
+  const live = getLiveInstanceLease(now);
+  if (!live) {
+    return null;
+  }
+  return {
+    instanceId: live.instanceId,
+    ownerKind: live.ownerKind,
+    expiresAtMs: live.expiresAt,
+  };
+}
+
+export function resetActiveInstanceLeaseForTests(): void {
+  activeInstanceLease = null;
 }
 
 function canSupersedeLease(live: ActiveInstanceLease, ownerKind: InstanceOwnerKind): boolean {
@@ -39,14 +61,13 @@ function parseNonEmptyInstanceId(raw: unknown): string | undefined {
 
 const router = new Hono()
   .get('/api/health', (c) => {
-    const pragmaRes = sqlite.pragma('journal_mode', { simple: true });
     return c.json({
       status: 'ok',
       service: 'tsubasa-backend',
       dbFingerprint,
       timestamp: Date.now(),
       sqlite: {
-        journalMode: String(pragmaRes ?? 'wal'),
+        journalMode,
       },
     });
   })

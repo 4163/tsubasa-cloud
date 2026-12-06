@@ -290,12 +290,34 @@ interface CachedOverviewEntry {
   value: PooledStorageOverview;
 }
 
+export interface OverviewCacheDebugEntry {
+  key: string;
+  dbVersion: number;
+  cachedAtMs: number;
+  earliestExpiryMs: number;
+}
+
 const MAX_OVERVIEW_CACHE_TTL_MS = 30_000;
 const overviewCache = new Map<number, CachedOverviewEntry>();
 const totalChangesStmt = sqlite.prepare('SELECT total_changes() as c');
 
-function getDbTotalChanges(): number {
+export function getDbTotalChanges(): number {
   return (totalChangesStmt.get() as { c: number }).c;
+}
+
+export function getOverviewCacheDebugSnapshot(): OverviewCacheDebugEntry[] {
+  return Array.from(overviewCache.entries(), ([poolId, entry]) => ({
+    key: String(poolId),
+    dbVersion: entry.dbVersion,
+    cachedAtMs: entry.cachedAtMs,
+    earliestExpiryMs: entry.earliestExpiryMs,
+  }));
+}
+
+export function resetQuotaStateForTests(): void {
+  overviewCache.clear();
+  lastPruneAtMs = 0;
+  insertsSincePrune = 0;
 }
 
 export function invalidatePooledStorageOverview(poolId?: number): void {

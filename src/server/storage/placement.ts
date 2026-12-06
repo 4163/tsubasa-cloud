@@ -82,6 +82,14 @@ export interface UploadBatchPlacementPlan extends BatchPlacementPlan {
 
 const inFlightAccountReservations = new Map<string, number>();
 
+export function getInFlightAccountReservationsSnapshot(): Record<string, number> {
+  return Object.fromEntries(inFlightAccountReservations);
+}
+
+export function resetInFlightAccountReservationsForTests(): void {
+  inFlightAccountReservations.clear();
+}
+
 export function assertValidFileSize(sizeBytes: number): void {
   if (!Number.isFinite(sizeBytes) || sizeBytes < 0) {
     throw new Error(`Invalid file size: ${sizeBytes}`);

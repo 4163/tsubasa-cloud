@@ -5,6 +5,7 @@ import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { createAccountsRouter, type AuthCompletedEvent } from './routes/accounts.js';
+import debugRouter from './routes/debug.js';
 import discrepanciesRouter from './routes/discrepancies.js';
 import filesRouter from './routes/files.js';
 import foldersRouter from './routes/folders.js';
@@ -177,6 +178,10 @@ export function createApp(options: CreateAppOptions = {}) {
     .route('/', rebalanceRouter)
     .route('/', shareRouter)
     .route('/', transfersRouter);
+
+  if (process.env.TSUBASA_DEBUG === '1') {
+    routes.route('/', debugRouter);
+  }
 
   if (staticDir) {
     attachStaticFrontend(routes, staticDir);

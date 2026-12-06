@@ -17,7 +17,7 @@ export const sqlite = new Database(dbPath);
 
 // Performance pragmas for zero-latency local operations
 sqlite.pragma('busy_timeout = 5000');
-sqlite.pragma('journal_mode = WAL');
+export const journalMode = String(sqlite.pragma('journal_mode = WAL', { simple: true }) ?? 'wal');
 sqlite.pragma('synchronous = NORMAL');
 sqlite.pragma('cache_size = -64000'); // 64 MB
 sqlite.pragma('temp_store = MEMORY');
@@ -44,6 +44,15 @@ export function bumpPoolRevision(poolId?: number): number {
   const next = (poolRevisions.get(poolId) ?? 0) + 1;
   poolRevisions.set(poolId, next);
   return globalPoolRevisionEpoch + next;
+}
+
+export function getPoolRevisionsSnapshot(): Record<number, number> {
+  return Object.fromEntries(poolRevisions);
+}
+
+export function resetPoolRevisionsForTests(): void {
+  poolRevisions.clear();
+  globalPoolRevisionEpoch += 1;
 }
 
 export function chunkArray<T>(items: readonly T[], chunkSize = 400): T[][] {

@@ -126,6 +126,7 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
   ) {
     return c.json({ error: err.message, code: 'VALIDATION_ERROR' }, 400);
   }
+  console.error('[server] Unhandled route error:', err instanceof Error ? (err.stack ?? err.message) : err);
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
 }
 

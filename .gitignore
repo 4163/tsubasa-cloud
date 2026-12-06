@@ -34,3 +34,7 @@ venv/
 # Static website lives on the dedicated orphan 'site' branch.
 # Ignore the local site/ worktree so it stays untracked on application branches.
 site/
+
+# Playwright test artifacts
+playwright-report/
+test-results/

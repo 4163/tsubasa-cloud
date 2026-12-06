@@ -1,4 +1,3 @@
-import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,6 +17,8 @@ export interface StartTsubasaServerOptions {
   enableCompress?: boolean;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
   registerSignalHandlers?: boolean;
+  skipBackgroundStartup?: boolean;
+  closeDbOnClose?: boolean;
 }
 
 export interface StartedTsubasaServer {
@@ -143,10 +144,12 @@ export async function startTsubasaServer(
     } catch {
       // Ignore outbox worker stop errors during cleanup.
     }
-    try {
-      sqlite.close();
-    } catch {
-      // Ignore close errors if already closed.
+    if (options.closeDbOnClose !== false) {
+      try {
+        sqlite.close();
+      } catch {
+        // Ignore close errors if already closed.
+      }
     }
     process.off('exit', onProcessExit);
     writerLock.release();
@@ -279,27 +282,29 @@ export async function startTsubasaServer(
     process.on('SIGTERM', sigtermHandler);
   }
 
-  void hydratePool1Startup().catch((err) => {
-    console.warn(
-      'Startup Pool 1 hydration failed:',
-      err instanceof Error ? err.message : String(err)
-    );
-  });
-
-  void recoverOrphanedTransferJobsOnStartup()
-    .then((summary) => {
-      if (summary.recoveredJobs > 0 || summary.revokedShares > 0 || summary.failedShareRevocations > 0) {
-        console.log(
-          `Startup transfer job recovery: paused=${summary.recoveredJobs}, revokedShares=${summary.revokedShares}, failedShareRevocations=${summary.failedShareRevocations}`
-        );
-      }
-    })
-    .catch((err) => {
+  if (!options.skipBackgroundStartup) {
+    void hydratePool1Startup().catch((err) => {
       console.warn(
-        'Startup orphaned transfer job recovery failed:',
+        'Startup Pool 1 hydration failed:',
         err instanceof Error ? err.message : String(err)
       );
     });
+
+    void recoverOrphanedTransferJobsOnStartup()
+      .then((summary) => {
+        if (summary.recoveredJobs > 0 || summary.revokedShares > 0 || summary.failedShareRevocations > 0) {
+          console.log(
+            `Startup transfer job recovery: paused=${summary.recoveredJobs}, revokedShares=${summary.revokedShares}, failedShareRevocations=${summary.failedShareRevocations}`
+          );
+        }
+      })
+      .catch((err) => {
+        console.warn(
+          'Startup orphaned transfer job recovery failed:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+  }
 
   return {
     port: boundPort,
@@ -346,6 +351,7 @@ function sendIpcMessage(message: unknown): void {
 }
 
 async function runStandalone(): Promise<void> {
+  await import('dotenv/config');
   const hasIpc = typeof process.send === 'function';
   const serveStatic = process.env.TSUBASA_SERVE_STATIC === '1';
   const staticDir = serveStatic

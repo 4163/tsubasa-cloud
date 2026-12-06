@@ -29,7 +29,16 @@
     "package:win": "npm run typecheck && npm run build:web && npm run build:server && npm run build:electron && npm run build:cli && node scripts/package-win.mjs",
     "preview": "vite preview",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "test:helpers": "tsx --test --test-reporter=spec \"test/helpers/*.test.ts\"",
+    "test:server-core": "tsx --test --test-reporter=spec \"test/server-core/*.test.ts\"",
+    "test:drive": "tsx --test --test-reporter=spec \"test/drive/*.test.ts\"",
+    "test:cli": "tsx --test --test-reporter=spec \"test/cli/*.test.ts\"",
+    "test:client": "tsx --test --test-reporter=spec \"test/client/*.test.ts\"",
+    "test:desktop-build": "tsx --test --test-reporter=spec \"test/desktop/*.test.ts\"",
+    "test:e2e:web": "playwright test test/e2e/web-demo.spec.ts test/e2e/web-live.spec.ts",
+    "test:e2e:desktop": "playwright test test/e2e/electron-smoke.spec.ts",
+    "test:e2e:site": "playwright test test/e2e/site-demo.spec.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.8",
@@ -44,10 +53,13 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.13.1",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
+    "@types/yauzl": "^3.4.0",
     "@vitejs/plugin-react": "^4.3.4",
     "dependency-cruiser": "^18.9.0",
     "drizzle-kit": "^0.30.4",
@@ -57,6 +69,7 @@
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "unplugin-stylex": "^0.6.3",
-    "vite": "^6.1.0"
+    "vite": "^6.1.0",
+    "yauzl": "^3.4.0"
   }
 }
