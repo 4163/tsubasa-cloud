@@ -63,6 +63,31 @@ export function startBackgroundJob<T>(
   return job;
 }
 
+export interface BackgroundJobDebugSummary {
+  id: string;
+  kind: BackgroundJobKind;
+  targetId: string;
+  status: BackgroundJobStatus;
+  startedAt: number;
+}
+
 export function listBackgroundJobs(): TrackedBackgroundJob[] {
   return Array.from(backgroundJobs.values()).sort((a, b) => b.startedAt - a.startedAt);
+}
+
+export function getActiveBackgroundJobsSnapshot(): BackgroundJobDebugSummary[] {
+  return Array.from(backgroundJobs.values())
+    .filter((job) => job.status === 'running')
+    .sort((a, b) => b.startedAt - a.startedAt)
+    .map((job) => ({
+      id: job.id,
+      kind: job.kind,
+      targetId: job.targetId,
+      status: job.status,
+      startedAt: job.startedAt,
+    }));
+}
+
+export function resetBackgroundJobsForTests(): void {
+  backgroundJobs.clear();
 }

@@ -1,6 +1,7 @@
 import type { drive_v3 } from 'googleapis';
 import { sqlite } from '../db/index.js';
 import { getDriveClient } from './client.js';
+import { scaleDriveDelayMs } from './endpoint.js';
 import { copyDriveFileCrossAccount } from './crossAccountCopy.js';
 import { getDriveErrorStatus, isDriveNotFoundError, withDriveRetry } from './errors.js';
 import { enqueueDriveOutbox } from './outbox.js';
@@ -166,7 +167,7 @@ export async function copyDriveFileWithAclRetry(params: {
       lastErr = err;
       const status = getDriveErrorStatus(err);
       if (status === 404 && attempt < ACL_PROPAGATION_BACKOFF_MS.length) {
-        await sleepMs(ACL_PROPAGATION_BACKOFF_MS[attempt]);
+        await sleepMs(scaleDriveDelayMs(ACL_PROPAGATION_BACKOFF_MS[attempt]));
         continue;
       }
       throw err;

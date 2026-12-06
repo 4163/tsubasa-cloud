@@ -1,8 +1,7 @@
 import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { google, type drive_v3 } from 'googleapis';
-import { OAuth2Client } from 'google-auth-library';
+import type { drive_v3 } from 'googleapis';
 import { bumpPoolRevision, sqlite } from '../db/index.js';
 import {
   getEligibleAccounts,
@@ -20,6 +19,13 @@ import {
 } from './appProperties.js';
 import { authPool } from './auth.js';
 import { getAccessToken, getDriveClient } from './client.js';
+import {
+  buildDriveMediaDownloadUrl,
+  buildDriveUploadFilesUrl,
+  createDriveClient,
+  createOAuth2Client,
+  scaleDriveDelayMs,
+} from './endpoint.js';
 import { invalidateDiscrepancyCache } from './discrepancyCache.js';
 import {
   getDriveErrorStatus,
@@ -165,6 +171,23 @@ const RAW_DRIVE_ID_RE = /^[a-zA-Z0-9_-]{3,200}$/;
 const activeImportJobs = new Map<string, Promise<ImportDriveJobResult>>();
 const cancelledImportJobs = new Set<string>();
 
+export interface ImportDriveDebugSnapshot {
+  activeJobIds: string[];
+  cancelledJobIds: string[];
+}
+
+export function getImportDriveDebugSnapshot(): ImportDriveDebugSnapshot {
+  return {
+    activeJobIds: Array.from(activeImportJobs.keys()).sort(),
+    cancelledJobIds: Array.from(cancelledImportJobs).sort(),
+  };
+}
+
+export function resetImportDriveStateForTests(): void {
+  activeImportJobs.clear();
+  cancelledImportJobs.clear();
+}
+
 /**
  * Loads a cached external Drive client strictly from disk without ever launching
  * interactive browser OAuth or stdin prompts. Used on job cancellation and startup recovery.
@@ -214,9 +237,9 @@ function tryLoadCachedSourceDriveNonInteractive(
     return { drive: null, reason: 'cached source OAuth token is expired and lacks a refresh token' };
   }
 
-  const client = new OAuth2Client(config.clientId, config.clientSecret);
+  const client = createOAuth2Client(config.clientId, config.clientSecret);
   client.setCredentials(tokens);
-  return { drive: google.drive({ version: 'v3', auth: client }) };
+  return { drive: createDriveClient(client) };
 }
 
 export function parseDriveFolderIdOrUrl(input: string): string {
@@ -742,7 +765,7 @@ async function copyExternalFileWithAclBackoff(params: {
     } catch (err) {
       lastErr = err;
       if (getDriveErrorStatus(err) === 404 && attempt < ACL_PROPAGATION_BACKOFF_MS.length) {
-        await sleepMs(ACL_PROPAGATION_BACKOFF_MS[attempt]);
+        await sleepMs(scaleDriveDelayMs(ACL_PROPAGATION_BACKOFF_MS[attempt]));
         continue;
       }
       throw err;
@@ -776,7 +799,7 @@ async function streamExternalFileToTarget(params: {
 
   // Initiate target Drive resumable upload session.
   const initRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,md5Checksum',
+    buildDriveUploadFilesUrl('resumable', 'id,name,size,md5Checksum'),
     {
       method: 'POST',
       headers: {
@@ -830,7 +853,7 @@ async function streamExternalFileToTarget(params: {
   }
 
   const sourceRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(params.sourceDriveFileId)}?alt=media&supportsAllDrives=true`,
+    buildDriveMediaDownloadUrl(params.sourceDriveFileId, { supportsAllDrives: true }),
     {
       method: 'GET',
       headers: {

@@ -1,6 +1,8 @@
 import { clearOrphanAppProperties } from './appProperties.js';
 import {
+  clearAccountSyncError,
   getDriveClient,
+  markAccountSyncError,
   refreshAccountLiveQuota,
 } from './client.js';
 import { resolveRemoteFolderTree } from './remoteTree.js';
@@ -341,6 +343,36 @@ export function runWithAccountSyncLock<T>(accountId: string, fn: () => Promise<T
 
 const inFlightColdSyncs = new Map<string, Promise<ColdSyncReport>>();
 
+export function getSyncDebugSnapshot(): {
+  inFlightColdSyncAccounts: string[];
+  activeSyncLockAccounts: string[];
+  pendingAppPropertyDriveIds: string[];
+} {
+  return {
+    inFlightColdSyncAccounts: Array.from(inFlightColdSyncs.keys()),
+    activeSyncLockAccounts: Array.from(accountSyncChains.keys()),
+    pendingAppPropertyDriveIds: Array.from(pendingAppPropertyDriveIds),
+  };
+}
+
+export function resetSyncStateForTests(): void {
+  pendingAppPropertyDriveIds.clear();
+  accountSyncChains.clear();
+  inFlightColdSyncs.clear();
+  _insertFolderStmt = null;
+  _upsertFileStmt = null;
+  _deleteFileStmt = null;
+  _trashFileStmt = null;
+  _selectFileByPathStmt = null;
+  _selectFileByDriveIdStmt = null;
+  _updateTrashedPathStmt = null;
+  _selectFileByIdStmt = null;
+  _updateMovedFileStmt = null;
+  _selectPendingDriveSyncStmt = null;
+  _deletePendingDriveSyncStmt = null;
+  _selectFolderExistsStmt = null;
+}
+
 export function runColdReconciliationLocked(accountId: string): Promise<ColdSyncReport> {
   const existing = inFlightColdSyncs.get(accountId);
   if (existing) {
@@ -661,6 +693,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         updatedAt: new Date(),
       })
       .where(eq(accounts.id, accountId));
+    clearAccountSyncError(accountId);
 
     await refreshAccountLiveQuota(accountId).catch((err) => {
       console.warn(`[cold-sync] Failed to refresh live quota for ${accountId}:`, err);
@@ -674,7 +707,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       conflictsDetected,
     };
   } catch (err) {
-    await db.update(accounts).set({ syncState: 'error' }).where(eq(accounts.id, accountId));
+    await markAccountSyncError(accountId, err);
     throw err;
   }
 }

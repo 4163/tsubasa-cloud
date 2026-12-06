@@ -1,6 +1,8 @@
 import { clearOrphanAppProperties } from './appProperties.js';
 import {
+  clearAccountSyncError,
   getDriveClient,
+  markAccountSyncError,
   refreshAccountLiveQuota,
 } from './client.js';
 import { withDriveRetry } from './errors.js';
@@ -63,6 +65,14 @@ function evictSuppressedCachedFolders(
 }
 
 const inFlightIncrementalSyncs = new Map<string, Promise<DeltaSyncReport>>();
+
+export function getInFlightIncrementalSyncAccountsSnapshot(): string[] {
+  return Array.from(inFlightIncrementalSyncs.keys());
+}
+
+export function resetDeltaSyncStateForTests(): void {
+  inFlightIncrementalSyncs.clear();
+}
 
 function isExpiredTokenError(err: unknown): boolean {
   const e = err as { status?: number; code?: number; response?: { status?: number } } | null;
@@ -405,6 +415,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         updatedAt: new Date(),
       })
       .where(eq(accounts.id, accountId));
+    clearAccountSyncError(accountId);
 
     if (updatedCount > 0 || removedCount > 0) {
       invalidateDiscrepancyCache(accountId);
@@ -427,7 +438,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       return fallbackToColdSync(accountId);
     }
 
-    await db.update(accounts).set({ syncState: 'error' }).where(eq(accounts.id, accountId));
+    await markAccountSyncError(accountId, err);
     throw err;
   }
 

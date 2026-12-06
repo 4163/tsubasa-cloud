@@ -120,6 +120,33 @@ export interface OutboxRow {
   updated_at: number;
 }
 
+export interface PendingDriveSyncFailure {
+  accountId: string;
+  driveFileId: string;
+  virtualPath: string;
+  fileId: string;
+  attempts: number;
+  lastError: string | null;
+  nextRetryAt: number;
+}
+
+export interface PendingDriveSyncSummary {
+  total: number;
+  pending: number;
+  failed: number;
+  exhausted: number;
+  recentFailures: PendingDriveSyncFailure[];
+}
+
+export interface BlockedOutboxTarget {
+  accountId: string;
+  outboxId: string;
+  opType: DriveOutboxOpType;
+  driveFileId: string | null;
+  status: OutboxRow['status'];
+  nextRetryAt: number;
+}
+
 export interface OutboxStatusSummary {
   counts: {
     pending: number;
@@ -140,6 +167,7 @@ export interface OutboxStatusSummary {
     createdAt: number;
     updatedAt: number;
   }>;
+  pendingDriveSync: PendingDriveSyncSummary;
   jobs: TrackedBackgroundJob[];
 }
 
@@ -189,6 +217,9 @@ let cachedStmts: {
   selectMinPendingDriveSyncRetryAt: SqliteStmt;
   selectActiveFileByDriveId: SqliteStmt;
   hasPendingOutboxForDriveFile: SqliteStmt;
+  selectPendingDriveSyncCounts: SqliteStmt;
+  selectPendingDriveSyncRecentFailures: SqliteStmt;
+  selectAllActiveOutboxRows: SqliteStmt;
 } | null = null;
 
 export function getStmts() {
@@ -317,6 +348,26 @@ export function getStmts() {
        FROM drive_outbox
        WHERE account_id = ? AND drive_file_id = ? AND status IN ('pending', 'processing', 'failed')
        LIMIT 1`
+    ),
+    selectPendingDriveSyncCounts: sqlite.prepare(
+      `SELECT
+         COUNT(*) AS total,
+         SUM(CASE WHEN attempts = 0 THEN 1 ELSE 0 END) AS pending,
+         SUM(CASE WHEN attempts > 0 AND attempts < ? THEN 1 ELSE 0 END) AS failed,
+         SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS exhausted
+       FROM pending_drive_sync`
+    ),
+    selectPendingDriveSyncRecentFailures: sqlite.prepare(
+      `SELECT account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at
+       FROM pending_drive_sync
+       WHERE attempts > 0 OR last_error IS NOT NULL
+       ORDER BY attempts DESC, next_retry_at DESC, created_at DESC
+       LIMIT 50`
+    ),
+    selectAllActiveOutboxRows: sqlite.prepare(
+      `SELECT * FROM drive_outbox
+       WHERE status IN ('pending', 'processing', 'failed')
+       ORDER BY account_id ASC, created_at ASC, rowid ASC`
     ),
   };
 
@@ -718,6 +769,118 @@ export function isFolderPathSuppressed(
   return false;
 }
 
+export function resetOutboxQueueStateForTests(): void {
+  for (const waiters of accountDrainWaiters.values()) {
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+  accountDrainWaiters.clear();
+  cachedStmts = null;
+}
+
+export function getBlockedOutboxTargetsSnapshot(now = Date.now()): BlockedOutboxTarget[] {
+  const rows = getStmts().selectAllActiveOutboxRows.all() as OutboxRow[];
+  const blocked: BlockedOutboxTarget[] = [];
+  let currentAccountId: string | null = null;
+  let blockedTargets: OutboxTargets[] = [];
+
+  for (const row of rows) {
+    if (row.account_id !== currentAccountId) {
+      currentAccountId = row.account_id;
+      blockedTargets = [];
+    }
+
+    const targets = extractOutboxTargets(row);
+    const isReady =
+      (row.status === 'pending' || row.status === 'failed') && row.next_retry_at <= now;
+
+    if (!isReady) {
+      blockedTargets.push(targets);
+      continue;
+    }
+
+    if (blockedTargets.some((existing) => targetsOverlap(targets, existing))) {
+      blockedTargets.push(targets);
+      blocked.push({
+        accountId: row.account_id,
+        outboxId: row.id,
+        opType: row.op_type,
+        driveFileId: row.drive_file_id,
+        status: row.status,
+        nextRetryAt: row.next_retry_at,
+      });
+    }
+  }
+
+  return blocked;
+}
+
+export function getPendingDriveSyncSummary(poolId?: number): PendingDriveSyncSummary {
+  const stmts = getStmts();
+  const countsRow = (
+    poolId !== undefined
+      ? sqlite
+          .prepare(
+            `SELECT
+               COUNT(*) AS total,
+               SUM(CASE WHEN attempts = 0 THEN 1 ELSE 0 END) AS pending,
+               SUM(CASE WHEN attempts > 0 AND attempts < ? THEN 1 ELSE 0 END) AS failed,
+               SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS exhausted
+             FROM pending_drive_sync
+             WHERE account_id IN (SELECT id FROM accounts WHERE pool_id = ?)`
+          )
+          .get(MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ATTEMPTS, poolId)
+      : stmts.selectPendingDriveSyncCounts.get(MAX_OUTBOX_ATTEMPTS, MAX_OUTBOX_ATTEMPTS)
+  ) as
+    | {
+        total: number | null;
+        pending: number | null;
+        failed: number | null;
+        exhausted: number | null;
+      }
+    | undefined;
+
+  const failureRows = (
+    poolId !== undefined
+      ? sqlite
+          .prepare(
+            `SELECT account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at
+             FROM pending_drive_sync
+             WHERE (attempts > 0 OR last_error IS NOT NULL)
+               AND account_id IN (SELECT id FROM accounts WHERE pool_id = ?)
+             ORDER BY attempts DESC, next_retry_at DESC, created_at DESC
+             LIMIT 25`
+          )
+          .all(poolId)
+      : stmts.selectPendingDriveSyncRecentFailures.all()
+  ) as Array<{
+    account_id: string;
+    drive_file_id: string;
+    virtual_path: string;
+    file_id: string;
+    attempts: number;
+    last_error: string | null;
+    next_retry_at: number;
+  }>;
+
+  return {
+    total: Number(countsRow?.total ?? 0),
+    pending: Number(countsRow?.pending ?? 0),
+    failed: Number(countsRow?.failed ?? 0),
+    exhausted: Number(countsRow?.exhausted ?? 0),
+    recentFailures: failureRows.map((row) => ({
+      accountId: row.account_id,
+      driveFileId: row.drive_file_id,
+      virtualPath: row.virtual_path,
+      fileId: row.file_id,
+      attempts: row.attempts,
+      lastError: row.last_error,
+      nextRetryAt: row.next_retry_at,
+    })),
+  };
+}
+
 export function getOutboxStatusSummary(poolId?: number): OutboxStatusSummary {
   const stmts = getStmts();
   const countRows = (
@@ -789,6 +952,7 @@ export function getOutboxStatusSummary(poolId?: number): OutboxStatusSummary {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     })),
+    pendingDriveSync: getPendingDriveSyncSummary(poolId),
     jobs: listBackgroundJobs(),
   };
 }

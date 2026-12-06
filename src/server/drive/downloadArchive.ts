@@ -7,6 +7,7 @@ import { normalizeVirtualPath } from '../virtualPath.js';
 import { recordTransfer } from '../storage/index.js';
 import { authPool } from './auth.js';
 import { getAccessToken } from './client.js';
+import { buildDriveMediaDownloadUrl } from './endpoint.js';
 import { isAuthInvalidError, ItemNotFoundError, withDriveRetry } from './errors.js';
 import { allocateUniqueVirtualPath } from './operationsDb.js';
 import {
@@ -76,6 +77,7 @@ const MAX_ACTIVE_TICKETS = 256;
 const TICKET_SWEEP_INTERVAL_MS = 60 * 1000;
 
 const activeTickets = new Map<string, DownloadArchiveTicket>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
 
 function sweepExpiredTickets(nowMs = Date.now()): void {
   for (const [id, entry] of activeTickets) {
@@ -85,10 +87,35 @@ function sweepExpiredTickets(nowMs = Date.now()): void {
   }
 }
 
-const sweepTimer = setInterval(() => {
-  sweepExpiredTickets();
-}, TICKET_SWEEP_INTERVAL_MS);
-sweepTimer.unref();
+function ensureSweepTimerStarted(): void {
+  if (sweepTimer !== null) {
+    return;
+  }
+  sweepTimer = setInterval(() => {
+    sweepExpiredTickets();
+  }, TICKET_SWEEP_INTERVAL_MS);
+  sweepTimer.unref?.();
+}
+
+export interface DownloadArchiveDebugSnapshot {
+  activeTicketCount: number;
+  sweepTimerActive: boolean;
+}
+
+export function getDownloadArchiveDebugSnapshot(): DownloadArchiveDebugSnapshot {
+  return {
+    activeTicketCount: activeTickets.size,
+    sweepTimerActive: sweepTimer !== null,
+  };
+}
+
+export function resetDownloadArchiveStateForTests(): void {
+  activeTickets.clear();
+  if (sweepTimer !== null) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+}
 
 export function sanitizeArchiveSegment(rawName: string, fallback = 'download'): string {
   const replaced = rawName.replace(INVALID_FILENAME_CHARS_RE, '_').trim().replace(/[. ]+$/g, '');
@@ -499,6 +526,7 @@ export async function createDownloadArchiveTicket(
     expiresAtMs: nowMs + TICKET_TTL_MS,
   };
   activeTickets.set(ticketId, ticket);
+  ensureSweepTimerStarted();
 
   return {
     ticket: ticket.ticket,
@@ -539,7 +567,7 @@ async function openDriveEntryStream(
 
       const accessToken = await getAccessToken(accountId);
       const res = await fetch(
-        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(driveFileId)}?alt=media`,
+        buildDriveMediaDownloadUrl(driveFileId),
         {
           headers: { Authorization: `Bearer ${accessToken}` },
           signal,
@@ -558,7 +586,7 @@ async function openDriveEntryStream(
 
       return res;
     },
-    { maxRetries: 3, baseDelayMs: 400 }
+    { maxRetries: 3, baseDelayMs: 400, signal, label: 'downloadArchive.openDriveEntryStream' }
   );
 
   const reader = driveRes.body!.getReader();

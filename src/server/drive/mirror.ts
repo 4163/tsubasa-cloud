@@ -28,6 +28,36 @@ export function getRemoteFolderCacheGeneration(rootFolderId: string): number {
   return getCacheGeneration(rootFolderId);
 }
 
+export interface RemoteFolderCacheDebugSnapshot {
+  globalGeneration: number;
+  size: number;
+  reverseIndexSize: number;
+  inFlightCount: number;
+  rootGenerations: Record<string, number>;
+}
+
+export function getRemoteFolderCacheDebugSnapshot(): RemoteFolderCacheDebugSnapshot {
+  const rootGenerations: Record<string, number> = {};
+  for (const [rootId, generation] of rootCacheGeneration.entries()) {
+    rootGenerations[rootId] = generation;
+  }
+  return {
+    globalGeneration: globalCacheGeneration,
+    size: remoteFolderCache.size,
+    reverseIndexSize: driveIdToPathCache.size,
+    inFlightCount: inFlightFolderPromises.size,
+    rootGenerations,
+  };
+}
+
+export function resetRemoteFolderCacheForTests(): void {
+  remoteFolderCache.clear();
+  driveIdToPathCache.clear();
+  inFlightFolderPromises.clear();
+  rootCacheGeneration.clear();
+  globalCacheGeneration = 0;
+}
+
 export function setCachedRemoteFolder(
   rootFolderId: string,
   virtualPath: string,

@@ -1,3 +1,5 @@
+import { scaleDriveDelayMs } from './endpoint.js';
+
 export type FileContentMatchStatus = 'identical' | 'different' | 'unverified';
 
 export class ItemConflictError extends Error {}
@@ -63,9 +65,64 @@ const TRANSIENT_NETWORK_CODES = new Set([
 ]);
 
 const MAX_RETRY_AFTER_MS = 60_000;
+const MAX_RETRY_ERROR_LOG_ENTRIES = 100;
+
+export interface DriveRetryErrorEvent {
+  timestamp: number;
+  operation: string | null;
+  attempt: number;
+  maxRetries: number;
+  status: number | null;
+  reason: string | null;
+  socketCode: string | null;
+  retryAfterMs: number | null;
+  delayMs: number | null;
+  willRetry: boolean;
+  message: string;
+}
+
+const retryErrorLog: DriveRetryErrorEvent[] = [];
+
+function pushRetryErrorEvent(event: DriveRetryErrorEvent): void {
+  if (retryErrorLog.length >= MAX_RETRY_ERROR_LOG_ENTRIES) {
+    retryErrorLog.shift();
+  }
+  retryErrorLog.push(event);
+}
+
+export function getDriveRetryErrorLogSnapshot(): DriveRetryErrorEvent[] {
+  return retryErrorLog.map((entry) => ({ ...entry }));
+}
+
+export function resetDriveRetryErrorLogForTests(): void {
+  retryErrorLog.length = 0;
+}
+
+interface DriveErrorLike {
+  status?: unknown;
+  code?: unknown;
+  message?: unknown;
+  cause?: { code?: unknown; message?: unknown };
+  errors?: unknown;
+  data?: { error?: unknown };
+  response?: {
+    status?: unknown;
+    headers?: { get?: (name: string) => unknown } | Record<string, unknown>;
+    data?: {
+      error?:
+        | string
+        | {
+            errors?: unknown;
+            message?: unknown;
+            status?: unknown;
+          };
+      error_description?: unknown;
+    };
+  };
+}
 
 export function getDriveErrorStatus(err: unknown): number | null {
-  const e = err as { status?: unknown; response?: { status?: unknown }; code?: unknown } | null | undefined;
+  const e = err as DriveErrorLike | null | undefined;
   const candidates = [e?.status, e?.response?.status, e?.code];
   for (const val of candidates) {
     if (typeof val === 'number' && Number.isFinite(val)) {
@@ -73,6 +130,67 @@ export function getDriveErrorStatus(err: unknown): number | null {
     }
   }
   return null;
+}
+
+export function getDriveErrorReason(err: unknown): string | null {
+  const e = err as DriveErrorLike | null | undefined;
+  const responseError = e?.response?.data?.error;
+  const lists = [
+    e?.errors,
+    responseError && typeof responseError === 'object' ? responseError.errors : undefined,
+  ];
+  for (const list of lists) {
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        if (item && typeof item === 'object' && typeof (item as { reason?: unknown }).reason === 'string') {
+          const reason = (item as { reason: string }).reason.trim();
+          if (reason) {
+            return reason;
+          }
+        }
+      }
+    }
+  }
+  if (typeof responseError === 'string' && responseError.trim()) {
+    return responseError.trim();
+  }
+  const dataError = e?.data?.error;
+  if (typeof dataError === 'string' && dataError.trim()) {
+    return dataError.trim();
+  }
+  const msg = typeof e?.message === 'string' ? e.message : '';
+  if (msg.includes('userRateLimitExceeded')) {
+    return 'userRateLimitExceeded';
+  }
+  if (msg.includes('rateLimitExceeded')) {
+    return 'rateLimitExceeded';
+  }
+  return null;
+}
+
+export function getDriveErrorSocketCode(err: unknown): string | null {
+  const e = err as DriveErrorLike | null | undefined;
+  const code = e?.code ?? e?.cause?.code;
+  return typeof code === 'string' && code.trim() ? code.trim() : null;
+}
+
+export function formatDriveErrorMessage(err: unknown): string {
+  const baseMessage = err instanceof Error ? err.message : String(err);
+  const status = getDriveErrorStatus(err);
+  const reason = getDriveErrorReason(err);
+  const tags: string[] = [];
+
+  if (status !== null && !baseMessage.includes(String(status))) {
+    tags.push(`HTTP ${status}`);
+  }
+  if (reason && !baseMessage.includes(reason)) {
+    tags.push(`reason=${reason}`);
+  }
+
+  if (tags.length === 0) {
+    return baseMessage;
+  }
+  return baseMessage ? `[${tags.join(', ')}] ${baseMessage}` : `[${tags.join(', ')}]`;
 }
 
 export function isDriveNotFoundError(err: unknown): boolean {
@@ -85,11 +203,7 @@ export function isAuthInvalidError(err: unknown): boolean {
     return true;
   }
 
-  const e = err as {
-    message?: unknown;
-    response?: { data?: { error?: unknown; error_description?: unknown } };
-    data?: { error?: unknown };
-  } | null | undefined;
+  const e = err as DriveErrorLike | null | undefined;
 
   const candidates = [
     e?.message,
@@ -114,22 +228,30 @@ export function isAuthInvalidError(err: unknown): boolean {
   return false;
 }
 
-function isRateLimit403(err: any): boolean {
-  const lists = [err?.errors, err?.response?.data?.error?.errors];
+function isRateLimit403(err: unknown): boolean {
+  const e = err as DriveErrorLike | null | undefined;
+  const responseError = e?.response?.data?.error;
+  const lists = [
+    e?.errors,
+    responseError && typeof responseError === 'object' ? responseError.errors : undefined,
+  ];
   for (const list of lists) {
     if (Array.isArray(list)) {
       for (const item of list) {
-        if (item?.reason === 'rateLimitExceeded' || item?.reason === 'userRateLimitExceeded') {
-          return true;
+        if (item && typeof item === 'object') {
+          const reason = (item as { reason?: unknown }).reason;
+          if (reason === 'rateLimitExceeded' || reason === 'userRateLimitExceeded') {
+            return true;
+          }
         }
       }
     }
   }
-  const msg = String(err?.message || '');
+  const msg = String(e?.message || '');
   return msg.includes('rateLimitExceeded') || msg.includes('userRateLimitExceeded');
 }
 
-function isRetryableDriveError(err: any): boolean {
+function isRetryableDriveError(err: unknown): boolean {
   const status = getDriveErrorStatus(err);
   if (status === 429 || (status !== null && status >= 500 && status <= 599)) {
     return true;
@@ -137,21 +259,23 @@ function isRetryableDriveError(err: any): boolean {
   if (status === 403 && isRateLimit403(err)) {
     return true;
   }
-  const code = err?.code ?? err?.cause?.code;
-  return typeof code === 'string' && TRANSIENT_NETWORK_CODES.has(code);
+  const code = getDriveErrorSocketCode(err);
+  return code !== null && TRANSIENT_NETWORK_CODES.has(code);
 }
 
-function parseRetryAfterMs(err: any): number | null {
-  const headers = err?.response?.headers;
+function parseRetryAfterMs(err: unknown): number | null {
+  const e = err as DriveErrorLike | null | undefined;
+  const headers = e?.response?.headers;
   if (!headers) {
     return null;
   }
 
   let raw: unknown;
-  if (typeof headers.get === 'function') {
+  if ('get' in headers && typeof headers.get === 'function') {
     raw = headers.get('retry-after');
   } else {
-    raw = headers['retry-after'] ?? headers['Retry-After'];
+    const record = headers as Record<string, unknown>;
+    raw = record['retry-after'] ?? record['Retry-After'];
   }
 
   if (typeof raw !== 'string' && typeof raw !== 'number') {
@@ -176,36 +300,101 @@ function parseRetryAfterMs(err: any): number | null {
   return null;
 }
 
+function createAbortError(signal: AbortSignal): unknown {
+  return signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+}
+
+function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  if (delayMs <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function withDriveRetry<T>(
   fn: () => Promise<T>,
-  options?: { maxRetries?: number; baseDelayMs?: number }
+  options?: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; label?: string }
 ): Promise<T> {
   const maxRetries = options?.maxRetries ?? 5;
   const baseDelayMs = options?.baseDelayMs ?? 500;
+  const signal = options?.signal;
+  const operation = options?.label ?? null;
 
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+
     try {
       return await fn();
     } catch (err) {
-      if (attempt >= maxRetries || !isRetryableDriveError(err)) {
-        throw err;
-      }
-
+      const status = getDriveErrorStatus(err);
+      const reason = getDriveErrorReason(err);
+      const socketCode = getDriveErrorSocketCode(err);
       const retryAfterMs = parseRetryAfterMs(err);
-      if (retryAfterMs !== null && retryAfterMs > MAX_RETRY_AFTER_MS) {
+      const message = formatDriveErrorMessage(err);
+
+      const canRetry =
+        !signal?.aborted &&
+        attempt < maxRetries &&
+        isRetryableDriveError(err) &&
+        (retryAfterMs === null || retryAfterMs <= MAX_RETRY_AFTER_MS);
+
+      if (!canRetry) {
+        pushRetryErrorEvent({
+          timestamp: Date.now(),
+          operation,
+          attempt: attempt + 1,
+          maxRetries,
+          status,
+          reason,
+          socketCode,
+          retryAfterMs,
+          delayMs: null,
+          willRetry: false,
+          message,
+        });
         throw err;
       }
 
-      let delayMs: number;
+      let rawDelayMs: number;
       if (retryAfterMs === 0) {
-        delayMs = Math.round(baseDelayMs * (0.5 + Math.random() * 0.5));
+        rawDelayMs = Math.round(baseDelayMs * (0.5 + Math.random() * 0.5));
       } else if (retryAfterMs !== null) {
-        delayMs = retryAfterMs;
+        rawDelayMs = retryAfterMs;
       } else {
-        delayMs = Math.round(baseDelayMs * Math.pow(2, attempt) * (0.75 + Math.random() * 0.5));
+        rawDelayMs = Math.round(baseDelayMs * Math.pow(2, attempt) * (0.75 + Math.random() * 0.5));
       }
 
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const delayMs = scaleDriveDelayMs(rawDelayMs);
+      pushRetryErrorEvent({
+        timestamp: Date.now(),
+        operation,
+        attempt: attempt + 1,
+        maxRetries,
+        status,
+        reason,
+        socketCode,
+        retryAfterMs,
+        delayMs,
+        willRetry: true,
+        message,
+      });
+
+      await sleepWithAbort(delayMs, signal);
     }
   }
 }

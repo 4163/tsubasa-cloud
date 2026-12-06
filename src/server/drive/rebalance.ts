@@ -35,6 +35,15 @@ export class RebalanceBusyError extends Error {
 
 const activeRebalanceAccounts = new Set<string>();
 
+export function getActiveRebalanceAccountsSnapshot(): string[] {
+  return Array.from(activeRebalanceAccounts);
+}
+
+export function resetRebalanceStateForTests(): void {
+  activeRebalanceAccounts.clear();
+  _rebalanceCommitStmts = null;
+}
+
 function assertAccountsNotBusy(sourceAccountId: string, targetAccountId: string): void {
   if (activeRebalanceAccounts.has(sourceAccountId) || activeRebalanceAccounts.has(targetAccountId)) {
     throw new RebalanceBusyError();

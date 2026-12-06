@@ -50,6 +50,21 @@ const OUTBOX_DRAIN_BEFORE_REMOVE_MS = 30_000;
 const activeEvacuationJobs = new Map<string, Promise<AccountEvacuationResult>>();
 const cancelledEvacuationJobs = new Set<string>();
 
+export function getAccountEvacuateDebugSnapshot(): {
+  activeJobIds: string[];
+  cancelledJobIds: string[];
+} {
+  return {
+    activeJobIds: Array.from(activeEvacuationJobs.keys()),
+    cancelledJobIds: Array.from(cancelledEvacuationJobs),
+  };
+}
+
+export function resetAccountEvacuateStateForTests(): void {
+  activeEvacuationJobs.clear();
+  cancelledEvacuationJobs.clear();
+}
+
 export class EvacuationInProgressError extends Error {
   readonly code = 'EVACUATION_IN_PROGRESS' as const;
   readonly jobId: string;

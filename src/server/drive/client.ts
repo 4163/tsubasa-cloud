@@ -1,14 +1,42 @@
-import { google, type drive_v3 } from 'googleapis';
+import type { drive_v3 } from 'googleapis';
 import type { OAuth2Client } from 'google-auth-library';
 import { authPool } from './auth.js';
-import { isAuthInvalidError, withDriveRetry } from './errors.js';
+import { createDriveClient, getDriveEndpointBaseUrl, scaleDriveDelayMs } from './endpoint.js';
+import { formatDriveErrorMessage, isAuthInvalidError, withDriveRetry } from './errors.js';
 import { db } from '../db/index.js';
 import { accounts } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 
-const driveClientCache = new WeakMap<OAuth2Client, drive_v3.Drive>();
+export interface AccountSyncErrorEntry {
+  message: string;
+  timestamp: number;
+}
 
-export async function markAccountSyncError(accountId: string): Promise<void> {
+let driveClientCache = new WeakMap<OAuth2Client, { endpoint: string | null; drive: drive_v3.Drive }>();
+const lastSyncErrors = new Map<string, AccountSyncErrorEntry>();
+
+export function recordAccountSyncError(accountId: string, err: unknown): void {
+  const message = err !== undefined ? formatDriveErrorMessage(err) : 'Account sync error';
+  lastSyncErrors.set(accountId, {
+    message: message || 'Account sync error',
+    timestamp: Date.now(),
+  });
+}
+
+export function clearAccountSyncError(accountId: string): void {
+  lastSyncErrors.delete(accountId);
+}
+
+export function getLastSyncErrorsSnapshot(): Record<string, AccountSyncErrorEntry> {
+  const snapshot: Record<string, AccountSyncErrorEntry> = {};
+  for (const [accountId, entry] of lastSyncErrors) {
+    snapshot[accountId] = { ...entry };
+  }
+  return snapshot;
+}
+
+export async function markAccountSyncError(accountId: string, err?: unknown): Promise<void> {
+  recordAccountSyncError(accountId, err);
   await db
     .update(accounts)
     .set({ syncState: 'error', updatedAt: new Date() })
@@ -18,11 +46,17 @@ export async function markAccountSyncError(accountId: string): Promise<void> {
 const RECENT_DELETION_COOLDOWN_MS = 15_000;
 const recentDeletionUntilMs = new Map<string, number>();
 
+export function resetClientStateForTests(): void {
+  driveClientCache = new WeakMap();
+  recentDeletionUntilMs.clear();
+  lastSyncErrors.clear();
+}
+
 export function markAccountQuotaDecreased(
   accountId: string,
   cooldownMs = RECENT_DELETION_COOLDOWN_MS
 ): void {
-  recentDeletionUntilMs.set(accountId, Date.now() + cooldownMs);
+  recentDeletionUntilMs.set(accountId, Date.now() + scaleDriveDelayMs(cooldownMs));
 }
 
 export async function refreshAccountLiveQuota(accountId: string): Promise<number | null> {
@@ -33,10 +67,12 @@ export async function refreshAccountLiveQuota(accountId: string): Promise<number
   const drive = getDriveClient(accountId);
   let aboutRes: { data: drive_v3.Schema$About };
   try {
-    aboutRes = await withDriveRetry(() => drive.about.get({ fields: 'storageQuota' }));
+    aboutRes = await withDriveRetry(() => drive.about.get({ fields: 'storageQuota' }), {
+      label: 'client.refreshAccountLiveQuota',
+    });
   } catch (err) {
     if (isAuthInvalidError(err)) {
-      await markAccountSyncError(accountId);
+      await markAccountSyncError(accountId, err);
     }
     throw err;
   }
@@ -90,12 +126,14 @@ export function getDriveClient(clientOrId: string | OAuth2Client): drive_v3.Driv
     throw new Error(`Account ${String(clientOrId)} not found in auth pool`);
   }
 
-  let cached = driveClientCache.get(authClient);
-  if (!cached) {
-    cached = google.drive({ version: 'v3', auth: authClient });
-    driveClientCache.set(authClient, cached);
+  const endpoint = getDriveEndpointBaseUrl();
+  const cached = driveClientCache.get(authClient);
+  if (cached && cached.endpoint === endpoint) {
+    return cached.drive;
   }
-  return cached;
+  const drive = createDriveClient(authClient);
+  driveClientCache.set(authClient, { endpoint, drive });
+  return drive;
 }
 
 export async function getAccessToken(accountId: string): Promise<string> {

@@ -57,6 +57,21 @@ const COPY_CONCURRENCY = 4;
 const activeCrossPoolMoveJobs = new Map<string, Promise<CrossPoolMoveResult>>();
 const cancelledCrossPoolMoveJobs = new Set<string>();
 
+export function getCrossPoolMoveDebugSnapshot(): {
+  activeJobIds: string[];
+  cancelledJobIds: string[];
+} {
+  return {
+    activeJobIds: Array.from(activeCrossPoolMoveJobs.keys()),
+    cancelledJobIds: Array.from(cancelledCrossPoolMoveJobs),
+  };
+}
+
+export function resetCrossPoolMoveStateForTests(): void {
+  activeCrossPoolMoveJobs.clear();
+  cancelledCrossPoolMoveJobs.clear();
+}
+
 export interface CrossPoolMoveTarget {
   kind?: 'file' | 'folder';
   id?: string;

@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { accounts } from '../db/schema.js';
 import { authPool } from './auth.js';
+import { markAccountSyncError } from './client.js';
 import { isSharePoolId } from './poolRegistry.js';
 import { hydrateAccount } from './accountHydration.js';
 import { isAuthInvalidError, runBoundedConcurrency } from './errors.js';
@@ -20,6 +21,14 @@ export interface AccountSyncStepResult {
 }
 
 const inFlightAccountSyncs = new Map<string, Promise<AccountSyncStepResult>>();
+
+export function getInFlightPoolSyncAccountsSnapshot(): string[] {
+  return Array.from(inFlightAccountSyncs.keys());
+}
+
+export function resetPoolSyncStateForTests(): void {
+  inFlightAccountSyncs.clear();
+}
 
 async function syncAccountSingleFlight(
   accountId: string,
@@ -128,7 +137,7 @@ export async function hydratePool1Startup(
     } catch (err) {
       if (isAuthInvalidError(err)) {
         try {
-          await db.update(accounts).set({ syncState: 'error' }).where(eq(accounts.id, accountId));
+          await markAccountSyncError(accountId, err);
         } catch {}
       }
       console.warn(
@@ -179,7 +188,7 @@ export async function syncAllAccounts(poolId = 1): Promise<{
     } catch (err) {
       if (isAuthInvalidError(err)) {
         try {
-          await db.update(accounts).set({ syncState: 'error' }).where(eq(accounts.id, accountId));
+          await markAccountSyncError(accountId, err);
         } catch {}
       }
       errors.push({

@@ -251,6 +251,14 @@ function loadOccupiedTopSegments(sharePoolId: number | null): Set<string> {
 
 export const inFlightBatchFolderNames = new Set<string>();
 
+export function getInFlightShareBatchFolderNamesSnapshot(): string[] {
+  return Array.from(inFlightBatchFolderNames);
+}
+
+export function resetSharePlannerStateForTests(): void {
+  inFlightBatchFolderNames.clear();
+}
+
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }

@@ -4,6 +4,7 @@ import { db, sqlite, bumpPoolRevision } from '../db/index.js';
 import { accounts, files, type FileRecord } from '../db/schema.js';
 import { eq, and, sql } from 'drizzle-orm';
 import { getAccessToken, getDriveClient } from './client.js';
+import { buildDriveMediaDownloadUrl, buildDriveUploadFilesUrl } from './endpoint.js';
 import { isSharePoolId } from './poolRegistry.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
 import { allocateUniqueVirtualPath, displaceTrashedFileAtPath } from './operationsDb.js';
@@ -53,6 +54,14 @@ export interface ResumableSessionInfo {
 const SMALL_UPLOAD_MULTIPART_BYTES = 5 * 1024 * 1024;
 const VALID_RANGE_HEADER_RE = /^bytes=(?:\d+-\d*|\d*-\d+)(?:\s*,\s*(?:\d+-\d*|\d*-\d+))*$/i;
 const inFlightUploadPaths = new Map<string, string>();
+
+export function getTransferInFlightUploadPathsSnapshot(): string[] {
+  return Array.from(inFlightUploadPaths.keys()).sort();
+}
+
+export function resetTransferStateForTests(): void {
+  inFlightUploadPaths.clear();
+}
 
 function allocateKeepBothPath(poolId: number, basePath: string): string {
   const checkActiveStmt = sqlite.prepare(
@@ -242,7 +251,7 @@ async function createResumableSession(
   signal?: AbortSignal
 ): Promise<string> {
   const initRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,md5Checksum,sha256Checksum',
+    buildDriveUploadFilesUrl('resumable', 'id,name,size,md5Checksum,sha256Checksum'),
     {
       method: 'POST',
       signal,
@@ -358,7 +367,7 @@ export async function executeStreamingUpload(
       ]);
 
       uploadRes = await fetch(
-        'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,md5Checksum,sha256Checksum',
+        buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'),
         {
           method: 'POST',
           signal,
@@ -575,7 +584,7 @@ export async function getStreamingDownload(
   }
 
   const driveRes = await fetch(
-    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.driveFileId)}?alt=media`,
+    buildDriveMediaDownloadUrl(file.driveFileId),
     {
       headers,
       signal: options?.signal,

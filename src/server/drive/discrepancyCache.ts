@@ -8,6 +8,27 @@ export const inFlightScans = new Map<string, Promise<DiscrepancyReport>>();
 export const scanGenerationByAccount = new Map<string, number>();
 export const driveFileParentsCache = new Map<string, string[]>();
 
+export interface DiscrepancyCacheDebugSnapshot {
+  cachedAccounts: string[];
+  inFlightScanAccounts: string[];
+  parentsCacheSize: number;
+}
+
+export function getDiscrepancyCacheDebugSnapshot(): DiscrepancyCacheDebugSnapshot {
+  return {
+    cachedAccounts: Array.from(discrepancyCache.keys()),
+    inFlightScanAccounts: Array.from(inFlightScans.keys()),
+    parentsCacheSize: driveFileParentsCache.size,
+  };
+}
+
+export function resetDiscrepancyCacheStateForTests(): void {
+  discrepancyCache.clear();
+  inFlightScans.clear();
+  scanGenerationByAccount.clear();
+  driveFileParentsCache.clear();
+}
+
 export function bumpScanGeneration(accountId?: string): void {
   if (accountId) {
     scanGenerationByAccount.set(accountId, (scanGenerationByAccount.get(accountId) ?? 0) + 1);

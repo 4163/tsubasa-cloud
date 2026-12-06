@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { google } from 'googleapis';
 import type { OAuth2Client, Credentials } from 'google-auth-library';
 import dotenv from 'dotenv';
 import { renameAccountInDb } from '../db/index.js';
 import { resolveOAuthsDir } from '../paths.js';
 import { getDefaultAuthCallbackUrl } from '../ports.js';
+import { buildOAuth2DesktopProbeUrl, createOAuth2Client } from './endpoint.js';
 
 export function safeRenameFile(srcPath: string, destPath: string): void {
   const resolvedSrc = path.resolve(srcPath);
@@ -69,6 +69,13 @@ export interface AccountAuthRecord {
   config: AccountCredentials;
   client: OAuth2Client;
   authorized: boolean;
+}
+
+export interface AuthPoolDebugSnapshot {
+  accountIds: string[];
+  authorizedAccountIds: string[];
+  hasScanned: boolean;
+  watching: boolean;
 }
 
 const SCOPES = [
@@ -252,6 +259,28 @@ class AuthPool {
       this.watcher.close();
       this.watcher = null;
     }
+  }
+
+  public getDebugSnapshot(): AuthPoolDebugSnapshot {
+    const accountIds = Array.from(this.pool.keys()).sort();
+    const authorizedAccountIds = accountIds.filter((id) => this.pool.get(id)?.authorized);
+    return {
+      accountIds,
+      authorizedAccountIds,
+      hasScanned: this.hasScanned,
+      watching: this.watcher !== null,
+    };
+  }
+
+  public resetForTests(): void {
+    this.stopWatching();
+    this.pool.clear();
+    this.preferredPools.clear();
+    this.fileCache.clear();
+    this.hasScanned = false;
+    this.readOnlyMode = false;
+    this.tokenWriteQueues = new WeakMap();
+    this.handlingCallbackRecords = new WeakSet();
   }
 
   public scan(options?: { readOnly?: boolean }): Map<string, AccountAuthRecord> {
@@ -476,7 +505,7 @@ class AuthPool {
 
   private registerAccount(cred: AccountCredentials): AccountAuthRecord {
     const defaultRedirect = cred.redirectUris[0] || getDefaultAuthCallbackUrl();
-    const oauth2Client = new google.auth.OAuth2(cred.clientId, cred.clientSecret, defaultRedirect);
+    const oauth2Client = createOAuth2Client(cred.clientId, cred.clientSecret, defaultRedirect);
 
     const record: AccountAuthRecord = {
       config: cred,
@@ -635,7 +664,7 @@ class AuthPool {
     }
 
     const client = redirectUri
-      ? new google.auth.OAuth2(record.config.clientId, record.config.clientSecret, redirectUri)
+      ? createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri)
       : record.client;
 
     return client.generateAuthUrl({
@@ -657,7 +686,7 @@ class AuthPool {
     }
 
     const client = redirectUri
-      ? new google.auth.OAuth2(record.config.clientId, record.config.clientSecret, redirectUri)
+      ? createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri)
       : record.client;
 
     this.handlingCallbackRecords.add(record);
@@ -825,7 +854,7 @@ class AuthPool {
 
 export async function verifyDesktopAppClientId(clientId: string): Promise<{ isDesktop: boolean; error?: string }> {
   const probeUri = 'http://127.0.0.1:54321/tsubasa-probe';
-  const probeUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${encodeURIComponent(probeUri)}&response_type=code&scope=email`;
+  const probeUrl = buildOAuth2DesktopProbeUrl(clientId, probeUri);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
@@ -871,4 +900,12 @@ export async function verifyDesktopAppClientId(clientId: string): Promise<{ isDe
 }
 
 export const authPool = new AuthPool();
+
+export function getAuthPoolDebugSnapshot(): AuthPoolDebugSnapshot {
+  return authPool.getDebugSnapshot();
+}
+
+export function resetAuthPoolForTests(): void {
+  authPool.resetForTests();
+}
 

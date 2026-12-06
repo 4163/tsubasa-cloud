@@ -324,7 +324,7 @@ export async function retargetRemoteRootFolder(
   clearRemoteFolderCache(rootFolderId);
 }
 
-const ensureRootFolderQueues = new WeakMap<drive_v3.Drive, Promise<unknown>>();
+let ensureRootFolderQueues = new WeakMap<drive_v3.Drive, Promise<unknown>>();
 
 export function ensureRootFolder(
   drive: drive_v3.Drive,
@@ -447,6 +447,15 @@ async function ensureRootFolderInternal(
 }
 
 const inFlightRootFolderIds = new Map<string, Promise<string>>();
+
+export function getInFlightRootFolderAccountsSnapshot(): string[] {
+  return Array.from(inFlightRootFolderIds.keys());
+}
+
+export function resetRemoteTreeStateForTests(): void {
+  inFlightRootFolderIds.clear();
+  ensureRootFolderQueues = new WeakMap();
+}
 
 export async function getAccountRootFolderId(accountId: string): Promise<string> {
   const existing = inFlightRootFolderIds.get(accountId);

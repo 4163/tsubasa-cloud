@@ -19,6 +19,10 @@ import {
   resetQuotaStateForTests,
 } from '../storage/quota.js';
 import {
+  getDriveDebugState,
+  type DriveDebugState,
+} from '../drive/debugState.js';
+import {
   getActiveInstanceLeaseSnapshot,
   resetActiveInstanceLeaseForTests,
 } from './instance.js';
@@ -32,7 +36,7 @@ export interface DebugStateResponse {
     writerLock: Record<string, unknown> | null;
     sqlite: { userVersion: number; journalMode: string; totalChanges: number; walBytes: number };
   };
-  drive: Record<string, unknown> | null;
+  drive: DriveDebugState;
 }
 
 function readWalBytes(): number {
@@ -63,7 +67,7 @@ export function buildDebugState(): DebugStateResponse {
         walBytes: readWalBytes(),
       },
     },
-    drive: null,
+    drive: getDriveDebugState(),
   };
 }
 

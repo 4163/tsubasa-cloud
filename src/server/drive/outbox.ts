@@ -1,7 +1,9 @@
 import { sqlite } from '../db/index.js';
 import { getDriveClient } from './client.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
+import { scaleDriveDelayMs } from './endpoint.js';
 import {
+  formatDriveErrorMessage,
   getDriveErrorStatus,
   isAuthInvalidError,
   isDriveNotFoundError,
@@ -10,6 +12,7 @@ import {
 } from './errors.js';
 import { executeOutboxItem } from './outboxExecutors.js';
 import {
+  getBlockedOutboxTargetsSnapshot,
   getStmts,
   insertOutboxEntries,
   ITEM_BATCH_CONCURRENCY,
@@ -17,6 +20,7 @@ import {
   notifyAccountDrainWaitersIfIdle,
   registerOutboxDrainTriggers,
   selectNextReadyForAccount,
+  type BlockedOutboxTarget,
   type EnqueueOutboxEntry,
   type PendingDriveSyncRow,
 } from './outboxQueue.js';
@@ -96,10 +100,11 @@ function isPermanentOutboxError(err: unknown): boolean {
 }
 
 function computeNextRetryAt(attempts: number): number {
-  const backoffMs = Math.min(
+  const rawBackoffMs = Math.min(
     300_000,
     2_000 * (2 ** (attempts - 1)) * (0.8 + Math.random() * 0.4)
   );
+  const backoffMs = scaleDriveDelayMs(rawBackoffMs);
   return Math.round(Date.now() + backoffMs);
 }
 
@@ -180,6 +185,35 @@ export function stopOutboxWorker(): void {
   }
 }
 
+export interface OutboxDebugSnapshot {
+  workerStopped: boolean;
+  drainActive: boolean;
+  drainTimerAt: number | null;
+  activeAccountDrains: string[];
+  blockedTargets: BlockedOutboxTarget[];
+}
+
+export function getOutboxDebugSnapshot(): OutboxDebugSnapshot {
+  return {
+    workerStopped,
+    drainActive: activeDrainPromise !== null,
+    drainTimerAt: Number.isFinite(drainTimerAt) ? drainTimerAt : null,
+    activeAccountDrains: Array.from(activeAccountDrains.keys()),
+    blockedTargets: getBlockedOutboxTargetsSnapshot(),
+  };
+}
+
+export function resetOutboxStateForTests(): void {
+  stopOutboxWorker();
+  workerStopped = false;
+  drainRequestedDuringRun = false;
+  activeDrainPromise = null;
+  activeAccountDrains.clear();
+  accountDrainRescanRequested.clear();
+  stopListeners.clear();
+  standaloneStmts = null;
+}
+
 async function drainPendingDriveSync(): Promise<void> {
   if (workerStopped) {
     return;
@@ -232,7 +266,7 @@ async function drainPendingDriveSync(): Promise<void> {
       }
 
       const nextAttempts = row.attempts + 1;
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = formatDriveErrorMessage(err);
 
       if (isPermanentOutboxError(err) || nextAttempts >= MAX_OUTBOX_ATTEMPTS) {
         console.error(
@@ -351,7 +385,7 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
           stmts.deleteById.run(row.id);
         } catch (err) {
           const nextAttempts = row.attempts + 1;
-          const errMsg = err instanceof Error ? err.message : String(err);
+          const errMsg = formatDriveErrorMessage(err);
 
           if (isPermanentOutboxError(err) || nextAttempts >= MAX_OUTBOX_ATTEMPTS) {
             console.error(

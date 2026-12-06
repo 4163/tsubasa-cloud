@@ -15,6 +15,7 @@ import {
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
 import { getAccessToken, getDriveClient } from './client.js';
+import { buildDriveUploadFilesUrl } from './endpoint.js';
 import { ItemNotFoundError, validateItemName } from './errors.js';
 import { normalizeMd5 } from './jobHelpers.js';
 import { ensureRemoteFolderHierarchy } from './mirror.js';
@@ -176,6 +177,50 @@ const chunkBudgetWaiters: Array<{
 
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const DRIVE_308_RANGE_RE = /bytes=\d+-(\d+)/i;
+
+export interface ResumableUploadDebugSnapshot {
+  inFlightUploadPaths: string[];
+  inFlightChunkBytesTotal: number;
+  chunkBudgetWaiterCount: number;
+  activeUploadReservations: Record<string, string>;
+  activeHashJobIds: string[];
+}
+
+export function getResumableUploadDebugSnapshot(): ResumableUploadDebugSnapshot {
+  const reservations: Record<string, string> = {};
+  for (const [jobId, entry] of activeUploadReservations) {
+    reservations[jobId] = entry.inFlightKey;
+  }
+  return {
+    inFlightUploadPaths: Array.from(inFlightUploadPaths.keys()).sort(),
+    inFlightChunkBytesTotal,
+    chunkBudgetWaiterCount: chunkBudgetWaiters.length,
+    activeUploadReservations: reservations,
+    activeHashJobIds: Array.from(activeUploadHashes.keys()).sort(),
+  };
+}
+
+export function resetResumableUploadStateForTests(): void {
+  for (const res of activeUploadReservations.values()) {
+    try {
+      res.releaseCapacity();
+    } catch {
+      // Ignore release errors during test state teardown.
+    }
+  }
+  activeUploadReservations.clear();
+  activeUploadHashes.clear();
+  inFlightUploadPaths.clear();
+  recordedTransferBytesByJob.clear();
+  jobChunkChains.clear();
+  inFlightChunkBytesTotal = 0;
+
+  const pendingWaiters = chunkBudgetWaiters.splice(0, chunkBudgetWaiters.length);
+  for (const waiter of pendingWaiters) {
+    waiter.cleanup?.();
+    waiter.reject(new Error('Resumable upload state reset for tests'));
+  }
+}
 
 function drainChunkBudgetWaiters(): void {
   while (chunkBudgetWaiters.length > 0) {
@@ -704,7 +749,7 @@ export async function executeVerifiedSmallUpload(
     ]);
 
     const uploadRes = await fetch(
-      'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,size,md5Checksum,sha256Checksum',
+      buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'),
       {
         method: 'POST',
         signal,
@@ -789,7 +834,7 @@ async function openDriveResumableSession(params: {
   };
 
   const initRes = await fetch(
-    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,size,md5Checksum,sha256Checksum',
+    buildDriveUploadFilesUrl('resumable', 'id,name,size,md5Checksum,sha256Checksum'),
     {
       method: 'POST',
       signal: params.signal,

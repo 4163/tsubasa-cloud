@@ -176,6 +176,10 @@ export function getStmts() {
   return cachedStmts;
 }
 
+export function resetOperationsDbStmtsForTests(): void {
+  cachedStmts = null;
+}
+
 export function getRelevantPoolAccountIds(poolId: number, extraAccountIds: Iterable<string>): Set<string> {
   const rows = getStmts().selectPoolAccountsWithRoot.all(poolId) as Array<{ id: string }>;
   const accountIds = new Set<string>(rows.map((row) => row.id));

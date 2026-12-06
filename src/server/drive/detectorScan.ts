@@ -4,6 +4,7 @@ import { db, sqlite } from '../db/index.js';
 import { accounts, files, type Account, type FileRecord } from '../db/schema.js';
 import { eq, and } from 'drizzle-orm';
 import { getDriveClient } from './client.js';
+import { scaleDriveDelayMs } from './endpoint.js';
 import { resolvePoolDriveFolderName } from './poolRegistry.js';
 import { CLEARED_TSUBASA_APP_PROPERTIES, buildTsubasaAppProperties } from './appProperties.js';
 import { resolveRemoteFolderTree } from './remoteTree.js';
@@ -214,6 +215,17 @@ function getSelectIdOwnerStmt() {
   return _selectIdOwnerStmt as any;
 }
 
+export function resetDetectorScanStmtsForTests(): void {
+  _upsertPendingDriveSyncStmt = null;
+  _deletePendingDriveSyncStmt = null;
+  _markPendingDriveSyncFailedStmt = null;
+  _selectActiveByPathStmt = null;
+  _selectIdByDriveIdStmt = null;
+  _deleteByDriveIdStmt = null;
+  _deleteByIdStmt = null;
+  _selectIdOwnerStmt = null;
+}
+
 export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): string {
   const {
     poolId,
@@ -325,6 +337,7 @@ export function commitIndexedFileTx(params: CommitIndexedFileParams): string {
 
 export async function stampAcceptedAppProperties(accountId: string, stamps: AppPropertyStamp[]): Promise<void> {
   let anyFailed = false;
+  const retryDelayMs = scaleDriveDelayMs(PENDING_SYNC_RETRY_DELAY_MS);
   try {
     const drive = getDriveClient(accountId);
     await runBoundedConcurrency(stamps, DRIVE_BATCH_CONCURRENCY, async (stamp) => {
@@ -346,7 +359,7 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
         const message = err instanceof Error ? err.message : String(err);
         getMarkPendingDriveSyncFailedStmt().run(
           message,
-          Date.now() + PENDING_SYNC_RETRY_DELAY_MS,
+          Date.now() + retryDelayMs,
           accountId,
           stamp.driveFileId
         );
@@ -356,18 +369,18 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
       }
     });
     if (anyFailed) {
-      scheduleOutboxDrain(PENDING_SYNC_RETRY_DELAY_MS);
+      scheduleOutboxDrain(retryDelayMs);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    const nextRetryAt = Date.now() + PENDING_SYNC_RETRY_DELAY_MS;
+    const nextRetryAt = Date.now() + retryDelayMs;
     console.warn(`Failed to initialize Drive client for appProperties stamp (${accountId}):`, err);
     for (const stamp of stamps) {
       getMarkPendingDriveSyncFailedStmt().run(message, nextRetryAt, accountId, stamp.driveFileId);
       pendingAppPropertyDriveIds.delete(stamp.driveFileId);
     }
     if (stamps.length > 0) {
-      scheduleOutboxDrain(PENDING_SYNC_RETRY_DELAY_MS);
+      scheduleOutboxDrain(retryDelayMs);
     }
   }
 }

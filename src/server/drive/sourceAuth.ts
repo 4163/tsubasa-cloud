@@ -4,10 +4,11 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { google, type drive_v3 } from 'googleapis';
-import { OAuth2Client, type Credentials } from 'google-auth-library';
+import type { drive_v3 } from 'googleapis';
+import type { OAuth2Client, Credentials } from 'google-auth-library';
 import { resolveSourceTokensDir } from '../paths.js';
 import { extractEmailFromIdToken } from './auth.js';
+import { createDriveClient, createOAuth2Client } from './endpoint.js';
 
 export type SourceAuthScopeMode = 'drive' | 'drive.readonly';
 
@@ -440,11 +441,11 @@ export async function acquireSourceOAuthClient(
       (typeof cached.tokens.expiry_date === 'number' && cached.tokens.expiry_date > nowMs + 60_000));
 
   if (cached && isCacheUsable) {
-    const client = new OAuth2Client(config.clientId, config.clientSecret);
+    const client = createOAuth2Client(config.clientId, config.clientSecret);
     client.setCredentials(cached.tokens);
     attachTokenPersistence(client, cached);
     await client.getAccessToken();
-    const drive = google.drive({ version: 'v3', auth: client });
+    const drive = createDriveClient(client);
     return {
       client,
       drive,
@@ -458,7 +459,7 @@ export async function acquireSourceOAuthClient(
   const state = cacheKey;
   const loopback = await startLoopbackServer(state);
   try {
-    const client = new OAuth2Client(config.clientId, config.clientSecret, loopback.redirectUri);
+    const client = createOAuth2Client(config.clientId, config.clientSecret, loopback.redirectUri);
     const authUrl = client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'consent',
@@ -507,7 +508,7 @@ export async function acquireSourceOAuthClient(
     writeTokenRecordAtomic(tokenPath, record);
     attachTokenPersistence(client, record);
 
-    const drive = google.drive({ version: 'v3', auth: client });
+    const drive = createDriveClient(client);
     return {
       client,
       drive,
