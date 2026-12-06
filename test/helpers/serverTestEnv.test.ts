@@ -213,7 +213,9 @@ describe('serverTestEnv and server core contracts', () => {
       return (await res.json()) as DebugStateResponse;
     });
 
-    assert.equal(enabledPayload.drive, null);
+    assert.ok(enabledPayload.drive !== null);
+    assert.equal(typeof enabledPayload.drive.outbox.workerStopped, 'boolean');
+    assert.equal(Array.isArray(enabledPayload.drive.recentDriveErrors), true);
     assert.equal(enabledPayload.serverCore.sqlite.userVersion, CURRENT_SCHEMA_VERSION);
     assert.equal(enabledPayload.serverCore.sqlite.journalMode, 'wal');
     assert.equal(typeof enabledPayload.serverCore.sqlite.totalChanges, 'number');
@@ -257,7 +259,8 @@ describe('serverTestEnv and server core contracts', () => {
     assert.equal(beforeReset.serverCore.sqlite.journalMode, 'wal');
     assert.ok(beforeReset.serverCore.sqlite.totalChanges > 0);
     assert.ok(beforeReset.serverCore.sqlite.walBytes >= 0);
-    assert.equal(beforeReset.drive, null);
+    assert.ok(beforeReset.drive !== null);
+    assert.equal(typeof beforeReset.drive.outbox.workerStopped, 'boolean');
 
     let extraResetCalled = false;
     env.reset(() => {
@@ -367,5 +370,31 @@ describe('serverTestEnv and server core contracts', () => {
     assert.match(loggedText, /boom-500/);
     assert.match(loggedText, /\n\s+at\s+/);
     assert.ok(loggedText.includes(path.basename(fileURLToPath(import.meta.url))));
+  });
+});
+
+describe('repository database isolation guards', () => {
+  it('rejects createServerTestEnv() when homeDir is inside the repository root', async () => {
+    const repoRoot = getPackageRootDir();
+    await assert.rejects(
+      () => createServerTestEnv({ homeDir: repoRoot }),
+      /inside repository root/i
+    );
+    await assert.rejects(
+      () => createServerTestEnv({ homeDir: path.join(repoRoot, 'data') }),
+      /inside repository root/i
+    );
+  });
+
+  it('rejects createServerTestEnv() when cached db/index.ts points outside the new isolated homeDir', async () => {
+    const otherTempDir = createTempHomeDir('tsubasa-isolated-mismatch-');
+    try {
+      await assert.rejects(
+        () => createServerTestEnv({ homeDir: otherTempDir }),
+        /outside isolated test home/i
+      );
+    } finally {
+      await removeTempDir(otherTempDir);
+    }
   });
 });

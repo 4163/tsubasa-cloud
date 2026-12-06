@@ -4,7 +4,11 @@ import path from 'node:path';
 import type { CreateAppOptions } from '../../src/server/app.js';
 import type { DatabaseInstance } from '../../src/server/db/index.js';
 import type { StartedTsubasaServer, StartTsubasaServerOptions } from '../../src/server/index.js';
-import { setTsubasaHomeOverride } from '../../src/server/paths.js';
+import {
+  canonicalizePathForFingerprint,
+  getPackageRootDir,
+  setTsubasaHomeOverride,
+} from '../../src/server/paths.js';
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
 
 const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
@@ -122,18 +126,54 @@ export async function removeTempDir(dirPath: string): Promise<void> {
   }
 }
 
+function isPathInsideDir(targetPath: string, dirPath: string): boolean {
+  const canonicalTarget = canonicalizePathForFingerprint(targetPath);
+  const canonicalDir = canonicalizePathForFingerprint(dirPath).replace(/[\\/]+$/, '');
+  return canonicalTarget === canonicalDir || canonicalTarget.startsWith(`${canonicalDir}${path.sep}`);
+}
+
+function assertIsolatedPath(
+  targetPath: string,
+  expectedRoot: string | null,
+  repoRoot: string,
+  label: string
+): void {
+  if (targetPath === ':memory:') {
+    return;
+  }
+
+  if (isPathInsideDir(targetPath, repoRoot)) {
+    throw new Error(
+      `Refusing to use ${label} inside repository root (${targetPath}). Pass an isolated temp directory outside ${repoRoot}.`
+    );
+  }
+
+  if (expectedRoot !== null && !isPathInsideDir(targetPath, expectedRoot)) {
+    throw new Error(
+      `Refusing to use ${label} (${targetPath}) outside isolated test home (${expectedRoot}). Ensure no DB-backed module was imported before createServerTestEnv().`
+    );
+  }
+}
+
 export async function createServerTestEnv(
   options: CreateServerTestEnvOptions = {}
 ): Promise<ServerTestEnv> {
+  const repoRoot = getPackageRootDir();
   const homeDir = options.homeDir ? path.resolve(options.homeDir) : createTempHomeDir();
+  assertIsolatedPath(homeDir, null, repoRoot, 'test homeDir');
+
+  const callerPassedDbPath =
+    options.env !== undefined && Object.prototype.hasOwnProperty.call(options.env, 'TSUBASA_DB_PATH');
+  if (callerPassedDbPath && options.env?.TSUBASA_DB_PATH) {
+    assertIsolatedPath(options.env.TSUBASA_DB_PATH, null, repoRoot, 'TSUBASA_DB_PATH');
+  }
+
   fs.mkdirSync(homeDir, { recursive: true });
 
   const envOverrides: Record<string, string | undefined> = {
     TSUBASA_HOME: homeDir,
   };
 
-  const callerPassedDbPath =
-    options.env !== undefined && Object.prototype.hasOwnProperty.call(options.env, 'TSUBASA_DB_PATH');
   if (!callerPassedDbPath) {
     envOverrides.TSUBASA_DB_PATH = undefined;
   }
@@ -165,6 +205,12 @@ export async function createServerTestEnv(
       import('../../src/server/index.js'),
       import('../../src/server/routes/debug.js'),
     ]);
+    assertIsolatedPath(
+      dbModule.dbPath,
+      callerPassedDbPath ? null : homeDir,
+      repoRoot,
+      'SQLite dbPath'
+    );
     initModule.initializeDatabase();
   } catch (err) {
     setTsubasaHomeOverride(undefined);
@@ -211,6 +257,12 @@ export async function createServerTestEnv(
   }
 
   function truncateTables(): void {
+    assertIsolatedPath(
+      dbPath,
+      callerPassedDbPath ? null : homeDir,
+      repoRoot,
+      'SQLite dbPath'
+    );
     const fkWasEnabled = Boolean(sqlite.pragma('foreign_keys', { simple: true }));
     sqlite.pragma('foreign_keys = OFF');
     try {
