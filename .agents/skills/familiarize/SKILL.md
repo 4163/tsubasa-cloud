@@ -1,12 +1,27 @@
 ---
 name: familiarize
 description: Use at the very start of a session to familiarize yourself with this repository before proceeding with actual work.
-argument-hint: "<low|docs|skim|surface|normal> [task to prepare for]"
+argument-hint: "<low|docs|skim|surface> [task to prepare for]"
 ---
 
 # Familiarize
 
-Three tiers control how deep you go. The user specifies the tier, or you infer it from the request. Default is docs level.
+Orient yourself to this repository at one of two depth tiers, then keep the session title aligned with active work instead of leaving a generic familiarization label. Default tier is docs level.
+
+## Workflow
+
+1. **Orient at the selected tier.** Match the tier the user named, or infer it from the request (`Low / docs` by default). Follow the tier rules and stopping boundaries below.
+2. **Replace the familiarization title on the first real task.** Rename the session to match the first real task as soon as the user gives one, whether included with `/familiarize` or sent in a later prompt. A scoped familiarization alone does not count as a task.
+3. **Roll the session title forward.** When a task finishes and a new one starts, or when the user asks to update the title, rename the session to `<previous> -> <current>`, keeping at most the latest two tasks and dropping older ones.
+
+## Session renaming
+
+Use whatever programmatic session or thread rename capability the active runtime exposes:
+
+- **Native rename tool, skill, or API.** Call the active runtime's rename mechanism directly, such as a built-in tool, MCP tool, CLI command, or local conversation API. Examples:
+  - Antigravity: `conversations` skill (`ConversationService/UpdateConversation` on `$ANTIGRAVITY_CONVERSATION_ID` with `annotations.title`).
+  - Codex: `mcp__codex_app__set_thread_title({ title })` (omit `threadId` to rename the current thread).
+- **Unsupported runtimes.** Skip renaming quietly. Never use ad-hoc workarounds, invent commands, or ask the user to rename the session manually.
 
 ## Tiers
 
@@ -34,22 +49,3 @@ Read guidelines (everything in Low) plus a surface-level pass over the codebase.
 - Skim client and server entry points (`src/client/main.tsx`, `src/server/index.ts`, `src/server/app.ts`), but do not open storage engines or trace RPC handlers.
 
 Do not use subagents.
-
-### Normal
-
-Everyday orientation. Rules plus layout plus who owns what.
-
-- Build on the lower tiers. Docs holds the guidelines, skim holds the layout, configs, and entry points.
-- Read top-level client and server definitions only as far as skim has not covered.
-- Note the conventions in place: local-first SQLite reads, zero-copy streaming, compile-time StyleX styling, TanStack Virtual lists, and 512 MB buffer headroom. New work fits the codebase, not the other way around.
-- Stop at module doors. Do not open individual placement algorithms (`placement.ts`), delta sync routines (`delta.ts`), or database init scripts (`init.ts`). Do not trace call chains or data flow. Depth beyond this is task-scoped.
-
-## Subagents
-
-If the harness supports subagents, delegate parts of the Normal tier to run in parallel (directory mapping, manifest reading, subsystem exploration). Have each subagent report a short summary, not raw output.
-
-If the harness does not support subagents, do the work yourself. Never use any pseudo subagents skill as a substitute.
-
-## Session title
-
-If the harness supports session renaming, replace the familiarization title on the first real task and periodically update it as tasks finish or scope shifts. Keep at most the latest two tasks or scopes (`<previous> -> <current>`).
