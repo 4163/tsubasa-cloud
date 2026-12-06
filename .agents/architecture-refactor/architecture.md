@@ -133,7 +133,7 @@ flowchart TD
 
 ## 4. Intra-layer import-ban matrix (`dependency-cruiser`)
 
-Cross-layer rules live in [static-guardrails-and-layout.md](static-guardrails-and-layout.md). The rules below enforce strict internal DAGs within each layer.
+Cross-layer rules live in [guardrails.md](guardrails.md). The rules below enforce strict internal DAGs within each layer.
 
 | Layer | Rule scope | Forbidden imports | Rationale |
 | --- | --- | --- | --- |
@@ -184,7 +184,7 @@ Cross-layer rules live in [static-guardrails-and-layout.md](static-guardrails-an
 
 ## 6. `validate-changes` quality ledger (Branch Goal 2)
 
-Timer patches (6, incl. `site/src/theme.ts:292-295`), localized `any` casts (48 -> 0), and comment hygiene live in [static-guardrails-and-layout.md](static-guardrails-and-layout.md).
+Timer patches (6, incl. `site/src/theme.ts:292-295`), localized `any` casts (48 -> 0), and comment hygiene live in [guardrails.md](guardrails.md).
 
 - **Boundary reach-ins to eliminate:**
   - CLI -> Server: [auth.ts](../../src/cli/commands/auth.ts#L6) (`resolveOAuthsDir` -> expose `oauthsDir` on `CliTransport`), [ops.ts](../../src/cli/commands/ops.ts#L1373) (`sqlite.backup`), and [auth.ts](../../src/cli/commands/auth.ts#L443) (`authPool.handleCallback`) -> route through `transport.ts`.

@@ -1,6 +1,6 @@
 # Runtime verification skill and comment-hygiene blueprints
 
-Concrete design for two Antigravity skills tailored to Tsubasa~ Cloud, adapted from Lauren Tan's upstream patterns ([sources/upstream-skills/create-verification-skill/SKILL.md](sources/upstream-skills/create-verification-skill/SKILL.md) and [sources/upstream-skills/no-comments/SKILL.md](sources/upstream-skills/no-comments/SKILL.md)) with zero Cursor-only dependencies.
+Concrete design for two Antigravity skills tailored to Tsubasa~ Cloud, adapted from Lauren Tan's upstream patterns ([reference/sources/upstream-skills/create-verification-skill/SKILL.md](reference/sources/upstream-skills/create-verification-skill/SKILL.md) and [reference/sources/upstream-skills/no-comments/SKILL.md](reference/sources/upstream-skills/no-comments/SKILL.md)) with zero Cursor-only dependencies.
 
 ## 1. Tsubasa~ Cloud user-POV feature map (7 features)
 
@@ -45,11 +45,11 @@ Installed at the Antigravity skill path `.agents/skills/verify-tsubasa/SKILL.md`
 
 ## 3. Standalone Tsubasa~ Cloud adaptation of `no-comments`
 
-The upstream skill ([sources/upstream-skills/no-comments/SKILL.md](sources/upstream-skills/no-comments/SKILL.md)) depends on Cursor-internal agents and skills (`comment-sicko`, `poteto-mode`, `/why`, `/architect`, `principle-fix-root-causes`, `principle-redesign-from-first-principles`). Install a standalone Tsubasa-native version at `.agents/skills/no-comments/SKILL.md` aligned with [AGENTS.md](../../.agents/AGENTS.md#L6) and [unslop/SKILL.md](../../.agents/skills/unslop/SKILL.md):
+The upstream skill ([reference/sources/upstream-skills/no-comments/SKILL.md](reference/sources/upstream-skills/no-comments/SKILL.md)) depends on Cursor-internal agents and skills (`comment-sicko`, `poteto-mode`, `/why`, `/architect`, `principle-fix-root-causes`, `principle-redesign-from-first-principles`). Install a standalone Tsubasa-native version at `.agents/skills/no-comments/SKILL.md` aligned with [AGENTS.md](../../.agents/AGENTS.md#L6) and [unslop/SKILL.md](../../.agents/skills/unslop/SKILL.md):
 
 - **Trigger and scope:** Manual `/no-comments` invocation (or post-refactor cleanup) on explicit files or `git diff main...HEAD` plus the working tree.
 - **Fresh-eyes read-only pass (zero Cursor dependencies):** Run a fresh read-only subagent (`invoke_subagent`) or separate review pass over every comment and suppression (`@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, `eslint-disable`, `oxlint-disable`, `as any`) in scope, sorting each hit into exactly 3 buckets:
   1. **`Delete`:** Narration comments restating code, stale comments, decorative section banners, or workaround comments whose underlying workaround can be fixed cleanly inside the current diff.
-  2. **`Encode-then-Delete`:** Constraint comments (`do not remove`, `must stay in sync`, `keep in sync`, `IMPORTANT`, `never import X`) describing an internal Tsubasa~ Cloud invariant. Propose the cheapest concrete encoding (shared TypeScript constant/type, `oxlint`/`dependency-cruiser` rule, or targeted test from [e2e-audit/README.md](e2e-audit/README.md)), wait for user approval when interactive, encode it, and delete the comment.
+  2. **`Encode-then-Delete`:** Constraint comments (`do not remove`, `must stay in sync`, `keep in sync`, `IMPORTANT`, `never import X`) describing an internal Tsubasa~ Cloud invariant. Propose the cheapest concrete encoding (shared TypeScript constant/type, `oxlint`/`dependency-cruiser` rule, or targeted test from [e2e-specs.md](e2e-specs.md)), wait for user approval when interactive, encode it, and delete the comment.
   3. **`Keep-with-Proof`:** Only comments documenting an external boundary we cannot change, backed by explicit proof (Google Drive API 124-byte `appProperties` cap, 0-byte `Range` HTTP 416, Windows `fs.renameSync`/UIPI/drive-letter rules, Chromium Top-Layer `<dialog>` WAAPI behavior, `better-sqlite3` synchronous WAL locks). Delete ambiguous keeps; any kept comment must pass [unslop/SKILL.md](../../.agents/skills/unslop/SKILL.md).
 - **Guardrails:** Never widen edits beyond the requested scope, never bolt on symptom guards, and always report exact counts (`deleted`, `encoded`, `kept-with-proof`, `suppressions-removed`, `open-constraints`).
