@@ -47,6 +47,7 @@ const CONFLICT_CODES = new Set<string>([
   'SHARE_POOL_PROTECTED',
   'ITEM_EXISTS',
   'MOVE_CONFLICT',
+  'LOCAL_FILE_CHANGED',
   'ACCOUNT_POOL_LOCKED',
   'POOL_NOT_EMPTY',
   'CONFLICT',
@@ -65,6 +66,17 @@ const NOT_FOUND_CODES = new Set<string>([
   'ACCOUNT_NOT_FOUND',
   'FILE_NOT_FOUND',
 ]);
+
+export function defaultErrorCodeForHttpStatus(status: number): string {
+  if (status === 400 || status === 422) return 'VALIDATION_ERROR';
+  if (status === 401 || status === 403) return 'AUTH_ERROR';
+  if (status === 404) return 'NOT_FOUND';
+  if (status === 409 || status === 423) return 'CONFLICT';
+  if (status === 429) return 'QUOTA_EXCEEDED';
+  if (status === 507) return 'INSUFFICIENT_STORAGE';
+  if (status === 502 || status === 503 || status === 504) return 'UPSTREAM_ERROR';
+  return 'RUNTIME_ERROR';
+}
 
 export function mapErrorCodeToExitCode(code: string | undefined, httpStatus?: number): ExitCode {
   if (code) {
@@ -117,6 +129,53 @@ export class CliError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+export function buildCliErrorFromHttpResponse(
+  status: number,
+  bodyText: string,
+  fallbackMessage?: string,
+): CliError {
+  let record: Record<string, unknown> = {};
+  if (bodyText.length > 0) {
+    try {
+      const json: unknown = JSON.parse(bodyText);
+      if (isRecord(json) && !Array.isArray(json)) {
+        record = json;
+      } else {
+        record = { error: bodyText };
+      }
+    } catch {
+      record = { error: bodyText };
+    }
+  }
+
+  const code =
+    typeof record.code === 'string' && record.code.length > 0
+      ? record.code
+      : defaultErrorCodeForHttpStatus(status);
+  const message =
+    typeof record.error === 'string' && record.error.length > 0
+      ? record.error
+      : typeof record.message === 'string' && record.message.length > 0
+        ? record.message
+        : fallbackMessage ?? `Request failed with HTTP ${status}`;
+  const hint = typeof record.hint === 'string' && record.hint.length > 0 ? record.hint : null;
+  const details =
+    record.details !== undefined
+      ? record.details
+      : 'conflicts' in record || 'cleanCount' in record
+        ? {
+            ...(record.conflicts !== undefined ? { conflicts: record.conflicts } : {}),
+            ...(record.cleanCount !== undefined ? { cleanCount: record.cleanCount } : {}),
+          }
+        : null;
+
+  return new CliError(code, message, {
+    exitCode: mapErrorCodeToExitCode(code, status),
+    details,
+    hint,
+  });
 }
 
 export function toCliErrorEnvelope(
@@ -186,7 +245,7 @@ export function toCliErrorEnvelope(
     const inferredCode =
       rawCode ??
       (err.conflicts !== undefined ? 'MOVE_CONFLICT' : undefined) ??
-      'RUNTIME_ERROR';
+      (rawStatus !== undefined ? defaultErrorCodeForHttpStatus(rawStatus) : 'RUNTIME_ERROR');
     const exitCode = mapErrorCodeToExitCode(inferredCode, rawStatus);
 
     return {

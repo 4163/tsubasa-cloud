@@ -46,6 +46,13 @@ export function buildContentRangeHeader(start: number, end: number, totalBytes: 
   return `bytes ${start}-${end}/${totalBytes}`;
 }
 
+export function toZeroCopyUint8ArrayView(buf: Buffer): Uint8Array<ArrayBuffer> {
+  if (buf.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new Uint8Array(buf);
+}
+
 const HEX_32_REGEX = /^[0-9a-f]{32}$/i;
 const HEX_64_REGEX = /^[0-9a-f]{64}$/i;
 

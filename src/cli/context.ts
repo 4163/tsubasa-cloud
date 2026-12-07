@@ -1,8 +1,12 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { CliError, EXIT_CODES, mapErrorCodeToExitCode } from './lib/errors.js';
+import {
+  buildCliErrorFromHttpResponse,
+  CliError,
+  EXIT_CODES,
+} from './lib/errors.js';
 import { formatJsonlLine } from './lib/format.js';
-import { redactPayload } from './lib/redact.js';
+import { redactPayload, scrubEmailsInString } from './lib/redact.js';
 import { parseRemoteSelector } from './lib/selectors.js';
 import type { CliTransport } from './transport.js';
 
@@ -153,54 +157,7 @@ export async function throwHttpError(
   fallbackMessage?: string
 ): Promise<never> {
   const text = await response.text();
-  let parsed: Record<string, unknown> = {};
-  if (text.length > 0) {
-    try {
-      const json = JSON.parse(text);
-      if (typeof json === 'object' && json !== null) {
-        parsed = json as Record<string, unknown>;
-      } else {
-        parsed = { error: text };
-      }
-    } catch {
-      parsed = { error: text };
-    }
-  }
-
-  const code =
-    typeof parsed.code === 'string' && parsed.code.length > 0
-      ? parsed.code
-      : response.status === 404
-        ? 'NOT_FOUND'
-        : response.status === 409
-          ? 'CONFLICT'
-          : response.status === 401 || response.status === 403
-            ? 'AUTH_ERROR'
-            : response.status === 400
-              ? 'VALIDATION_ERROR'
-              : 'RUNTIME_ERROR';
-  const message =
-    typeof parsed.error === 'string' && parsed.error.length > 0
-      ? parsed.error
-      : typeof parsed.message === 'string' && parsed.message.length > 0
-        ? parsed.message
-        : fallbackMessage ?? `Request failed with HTTP ${response.status}`;
-  const hint = typeof parsed.hint === 'string' && parsed.hint.length > 0 ? parsed.hint : null;
-  const details =
-    parsed.details !== undefined
-      ? parsed.details
-      : 'conflicts' in parsed || 'cleanCount' in parsed
-        ? {
-            ...(parsed.conflicts !== undefined ? { conflicts: parsed.conflicts } : {}),
-            ...(parsed.cleanCount !== undefined ? { cleanCount: parsed.cleanCount } : {}),
-          }
-        : null;
-
-  throw new CliError(code, message, {
-    exitCode: mapErrorCodeToExitCode(code, response.status),
-    details,
-    hint,
-  });
+  throw buildCliErrorFromHttpResponse(response.status, text, fallbackMessage);
 }
 
 export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
@@ -259,7 +216,12 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token === '--local') {
-      flags.local = true;
+      // `audit --local` selects local SQLite audit mode rather than standalone transport.
+      if (args[0] === 'audit') {
+        args.push(token);
+      } else {
+        flags.local = true;
+      }
       continue;
     }
     if (token === '--help' || token === '-h') {
@@ -436,7 +398,11 @@ export function emitSuccess<T>(ctx: CliContext, data: T, humanText?: string): vo
     return;
   }
   if (humanText !== undefined) {
-    const normalized = humanText.endsWith('\n') || humanText.length === 0 ? humanText : `${humanText}\n`;
+    const safeHumanText = ctx.flags.showEmails ? humanText : scrubEmailsInString(humanText);
+    const normalized =
+      safeHumanText.endsWith('\n') || safeHumanText.length === 0
+        ? safeHumanText
+        : `${safeHumanText}\n`;
     ctx.stdout.write(normalized);
     return;
   }

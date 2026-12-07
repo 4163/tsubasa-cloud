@@ -228,6 +228,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       ],
       notes: [
         'Pass --pool <id|slug> to isolate local or remote audit results to one pool.',
+        'Place --local before `audit` to force standalone transport without HTTP probing (for example, `tsubasa --local audit --remote`).',
       ],
     },
     {

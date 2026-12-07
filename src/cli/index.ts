@@ -282,6 +282,8 @@ async function main(): Promise<void> {
             local: flags.local,
             write: isWriteCommand(command, subArgs, flags),
             noWaitOutbox: flags.noWaitOutbox,
+            json: flags.json,
+            quiet: flags.quiet,
           });
 
     const ctx: CliContext = {

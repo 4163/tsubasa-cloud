@@ -933,8 +933,9 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
       }>(`/api/sync/outbox/${encodeURIComponent(entryId)}${qs}`, {
         method: 'DELETE',
       });
-      if (res.warning && !ctx.flags.json) {
-        ctx.stderr.write(`Warning: ${res.warning}\n`);
+      if (res.warning && !ctx.flags.json && !ctx.flags.quiet) {
+        const safeWarning = ctx.flags.showEmails ? res.warning : scrubEmailsInString(res.warning);
+        ctx.stderr.write(`Warning: ${safeWarning}\n`);
       }
       emitSuccess(ctx, res, `Dropped outbox entry ${res.id} (status=${res.status}).`);
       return;
@@ -952,8 +953,9 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
     }>(`/api/sync/outbox${qs ? `?${qs}` : ''}`, {
       method: 'DELETE',
     });
-    if (res.warning && !ctx.flags.json) {
-      ctx.stderr.write(`Warning: ${res.warning}\n`);
+    if (res.warning && !ctx.flags.json && !ctx.flags.quiet) {
+      const safeWarning = ctx.flags.showEmails ? res.warning : scrubEmailsInString(res.warning);
+      ctx.stderr.write(`Warning: ${safeWarning}\n`);
     }
     emitSuccess(
       ctx,
@@ -1064,7 +1066,7 @@ export async function handleShare(ctx: CliContext, args: string[]): Promise<void
       warnings: string[];
     }>(`/api/pools/${sharePool.id}/clear-share`, { method: 'POST' });
 
-    if (res.warnings?.length && !ctx.flags.json) {
+    if (res.warnings?.length && !ctx.flags.json && !ctx.flags.quiet) {
       for (const warning of res.warnings) {
         ctx.stderr.write(`Warning: ${ctx.flags.showEmails ? warning : scrubEmailsInString(warning)}\n`);
       }
@@ -1086,6 +1088,8 @@ export async function handleShare(ctx: CliContext, args: string[]): Promise<void
 }
 
 export async function handleAudit(ctx: CliContext, args: string[]): Promise<void> {
+  let sawLocal = false;
+  let sawRemote = false;
   let remote = false;
   let refresh = false;
   let accountSelector: string | undefined;
@@ -1093,10 +1097,12 @@ export async function handleAudit(ctx: CliContext, args: string[]): Promise<void
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--local') {
+      sawLocal = true;
       remote = false;
       continue;
     }
     if (token === '--remote') {
+      sawRemote = true;
       remote = true;
       continue;
     }
@@ -1123,6 +1129,12 @@ export async function handleAudit(ctx: CliContext, args: string[]): Promise<void
       continue;
     }
     throw new CliError('USAGE_ERROR', `Unexpected argument '${token}' for audit.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+
+  if (sawLocal && sawRemote) {
+    throw new CliError('USAGE_ERROR', 'Cannot combine --local and --remote on audit.', {
       exitCode: EXIT_CODES.USAGE,
     });
   }

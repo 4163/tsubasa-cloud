@@ -10,7 +10,12 @@ import {
   type WriterLockHandle,
 } from '../server/lock.js';
 import { getDefaultServerPort, isValidPort } from '../server/ports.js';
-import { CliError, EXIT_CODES, mapErrorCodeToExitCode } from './lib/errors.js';
+import {
+  buildCliErrorFromHttpResponse,
+  CliError,
+  EXIT_CODES,
+} from './lib/errors.js';
+import { formatStderrEvent } from './lib/format.js';
 
 export interface TransportOptions {
   homeDir?: string;
@@ -19,6 +24,8 @@ export interface TransportOptions {
   write?: boolean;
   noWaitOutbox?: boolean;
   outboxTimeoutMs?: number;
+  json?: boolean;
+  quiet?: boolean;
 }
 
 export interface CliTransport {
@@ -110,57 +117,99 @@ async function probeHealth(
 
 async function parseResponseJsonOrThrow<T>(response: Response): Promise<T> {
   const text = await response.text();
-  let parsed: unknown = null;
-  if (text.length > 0) {
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = { error: text };
+  if (!response.ok) {
+    throw buildCliErrorFromHttpResponse(response.status, text);
+  }
+
+  if (text.length === 0) {
+    return null as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return { error: text } as T;
+  }
+}
+
+interface ManagedWriterLock {
+  release(): void;
+}
+
+function guardLocalServerConsole(options: { json?: boolean; quiet?: boolean }): () => void {
+  const origLog = console.log;
+  const origInfo = console.info;
+  const origWarn = console.warn;
+  const origError = console.error;
+  const noop = () => {};
+
+  // Local transport runs server modules in-process; keep their console logs off CLI stdout
+  // and off stderr in --json/--quiet modes where stderr is strictly NDJSON or silent.
+  if (options.json || options.quiet) {
+    console.log = noop;
+    console.info = noop;
+    console.warn = noop;
+    console.error = noop;
+  } else {
+    console.log = (...args: unknown[]) => origError(...args);
+    console.info = (...args: unknown[]) => origError(...args);
+  }
+
+  let restored = false;
+  return () => {
+    if (restored) {
+      return;
     }
-  }
+    restored = true;
+    console.log = origLog;
+    console.info = origInfo;
+    console.warn = origWarn;
+    console.error = origError;
+  };
+}
 
-  if (response.ok) {
-    return parsed as T;
-  }
+function bindWriterLockCleanup(
+  lock: WriterLockHandle,
+  getSqlite?: () => { close(): unknown } | null
+): ManagedWriterLock {
+  let active: WriterLockHandle | null = lock;
 
-  const record =
-    typeof parsed === 'object' && parsed !== null
-      ? (parsed as Record<string, unknown>)
-      : {};
-  const code =
-    typeof record.code === 'string' && record.code.length > 0
-      ? record.code
-      : response.status === 404
-        ? 'NOT_FOUND'
-        : response.status === 409
-          ? 'CONFLICT'
-          : response.status === 401 || response.status === 403
-            ? 'AUTH_ERROR'
-            : response.status === 400
-              ? 'VALIDATION_ERROR'
-              : 'RUNTIME_ERROR';
-  const message =
-    typeof record.error === 'string' && record.error.length > 0
-      ? record.error
-      : typeof record.message === 'string' && record.message.length > 0
-        ? record.message
-        : `Request failed with HTTP ${response.status}`;
-  const hint = typeof record.hint === 'string' && record.hint.length > 0 ? record.hint : null;
-  const details =
-    record.details !== undefined
-      ? record.details
-      : 'conflicts' in record || 'cleanCount' in record
-        ? {
-            ...(record.conflicts !== undefined ? { conflicts: record.conflicts } : {}),
-            ...(record.cleanCount !== undefined ? { cleanCount: record.cleanCount } : {}),
-          }
-        : null;
+  const release = () => {
+    if (!active) {
+      return;
+    }
+    const handle = active;
+    active = null;
+    process.off('exit', onExit);
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    handle.release();
+  };
 
-  throw new CliError(code, message, {
-    exitCode: mapErrorCodeToExitCode(code, response.status),
-    details,
-    hint,
-  });
+  const cleanupForSignal = (exitCode: number) => {
+    try {
+      getSqlite?.()?.close();
+    } catch {
+      // Best-effort SQLite close before releasing writer lock on signal.
+    }
+    release();
+    process.exit(exitCode);
+  };
+
+  const onExit = () => {
+    release();
+  };
+  const onSigInt = () => {
+    cleanupForSignal(130);
+  };
+  const onSigTerm = () => {
+    cleanupForSignal(143);
+  };
+
+  process.once('exit', onExit);
+  process.once('SIGINT', onSigInt);
+  process.once('SIGTERM', onSigTerm);
+
+  return { release };
 }
 
 function createHttpTransport(
@@ -305,27 +354,24 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     }
   }
 
-  let writerLock: WriterLockHandle | null = null;
-  const onExit = () => {
-    writerLock?.release();
-  };
+  let openedSqlite: { close(): unknown } | null = null;
+  let writerLock: ManagedWriterLock | null = null;
   const releaseWriterLock = () => {
-    process.off('exit', onExit);
     writerLock?.release();
     writerLock = null;
   };
+  let restoreConsole: (() => void) | null = null;
 
   if (options.write) {
     try {
-      writerLock = acquireWriterLock({
+      const handle = acquireWriterLock({
         homeDir: paths.homeDir,
         command: process.argv.join(' '),
         cwd: process.cwd(),
       });
-      process.once('exit', onExit);
+      writerLock = bindWriterLockCleanup(handle, () => openedSqlite);
     } catch (err) {
       if (err instanceof WriterLockError) {
-        // If a server finished binding HTTP right after our initial probe, forward to it.
         if (!options.local) {
           const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
           if (discoveredUrl) {
@@ -341,8 +387,6 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       throw err;
     }
 
-    // Re-probe once after acquiring the writer lock to close the TOCTOU window
-    // against a concurrently starting Tsubasa server.
     if (!options.local) {
       const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
       if (discoveredUrl) {
@@ -352,10 +396,8 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     }
   }
 
-  let openedSqlite: { close(): unknown } | null = null;
   try {
-    // Lazy-import server modules strictly after /api/health probing so SQLite
-    // is never opened when forwarding to an active HTTP server.
+    restoreConsole = guardLocalServerConsole({ json: options.json, quiet: options.quiet });
     const [dbMod, initMod, authMod, outboxMod, appMod] = await Promise.all([
       import('../server/db/index.js'),
       import('../server/db/init.js'),
@@ -368,16 +410,31 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     if (!options.write) {
       authMod.authPool.setReadOnlyMode(true);
       const userVersion = Number(dbMod.sqlite.pragma('user_version', { simple: true }));
-      if (userVersion < 6) {
-        let migrationLock: WriterLockHandle | null = null;
+      if (userVersion < initMod.CURRENT_SCHEMA_VERSION) {
+        let migrationLock: ManagedWriterLock | null = null;
         try {
-          migrationLock = acquireWriterLock({
+          const handle = acquireWriterLock({
             homeDir: paths.homeDir,
             command: `${process.argv.join(' ')} (schema-init)`,
             cwd: process.cwd(),
           });
+          migrationLock = bindWriterLockCleanup(handle, () => openedSqlite);
         } catch (err) {
           if (err instanceof WriterLockError) {
+            if (!options.local) {
+              const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
+              if (discoveredUrl) {
+                try {
+                  openedSqlite.close();
+                } catch {
+                  // Best-effort close before switching to HTTP transport.
+                }
+                openedSqlite = null;
+                restoreConsole?.();
+                restoreConsole = null;
+                return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+              }
+            }
             throw new CliError('WRITER_LOCK_HELD', err.message, {
               exitCode: EXIT_CODES.CONFLICT,
               details: err.holder,
@@ -387,9 +444,25 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
           throw err;
         }
         try {
+          if (!options.local) {
+            const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
+            if (discoveredUrl) {
+              migrationLock.release();
+              migrationLock = null;
+              try {
+                openedSqlite.close();
+              } catch {
+                // Best-effort close before switching to HTTP transport.
+              }
+              openedSqlite = null;
+              restoreConsole?.();
+              restoreConsole = null;
+              return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+            }
+          }
           initMod.initializeDatabase();
         } finally {
-          migrationLock.release();
+          migrationLock?.release();
         }
       }
     } else {
@@ -442,10 +515,23 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
               minId: minOutboxId,
               timeoutMs: options.outboxTimeoutMs ?? 30_000,
             });
-            if (drainRes.timedOut || drainRes.dead > 0) {
-              process.stderr.write(
-                `Warning: outbox drain finished with ${drainRes.remaining} remaining (${drainRes.pending} pending, ${drainRes.failed} failed, ${drainRes.dead} dead). Run 'tsubasa outbox list' to inspect.\n`
-              );
+            if ((drainRes.timedOut || drainRes.dead > 0) && !options.quiet) {
+              if (options.json) {
+                process.stderr.write(
+                  formatStderrEvent({
+                    event: 'outbox_drain_warning',
+                    timedOut: drainRes.timedOut,
+                    remaining: drainRes.remaining,
+                    pending: drainRes.pending,
+                    failed: drainRes.failed,
+                    dead: drainRes.dead,
+                  })
+                );
+              } else {
+                process.stderr.write(
+                  `Warning: outbox drain finished with ${drainRes.remaining} remaining (${drainRes.pending} pending, ${drainRes.failed} failed, ${drainRes.dead} dead). Run 'tsubasa outbox list' to inspect.\n`
+                );
+              }
             }
           }
         } finally {
@@ -458,6 +544,8 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
               try {
                 dbMod.sqlite.close();
               } finally {
+                restoreConsole?.();
+                restoreConsole = null;
                 releaseWriterLock();
               }
             }
@@ -471,6 +559,8 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     } catch {
       // Best-effort SQLite close before releasing writer lock.
     }
+    restoreConsole?.();
+    restoreConsole = null;
     releaseWriterLock();
     throw err;
   }

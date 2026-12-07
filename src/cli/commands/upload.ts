@@ -14,6 +14,7 @@ import {
   buildContentRangeHeader,
   DEFAULT_CHUNK_SIZE_BYTES,
   SMALL_UPLOAD_FAST_PATH_BYTES,
+  toZeroCopyUint8ArrayView,
   validateTransferMemoryBudget,
 } from '../lib/chunks.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
@@ -508,7 +509,7 @@ async function streamLocalChunksForJob(
           {
             method: 'PUT',
             headers,
-            body: new Uint8Array(chunkBuf),
+            body: toZeroCopyUint8ArrayView(chunkBuf),
           }
         );
 
@@ -817,7 +818,7 @@ async function uploadFromStdin(
       {
         method: 'PUT',
         headers,
-        body: new Uint8Array(buf),
+        body: toZeroCopyUint8ArrayView(buf),
       }
     );
     sentBytes = res.offsetBytes;
@@ -844,6 +845,23 @@ async function uploadFromStdin(
   for await (const rawChunk of process.stdin) {
     const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk;
     if (buf.byteLength === 0) continue;
+    if (sentBytes + pendingLen + buf.byteLength > sizeBytes) {
+      pendingBuffers.length = 0;
+      process.stdin.pause();
+      process.stdin.destroy();
+      try {
+        await ctx.transport.request(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+        });
+      } catch {
+        // Best-effort cleanup so an aborted stdin overflow does not leave a running job.
+      }
+      throw new CliError(
+        'VALIDATION_ERROR',
+        `Stdin stream exceeded declared --size ${sizeBytes} bytes (received at least ${sentBytes + pendingLen + buf.byteLength} bytes).`,
+        { exitCode: EXIT_CODES.USAGE }
+      );
+    }
     pendingBuffers.push(buf);
     pendingLen += buf.byteLength;
 
@@ -862,6 +880,13 @@ async function uploadFromStdin(
 
   const remaining = pendingBuffers.length > 0 ? Buffer.concat(pendingBuffers) : Buffer.alloc(0);
   if (sentBytes + remaining.byteLength !== sizeBytes) {
+    try {
+      await ctx.transport.request(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+      });
+    } catch {
+      // Best-effort cleanup on short stdin stream.
+    }
     throw new CliError(
       'VALIDATION_ERROR',
       `Stdin stream ended at ${sentBytes + remaining.byteLength} bytes, expected --size ${sizeBytes}.`,

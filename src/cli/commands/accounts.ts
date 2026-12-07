@@ -523,6 +523,120 @@ interface RemoveAccountResponse {
   lastError?: string | null;
 }
 
+interface CompletedEvacuationSummary {
+  jobId: string | null;
+  status: string;
+  sourceAccountId: string;
+  poolId: number;
+  totalItems: number;
+  filesMoved: number;
+  failedItems: number;
+  totalBytes: number;
+  bytesMoved: number;
+  removed: boolean;
+  queued: false;
+  lastError: string | null;
+  targetAccountSummary: ReturnType<typeof redactTargetAccountSummary>;
+}
+
+async function resolveAndAssertEvacuation(
+  ctx: CliContext,
+  acc: ResolvedAccount,
+  res: EvacuateResponse,
+  waitInPlace: boolean,
+  options: {
+    eventName: string;
+    labelPrefix: string;
+    extraDetails?: Record<string, unknown>;
+  }
+): Promise<CompletedEvacuationSummary> {
+  let finalStatus = res.status;
+  let totalItems = res.totalItems;
+  let filesMoved = res.filesMoved;
+  let failedItemsCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
+  let totalBytes = res.totalBytes;
+  let bytesMoved = res.bytesMoved;
+  let pauseReason = res.pauseReason ?? null;
+  let lastError = res.lastError;
+  let targetAccountSummary = res.targetAccountSummary;
+  let failedItemsList: FailedJobItemEntry[] | undefined =
+    Array.isArray(res.failedItems)
+      ? (res.failedItems as unknown as FailedJobItemEntry[])
+      : res.failedItemDetails;
+  let failedItemsTotal = res.failedItemsTotal ?? failedItemsCount;
+
+  if (!waitInPlace && res.jobId) {
+    const detail = await pollJobUntilTerminal(ctx, res.jobId, {
+      eventName: options.eventName,
+      labelPrefix: options.labelPrefix,
+    });
+    finalStatus = detail.job.status;
+    totalItems = detail.job.totalItems;
+    filesMoved = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    totalBytes = detail.job.totalBytes;
+    bytesMoved = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItemsList = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  } else if (
+    waitInPlace &&
+    res.jobId &&
+    (finalStatus !== 'completed' || failedItemsCount > 0) &&
+    (!failedItemsList || failedItemsList.length === 0)
+  ) {
+    const detail = await ctx.transport.requestJson<{
+      targetAccountSummary?: TargetAccountSummaryEntry[];
+      failedItems?: FailedJobItemEntry[];
+      failedItemsTotal?: number;
+    }>(`/api/jobs/${encodeURIComponent(res.jobId)}`);
+    targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
+    failedItemsList = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
+  }
+
+  assertJobSucceeded(ctx, {
+    jobId: res.jobId,
+    kind: 'account_evacuate',
+    status: finalStatus,
+    totalItems,
+    completedItems: filesMoved,
+    failedItemsCount,
+    totalBytes,
+    transferredBytes: bytesMoved,
+    pauseReason,
+    lastError,
+    targetAccountSummary,
+    failedItems: failedItemsList,
+    failedItemsTotal,
+    extraDetails: {
+      accountRef: acc.accountRef,
+      sourceAccountId: acc.accountId,
+      poolId: res.poolId,
+      ...(options.extraDetails ?? {}),
+    },
+  });
+
+  const redactedTargets = redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails);
+  return {
+    jobId: res.jobId,
+    status: finalStatus,
+    sourceAccountId: res.sourceAccountId,
+    poolId: res.poolId,
+    totalItems,
+    filesMoved,
+    failedItems: failedItemsCount,
+    totalBytes,
+    bytesMoved,
+    removed: res.removed,
+    queued: false,
+    lastError,
+    targetAccountSummary: redactedTargets,
+  };
+}
+
 function renderEvacuatePlanHuman(
   ctx: CliContext,
   acc: ResolvedAccount,
@@ -731,100 +845,28 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
     return;
   }
 
-  let finalStatus = res.status;
-  let totalItems = res.totalItems;
-  let filesMoved = res.filesMoved;
-  let failedItemsCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
-  let totalBytes = res.totalBytes;
-  let bytesMoved = res.bytesMoved;
-  let pauseReason = res.pauseReason ?? null;
-  let lastError = res.lastError;
-  let targetAccountSummary = res.targetAccountSummary;
-  let failedItemsList: FailedJobItemEntry[] | undefined =
-    Array.isArray(res.failedItems)
-      ? (res.failedItems as unknown as FailedJobItemEntry[])
-      : res.failedItemDetails;
-  let failedItemsTotal = res.failedItemsTotal ?? failedItemsCount;
-
-  if (!waitInPlace && res.jobId) {
-    const detail = await pollJobUntilTerminal(ctx, res.jobId, {
-      eventName: 'evacuate_progress',
-      labelPrefix: 'evacuate',
-    });
-    finalStatus = detail.job.status;
-    totalItems = detail.job.totalItems;
-    filesMoved = detail.job.completedItems;
-    failedItemsCount = detail.job.failedItems;
-    totalBytes = detail.job.totalBytes;
-    bytesMoved = detail.job.transferredBytes;
-    pauseReason = detail.job.pauseReason;
-    lastError = detail.job.lastError;
-    targetAccountSummary = detail.targetAccountSummary;
-    failedItemsList = detail.failedItems;
-    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
-  } else if (
-    waitInPlace &&
-    res.jobId &&
-    (finalStatus !== 'completed' || failedItemsCount > 0) &&
-    (!failedItemsList || failedItemsList.length === 0)
-  ) {
-    const detail = await ctx.transport.requestJson<{
-      targetAccountSummary?: TargetAccountSummaryEntry[];
-      failedItems?: FailedJobItemEntry[];
-      failedItemsTotal?: number;
-    }>(`/api/jobs/${encodeURIComponent(res.jobId)}`);
-    targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
-    failedItemsList = detail.failedItems;
-    failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
-  }
-
-  assertJobSucceeded(ctx, {
-    jobId: res.jobId,
-    kind: 'account_evacuate',
-    status: finalStatus,
-    totalItems,
-    completedItems: filesMoved,
-    failedItemsCount,
-    totalBytes,
-    transferredBytes: bytesMoved,
-    pauseReason,
-    lastError,
-    targetAccountSummary,
-    failedItems: failedItemsList,
-    failedItemsTotal,
-    extraDetails: {
-      accountRef: acc.accountRef,
-      sourceAccountId: acc.accountId,
-      poolId: res.poolId,
-    },
+  const completed = await resolveAndAssertEvacuation(ctx, acc, res, waitInPlace, {
+    eventName: 'evacuate_progress',
+    labelPrefix: 'evacuate',
   });
 
-  const redactedTargets = redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails);
   const lines = [
-    `Evacuation job ${res.jobId ?? '-'} (${finalStatus}) for ${acc.accountRef} (${masked}): moved ${filesMoved}/${totalItems} file(s), ${formatBytes(bytesMoved)}.`,
+    `Evacuation job ${completed.jobId ?? '-'} (${completed.status}) for ${acc.accountRef} (${masked}): moved ${completed.filesMoved}/${completed.totalItems} file(s), ${formatBytes(completed.bytesMoved)}.`,
   ];
-  if (redactedTargets.length > 0) {
-    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  if (completed.targetAccountSummary.length > 0) {
+    lines.push(
+      '',
+      'Target Accounts:',
+      renderTargetAccountSummaryTable(completed.targetAccountSummary, ctx.flags.showEmails)
+    );
   }
 
   emitSuccess(
     ctx,
     {
       accountRef: acc.accountRef,
-      jobId: res.jobId,
-      status: finalStatus,
-      sourceAccountId: res.sourceAccountId,
-      poolId: res.poolId,
-      totalItems,
-      filesMoved,
-      failedItems: failedItemsCount,
-      totalBytes,
-      bytesMoved,
-      removed: res.removed,
-      queued: false,
+      ...completed,
       keepEnabled,
-      lastError,
-      targetAccountSummary: redactedTargets,
     },
     lines.join('\n')
   );
@@ -1136,23 +1178,25 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
     );
   }
 
-  let evacuation: EvacuateResponse | null = null;
+  let evacuation: CompletedEvacuationSummary | null = null;
   if (evacuate && !acc.canSwitchPool) {
-    evacuation = await ctx.transport.requestJson<EvacuateResponse>(
+    const waitInPlace = ctx.transport.mode === 'local';
+    if (waitInPlace) {
+      emitLocalRunNotice(ctx, 'account evacuation');
+    }
+    const startRes = await ctx.transport.requestJson<EvacuateResponse>(
       `/api/accounts/${encodeURIComponent(acc.accountId)}/evacuate`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wait: true, removeAfter: false }),
+        body: JSON.stringify({ wait: waitInPlace, removeAfter: false }),
       }
     );
-    if (evacuation.status !== 'completed' || evacuation.failedItems > 0) {
-      throw new CliError(
-        'RUNTIME_ERROR',
-        `Evacuation job ${evacuation.jobId} ended with status '${evacuation.status}' (failed=${evacuation.failedItems}); aborting pool move.`,
-        { exitCode: EXIT_CODES.RUNTIME }
-      );
-    }
+    evacuation = await resolveAndAssertEvacuation(ctx, acc, startRes, waitInPlace, {
+      eventName: 'move_pool_evacuate_progress',
+      labelPrefix: 'move-pool',
+      extraDetails: { targetPoolId: targetPool.id, targetPoolSlug: targetPool.slug },
+    });
   }
 
   const res = await ctx.transport.requestJson<Record<string, unknown>>(

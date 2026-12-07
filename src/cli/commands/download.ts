@@ -719,15 +719,51 @@ async function downloadFileResumable(
   const expectedHash = response.headers.get('x-tsubasa-hash')?.trim() || file.hash || null;
 
   let effectiveOffset = resumeOffset;
-  let appendMode = resumeOffset > 0 && response.status === 206;
+  let appendMode = false;
 
-  // If a resumed request returns HTTP 200 instead of 206, truncate .part to 0 bytes before writing.
-  if (resumeOffset > 0 && response.status === 200) {
+  if (resumeOffset > 0 && response.status === 206) {
+    const contentRange = response.headers.get('content-range')?.trim() ?? '';
+    const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange);
+    if (!match) {
+      await response.body?.cancel().catch(() => {});
+      throw new CliError(
+        'RUNTIME_ERROR',
+        `Server returned HTTP 206 without a valid Content-Range header ('${contentRange || 'missing'}') while resuming '${file.virtualPath}' at byte ${resumeOffset}.`,
+        { exitCode: EXIT_CODES.RUNTIME }
+      );
+    }
+    const rangeStart = Number(match[1]);
+    const rangeEnd = Number(match[2]);
+    const rangeTotal = match[3] === '*' ? null : Number(match[3]);
+    if (
+      !Number.isSafeInteger(rangeStart) ||
+      !Number.isSafeInteger(rangeEnd) ||
+      rangeStart !== resumeOffset ||
+      rangeEnd < rangeStart ||
+      (rangeTotal !== null && rangeTotal !== expectedSize)
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new CliError(
+        'RUNTIME_ERROR',
+        `Server returned unexpected Content-Range '${contentRange}' while resuming '${file.virtualPath}' at byte ${resumeOffset} (expected size ${expectedSize}).`,
+        { exitCode: EXIT_CODES.RUNTIME }
+      );
+    }
+    appendMode = true;
+  } else if (resumeOffset > 0 && response.status === 200) {
+    // If a resumed request returns HTTP 200 instead of 206, truncate .part to 0 bytes before writing.
     if (fs.existsSync(partPath)) {
       fs.truncateSync(partPath, 0);
     }
     effectiveOffset = 0;
     appendMode = false;
+  } else if (resumeOffset > 0) {
+    await response.body?.cancel().catch(() => {});
+    throw new CliError(
+      'RUNTIME_ERROR',
+      `Unexpected HTTP ${response.status} while resuming '${file.virtualPath}' at byte ${resumeOffset}.`,
+      { exitCode: EXIT_CODES.RUNTIME }
+    );
   }
 
   let currentBytes = effectiveOffset;
@@ -985,7 +1021,7 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
       src.virtualPath === '/' ? src.pool.slug : path.posix.basename(src.virtualPath);
     const rootDestDir = !localArg
       ? path.resolve(process.cwd(), folderBaseName)
-      : multipleSources
+      : multipleSources || localLooksLikeDir
         ? path.join(resolvedLocalBase, folderBaseName)
         : resolvedLocalBase;
 

@@ -39,6 +39,14 @@ export interface PythonProbeResult {
   version: string;
 }
 
+export interface PythonProbeAttempt {
+  command: string;
+  args: string[];
+  status: number | null;
+  errorCode: string | null;
+  version: string | null;
+}
+
 export interface ExtensionChildEnvOptions {
   cliBin: string;
   schemaVersion?: number;
@@ -57,6 +65,8 @@ export interface RunExtensionOptions {
 }
 
 const VALID_RUNTIMES = new Set<ExtensionRuntime>(['node', 'python', 'exec']);
+const RESERVED_EXTENSION_NAMES = new Set<string>(['list']);
+const PYTHON3_VERSION_PATTERN = /^Python 3\.\d+/;
 
 function isContainedWithin(rootDir: string, candidatePath: string): boolean {
   const rel = path.relative(rootDir, candidatePath);
@@ -86,7 +96,76 @@ export function validateExtensionName(
       error: `Invalid extension name "${name}". Must match /^[a-z0-9][a-z0-9-]*$/.`,
     };
   }
+  if (RESERVED_EXTENSION_NAMES.has(name)) {
+    return {
+      ok: false,
+      error: `Extension name "${name}" is reserved.`,
+    };
+  }
   return { ok: true, name };
+}
+
+function tryReadRealPath(targetPath: string): string | null {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function tryLstat(targetPath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+function validateEntryFileOnDisk(
+  entryPath: string,
+  extensionDir: string,
+): { ok: true } | { ok: false; error: string } {
+  const lstat = tryLstat(entryPath);
+  if (!lstat) {
+    return {
+      ok: false,
+      error: `Entry file does not exist: ${entryPath}`,
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = lstat.isSymbolicLink() ? fs.statSync(entryPath) : lstat;
+  } catch {
+    return {
+      ok: false,
+      error: `Entry symlink target does not exist: ${entryPath}`,
+    };
+  }
+
+  const realRoot = tryReadRealPath(path.resolve(extensionDir));
+  const realEntry = tryReadRealPath(entryPath);
+  if (realRoot === null || realEntry === null) {
+    return {
+      ok: false,
+      error: `Failed to resolve real path for entry: ${entryPath}`,
+    };
+  }
+  if (!isContainedWithin(realRoot, realEntry)) {
+    return {
+      ok: false,
+      error: `Entry resolves outside extension directory via symlink: ${entryPath}`,
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      error: `Entry must be a regular file: ${entryPath}`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export function resolveContainedEntryPath(
@@ -115,21 +194,70 @@ export function resolveContainedEntryPath(
     };
   }
 
-  if (fs.existsSync(candidate)) {
-    try {
-      const realRoot = fs.realpathSync(rootResolved);
-      const realCandidate = fs.realpathSync(candidate);
-      if (!isContainedWithin(realRoot, realCandidate)) {
+  const realRoot = tryReadRealPath(rootResolved);
+  const candidateLstat = tryLstat(candidate);
+
+  if (candidateLstat) {
+    const realCandidate = tryReadRealPath(candidate);
+    if (realCandidate === null) {
+      if (candidateLstat.isSymbolicLink()) {
+        try {
+          const linkTarget = fs.readlinkSync(candidate);
+          const resolvedTarget = path.resolve(path.dirname(candidate), linkTarget);
+          const containedLexically = isContainedWithin(rootResolved, resolvedTarget);
+          const containedReal = realRoot !== null && isContainedWithin(realRoot, resolvedTarget);
+          if (!containedLexically && !containedReal) {
+            return {
+              ok: false,
+              error: `Manifest "entry" is a dangling symlink resolving outside extension directory: "${entry}".`,
+            };
+          }
+        } catch {
+          // Fall through to generic dangling symlink error.
+        }
         return {
           ok: false,
-          error: `Manifest "entry" resolves outside extension directory via symlink: "${entry}".`,
+          error: `Manifest "entry" is a dangling symlink: "${entry}".`,
         };
       }
-    } catch {
       return {
         ok: false,
         error: `Failed to resolve real path for manifest "entry": "${entry}".`,
       };
+    }
+
+    if (realRoot === null || !isContainedWithin(realRoot, realCandidate)) {
+      return {
+        ok: false,
+        error: `Manifest "entry" resolves outside extension directory via symlink: "${entry}".`,
+      };
+    }
+  } else if (realRoot !== null) {
+    // Reject missing entries nested under an existing symlinked ancestor that escapes the extension dir.
+    let probeDir = path.dirname(candidate);
+    while (probeDir !== rootResolved && isContainedWithin(rootResolved, probeDir)) {
+      const ancestorLstat = tryLstat(probeDir);
+      if (ancestorLstat) {
+        const realAncestor = tryReadRealPath(probeDir);
+        if (realAncestor === null) {
+          return {
+            ok: false,
+            error: `Manifest "entry" traverses a dangling symlink: "${entry}".`,
+          };
+        }
+        if (!isContainedWithin(realRoot, realAncestor)) {
+          return {
+            ok: false,
+            error: `Manifest "entry" resolves outside extension directory via symlink: "${entry}".`,
+          };
+        }
+        break;
+      }
+      const parent = path.dirname(probeDir);
+      if (parent === probeDir) {
+        break;
+      }
+      probeDir = parent;
     }
   }
 
@@ -298,6 +426,16 @@ export function discoverExtensions(
       continue;
     }
 
+    const entryFileCheck = validateEntryFileOnDisk(validation.extension.entryPath, extDir);
+    if (!entryFileCheck.ok) {
+      invalid.push({
+        dirName: entry.name,
+        dir: path.resolve(extDir),
+        error: entryFileCheck.error,
+      });
+      continue;
+    }
+
     extensions.push(validation.extension);
   }
 
@@ -355,10 +493,11 @@ export function loadExtension(
     );
   }
 
-  if (!fs.existsSync(validation.extension.entryPath)) {
+  const entryFileCheck = validateEntryFileOnDisk(validation.extension.entryPath, extDir);
+  if (!entryFileCheck.ok) {
     throw new CliError(
       'VALIDATION_ERROR',
-      `Extension "${name}" entry file does not exist: ${validation.extension.entryPath}`,
+      `Invalid entry for extension "${name}": ${entryFileCheck.error}`,
       {
         exitCode: EXIT_CODES.USAGE,
       },
@@ -368,10 +507,16 @@ export function loadExtension(
   return validation.extension;
 }
 
-export function probePythonInterpreter(
+function isPython3VersionOutput(output: string): boolean {
+  return output
+    .split(/\r?\n/)
+    .some((line) => PYTHON3_VERSION_PATTERN.test(line.trim()));
+}
+
+function probePythonInterpreterDetailed(
   env?: NodeJS.ProcessEnv,
   platform?: NodeJS.Platform,
-): PythonProbeResult | null {
+): { match: PythonProbeResult | null; attempts: PythonProbeAttempt[] } {
   const targetPlatform = platform ?? process.platform;
   const candidates: Array<[string, string[]]> = [];
 
@@ -386,25 +531,54 @@ export function probePythonInterpreter(
     candidates.push(['python3', []], ['python', []]);
   }
 
+  const attempts: PythonProbeAttempt[] = [];
+
   for (const [cmd, prefixArgs] of candidates) {
-    const result = spawnSync(cmd, [...prefixArgs, '--version'], {
+    const probeArgs = [...prefixArgs, '--version'];
+    const result = spawnSync(cmd, probeArgs, {
       shell: false,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: env ?? process.env,
     });
 
-    if (result.status === 0 && !result.error) {
-      const version = (result.stdout || result.stderr || '').trim();
+    const version = [result.stdout, result.stderr]
+      .filter((part): part is string => typeof part === 'string' && part.trim().length > 0)
+      .join('\n')
+      .trim();
+    const errorCode =
+      result.error && typeof (result.error as NodeJS.ErrnoException).code === 'string'
+        ? (result.error as NodeJS.ErrnoException).code ?? null
+        : null;
+
+    attempts.push({
+      command: cmd,
+      args: probeArgs,
+      status: result.status,
+      errorCode,
+      version: version.length > 0 ? version : null,
+    });
+
+    if (result.status === 0 && !result.error && isPython3VersionOutput(version)) {
       return {
-        command: cmd,
-        args: prefixArgs,
-        version,
+        match: {
+          command: cmd,
+          args: prefixArgs,
+          version,
+        },
+        attempts,
       };
     }
   }
 
-  return null;
+  return { match: null, attempts };
+}
+
+export function probePythonInterpreter(
+  env?: NodeJS.ProcessEnv,
+  platform?: NodeJS.Platform,
+): PythonProbeResult | null {
+  return probePythonInterpreterDetailed(env, platform).match;
 }
 
 export function buildExtensionChildEnv(
@@ -430,6 +604,35 @@ export function buildExtensionChildEnv(
   return env;
 }
 
+function buildSpawnFailureError(
+  extension: ResolvedExtension,
+  command: string,
+  argv: readonly string[],
+  err: unknown,
+): CliError {
+  const message = err instanceof Error ? err.message : String(err);
+  const rawCode =
+    err && typeof err === 'object' && 'code' in err
+      ? (err as { code?: unknown }).code
+      : undefined;
+  return new CliError(
+    'RUNTIME_ERROR',
+    `Failed to execute extension "${extension.manifest.name}": ${message}`,
+    {
+      exitCode: EXIT_CODES.RUNTIME,
+      details: {
+        extension: extension.manifest.name,
+        runtime: extension.manifest.runtime,
+        command,
+        argv: [...argv],
+        entryPath: extension.entryPath,
+        errorCode: typeof rawCode === 'string' ? rawCode : null,
+      },
+      cause: err,
+    },
+  );
+}
+
 export async function runExtension(options: RunExtensionOptions): Promise<number> {
   const childEnv = buildExtensionChildEnv(options.envOptions);
   const { extension, args } = options;
@@ -444,15 +647,24 @@ export async function runExtension(options: RunExtensionOptions): Promise<number
       break;
     }
     case 'python': {
-      const py = probePythonInterpreter(childEnv);
-      if (!py) {
+      const probe = probePythonInterpreterDetailed(childEnv);
+      if (!probe.match) {
         throw new CliError('RUNTIME_ERROR', 'No Python 3 interpreter found', {
           exitCode: EXIT_CODES.RUNTIME,
           hint: 'Install Python 3 or set TSUBASA_PYTHON.',
+          details: {
+            extension: extension.manifest.name,
+            runtime: extension.manifest.runtime,
+            command: probe.attempts[0]?.command ?? null,
+            argv: [extension.entryPath, ...args],
+            entryPath: extension.entryPath,
+            errorCode: probe.attempts[0]?.errorCode ?? null,
+            probedInterpreters: probe.attempts,
+          },
         });
       }
-      command = py.command;
-      argv = [...py.args, extension.entryPath, ...args];
+      command = probe.match.command;
+      argv = [...probe.match.args, extension.entryPath, ...args];
       break;
     }
     case 'exec': {
@@ -463,12 +675,18 @@ export async function runExtension(options: RunExtensionOptions): Promise<number
   }
 
   return new Promise<number>((resolve, reject) => {
-    const child = spawn(command, argv, {
-      shell: false,
-      stdio: 'inherit',
-      env: childEnv,
-      cwd: options.cwd ?? process.cwd(),
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, argv, {
+        shell: false,
+        stdio: 'inherit',
+        env: childEnv,
+        cwd: options.cwd ?? process.cwd(),
+      });
+    } catch (err) {
+      reject(buildSpawnFailureError(extension, command, argv, err));
+      return;
+    }
 
     const onSigInt = () => {
       if (!child.killed) {
@@ -490,18 +708,9 @@ export async function runExtension(options: RunExtensionOptions): Promise<number
     process.on('SIGINT', onSigInt);
     process.on('SIGTERM', onSigTerm);
 
-    child.once('error', (err) => {
+    child.once('error', (err: NodeJS.ErrnoException) => {
       cleanup();
-      reject(
-        new CliError(
-          'RUNTIME_ERROR',
-          `Failed to execute extension "${extension.manifest.name}": ${err.message}`,
-          {
-            exitCode: EXIT_CODES.RUNTIME,
-            cause: err,
-          },
-        ),
-      );
+      reject(buildSpawnFailureError(extension, command, argv, err));
     });
 
     child.once('close', (code, signal) => {

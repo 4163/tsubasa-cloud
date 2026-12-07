@@ -11,8 +11,8 @@ import {
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
-import { renderTable } from '../lib/format.js';
-import { maskEmail, toAccountRef } from '../lib/redact.js';
+import { formatStderrEvent, renderTable } from '../lib/format.js';
+import { maskEmail, redactPayload, toAccountRef } from '../lib/redact.js';
 import { resolveAccountSelector } from '../lib/selectors.js';
 
 interface AccountListItem {
@@ -395,7 +395,9 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(
       `/api/accounts/auth-url/${encodeURIComponent(imported.accountId)}?redirect_uri=${encodeURIComponent(redirectUri)}`
     );
-    ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    if (!ctx.flags.json && !ctx.flags.quiet) {
+      ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    }
     if (!noBrowser) {
       tryOpenBrowser(authUrlRes.url);
     }
@@ -420,7 +422,22 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(
       `/api/accounts/auth-url/${encodeURIComponent(imported.accountId)}?redirect_uri=${encodeURIComponent(loopback.redirectUri)}`
     );
-    ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    if (!ctx.flags.quiet) {
+      if (ctx.flags.json) {
+        const authEvent = redactPayload(
+          {
+            event: 'auth_url',
+            accountId: imported.accountId,
+            accountRef: toAccountRef(imported.accountId),
+            url: authUrlRes.url,
+          },
+          { showEmails: ctx.flags.showEmails }
+        );
+        ctx.stderr.write(formatStderrEvent(authEvent));
+      } else {
+        ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+      }
+    }
 
     let code: string;
     if (noBrowser) {

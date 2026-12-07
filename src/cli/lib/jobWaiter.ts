@@ -1,5 +1,5 @@
 import type { CliContext } from '../context.js';
-import { CliError, EXIT_CODES, type ExitCode } from './errors.js';
+import { CliError, EXIT_CODES, mapErrorCodeToExitCode, type ExitCode } from './errors.js';
 import {
   formatBytes,
   formatStderrEvent,
@@ -31,6 +31,7 @@ export interface FailedJobItemEntry {
   targetAccountId: string | null;
   sizeBytes: number;
   lastError: string | null;
+  errorCode?: string | null;
 }
 
 export interface RedactedFailedJobItemEntry extends FailedJobItemEntry {
@@ -93,6 +94,7 @@ export interface TerminalJobCheckInput {
   transferredBytes: number;
   pauseReason?: string | null;
   lastError?: string | null;
+  errorCode?: string | null;
   targetAccountSummary?: TargetAccountSummaryEntry[];
   failedItems?: FailedJobItemEntry[];
   failedItemsTotal?: number;
@@ -268,9 +270,54 @@ export async function pollJobUntilTerminal(
   return detail;
 }
 
-function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitCode: ExitCode } {
-  const errText = `${input.lastError ?? ''} ${(input.failedItems ?? []).map((f) => f.lastError ?? '').join(' ')}`.toLowerCase();
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
+function stripPathsFromErrorText(
+  text: string,
+  knownPaths: readonly string[]
+): string {
+  let cleaned = text;
+  for (const candidate of knownPaths) {
+    if (candidate.length === 0) continue;
+    cleaned = cleaned.replace(new RegExp(escapeRegExp(candidate), 'gi'), ' ');
+  }
+  // Remove Unix/Windows path tokens (while preserving http(s):// URLs) so path names
+  // like /quota/doc.pdf or C:\google\drive.zip never skew fallback error classification.
+  cleaned = cleaned.replace(/(^|[\s'"(])(?:[A-Za-z]:)?(?:\/|\\)[^\s'",;:()]+/g, '$1 ');
+  return cleaned;
+}
+
+const STRUCTURED_CODE_PATTERNS: ReadonlyArray<{
+  pattern: RegExp;
+  code: string;
+  exitCode: ExitCode;
+}> = [
+  { pattern: /\bPATH_TOO_LONG\b/, code: 'PATH_TOO_LONG', exitCode: EXIT_CODES.USAGE },
+  {
+    pattern: /\b(?:TRANSFER_QUOTA_EXCEEDED|DAILY_TRANSFER_CAP)\b/,
+    code: 'TRANSFER_QUOTA_EXCEEDED',
+    exitCode: EXIT_CODES.QUOTA,
+  },
+  {
+    pattern: /\b(?:QUOTA_EXCEEDED|INSUFFICIENT_STORAGE|EXCEEDS_CEILING|STORAGE_QUOTA_EXCEEDED)\b/,
+    code: 'QUOTA_EXCEEDED',
+    exitCode: EXIT_CODES.QUOTA,
+  },
+  {
+    pattern: /\b(?:MOVE_CONFLICT|ITEM_EXISTS|LOCAL_FILE_CHANGED|EVACUATION_IN_PROGRESS|CONFLICT)\b/,
+    code: 'CONFLICT',
+    exitCode: EXIT_CODES.CONFLICT,
+  },
+  {
+    pattern: /\b(?:AUTH_ERROR|UPSTREAM_ERROR|UNAUTHORIZED|INVALID_GRANT|RATE_LIMIT_EXCEEDED|USER_RATE_LIMIT_EXCEEDED)\b/,
+    code: 'UPSTREAM_ERROR',
+    exitCode: EXIT_CODES.AUTH_UPSTREAM,
+  },
+];
+
+export function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitCode: ExitCode } {
   if (input.status === 'paused') {
     if (input.pauseReason === 'DAILY_TRANSFER_CAP') {
       return { code: 'TRANSFER_QUOTA_EXCEEDED', exitCode: EXIT_CODES.QUOTA };
@@ -282,8 +329,37 @@ function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitC
     return { code: 'CONFLICT', exitCode: EXIT_CODES.CONFLICT };
   }
 
+  const explicitCode =
+    input.errorCode?.trim() ||
+    (input.failedItems ?? []).find((f) => typeof f.errorCode === 'string' && f.errorCode.trim().length > 0)
+      ?.errorCode?.trim();
+  if (explicitCode) {
+    const normalized = explicitCode.toUpperCase();
+    return { code: normalized, exitCode: mapErrorCodeToExitCode(normalized) };
+  }
+
+  const knownPaths: string[] = [];
+  for (const item of input.failedItems ?? []) {
+    if (item.virtualPath) knownPaths.push(item.virtualPath);
+    if (item.fileName) knownPaths.push(item.fileName);
+  }
+  knownPaths.sort((a, b) => b.length - a.length);
+
+  const rawJoined = [
+    input.lastError ?? '',
+    ...(input.failedItems ?? []).map((f) => f.lastError ?? ''),
+  ].join(' ');
+  const sanitized = stripPathsFromErrorText(rawJoined, knownPaths);
+
+  for (const rule of STRUCTURED_CODE_PATTERNS) {
+    if (rule.pattern.test(sanitized)) {
+      return { code: rule.code, exitCode: rule.exitCode };
+    }
+  }
+
+  const errText = sanitized.toLowerCase();
+
   if (
-    errText.includes('path_too_long') ||
     errText.includes('124 bytes') ||
     errText.includes('appproperties') ||
     errText.includes('exceeds 104')
@@ -296,21 +372,30 @@ function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitC
     errText.includes('exceeds ceiling') ||
     errText.includes('headroom') ||
     errText.includes('daily upload') ||
-    errText.includes('quota')
+    errText.includes('daily transfer') ||
+    errText.includes('storage quota') ||
+    errText.includes('quota exceeded') ||
+    errText.includes('storagequotaexceeded')
   ) {
     return { code: 'QUOTA_EXCEEDED', exitCode: EXIT_CODES.QUOTA };
   }
 
-  if (errText.includes('conflict') || errText.includes('already exists')) {
+  if (/\bconflict\b/.test(errText) || errText.includes('already exists')) {
     return { code: 'CONFLICT', exitCode: EXIT_CODES.CONFLICT };
   }
 
   if (
-    errText.includes('google') ||
-    errText.includes('drive') ||
+    errText.includes('google drive api') ||
+    errText.includes('google api') ||
+    errText.includes('googleapis') ||
+    errText.includes('drive api') ||
     errText.includes('oauth') ||
+    errText.includes('invalid_grant') ||
     errText.includes('unauthorized') ||
-    errText.includes('rate limit')
+    errText.includes('rate limit') ||
+    errText.includes('ratelimitexceeded') ||
+    errText.includes('userratelimitexceeded') ||
+    /\bhttp\s+(?:401|403|502|503|504)\b/.test(errText)
   ) {
     return { code: 'UPSTREAM_ERROR', exitCode: EXIT_CODES.AUTH_UPSTREAM };
   }
