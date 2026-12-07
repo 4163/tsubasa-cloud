@@ -38,14 +38,14 @@ Read agent guidelines and project documentation only. No codebase exploration.
 - `site/README.md`
 - `README.md` (if present)
 
-Do not read source files, config files, or directory trees.
+Do not read source files, manifests, config files, or directory trees.
 
 ### Skim / surface
 
 Read guidelines (everything in Low) plus a surface-level pass over the codebase. No deep dives.
 
-- Walk the root directory tree and note the layout (`src/client/`, `src/server/`).
-- Read package and build configs (`package.json`, `tsconfig.json`, `vite.config.ts`, `drizzle.config.ts`).
-- Skim client and server entry points (`src/client/main.tsx`, `src/server/index.ts`, `src/server/app.ts`), but do not open storage engines or trace RPC handlers.
+- Walk the root directory and one level into code, package, tool, or test directories to map pages, runtime targets, and subsystems. Skip asset, archive, fixture, build, and vendor trees.
+- Read project manifests and build, deploy, or test configs at the root and subproject roots when present. Skip secret, token, and credential files.
+- Skim top-level pages, entry points, shared configuration or scripts, and integration points noted in Low-tier docs. Stop before opening individual feature or upstream modules or standalone app and subproject source files, and do not trace call chains or inline logic.
 
 Do not use subagents.
