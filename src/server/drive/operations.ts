@@ -35,50 +35,66 @@ export async function renameItem(
   const stmts = getStmts();
 
   if (kind === 'file') {
-    const file = await db.query.files.findFirst({
-      where: and(
-        eq(files.poolId, poolId),
-        or(eq(files.id, idOrPath), eq(files.virtualPath, idOrPath))
-      ),
-    });
-
-    if (!file) {
-      throw new ItemNotFoundError(`File not found: ${idOrPath}`);
-    }
-
-    const parentDir = path.posix.dirname(file.virtualPath);
-    const newVirtualPath = normalizeVirtualPath(path.posix.join(parentDir, newName));
-
-    if (newVirtualPath === file.virtualPath) {
-      return { success: true, oldPath: file.virtualPath, newPath: newVirtualPath };
-    }
-
-    const existing = await db.query.files.findFirst({
-      where: and(
-        eq(files.poolId, poolId),
-        eq(files.virtualPath, newVirtualPath),
-        eq(files.isTrashed, false)
-      ),
-    });
-
-    if (existing && existing.id !== file.id) {
-      throw new ItemConflictError(`A file named "${newName}" already exists in this folder`);
-    }
-
-    const collidingFolder = await db.query.folders.findFirst({
-      where: and(eq(folders.poolId, poolId), eq(folders.virtualPath, newVirtualPath)),
-    });
-    if (collidingFolder) {
-      throw new ItemConflictError(`A folder named "${newName}" already exists in this directory`);
-    }
-
-    const validParentId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
-    if (parentDir !== '/' && parentDir !== '.') {
-      ensureLocalFolderPath(parentDir, poolId);
-    }
+    let oldPath = '';
+    let newVirtualPath = '';
+    let changed = false;
 
     sqlite.transaction(() => {
       sqlite.pragma('defer_foreign_keys = ON');
+
+      const file = db
+        .select()
+        .from(files)
+        .where(
+          and(
+            eq(files.poolId, poolId),
+            or(eq(files.id, idOrPath), eq(files.virtualPath, idOrPath))
+          )
+        )
+        .get();
+
+      if (!file) {
+        throw new ItemNotFoundError(`File not found: ${idOrPath}`);
+      }
+
+      oldPath = file.virtualPath;
+      const parentDir = path.posix.dirname(file.virtualPath);
+      newVirtualPath = normalizeVirtualPath(path.posix.join(parentDir, newName));
+
+      if (newVirtualPath === file.virtualPath) {
+        return;
+      }
+
+      const existing = db
+        .select({ id: files.id })
+        .from(files)
+        .where(
+          and(
+            eq(files.poolId, poolId),
+            eq(files.virtualPath, newVirtualPath),
+            eq(files.isTrashed, false)
+          )
+        )
+        .get();
+
+      if (existing && existing.id !== file.id) {
+        throw new ItemConflictError(`A file named "${newName}" already exists in this folder`);
+      }
+
+      const collidingFolder = db
+        .select({ id: folders.id })
+        .from(folders)
+        .where(and(eq(folders.poolId, poolId), eq(folders.virtualPath, newVirtualPath)))
+        .get();
+      if (collidingFolder) {
+        throw new ItemConflictError(`A folder named "${newName}" already exists in this directory`);
+      }
+
+      const validParentId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
+      if (parentDir !== '/' && parentDir !== '.') {
+        ensureLocalFolderPath(parentDir, poolId);
+      }
+
       displaceTrashedFileAtPath(poolId, newVirtualPath, { excludeFileId: file.id });
       stmts.renameSingleFile.run(newName, newVirtualPath, validParentId, file.id);
       enqueueDriveOutbox([
@@ -95,69 +111,83 @@ export async function renameItem(
           } satisfies FileRenameOutboxPayload,
         },
       ]);
+      changed = true;
     }).immediate();
 
-    bumpPoolRevision(poolId);
-    return { success: true, oldPath: file.virtualPath, newPath: newVirtualPath };
+    if (changed) {
+      bumpPoolRevision(poolId);
+    }
+    return { success: true, oldPath, newPath: newVirtualPath };
   }
 
-  const folder = await db.query.folders.findFirst({
-    where: and(
-      eq(folders.poolId, poolId),
-      or(eq(folders.id, idOrPath), eq(folders.virtualPath, idOrPath))
-    ),
-  });
-
-  if (!folder) {
-    throw new ItemNotFoundError(`Folder not found: ${idOrPath}`);
-  }
-
-  const oldFolderPath = folder.virtualPath;
-  const parentDir = path.posix.dirname(oldFolderPath);
-  const newFolderPath = normalizeVirtualPath(path.posix.join(parentDir, newName));
-
-  if (newFolderPath === oldFolderPath) {
-    return { success: true, oldPath: oldFolderPath, newPath: newFolderPath };
-  }
-
-  const existing = await db.query.folders.findFirst({
-    where: and(
-      eq(folders.poolId, poolId),
-      eq(folders.virtualPath, newFolderPath)
-    ),
-  });
-
-  if (existing && existing.id !== folder.id) {
-    throw new ItemConflictError(`A folder named "${newName}" already exists in this directory`);
-  }
-
-  const collidingFile = await db.query.files.findFirst({
-    where: and(
-      eq(files.poolId, poolId),
-      eq(files.virtualPath, newFolderPath),
-      eq(files.isTrashed, false)
-    ),
-  });
-  if (collidingFile) {
-    throw new ItemConflictError(`A file named "${newName}" already exists in this directory`);
-  }
-
-  const oldFolderBounds = buildDirectoryPrefixBounds(oldFolderPath);
-  const allDescendantFiles = stmts.selectDescendantFiles.all(
-    poolId,
-    oldFolderBounds.lower,
-    oldFolderBounds.upper,
-    formatFolderId(poolId, oldFolderPath)
-  ) as DescendantFileRow[];
-
-  const allDescendantFolders = stmts.selectDescendantFolders.all(
-    poolId,
-    oldFolderBounds.lower,
-    oldFolderBounds.upper
-  ) as DescendantFolderRow[];
+  let oldFolderPath = '';
+  let newFolderPath = '';
+  let changed = false;
 
   sqlite.transaction(() => {
     sqlite.pragma('defer_foreign_keys = ON');
+
+    const folder = db
+      .select()
+      .from(folders)
+      .where(
+        and(
+          eq(folders.poolId, poolId),
+          or(eq(folders.id, idOrPath), eq(folders.virtualPath, idOrPath))
+        )
+      )
+      .get();
+
+    if (!folder) {
+      throw new ItemNotFoundError(`Folder not found: ${idOrPath}`);
+    }
+
+    oldFolderPath = folder.virtualPath;
+    const parentDir = path.posix.dirname(oldFolderPath);
+    newFolderPath = normalizeVirtualPath(path.posix.join(parentDir, newName));
+
+    if (newFolderPath === oldFolderPath) {
+      return;
+    }
+
+    const existing = db
+      .select({ id: folders.id })
+      .from(folders)
+      .where(and(eq(folders.poolId, poolId), eq(folders.virtualPath, newFolderPath)))
+      .get();
+
+    if (existing && existing.id !== folder.id) {
+      throw new ItemConflictError(`A folder named "${newName}" already exists in this directory`);
+    }
+
+    const collidingFile = db
+      .select({ id: files.id })
+      .from(files)
+      .where(
+        and(
+          eq(files.poolId, poolId),
+          eq(files.virtualPath, newFolderPath),
+          eq(files.isTrashed, false)
+        )
+      )
+      .get();
+    if (collidingFile) {
+      throw new ItemConflictError(`A file named "${newName}" already exists in this directory`);
+    }
+
+    const oldFolderBounds = buildDirectoryPrefixBounds(oldFolderPath);
+    const allDescendantFiles = stmts.selectDescendantFiles.all(
+      poolId,
+      oldFolderBounds.lower,
+      oldFolderBounds.upper,
+      formatFolderId(poolId, oldFolderPath)
+    ) as DescendantFileRow[];
+
+    const allDescendantFolders = stmts.selectDescendantFolders.all(
+      poolId,
+      oldFolderBounds.lower,
+      oldFolderBounds.upper
+    ) as DescendantFolderRow[];
 
     const parentId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
     const newFolderId = formatFolderId(poolId, newFolderPath);
@@ -208,9 +238,12 @@ export async function renameItem(
         files: filesForAccount,
       })
     );
+    changed = true;
   }).immediate();
 
-  bumpPoolRevision(poolId);
+  if (changed) {
+    bumpPoolRevision(poolId);
+  }
   return { success: true, oldPath: oldFolderPath, newPath: newFolderPath };
 }
 
@@ -223,14 +256,17 @@ export async function trashFolder(
   const folderId = formatFolderId(poolId, normPath);
   const { lower, upper } = buildDirectoryPrefixBounds(normPath);
 
-  const descendantFiles = stmts.selectActiveDescendantFiles.all(
-    poolId,
-    lower,
-    upper,
-    folderId
-  ) as ActiveDescendantFileRow[];
+  let trashedFilesCount = 0;
 
   sqlite.transaction(() => {
+    const descendantFiles = stmts.selectActiveDescendantFiles.all(
+      poolId,
+      lower,
+      upper,
+      folderId
+    ) as ActiveDescendantFileRow[];
+    trashedFilesCount = descendantFiles.length;
+
     stmts.trashFilesInFolder.run(poolId, lower, upper, folderId);
     stmts.deleteFoldersInTree.run(poolId, normPath, lower, upper);
     const remainingFiles =
@@ -264,5 +300,5 @@ export async function trashFolder(
   }).immediate();
 
   bumpPoolRevision(poolId);
-  return { trashedFilesCount: descendantFiles.length };
+  return { trashedFilesCount };
 }

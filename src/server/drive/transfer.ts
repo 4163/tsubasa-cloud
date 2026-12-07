@@ -1,7 +1,7 @@
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import crypto, { randomUUID } from 'node:crypto';
 import { db, sqlite, bumpPoolRevision } from '../db/index.js';
-import { accounts, files, type FileRecord } from '../db/schema.js';
+import { files, type FileRecord } from '../db/schema.js';
 import { eq, and, sql } from 'drizzle-orm';
 import { getAccessToken, getDriveClient } from './client.js';
 import { buildDriveMediaDownloadUrl, buildDriveUploadFilesUrl } from './endpoint.js';
@@ -13,11 +13,14 @@ import { ensureRemoteFolderHierarchy } from './mirror.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { ensureLocalParentFolders, formatFolderId } from './sync.js';
 import { enqueueDriveOutbox } from './outbox.js';
-import { ItemNotFoundError, validateItemName } from './errors.js';
+import { deleteRemoteFileIgnoreNotFound } from './outboxExecutors.js';
+import { normalizeMd5 } from './jobHelpers.js';
+import { ItemNotFoundError, validateItemName, withDriveRetry } from './errors.js';
 import {
   selectPlacementForFile,
+  selectAndReservePlacementForFile,
   validateTargetPlacement,
-  reserveAccountCapacity,
+  validateAndReserveTargetPlacement,
   MAX_SINGLE_FILE_BYTES,
   FileExceedsCeilingError,
   recordTransfer,
@@ -30,6 +33,13 @@ export type UploadConflictMode = 'reject' | 'replace' | 'keep_both';
 export class UploadConflictError extends Error {}
 export class SharePoolReadOnlyError extends Error {}
 export class UploadValidationError extends Error {}
+export class UploadIntegrityError extends Error {
+  readonly code = 'CHECKSUM_MISMATCH' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'UploadIntegrityError';
+  }
+}
 
 export interface UploadOptions {
   virtualPath: string;
@@ -52,8 +62,40 @@ export interface ResumableSessionInfo {
 }
 
 const SMALL_UPLOAD_MULTIPART_BYTES = 5 * 1024 * 1024;
-const VALID_RANGE_HEADER_RE = /^bytes=(?:\d+-\d*|\d*-\d+)(?:\s*,\s*(?:\d+-\d*|\d*-\d+))*$/i;
+// Accept single byte ranges only; multi-range headers fall back to HTTP 200 per RFC 9110
+// so multipart/byteranges bodies are never mis-framed under the file's Content-Type.
+const VALID_RANGE_HEADER_RE = /^bytes=(?:\d+-\d*|\d*-\d+)$/i;
 const inFlightUploadPaths = new Map<string, string>();
+
+export function hasInFlightUploadPath(poolId: number, virtualPath: string): boolean {
+  return inFlightUploadPaths.has(`${poolId}:${virtualPath}`);
+}
+
+export function tryClaimInFlightUploadPath(poolId: number, virtualPath: string, token: string): boolean {
+  const key = `${poolId}:${virtualPath}`;
+  if (inFlightUploadPaths.has(key)) {
+    return false;
+  }
+  inFlightUploadPaths.set(key, token);
+  return true;
+}
+
+export function claimInFlightUploadPathForOwner(poolId: number, virtualPath: string, token: string): boolean {
+  const key = `${poolId}:${virtualPath}`;
+  const current = inFlightUploadPaths.get(key);
+  if (current !== undefined && current !== token) {
+    return false;
+  }
+  inFlightUploadPaths.set(key, token);
+  return true;
+}
+
+export function releaseInFlightUploadPath(poolId: number, virtualPath: string, token: string): void {
+  const key = `${poolId}:${virtualPath}`;
+  if (inFlightUploadPaths.get(key) === token) {
+    inFlightUploadPaths.delete(key);
+  }
+}
 
 export function getTransferInFlightUploadPathsSnapshot(): string[] {
   return Array.from(inFlightUploadPaths.keys()).sort();
@@ -61,6 +103,90 @@ export function getTransferInFlightUploadPathsSnapshot(): string[] {
 
 export function resetTransferStateForTests(): void {
   inFlightUploadPaths.clear();
+}
+
+export function resolveUploadPoolIdSync(poolIdOption?: number, targetAccountId?: string): number {
+  let poolId = poolIdOption ?? 1;
+  if (targetAccountId) {
+    const accRow = sqlite
+      .prepare('SELECT pool_id as poolId FROM accounts WHERE id = ? LIMIT 1')
+      .get(targetAccountId) as { poolId: number } | undefined;
+    if (accRow) {
+      poolId = accRow.poolId;
+    }
+  }
+  if (isSharePoolId(poolId)) {
+    throw new SharePoolReadOnlyError('Uploading directly to Share Pool is disabled');
+  }
+  return poolId;
+}
+
+export function selectOrValidateAndReserveUploadAccount(params: {
+  poolId: number;
+  virtualPath: string;
+  sizeBytes: number;
+  conflictMode: 'reject' | 'replace' | 'keep_both' | 'skip';
+  targetAccountId?: string;
+  existingActiveAccountId?: string;
+  nowMs?: number;
+}): { accountId: string; releaseCapacity: () => void } {
+  const now = params.nowMs ?? Date.now();
+  if (params.targetAccountId) {
+    const { account, release } = validateAndReserveTargetPlacement(
+      params.targetAccountId,
+      params.sizeBytes,
+      now,
+      params.poolId
+    );
+    return { accountId: account.id, releaseCapacity: release };
+  }
+  if (params.conflictMode === 'replace' && params.existingActiveAccountId) {
+    try {
+      const { account, release } = validateAndReserveTargetPlacement(
+        params.existingActiveAccountId,
+        params.sizeBytes,
+        now,
+        params.poolId
+      );
+      return { accountId: account.id, releaseCapacity: release };
+    } catch {
+      const { decision, release } = selectAndReservePlacementForFile(
+        { virtualPath: params.virtualPath, sizeBytes: params.sizeBytes },
+        now,
+        params.poolId
+      );
+      return { accountId: decision.accountId, releaseCapacity: release };
+    }
+  }
+  const { decision, release } = selectAndReservePlacementForFile(
+    { virtualPath: params.virtualPath, sizeBytes: params.sizeBytes },
+    now,
+    params.poolId
+  );
+  return { accountId: decision.accountId, releaseCapacity: release };
+}
+
+export async function deleteRemoteDriveFileWithFallback(
+  accountId: string,
+  poolId: number,
+  fileId: string,
+  driveFileId: string
+): Promise<void> {
+  try {
+    const drive = getDriveClient(accountId);
+    await deleteRemoteFileIgnoreNotFound(drive, driveFileId);
+  } catch (err) {
+    console.warn(`Failed to delete mismatched/aborted Drive file ${driveFileId} on ${accountId}:`, err);
+    enqueueDriveOutbox([
+      {
+        accountId,
+        poolId,
+        opType: 'file_delete',
+        driveFileId,
+        payload: { fileId, driveFileId },
+      },
+    ]);
+  }
 }
 
 function allocateKeepBothPath(poolId: number, basePath: string): string {
@@ -87,6 +213,7 @@ interface PreparedUploadTarget {
   fileName: string;
   sizeBytes: number;
   mimeType: string;
+  conflictMode: UploadConflictMode;
   remoteParentFolderId: string;
   accessToken: string;
   uploadToken: string;
@@ -123,16 +250,7 @@ async function prepareUploadTarget(
     }
   }
 
-  let poolId = options.poolId ?? 1;
-  if (options.targetAccountId) {
-    const accRow = await db.query.accounts.findFirst({ where: eq(accounts.id, options.targetAccountId) });
-    if (accRow) {
-      poolId = accRow.poolId;
-    }
-  }
-  if (isSharePoolId(poolId)) {
-    throw new SharePoolReadOnlyError('Uploading directly to Share Pool is disabled');
-  }
+  const poolId = resolveUploadPoolIdSync(options.poolId, options.targetAccountId);
 
   const existingActive = sqlite
     .prepare(
@@ -143,6 +261,7 @@ async function prepareUploadTarget(
     | undefined;
 
   let virtualPath = initialVirtualPath;
+  const initialInFlight = hasInFlightUploadPath(poolId, initialVirtualPath);
   if (existingActive) {
     if (conflictMode === 'reject') {
       throw new UploadConflictError(
@@ -151,12 +270,12 @@ async function prepareUploadTarget(
     }
     if (conflictMode === 'keep_both') {
       virtualPath = allocateKeepBothPath(poolId, initialVirtualPath);
-    } else if (inFlightUploadPaths.has(`${poolId}:${initialVirtualPath}`)) {
+    } else if (initialInFlight) {
       throw new UploadConflictError(
         `An upload for "${path.posix.basename(initialVirtualPath)}" is already in progress at ${initialVirtualPath}`
       );
     }
-  } else if (inFlightUploadPaths.has(`${poolId}:${initialVirtualPath}`)) {
+  } else if (initialInFlight) {
     if (conflictMode === 'keep_both') {
       virtualPath = allocateKeepBothPath(poolId, initialVirtualPath);
     } else {
@@ -166,15 +285,32 @@ async function prepareUploadTarget(
     }
   }
 
-  const inFlightKey = `${poolId}:${virtualPath}`;
   const uploadToken = randomUUID();
   let releaseCapacity: () => void = () => {};
-  if (reserveInFlight) {
-    inFlightUploadPaths.set(inFlightKey, uploadToken);
-  }
+  let accountId: string;
 
-  try {
-    let accountId: string;
+  if (reserveInFlight) {
+    if (!tryClaimInFlightUploadPath(poolId, virtualPath, uploadToken)) {
+      throw new UploadConflictError(
+        `An upload for "${path.posix.basename(virtualPath)}" is already in progress at ${virtualPath}`
+      );
+    }
+    try {
+      const reserved = selectOrValidateAndReserveUploadAccount({
+        poolId,
+        virtualPath,
+        sizeBytes,
+        conflictMode,
+        targetAccountId: options.targetAccountId,
+        existingActiveAccountId: existingActive?.account_id,
+      });
+      accountId = reserved.accountId;
+      releaseCapacity = reserved.releaseCapacity;
+    } catch (err) {
+      releaseInFlightUploadPath(poolId, virtualPath, uploadToken);
+      throw err;
+    }
+  } else {
     if (options.targetAccountId) {
       await validateTargetPlacement(options.targetAccountId, sizeBytes, Date.now(), poolId);
       accountId = options.targetAccountId;
@@ -202,11 +338,9 @@ async function prepareUploadTarget(
       );
       accountId = decision.accountId;
     }
+  }
 
-    if (reserveInFlight) {
-      releaseCapacity = reserveAccountCapacity(accountId, sizeBytes);
-    }
-
+  try {
     const rootFolderId = await getAccountRootFolderId(accountId);
     const drive = getDriveClient(accountId);
     const folderDir = path.posix.dirname(virtualPath);
@@ -224,6 +358,7 @@ async function prepareUploadTarget(
       fileName,
       sizeBytes,
       mimeType,
+      conflictMode,
       remoteParentFolderId,
       accessToken,
       uploadToken,
@@ -239,8 +374,8 @@ async function prepareUploadTarget(
     };
   } catch (err) {
     releaseCapacity();
-    if (reserveInFlight && inFlightUploadPaths.get(inFlightKey) === uploadToken) {
-      inFlightUploadPaths.delete(inFlightKey);
+    if (reserveInFlight) {
+      releaseInFlightUploadPath(poolId, virtualPath, uploadToken);
     }
     throw err;
   }
@@ -317,10 +452,16 @@ export async function executeStreamingUpload(
   signal?: AbortSignal
 ): Promise<FileRecord> {
   const target = await prepareUploadTarget(options, true);
-  const inFlightKey = `${target.poolId}:${target.virtualPath}`;
 
   try {
+    if (target.sizeBytes > 0 && !bodyStream) {
+      throw new UploadValidationError(
+        `Upload size mismatch for "${target.virtualPath}": expected ${target.sizeBytes} bytes, received 0`
+      );
+    }
+
     let actualBytes = 0;
+    const md5Hasher = crypto.createHash('md5');
     const countingStream = bodyStream
       ? bodyStream.pipeThrough(
           new TransformStream<Uint8Array, Uint8Array>({
@@ -338,6 +479,7 @@ export async function executeStreamingUpload(
                 );
                 return;
               }
+              md5Hasher.update(chunk);
               controller.enqueue(chunk);
             },
           })
@@ -402,6 +544,12 @@ export async function executeStreamingUpload(
             console.warn(`Failed to record aborted resumable upload bytes for ${target.accountId}:`, logErr);
           }
         }
+        const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
+        if (causeCode === 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH') {
+          throw new UploadValidationError(
+            `Upload stream byte count (${actualBytes}) does not match declared sizeBytes (${target.sizeBytes})`
+          );
+        }
         throw err;
       }
     }
@@ -440,93 +588,148 @@ export async function executeStreamingUpload(
 
     const finalBytes = bodyStream ? actualBytes : 0;
     if (finalBytes !== target.sizeBytes) {
+      if (finalBytes > 0) {
+        try {
+          recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
+        } catch {
+          // Best-effort accounting for discarded upload bytes.
+        }
+      }
+      if (driveData.id) {
+        await deleteRemoteDriveFileWithFallback(target.accountId, target.poolId, target.fileId, driveData.id);
+      }
       throw new UploadValidationError(
         `Upload stream byte count (${finalBytes}) does not match declared sizeBytes (${target.sizeBytes})`
       );
     }
-    const resolvedHash = options.hash || driveData.md5Checksum || driveData.sha256Checksum || null;
+
+    const localMd5 = md5Hasher.digest('hex').toLowerCase();
+    const declaredMd5 = normalizeMd5(options.hash);
+    const driveMd5 = driveData.md5Checksum?.toLowerCase() ?? null;
+    const driveSize = driveData.size !== undefined ? Number(driveData.size) : null;
+
+    if (
+      (declaredMd5 && declaredMd5 !== localMd5) ||
+      (driveMd5 && driveMd5 !== localMd5) ||
+      (driveSize !== null && (!Number.isFinite(driveSize) || driveSize !== target.sizeBytes))
+    ) {
+      if (finalBytes > 0) {
+        try {
+          recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
+        } catch {
+          // Best-effort accounting for discarded upload bytes.
+        }
+      }
+      if (driveData.id) {
+        await deleteRemoteDriveFileWithFallback(target.accountId, target.poolId, target.fileId, driveData.id);
+      }
+      throw new UploadIntegrityError(
+        `Drive checksum/size mismatch for "${target.virtualPath}": local md5=${localMd5} size=${target.sizeBytes}, remote md5=${driveMd5} size=${driveSize}`
+      );
+    }
+
+    const resolvedHash = options.hash || driveMd5 || localMd5 || driveData.sha256Checksum || null;
     const parentDir = path.posix.dirname(target.virtualPath);
     const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(target.poolId, parentDir);
 
-    ensureLocalParentFolders(target.virtualPath, target.poolId);
+    try {
+      sqlite.transaction(() => {
+        const oldActiveRow = sqlite
+          .prepare(
+            'SELECT id, account_id, drive_file_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0'
+          )
+          .get(target.poolId, target.virtualPath) as
+          | { id: string; account_id: string; drive_file_id: string; size_bytes: number }
+          | undefined;
 
-    sqlite.transaction(() => {
-      displaceTrashedFileAtPath(target.poolId, target.virtualPath, { appendShortId: true });
+        if (oldActiveRow && target.conflictMode === 'reject') {
+          throw new UploadConflictError(
+            `A file named "${target.fileName}" already exists at ${target.virtualPath}`
+          );
+        }
 
-      const oldActiveRow = sqlite
-        .prepare(
-          'SELECT id, account_id, drive_file_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0'
-        )
-        .get(target.poolId, target.virtualPath) as
-        | { id: string; account_id: string; drive_file_id: string; size_bytes: number }
-        | undefined;
+        ensureLocalParentFolders(target.virtualPath, target.poolId);
+        displaceTrashedFileAtPath(target.poolId, target.virtualPath, { appendShortId: true });
 
-      if (oldActiveRow && oldActiveRow.drive_file_id !== driveData.id) {
-        enqueueDriveOutbox([
-          {
-            accountId: oldActiveRow.account_id,
-            poolId: target.poolId,
-            opType: 'file_delete',
-            driveFileId: oldActiveRow.drive_file_id,
-            payload: { fileId: oldActiveRow.id, driveFileId: oldActiveRow.drive_file_id },
-          },
-        ]);
-      }
+        if (oldActiveRow && oldActiveRow.drive_file_id !== driveData.id) {
+          enqueueDriveOutbox([
+            {
+              accountId: oldActiveRow.account_id,
+              poolId: target.poolId,
+              opType: 'file_delete',
+              driveFileId: oldActiveRow.drive_file_id,
+              payload: { fileId: oldActiveRow.id, driveFileId: oldActiveRow.drive_file_id },
+            },
+          ]);
+        }
 
-      sqlite
-        .prepare(
-          `INSERT INTO files (
-            id, pool_id, virtual_path, name, size_bytes, mime_type, hash,
-            account_id, drive_file_id, folder_id, is_trashed, trashed_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, unixepoch(), unixepoch())
-          ON CONFLICT(pool_id, virtual_path) DO UPDATE SET
-            id = excluded.id,
-            name = excluded.name,
-            size_bytes = excluded.size_bytes,
-            mime_type = excluded.mime_type,
-            hash = excluded.hash,
-            account_id = excluded.account_id,
-            drive_file_id = excluded.drive_file_id,
-            folder_id = excluded.folder_id,
-            is_trashed = 0,
-            trashed_at = NULL,
-            updated_at = unixepoch()`
-        )
-        .run(
-          target.fileId,
-          target.poolId,
-          target.virtualPath,
-          target.fileName,
-          finalBytes,
-          target.mimeType,
-          resolvedHash,
-          target.accountId,
-          driveData.id,
-          folderId
-        );
+        sqlite
+          .prepare(
+            `INSERT INTO files (
+              id, pool_id, virtual_path, name, size_bytes, mime_type, hash,
+              account_id, drive_file_id, folder_id, is_trashed, trashed_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, unixepoch(), unixepoch())
+            ON CONFLICT(pool_id, virtual_path) DO UPDATE SET
+              id = excluded.id,
+              name = excluded.name,
+              size_bytes = excluded.size_bytes,
+              mime_type = excluded.mime_type,
+              hash = excluded.hash,
+              account_id = excluded.account_id,
+              drive_file_id = excluded.drive_file_id,
+              folder_id = excluded.folder_id,
+              is_trashed = 0,
+              trashed_at = NULL,
+              updated_at = unixepoch()`
+          )
+          .run(
+            target.fileId,
+            target.poolId,
+            target.virtualPath,
+            target.fileName,
+            finalBytes,
+            target.mimeType,
+            resolvedHash,
+            target.accountId,
+            driveData.id,
+            folderId
+          );
 
-      if (oldActiveRow) {
-        if (oldActiveRow.account_id === target.accountId) {
-          const netDelta = finalBytes - oldActiveRow.size_bytes;
-          sqlite
-            .prepare('UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes + ?), updated_at = unixepoch() WHERE id = ?')
-            .run(netDelta, target.accountId);
+        if (oldActiveRow) {
+          if (oldActiveRow.account_id === target.accountId) {
+            const netDelta = finalBytes - oldActiveRow.size_bytes;
+            sqlite
+              .prepare('UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes + ?), updated_at = unixepoch() WHERE id = ?')
+              .run(netDelta, target.accountId);
+          } else {
+            sqlite
+              .prepare('UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes - ?), updated_at = unixepoch() WHERE id = ?')
+              .run(oldActiveRow.size_bytes, oldActiveRow.account_id);
+            sqlite
+              .prepare('UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?')
+              .run(finalBytes, target.accountId);
+          }
         } else {
-          sqlite
-            .prepare('UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes - ?), updated_at = unixepoch() WHERE id = ?')
-            .run(oldActiveRow.size_bytes, oldActiveRow.account_id);
           sqlite
             .prepare('UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?')
             .run(finalBytes, target.accountId);
         }
-      } else {
-        sqlite
-          .prepare('UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?')
-          .run(finalBytes, target.accountId);
-      }
 
-      recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
-    }).immediate();
+        recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
+      }).immediate();
+    } catch (commitErr) {
+      if (finalBytes > 0) {
+        try {
+          recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
+        } catch {
+          // Best-effort accounting for uploaded bytes before commit rollback.
+        }
+      }
+      if (driveData.id) {
+        await deleteRemoteDriveFileWithFallback(target.accountId, target.poolId, target.fileId, driveData.id);
+      }
+      throw commitErr;
+    }
 
     invalidatePooledStorageOverview(target.poolId);
     bumpPoolRevision(target.poolId);
@@ -540,9 +743,7 @@ export async function executeStreamingUpload(
     return saved;
   } finally {
     target.releaseCapacity();
-    if (inFlightUploadPaths.get(inFlightKey) === target.uploadToken) {
-      inFlightUploadPaths.delete(inFlightKey);
-    }
+    releaseInFlightUploadPath(target.poolId, target.virtualPath, target.uploadToken);
   }
 }
 
@@ -574,31 +775,63 @@ export async function getStreamingDownload(
     throw new ItemNotFoundError(`Active file not found: ${fileIdOrPath}`);
   }
 
-  const accessToken = await getAccessToken(file.accountId);
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${accessToken}`,
-  };
   const trimmedRange = options?.rangeHeader?.trim();
-  if (trimmedRange && VALID_RANGE_HEADER_RE.test(trimmedRange)) {
-    headers.Range = trimmedRange;
-  }
+  const validRangeHeader = trimmedRange && VALID_RANGE_HEADER_RE.test(trimmedRange) ? trimmedRange : null;
 
-  const driveRes = await fetch(
-    buildDriveMediaDownloadUrl(file.driveFileId),
-    {
-      headers,
-      signal: options?.signal,
-    }
+  const { driveRes, driveBody } = await withDriveRetry(
+    async () => {
+      const accessToken = await getAccessToken(file.accountId);
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${accessToken}`,
+      };
+      if (validRangeHeader) {
+        headers.Range = validRangeHeader;
+      }
+
+      const res = await fetch(buildDriveMediaDownloadUrl(file.driveFileId), {
+        headers,
+        signal: options?.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        let errorBodyText = '';
+        let parsedData: unknown;
+        if (res.status === 403 || res.status === 429 || res.status >= 500) {
+          errorBodyText = await res.text().catch(() => '');
+          if (errorBodyText) {
+            try {
+              parsedData = JSON.parse(errorBodyText);
+            } catch {
+              parsedData = undefined;
+            }
+          }
+        } else {
+          await res.body?.cancel().catch(() => {});
+        }
+        const suffix = errorBodyText ? `: ${errorBodyText.slice(0, 300)}` : '';
+        const err = new Error(
+          `Google Drive download stream failed with status ${res.status}${suffix}`
+        ) as Error & {
+          status?: number;
+          response?: {
+            status: number;
+            headers: Headers;
+            data?: unknown;
+          };
+        };
+        err.status = res.status;
+        err.response = {
+          status: res.status,
+          headers: res.headers,
+          data: parsedData,
+        };
+        throw err;
+      }
+
+      return { driveRes: res, driveBody: res.body };
+    },
+    { signal: options?.signal, label: 'drive.mediaDownload' }
   );
-
-  if (!driveRes.ok || !driveRes.body) {
-    await driveRes.body?.cancel().catch(() => {});
-    const err = new Error(`Google Drive download stream failed with status ${driveRes.status}`) as Error & {
-      status?: number;
-    };
-    err.status = driveRes.status;
-    throw err;
-  }
 
   const status: 200 | 206 = driveRes.status === 206 ? 206 : 200;
   const contentRange = driveRes.headers.get('Content-Range') ?? undefined;
@@ -615,7 +848,7 @@ export async function getStreamingDownload(
     }
   }
 
-  const reader = driveRes.body.getReader();
+  const reader = driveBody.getReader();
   let bytesStreamed = 0;
   let recorded = false;
   const flushTransferLog = () => {

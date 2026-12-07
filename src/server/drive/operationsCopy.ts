@@ -8,8 +8,14 @@ import { runBoundedConcurrency } from './errors.js';
 import { getDriveClient } from './client.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
 import { getAccountRootFolderId } from './remoteTree.js';
-import { copyDriveFileCrossAccount } from './crossAccountCopy.js';
+import { copyDriveFileCrossAccountWithMeta } from './crossAccountCopy.js';
+import {
+  deleteDriveFileWithOutboxFallback,
+  isCopiedFileIntegrityValid,
+  normalizeMd5,
+} from './jobHelpers.js';
 import { ensureRemoteFolderHierarchy } from './mirror.js';
+import { enqueueDriveOutbox } from './outbox.js';
 import { ensureLocalFolderPath, formatFolderId } from './sync.js';
 import {
   FileExceedsCeilingError,
@@ -18,6 +24,8 @@ import {
   invalidatePooledStorageOverview,
   MAX_SINGLE_FILE_BYTES,
   planBatchPlacement,
+  selectAndReservePlacementForFile,
+  validateAndReserveTargetPlacement,
 } from '../storage/index.js';
 import {
   allocateUniqueVirtualPath,
@@ -429,94 +437,222 @@ export async function copyItems(
       return pending;
     };
 
-    const placedTasks = fileCopyTasks.filter((task) => !task.error && task.targetAccountId);
-
-    await runBoundedConcurrency(placedTasks, 6, async (task) => {
-      try {
-        const targetAccountId = task.targetAccountId!;
-        const targetAccount = accountMap.get(targetAccountId);
-        if (!targetAccount) {
-          throw new Error(`Target account ${targetAccountId} not registered`);
-        }
-
-        const driveTarget = getDriveClient(targetAccountId);
-        const targetRootId = targetAccount.root_folder_id || (await getAccountRootFolderId(targetAccountId));
-        const targetRemoteFolderId = await getRemoteFolderId(
-          targetAccountId,
-          driveTarget,
-          targetRootId,
-          task.destParentDir
-        );
-
-        const newFileId = randomUUID();
-        const newDriveFileId = await copyDriveFileCrossAccount({
-          sourceAccountId: task.sourceAccountId,
-          sourceDriveFileId: task.sourceDriveFileId,
-          targetAccountId,
-          targetAccountEmail: targetAccount.email,
-          targetRemoteFolderId,
-          destFileName: task.destFileName,
-          appProperties: buildTsubasaAppProperties({
-            virtualId: newFileId,
-            checksum: task.hash,
-            includeChecksum: true,
-          }),
-          fields: 'id, name, size',
-        });
-
-        task.newFileId = newFileId;
-        task.newDriveFileId = newDriveFileId;
-      } catch (err) {
-        task.error = err instanceof Error ? err.message : String(err);
+    const placedTasks: CopyFileTask[] = [];
+    const capacityReleaseByTask = new Map<CopyFileTask, () => void>();
+    const releaseTaskCapacity = (task: CopyFileTask) => {
+      const releaseFn = capacityReleaseByTask.get(task);
+      if (releaseFn) {
+        capacityReleaseByTask.delete(task);
+        releaseFn();
       }
-    });
+    };
+    const releaseAllRemainingCapacity = () => {
+      for (const releaseFn of capacityReleaseByTask.values()) {
+        releaseFn();
+      }
+      capacityReleaseByTask.clear();
+    };
 
-    const succeededTasks = placedTasks.filter(
-      (task) => !task.error && task.newFileId && task.newDriveFileId && task.targetAccountId
-    );
-
-    if (succeededTasks.length > 0) {
-      const commitMs = Date.now();
-      sqlite.transaction(() => {
-        const bytesByAccount = new Map<string, number>();
-
-        for (const task of succeededTasks) {
-          const parentDir = path.posix.dirname(task.destVirtualPath);
-          const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
-
-          displaceTrashedFileAtPath(poolId, task.destVirtualPath, {
-            suffix: `.trashed-${commitMs}`,
-          });
-
-          stmts.insertCopiedFile.run(
-            task.newFileId!,
-            poolId,
-            task.destVirtualPath,
-            task.destFileName,
-            task.sizeBytes,
-            task.mimeType,
-            task.hash,
-            task.targetAccountId!,
-            task.newDriveFileId!,
-            folderId
-          );
-
-          stmts.insertTransferLog.run(randomUUID(), task.targetAccountId!, task.sizeBytes, commitMs);
-          bytesByAccount.set(
-            task.targetAccountId!,
-            (bytesByAccount.get(task.targetAccountId!) ?? 0) + task.sizeBytes
-          );
+    try {
+      const reserveNowMs = Date.now();
+      for (const task of fileCopyTasks) {
+        if (task.error || !task.targetAccountId) {
+          continue;
         }
-
-        for (const [accountId, addedBytes] of bytesByAccount) {
-          if (addedBytes > 0) {
-            stmts.incrementAccountQuotaUsed.run(addedBytes, accountId);
+        try {
+          const reserved = validateAndReserveTargetPlacement(
+            task.targetAccountId,
+            task.sizeBytes,
+            reserveNowMs,
+            poolId
+          );
+          capacityReleaseByTask.set(task, reserved.release);
+          placedTasks.push(task);
+        } catch {
+          try {
+            const fallback = selectAndReservePlacementForFile(
+              { virtualPath: task.destVirtualPath, sizeBytes: task.sizeBytes },
+              reserveNowMs,
+              poolId
+            );
+            task.targetAccountId = fallback.decision.accountId;
+            capacityReleaseByTask.set(task, fallback.release);
+            placedTasks.push(task);
+          } catch (fallbackErr) {
+            task.error =
+              fallbackErr instanceof Error ? fallbackErr.message : new InsufficientStorageError().message;
           }
         }
-      }).immediate();
+      }
 
-      invalidatePooledStorageOverview(poolId);
-      bumpPoolRevision(poolId);
+      await runBoundedConcurrency(placedTasks, 6, async (task) => {
+        try {
+          const targetAccountId = task.targetAccountId!;
+          const targetAccount = accountMap.get(targetAccountId);
+          if (!targetAccount) {
+            throw new Error(`Target account ${targetAccountId} not registered`);
+          }
+
+          const driveTarget = getDriveClient(targetAccountId);
+          const targetRootId = targetAccount.root_folder_id || (await getAccountRootFolderId(targetAccountId));
+          const targetRemoteFolderId = await getRemoteFolderId(
+            targetAccountId,
+            driveTarget,
+            targetRootId,
+            task.destParentDir
+          );
+
+          const newFileId = randomUUID();
+          const copied = await copyDriveFileCrossAccountWithMeta({
+            sourceAccountId: task.sourceAccountId,
+            sourceDriveFileId: task.sourceDriveFileId,
+            targetAccountId,
+            targetAccountEmail: targetAccount.email,
+            targetRemoteFolderId,
+            destFileName: task.destFileName,
+            appProperties: buildTsubasaAppProperties({
+              virtualId: newFileId,
+              checksum: task.hash,
+              includeChecksum: true,
+            }),
+            fields: 'id, name, size, md5Checksum',
+          });
+
+          const expectedMd5 = normalizeMd5(task.hash);
+          if (
+            !isCopiedFileIntegrityValid({
+              expectedSizeBytes: task.sizeBytes,
+              expectedHash: task.hash,
+              actualSize: copied.size,
+              actualMd5: copied.md5Checksum,
+            })
+          ) {
+            await deleteDriveFileWithOutboxFallback(driveTarget, {
+              accountId: targetAccountId,
+              poolId,
+              fileId: newFileId,
+              driveFileId: copied.id,
+              contextLabel: 'copy verification cleanup',
+            });
+            throw new Error(
+              `Copy verification failed for "${task.destVirtualPath}": expected md5=${expectedMd5} size=${task.sizeBytes}, got md5=${copied.md5Checksum} size=${copied.size}`
+            );
+          }
+
+          task.newFileId = newFileId;
+          task.newDriveFileId = copied.id;
+          task.hash = copied.md5Checksum ?? task.hash;
+        } catch (err) {
+          task.error = err instanceof Error ? err.message : String(err);
+          releaseTaskCapacity(task);
+        }
+      });
+
+      const succeededTasks = placedTasks.filter(
+        (task) => !task.error && task.newFileId && task.newDriveFileId && task.targetAccountId
+      );
+
+      if (succeededTasks.length > 0) {
+        const commitMs = Date.now();
+        const checkFolderAtPathStmt = sqlite.prepare(
+          'SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
+        );
+
+        try {
+          sqlite.transaction(() => {
+            const bytesByAccount = new Map<string, number>();
+
+            for (const task of succeededTasks) {
+              // Guard against concurrent copy/move/upload TOCTOU claiming task.destVirtualPath while Drive copy ran.
+              const hasActiveCollision = Boolean(stmts.selectActiveFileAtPath.get(poolId, task.destVirtualPath));
+              const hasFolderCollision = Boolean(checkFolderAtPathStmt.get(poolId, task.destVirtualPath));
+
+              if (hasActiveCollision || hasFolderCollision) {
+                const resolvedPath = allocateUniqueVirtualPath({
+                  targetDir: task.destParentDir,
+                  baseName: path.posix.basename(task.sourceVirtualPath),
+                  kind: 'file',
+                  style: 'copy',
+                  isTaken: (candidate) =>
+                    Boolean(stmts.selectActiveFileAtPath.get(poolId, candidate)) ||
+                    Boolean(checkFolderAtPathStmt.get(poolId, candidate)),
+                });
+                task.destVirtualPath = resolvedPath;
+                task.destFileName = path.posix.basename(resolvedPath);
+                task.destParentDir = path.posix.dirname(resolvedPath);
+
+                enqueueDriveOutbox([
+                  {
+                    accountId: task.targetAccountId!,
+                    poolId,
+                    opType: 'file_rename',
+                    driveFileId: task.newDriveFileId!,
+                    payload: {
+                      fileId: task.newFileId!,
+                      driveFileId: task.newDriveFileId!,
+                      newName: task.destFileName,
+                      newVirtualPath: task.destVirtualPath,
+                    },
+                  },
+                ]);
+              }
+
+              const parentDir = path.posix.dirname(task.destVirtualPath);
+              const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
+
+              displaceTrashedFileAtPath(poolId, task.destVirtualPath, {
+                suffix: `.trashed-${commitMs}`,
+              });
+
+              stmts.insertCopiedFile.run(
+                task.newFileId!,
+                poolId,
+                task.destVirtualPath,
+                task.destFileName,
+                task.sizeBytes,
+                task.mimeType,
+                task.hash,
+                task.targetAccountId!,
+                task.newDriveFileId!,
+                folderId
+              );
+
+              stmts.insertTransferLog.run(randomUUID(), task.targetAccountId!, task.sizeBytes, commitMs);
+              bytesByAccount.set(
+                task.targetAccountId!,
+                (bytesByAccount.get(task.targetAccountId!) ?? 0) + task.sizeBytes
+              );
+            }
+
+            for (const [accountId, addedBytes] of bytesByAccount) {
+              if (addedBytes > 0) {
+                stmts.incrementAccountQuotaUsed.run(addedBytes, accountId);
+              }
+            }
+          }).immediate();
+        } catch (commitErr) {
+          // Roll back remote Drive copies if SQLite commit fails so no orphans leak.
+          for (const task of succeededTasks) {
+            try {
+              await deleteDriveFileWithOutboxFallback(getDriveClient(task.targetAccountId!), {
+                accountId: task.targetAccountId!,
+                poolId,
+                fileId: task.newFileId!,
+                driveFileId: task.newDriveFileId!,
+                contextLabel: 'copy commit failure cleanup',
+              });
+            } catch {
+              // Outbox fallback already logged/enqueued.
+            }
+          }
+          throw commitErr;
+        }
+
+        invalidatePooledStorageOverview(poolId);
+        bumpPoolRevision(poolId);
+      }
+    } finally {
+      releaseAllRemainingCapacity();
     }
 
     for (const task of fileCopyTasks) {

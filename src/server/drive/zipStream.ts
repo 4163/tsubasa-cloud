@@ -196,7 +196,7 @@ export function calculateZipContentLength(entries: readonly ZipStreamEntry[]): n
   return calculateZipLayout(entries).contentLength;
 }
 
-function buildLocalFileHeader(entry: PlannedZipEntry): Buffer {
+export function buildLocalFileHeader(entry: PlannedZipEntry): Buffer {
   const buf = Buffer.allocUnsafe(entry.localHeaderSize);
   const flags = entry.isDataDescriptor ? FLAG_UTF8 | FLAG_DATA_DESCRIPTOR : FLAG_UTF8;
   const versionNeeded = entry.needsLocalZip64 ? VERSION_45 : VERSION_20;
@@ -227,7 +227,7 @@ function buildLocalFileHeader(entry: PlannedZipEntry): Buffer {
   return buf;
 }
 
-function buildDataDescriptor(crcValue: number, sizeBytes: number, isZip64: boolean): Buffer {
+export function buildDataDescriptor(crcValue: number, sizeBytes: number, isZip64: boolean): Buffer {
   if (isZip64) {
     const buf = Buffer.allocUnsafe(DATA_DESCRIPTOR_64_BYTES);
     const sizeBig = BigInt(sizeBytes);
@@ -246,7 +246,7 @@ function buildDataDescriptor(crcValue: number, sizeBytes: number, isZip64: boole
   return buf;
 }
 
-function buildCentralDirectoryHeader(entry: PlannedZipEntry, crcValue: number): Buffer {
+export function buildCentralDirectoryHeader(entry: PlannedZipEntry, crcValue: number): Buffer {
   const buf = Buffer.allocUnsafe(entry.cdHeaderSize);
   const flags = entry.isDataDescriptor ? FLAG_UTF8 | FLAG_DATA_DESCRIPTOR : FLAG_UTF8;
   const versionMadeBy = UNIX_HOST_SHIFT | entry.cdVersionNeeded;
@@ -294,7 +294,7 @@ function buildCentralDirectoryHeader(entry: PlannedZipEntry, crcValue: number): 
   return buf;
 }
 
-function buildEndRecords(plan: ZipArchivePlan): Buffer {
+export function buildEndRecords(plan: ZipArchivePlan): Buffer {
   const totalBytes = (plan.needsZip64Eocd ? ZIP64_EOCD_BYTES + ZIP64_EOCD_LOCATOR_BYTES : 0) + EOCD_BYTES;
   const buf = Buffer.allocUnsafe(totalBytes);
   const entryCount = BigInt(plan.entries.length);
@@ -393,6 +393,14 @@ export function createStreamingZip<T extends ZipStreamEntry>(
         let runningCrc = 0;
         let bytesRead = 0;
         let completed = false;
+        const onStreamAbort = () => {
+          void reader.cancel(signal.reason).catch(() => {});
+        };
+        if (signal.aborted) {
+          onStreamAbort();
+        } else {
+          signal.addEventListener('abort', onStreamAbort, { once: true });
+        }
 
         try {
           while (true) {
@@ -401,6 +409,9 @@ export function createStreamingZip<T extends ZipStreamEntry>(
             }
 
             const { done, value } = await reader.read();
+            if (signal.aborted) {
+              throw signal.reason ?? new DOMException('ZIP stream aborted', 'AbortError');
+            }
             if (done) {
               completed = true;
               break;
@@ -420,6 +431,7 @@ export function createStreamingZip<T extends ZipStreamEntry>(
             yield value;
           }
         } finally {
+          signal.removeEventListener('abort', onStreamAbort);
           if (!completed) {
             await reader.cancel().catch(() => {});
           }
@@ -459,6 +471,10 @@ export function createStreamingZip<T extends ZipStreamEntry>(
         yield Buffer.concat(cdBatch, cdBatchBytes);
       }
 
+      if (signal.aborted) {
+        throw signal.reason ?? new DOMException('ZIP stream aborted', 'AbortError');
+      }
+
       yield buildEndRecords(plan);
     } finally {
       cleanupSignalListener();
@@ -466,21 +482,28 @@ export function createStreamingZip<T extends ZipStreamEntry>(
   }
 
   const generator = generateChunks();
+  let streamCancelled = false;
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const next = await generator.next();
+        if (streamCancelled) {
+          return;
+        }
         if (next.done) {
           controller.close();
           return;
         }
         controller.enqueue(next.value);
       } catch (err) {
-        controller.error(err);
+        if (!streamCancelled) {
+          controller.error(err);
+        }
       }
     },
     async cancel(reason) {
+      streamCancelled = true;
       if (!internalAbort.signal.aborted) {
         internalAbort.abort(reason);
       }

@@ -7,9 +7,8 @@ import {
   InsufficientStorageError,
   invalidatePooledStorageOverview,
   recordTransferSync,
-  reserveAccountCapacity,
   simulateBatchPlacement,
-  validateTargetPlacement,
+  validateAndReserveTargetPlacement,
 } from '../storage/index.js';
 import {
   buildTsubasaAppProperties,
@@ -29,9 +28,10 @@ import {
   withDriveRetry,
 } from './errors.js';
 import {
+  completeCommittedSourceDelete,
   copyInternalFileWithFallbackAndVerify,
-  deleteDriveFileWithOutboxFallback,
   ensureFolderShareForJob,
+  findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
   normalizeMd5,
   reconcileTransferJobCounters,
@@ -39,7 +39,7 @@ import {
 } from './jobHelpers.js';
 import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from './mirror.js';
 import { enqueueDriveOutbox } from './outbox.js';
-import { drainOutboxForAccount } from './outboxQueue.js';
+import { drainOutboxForAccount, insertOutboxEntries } from './outboxQueue.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { UploadJobStateError } from './resumableUpload.js';
 import { UploadValidationError } from './transfer.js';
@@ -309,6 +309,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
     .prepare(
       `SELECT id, source_account_id as sourceAccountId, target_account_id as targetAccountId,
               source_file_id as sourceFileId, source_drive_file_id as sourceDriveFileId,
+              dest_drive_file_id as destDriveFileId, attempts,
               virtual_path as virtualPath, file_name as fileName, size_bytes as sizeBytes,
               expected_hash as expectedHash
        FROM transfer_job_items
@@ -321,6 +322,8 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
     targetAccountId: string;
     sourceFileId: string;
     sourceDriveFileId: string;
+    destDriveFileId: string | null;
+    attempts: number;
     virtualPath: string;
     fileName: string;
     sizeBytes: number;
@@ -432,10 +435,15 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           return;
         }
 
-        // Re-verify live headroom (512 MB reserve), 24h cap, and disabled status right before copy,
+        // Atomically verify live headroom (512 MB reserve), 24h cap, and disabled status right before copy,
         // and reserve target capacity in-flight until commit finishes.
-        await validateTargetPlacement(item.targetAccountId, currentFile.sizeBytes, Date.now(), poolId);
-        releaseCapacity = reserveAccountCapacity(item.targetAccountId, currentFile.sizeBytes);
+        const reserved = validateAndReserveTargetPlacement(
+          item.targetAccountId,
+          currentFile.sizeBytes,
+          Date.now(),
+          poolId
+        );
+        releaseCapacity = reserved.release;
 
         const driveSource = getDriveClient(sourceAccountId);
         const driveTarget = getDriveClient(item.targetAccountId);
@@ -447,29 +455,55 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           parentDir
         );
 
-        const appProperties = buildTsubasaAppProperties({
-          virtualId: currentFile.id,
-          checksum: currentFile.hash,
-          includeChecksum: true,
-        });
-
-        const copied = await copyInternalFileWithFallbackAndVerify({
-          sourceAccountId,
-          sourceDriveFileId: currentFile.driveFileId,
-          sourceFileId: currentFile.id,
-          expectedSizeBytes: currentFile.sizeBytes,
-          expectedHash: currentFile.hash ?? item.expectedHash,
+        const expectedMd5 = normalizeMd5(currentFile.hash ?? item.expectedHash);
+        const existingCopy = await findOrVerifyExistingRemoteCopy({
+          driveTarget,
           targetAccountId: item.targetAccountId,
-          targetAccountEmail: accountEmailMap.get(item.targetAccountId),
           targetPoolId: poolId,
           targetRemoteFolderId,
-          destFileName: currentFile.name,
-          destVirtualPath: currentFile.virtualPath,
-          appProperties,
+          virtualId: currentFile.id,
+          existingDestDriveFileId: item.destDriveFileId,
+          previousAttempts: item.attempts,
+          expectedSizeBytes: currentFile.sizeBytes,
+          expectedHash: currentFile.hash ?? item.expectedHash,
+          expectedTrashed: Boolean(currentFile.isTrashed),
           contextLabel: 'Evacuation',
         });
 
-        const expectedMd5 = normalizeMd5(currentFile.hash ?? item.expectedHash);
+        let copied = existingCopy;
+        if (!copied) {
+          const appProperties = buildTsubasaAppProperties({
+            virtualId: currentFile.id,
+            checksum: currentFile.hash,
+            includeChecksum: true,
+          });
+
+          copied = await copyInternalFileWithFallbackAndVerify({
+            sourceAccountId,
+            sourceDriveFileId: currentFile.driveFileId,
+            sourceFileId: currentFile.id,
+            expectedSizeBytes: currentFile.sizeBytes,
+            expectedHash: currentFile.hash ?? item.expectedHash,
+            targetAccountId: item.targetAccountId,
+            targetAccountEmail: accountEmailMap.get(item.targetAccountId),
+            targetPoolId: poolId,
+            targetRemoteFolderId,
+            destFileName: currentFile.name,
+            destVirtualPath: currentFile.virtualPath,
+            appProperties,
+            contextLabel: 'Evacuation',
+            jobId,
+          });
+        }
+
+        // Persist the copied target Drive file ID before SQLite commit so a pre-commit crash resumes without duplicating.
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items
+             SET dest_drive_file_id = ?, verified_hash = ?, updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(copied.id, copied.md5Checksum ?? expectedMd5, item.id);
 
         if (Boolean(currentFile.isTrashed)) {
           try {
@@ -494,6 +528,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           }
         }
 
+        let sourceDeleteOutboxId = '';
         sqlite.transaction(() => {
           sqlite
             .prepare(
@@ -516,6 +551,21 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
 
           recordTransferSync(item.targetAccountId, 'upload', currentFile.sizeBytes, Date.now(), poolId);
 
+          const [outboxId] = insertOutboxEntries([
+            {
+              accountId: sourceAccountId,
+              poolId,
+              opType: 'file_delete',
+              driveFileId: currentFile.driveFileId,
+              payload: {
+                fileId: currentFile.id,
+                driveFileId: currentFile.driveFileId,
+                virtualPath: currentFile.virtualPath,
+              },
+            },
+          ]);
+          sourceDeleteOutboxId = outboxId;
+
           sqlite
             .prepare(
               `UPDATE transfer_job_items
@@ -534,10 +584,9 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
 
         touchedAccounts.add(item.targetAccountId);
 
-        await deleteDriveFileWithOutboxFallback(driveSource, {
+        await completeCommittedSourceDelete(driveSource, {
+          outboxId: sourceDeleteOutboxId,
           accountId: sourceAccountId,
-          poolId,
-          fileId: currentFile.id,
           driveFileId: currentFile.driveFileId,
           contextLabel: 'evacuation source cleanup',
         });
@@ -1036,20 +1085,24 @@ export async function cancelAccountEvacuationJob(jobId: string): Promise<Account
   }
 
   cancelledEvacuationJobs.add(jobId);
-  await revokeJobShares(jobId);
 
-  if (!activeEvacuationJobs.has(jobId) && job.status !== 'completed') {
-    sqlite.transaction(() => {
-      sqlite
-        .prepare(
-          `UPDATE transfer_job_items SET status = 'cancelled', updated_at = unixepoch()
-           WHERE job_id = ? AND status NOT IN ('completed', 'skipped')`
-        )
-        .run(jobId);
-      sqlite
-        .prepare(`UPDATE transfer_jobs SET status = 'cancelled', pause_reason = NULL, updated_at = unixepoch() WHERE id = ?`)
-        .run(jobId);
-    }).immediate();
+  // Only revoke folder shares immediately when no in-process runner is active;
+  // an active worker revokes shares in its finally block after in-flight copies finish.
+  if (!activeEvacuationJobs.has(jobId)) {
+    await revokeJobShares(jobId);
+    if (job.status !== 'completed') {
+      sqlite.transaction(() => {
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items SET status = 'cancelled', updated_at = unixepoch()
+             WHERE job_id = ? AND status NOT IN ('completed', 'skipped')`
+          )
+          .run(jobId);
+        sqlite
+          .prepare(`UPDATE transfer_jobs SET status = 'cancelled', pause_reason = NULL, updated_at = unixepoch() WHERE id = ?`)
+          .run(jobId);
+      }).immediate();
+    }
   }
 
   return readEvacuationJobResult(jobId, false, false);

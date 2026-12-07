@@ -4,7 +4,11 @@ import { files, type FileRecord } from '../db/schema.js';
 import { eq, and } from 'drizzle-orm';
 import { markAccountQuotaDecreased } from './client.js';
 import { ensureLocalParentFolders, formatFolderId } from './sync.js';
-import { allocateUniqueVirtualPath, displaceTrashedFileAtPath } from './operationsDb.js';
+import {
+  allocateUniqueVirtualPath,
+  assertFolderPathNotOccupiedByFile,
+  displaceTrashedFileAtPath,
+} from './operationsDb.js';
 import { enqueueDriveOutbox } from './outbox.js';
 import { ItemNotFoundError } from './errors.js';
 import { invalidatePooledStorageOverview } from '../storage/index.js';
@@ -75,6 +79,9 @@ function allocateRestoredPath(poolId: number, basePath: string, selfId: string):
   const checkActiveStmt = sqlite.prepare(
     'SELECT 1 FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 AND id != ? LIMIT 1'
   );
+  const checkFolderStmt = sqlite.prepare(
+    'SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
+  );
 
   return allocateUniqueVirtualPath({
     targetDir: path.posix.dirname(basePath),
@@ -82,7 +89,9 @@ function allocateRestoredPath(poolId: number, basePath: string, selfId: string):
     kind: 'file',
     style: 'restored',
     startCounter: 1,
-    isTaken: (candidatePath) => Boolean(checkActiveStmt.get(poolId, candidatePath, selfId)),
+    isTaken: (candidatePath) =>
+      Boolean(checkActiveStmt.get(poolId, candidatePath, selfId)) ||
+      Boolean(checkFolderStmt.get(poolId, candidatePath)),
   });
 }
 
@@ -108,13 +117,18 @@ export async function restoreFile(fileId: string): Promise<FileRecord> {
     }
 
     poolId = row.pool_id;
-    const strippedPath = row.virtual_path.replace(/\.trashed-\d+(?:-[a-zA-Z0-9]+)?$/, '');
+    const strippedCandidate = row.virtual_path.replace(/(?:\.trashed-\d+(?:-[a-zA-Z0-9]+)?)+$/, '');
+    const strippedPath =
+      strippedCandidate && strippedCandidate !== '/' ? strippedCandidate : row.virtual_path;
     const restoredPath = allocateRestoredPath(row.pool_id, strippedPath, row.id);
     const restoredName = path.posix.basename(restoredPath);
     const parentDir = path.posix.dirname(restoredPath);
     const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(row.pool_id, parentDir);
     const pathOrNameChanged = restoredPath !== row.virtual_path || restoredName !== row.name;
 
+    if (parentDir !== '/' && parentDir !== '.') {
+      assertFolderPathNotOccupiedByFile(parentDir, row.pool_id);
+    }
     ensureLocalParentFolders(restoredPath, row.pool_id);
 
     displaceTrashedFileAtPath(row.pool_id, restoredPath, {

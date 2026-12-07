@@ -6,17 +6,25 @@ import { eq } from 'drizzle-orm';
 import { authPool } from './auth.js';
 import { getDriveClient, markAccountQuotaDecreased } from './client.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
-import { runBoundedConcurrency, withDriveRetry } from './errors.js';
+import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from './errors.js';
 import { ensureSharePoolExistsInDb } from './poolRegistry.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { switchAccountPool } from './accountHydration.js';
-import { copyDriveFileCrossAccount } from './crossAccountCopy.js';
+import { copyDriveFileCrossAccountWithMeta } from './crossAccountCopy.js';
+import {
+  deleteDriveFileWithOutboxFallback,
+  isCopiedFileIntegrityValid,
+  normalizeMd5,
+} from './jobHelpers.js';
 import { ensureRemoteFolderHierarchy, clearRemoteFolderCache } from './mirror.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { ensureLocalParentFolders, ensureLocalFolderPath, formatFolderId } from './sync.js';
 import { enqueueDriveOutbox } from './outbox.js';
-import { deleteRemoteFileIgnoreNotFound } from './outboxExecutors.js';
-import { invalidatePooledStorageOverview, recordTransferSync } from '../storage/quota.js';
+import {
+  invalidatePooledStorageOverview,
+  recordTransferSync,
+  reserveAccountCapacity,
+} from '../storage/quota.js';
 import { InsufficientStorageError } from '../storage/placement.js';
 import {
   ShareValidationError,
@@ -33,12 +41,13 @@ import {
   type StoredShareLink,
 } from './sharePlanner.js';
 
-async function ensureShareBatchPermissionsAndLinks(params: {
+async function fetchShareBatchLinksMetadata(params: {
   batchFolderName: string;
   participatingAccountIds: string[];
   allocations: Record<string, { filesCount: number; bytesAllocated: number }>;
+  createdBatchFolderIds: Map<string, { rootFolderId: string; batchFolderId: string }>;
 }): Promise<ShareAccountLinkResult[]> {
-  const { batchFolderName, participatingAccountIds, allocations } = params;
+  const { batchFolderName, participatingAccountIds, allocations, createdBatchFolderIds } = params;
   const batchVirtualPath = `/${batchFolderName}`;
 
   const links: ShareAccountLinkResult[] = new Array(participatingAccountIds.length);
@@ -48,55 +57,36 @@ async function ensureShareBatchPermissionsAndLinks(params: {
     4,
     async ({ accountId, index }) => {
       const drive = getDriveClient(accountId);
-      const accountRootFolderId = await getAccountRootFolderId(accountId);
-      const batchFolderId = await ensureRemoteFolderHierarchy(drive, accountRootFolderId, batchVirtualPath);
+      let tracked = createdBatchFolderIds.get(accountId);
+      if (!tracked) {
+        const accountRootFolderId = await getAccountRootFolderId(accountId);
+        const batchFolderId = await ensureRemoteFolderHierarchy(drive, accountRootFolderId, batchVirtualPath);
+        tracked = { rootFolderId: accountRootFolderId, batchFolderId };
+        createdBatchFolderIds.set(accountId, tracked);
+      }
       const accountRecord = await db.query.accounts.findFirst({
         where: eq(accounts.id, accountId),
       });
       const accountEmail = accountRecord?.email ?? accountId;
       const accountDisplayName = accountRecord?.displayName ?? accountEmail;
 
-      const permListRes = await withDriveRetry(() =>
-        drive.permissions.list({
-          fileId: batchFolderId,
-          fields: 'permissions(id, type, role)',
-          supportsAllDrives: false,
-        })
-      );
-
-      const hasAnyoneReader = (permListRes.data.permissions || []).some(
-        (p) => p.type === 'anyone' && p.role === 'reader'
-      );
-
-      if (!hasAnyoneReader) {
-        await withDriveRetry(() =>
-          drive.permissions.create({
-            fileId: batchFolderId,
-            requestBody: {
-              role: 'reader',
-              type: 'anyone',
-            },
-            supportsAllDrives: false,
-          })
-        );
-      }
-
       const folderRes = await withDriveRetry(() =>
         drive.files.get({
-          fileId: batchFolderId,
+          fileId: tracked.batchFolderId,
           fields: 'id, name, webViewLink',
           supportsAllDrives: false,
         })
       );
       const webViewLink =
-        folderRes.data.webViewLink || `https://drive.google.com/drive/folders/${encodeURIComponent(batchFolderId)}`;
+        folderRes.data.webViewLink ||
+        `https://drive.google.com/drive/folders/${encodeURIComponent(tracked.batchFolderId)}`;
 
       const alloc = allocations[accountId] ?? { filesCount: 0, bytesAllocated: 0 };
       links[index] = {
         accountId,
         accountEmail,
         accountDisplayName,
-        rootFolderId: batchFolderId,
+        rootFolderId: tracked.batchFolderId,
         webViewLink,
         filesCount: alloc.filesCount,
         bytesAllocated: alloc.bytesAllocated,
@@ -105,6 +95,46 @@ async function ensureShareBatchPermissionsAndLinks(params: {
   );
 
   return links;
+}
+
+async function grantShareBatchPublicPermissions(
+  links: ShareAccountLinkResult[],
+  createdPermissions: Array<{ accountId: string; batchFolderId: string; permissionId: string }>
+): Promise<void> {
+  await runBoundedConcurrency(links, 4, async (link) => {
+    const drive = getDriveClient(link.accountId);
+    const permListRes = await withDriveRetry(() =>
+      drive.permissions.list({
+        fileId: link.rootFolderId,
+        fields: 'permissions(id, type, role)',
+        supportsAllDrives: false,
+      })
+    );
+
+    const hasAnyoneReader = (permListRes.data.permissions || []).some(
+      (p) => p.type === 'anyone' && p.role === 'reader'
+    );
+
+    if (!hasAnyoneReader) {
+      const created = await withDriveRetry(() =>
+        drive.permissions.create({
+          fileId: link.rootFolderId,
+          requestBody: {
+            role: 'reader',
+            type: 'anyone',
+          },
+          supportsAllDrives: false,
+        })
+      );
+      if (created.data.id) {
+        createdPermissions.push({
+          accountId: link.accountId,
+          batchFolderId: link.rootFolderId,
+          permissionId: created.data.id,
+        });
+      }
+    }
+  });
 }
 
 export async function executeShare(params: ExecuteShareParams): Promise<ExecuteShareResult> {
@@ -126,20 +156,31 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
       throw new ShareValidationError(validation.reason || 'Selected drives cannot fit the share payload');
     }
 
-    const accountsToSwitch: string[] = [];
+    const accountsToSwitch: Array<{ accountId: string; previousPoolId: number | null }> = [];
     if (uniqueSelectedIds.length > 0) {
       const checkPoolStmt = sqlite.prepare('SELECT pool_id as poolId FROM accounts WHERE id = ?');
       for (const accountId of uniqueSelectedIds) {
         const row = checkPoolStmt.get(accountId) as { poolId: number | null } | undefined;
         if (!row || row.poolId !== sharePoolId) {
-          accountsToSwitch.push(accountId);
+          accountsToSwitch.push({ accountId, previousPoolId: row?.poolId ?? null });
         }
       }
     }
 
-    await runBoundedConcurrency(accountsToSwitch, 4, async (accountId) => {
-      await switchAccountPool(accountId, sharePoolId);
-    });
+    const switchedAccounts: Array<{ accountId: string; previousPoolId: number }> = [];
+    try {
+      await runBoundedConcurrency(accountsToSwitch, 4, async ({ accountId, previousPoolId }) => {
+        await switchAccountPool(accountId, sharePoolId);
+        if (previousPoolId !== null && previousPoolId !== sharePoolId) {
+          switchedAccounts.push({ accountId, previousPoolId });
+        }
+      });
+    } catch (switchErr) {
+      for (const switched of switchedAccounts) {
+        await switchAccountPool(switched.accountId, switched.previousPoolId).catch(() => {});
+      }
+      throw switchErr;
+    }
 
     const participatingAccountIds = new Set<string>();
     const accountAllocations: Record<string, { filesCount: number; bytesAllocated: number }> = {};
@@ -157,11 +198,28 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
     }
 
     const copiedFiles: CopiedShareFile[] = [];
+    const createdRemoteFiles: Array<{
+      accountId: string;
+      fileId: string;
+      driveFileId: string;
+      virtualPath: string;
+    }> = [];
     const bytesByAccount = new Map<string, number>();
     const createdBatchFolderIds = new Map<string, { rootFolderId: string; batchFolderId: string }>();
+    const createdPublicPermissions: Array<{ accountId: string; batchFolderId: string; permissionId: string }> = [];
+    const capacityReleases: Array<() => void> = [];
+    let committedToSqlite = false;
     let links: ShareAccountLinkResult[];
 
     try {
+      if (plan) {
+        for (const [accountId, alloc] of Object.entries(plan.accountAllocations)) {
+          if (alloc.bytesAllocated > 0) {
+            capacityReleases.push(reserveAccountCapacity(accountId, alloc.bytesAllocated));
+          }
+        }
+      }
+
       if (targets.files.length === 0 && targets.folders.length > 0) {
         if (combinedCandidates.length === 0) {
           throw new InsufficientStorageError('No active accounts available in Share Pool');
@@ -251,7 +309,7 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
               includeChecksum: true,
             });
 
-            const newDriveFileId = await copyDriveFileCrossAccount({
+            const copied = await copyDriveFileCrossAccountWithMeta({
               sourceAccountId: sourceFile.accountId,
               sourceDriveFileId: sourceFile.driveFileId,
               targetAccountId: decision.accountId,
@@ -259,11 +317,40 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
               targetRemoteFolderId,
               destFileName,
               appProperties,
+              fields: 'id, name, size, md5Checksum',
             });
+
+            const expectedMd5 = normalizeMd5(sourceFile.hash);
+            if (
+              !isCopiedFileIntegrityValid({
+                expectedSizeBytes: decision.sizeBytes,
+                expectedHash: sourceFile.hash,
+                actualSize: copied.size,
+                actualMd5: copied.md5Checksum,
+              })
+            ) {
+              await deleteDriveFileWithOutboxFallback(getDriveClient(decision.accountId), {
+                accountId: decision.accountId,
+                poolId: sharePoolId,
+                fileId: newFileId,
+                driveFileId: copied.id,
+                contextLabel: 'share verification cleanup',
+              });
+              throw new Error(
+                `Share copy verification failed for "${decision.virtualPath}": expected md5=${expectedMd5} size=${decision.sizeBytes}, got md5=${copied.md5Checksum} size=${copied.size}`
+              );
+            }
 
             if (parentDir !== '/' && parentDir !== '.') {
               createdParentDirs.add(parentDir);
             }
+
+            createdRemoteFiles.push({
+              accountId: decision.accountId,
+              fileId: newFileId,
+              driveFileId: copied.id,
+              virtualPath: decision.virtualPath,
+            });
 
             resultsSlot[index] = {
               newFileId,
@@ -272,9 +359,9 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
               parentDir,
               sizeBytes: decision.sizeBytes,
               mimeType: sourceFile.mimeType,
-              hash: sourceFile.hash,
+              hash: copied.md5Checksum ?? sourceFile.hash,
               accountId: decision.accountId,
-              newDriveFileId,
+              newDriveFileId: copied.id,
             };
           }
         );
@@ -307,10 +394,12 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
         }
       }
 
-      links = await ensureShareBatchPermissionsAndLinks({
+      // Fetch link metadata first WITHOUT creating public permissions yet.
+      links = await fetchShareBatchLinksMetadata({
         batchFolderName,
         participatingAccountIds: Array.from(participatingAccountIds),
         allocations: accountAllocations,
+        createdBatchFolderIds,
       });
 
       const transferTimestamp = Date.now();
@@ -379,11 +468,61 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
           );
         }
       }).immediate();
+      committedToSqlite = true;
+
+      // Only grant public anyone:reader permissions after SQLite commits cleanly.
+      await grantShareBatchPublicPermissions(links, createdPublicPermissions);
     } catch (err) {
+      for (const perm of createdPublicPermissions) {
+        try {
+          const drive = getDriveClient(perm.accountId);
+          await withDriveRetry(() =>
+            drive.permissions.delete({
+              fileId: perm.batchFolderId,
+              permissionId: perm.permissionId,
+              supportsAllDrives: false,
+            })
+          );
+        } catch (permErr) {
+          if (!isDriveNotFoundError(permErr)) {
+            console.warn(
+              `Failed to revoke public share permission ${perm.permissionId} during rollback:`,
+              permErr instanceof Error ? permErr.message : String(permErr)
+            );
+          }
+        }
+      }
+
+      for (const remoteFile of createdRemoteFiles) {
+        try {
+          const drive = getDriveClient(remoteFile.accountId);
+          await deleteDriveFileWithOutboxFallback(drive, {
+            accountId: remoteFile.accountId,
+            poolId: sharePoolId,
+            fileId: remoteFile.fileId,
+            driveFileId: remoteFile.driveFileId,
+            virtualPath: remoteFile.virtualPath,
+            contextLabel: 'share file rollback cleanup',
+          });
+        } catch (cleanupErr) {
+          console.warn(
+            `Best-effort share file cleanup failed for account ${remoteFile.accountId}:`,
+            cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
+          );
+        }
+      }
+
       for (const [accountId, info] of createdBatchFolderIds.entries()) {
         try {
           const drive = getDriveClient(accountId);
-          await deleteRemoteFileIgnoreNotFound(drive, info.batchFolderId);
+          await deleteDriveFileWithOutboxFallback(drive, {
+            accountId,
+            poolId: sharePoolId,
+            fileId: batchFolderName,
+            driveFileId: info.batchFolderId,
+            virtualPath: `/${batchFolderName}`,
+            contextLabel: 'share batch rollback cleanup',
+          });
           clearRemoteFolderCache(info.rootFolderId);
         } catch (cleanupErr) {
           console.warn(
@@ -392,7 +531,51 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
           );
         }
       }
+
+      if (committedToSqlite) {
+        sqlite.transaction(() => {
+          const deleteFileStmt = sqlite.prepare('DELETE FROM files WHERE id = ?');
+          for (const item of copiedFiles) {
+            deleteFileStmt.run(item.newFileId);
+          }
+          sqlite
+            .prepare('DELETE FROM share_links WHERE pool_id = ? AND batch_folder_name = ?')
+            .run(sharePoolId, batchFolderName);
+          sqlite
+            .prepare(
+              `DELETE FROM folders
+               WHERE pool_id = ?
+                 AND (virtual_path = ? OR (virtual_path >= ? AND virtual_path < ?))`
+            )
+            .run(sharePoolId, `/${batchFolderName}`, `/${batchFolderName}/`, `/${batchFolderName}0`);
+
+          const decrementQuotaStmt = sqlite.prepare(
+            'UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes - ?), updated_at = unixepoch() WHERE id = ?'
+          );
+          for (const [accountId, bytes] of bytesByAccount.entries()) {
+            decrementQuotaStmt.run(bytes, accountId);
+          }
+        }).immediate();
+        invalidatePooledStorageOverview(sharePoolId);
+        bumpPoolRevision(sharePoolId);
+      }
+
+      for (const switched of switchedAccounts) {
+        try {
+          await switchAccountPool(switched.accountId, switched.previousPoolId);
+        } catch (revertErr) {
+          console.warn(
+            `Failed to revert account ${switched.accountId} back to pool ${switched.previousPoolId} after share failure:`,
+            revertErr instanceof Error ? revertErr.message : String(revertErr)
+          );
+        }
+      }
+
       throw err;
+    } finally {
+      for (const releaseFn of capacityReleases) {
+        releaseFn();
+      }
     }
 
     invalidatePooledStorageOverview(sharePoolId);

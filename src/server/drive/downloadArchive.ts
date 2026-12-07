@@ -548,6 +548,144 @@ export function getDownloadArchiveTicket(ticketId: string): DownloadArchiveTicke
   return ticket;
 }
 
+const MAX_ERROR_BODY_BYTES = 64 * 1024;
+
+interface DriveDownloadHttpError extends Error {
+  status?: number;
+  reason?: string;
+  errors?: unknown[];
+  response?: {
+    status: number;
+    headers: Headers;
+    data?: Record<string, unknown>;
+  };
+}
+
+async function readBoundedErrorBody(res: Response, signal: AbortSignal): Promise<string> {
+  if (!res.body) {
+    return '';
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+
+      const remaining = MAX_ERROR_BODY_BYTES - totalBytes;
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        totalBytes += remaining;
+        truncated = true;
+        break;
+      }
+
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } catch (err) {
+    if (signal.aborted) {
+      throw signal.reason ?? err;
+    }
+  } finally {
+    if (truncated) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
+
+  return chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString('utf8') : '';
+}
+
+async function buildDriveDownloadHttpError(
+  res: Response,
+  zipPath: string,
+  signal: AbortSignal
+): Promise<DriveDownloadHttpError> {
+  const rawBody = (await readBoundedErrorBody(res, signal)).trim();
+  if (signal.aborted) {
+    throw signal.reason ?? new DOMException('Download aborted', 'AbortError');
+  }
+
+  let parsedData: Record<string, unknown> | undefined;
+  if (rawBody.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(rawBody);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        parsedData = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore malformed JSON error bodies and rely on HTTP status and headers.
+    }
+  }
+
+  const errorField = parsedData?.error;
+  const errorObj =
+    errorField && typeof errorField === 'object' && !Array.isArray(errorField)
+      ? (errorField as { errors?: unknown; message?: unknown; status?: unknown })
+      : null;
+
+  const errors = Array.isArray(errorObj?.errors) ? errorObj.errors : undefined;
+
+  let reason: string | undefined;
+  if (errors) {
+    for (const item of errors) {
+      if (item && typeof item === 'object' && typeof (item as { reason?: unknown }).reason === 'string') {
+        const candidate = (item as { reason: string }).reason.trim();
+        if (candidate) {
+          reason = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!reason && typeof errorField === 'string' && errorField.trim()) {
+    reason = errorField.trim();
+  }
+
+  const detailMessage =
+    typeof errorObj?.message === 'string' && errorObj.message.trim()
+      ? errorObj.message.trim()
+      : typeof parsedData?.error_description === 'string' && parsedData.error_description.trim()
+        ? parsedData.error_description.trim()
+        : undefined;
+
+  const detailSuffix =
+    reason && detailMessage
+      ? ` (${reason}: ${detailMessage})`
+      : reason
+        ? ` (${reason})`
+        : detailMessage
+          ? ` (${detailMessage})`
+          : '';
+
+  const err = new Error(
+    `Google Drive download failed for "${zipPath}" with status ${res.status}${detailSuffix}`
+  ) as DriveDownloadHttpError;
+  err.status = res.status;
+  err.response = {
+    status: res.status,
+    headers: res.headers,
+    ...(parsedData ? { data: parsedData } : {}),
+  };
+  if (errors) {
+    err.errors = errors;
+  }
+  if (reason) {
+    err.reason = reason;
+  }
+  return err;
+}
+
 async function openDriveEntryStream(
   entry: DownloadArchiveEntry,
   signal: AbortSignal
@@ -566,6 +704,10 @@ async function openDriveEntryStream(
       }
 
       const accessToken = await getAccessToken(accountId);
+      if (signal.aborted) {
+        throw signal.reason ?? new DOMException('Download aborted', 'AbortError');
+      }
+
       const res = await fetch(
         buildDriveMediaDownloadUrl(driveFileId),
         {
@@ -575,13 +717,7 @@ async function openDriveEntryStream(
       );
 
       if (!res.ok || !res.body) {
-        await res.body?.cancel().catch(() => {});
-        const err = new Error(
-          `Google Drive download failed for "${entry.zipPath}" with status ${res.status}`
-        ) as Error & { status?: number; response?: { headers: Headers } };
-        err.status = res.status;
-        err.response = { headers: res.headers };
-        throw err;
+        throw await buildDriveDownloadHttpError(res, entry.zipPath, signal);
       }
 
       return res;

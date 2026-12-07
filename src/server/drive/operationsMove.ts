@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { sqlite, buildDirectoryPrefixBounds, bumpPoolRevision } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
-import { MoveConflictError } from './errors.js';
+import { ItemConflictError, MoveConflictError } from './errors.js';
 import { markAccountQuotaDecreased } from './client.js';
 import { ensureLocalFolderPath, formatFolderId } from './sync.js';
 import { enqueueDriveOutbox } from './outbox.js';
@@ -18,9 +18,12 @@ import {
   displaceTrashedFileAtPath,
   enqueuePoolAccountOutbox,
   getStmts,
+  type DescendantFileRow,
+  type DescendantFolderRow,
   type MoveItemInput,
 } from './operationsDb.js';
 import {
+  allocateKeepBothMovePath,
   planMoveItems,
   type MoveConflictMode,
   type MoveResult,
@@ -49,9 +52,22 @@ export async function moveItems(
 
   if (hasDestFolderChanges) {
     const accountsWithOverwrites = new Set<string>();
+    const selectLiveFileById = sqlite.prepare(
+      'SELECT id, virtual_path, name, size_bytes, account_id, drive_file_id, updated_at FROM files WHERE id = ? AND pool_id = ? LIMIT 1'
+    );
+    const selectLiveActiveFileAtPath = sqlite.prepare(
+      'SELECT id, account_id, drive_file_id, size_bytes, updated_at FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
+    );
+    const selectLiveFolderAtPath = sqlite.prepare(
+      'SELECT id FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
+    );
+    const selectLiveFolderById = sqlite.prepare(
+      'SELECT id, virtual_path FROM folders WHERE id = ? AND pool_id = ? LIMIT 1'
+    );
 
     sqlite.transaction(() => {
       sqlite.pragma('defer_foreign_keys = ON');
+      assertFolderPathNotOccupiedByFile(destFolder, poolId);
       if (destFolder !== '/') {
         ensureLocalFolderPath(destFolder, poolId);
       }
@@ -60,33 +76,144 @@ export async function moveItems(
 
       // Permanently delete overwritten destination files first so Drive deletes precede incoming moves.
       for (const target of plan.overwriteTargets.values()) {
-        stmts.deleteFileById.run(target.id);
-        stmts.decrementAccountQuotaUsed.run(target.sizeBytes, target.accountId);
-        accountsWithOverwrites.add(target.accountId);
+        const liveTarget = selectLiveFileById.get(target.id, poolId) as
+          | { id: string; account_id: string; drive_file_id: string; size_bytes: number }
+          | undefined;
+        if (!liveTarget) {
+          continue;
+        }
+        stmts.deleteFileById.run(liveTarget.id);
+        stmts.decrementAccountQuotaUsed.run(liveTarget.size_bytes, liveTarget.account_id);
+        accountsWithOverwrites.add(liveTarget.account_id);
         outboxEntries.push({
-          accountId: target.accountId,
+          accountId: liveTarget.account_id,
           poolId,
           opType: 'file_delete',
-          driveFileId: target.driveFileId,
+          driveFileId: liveTarget.drive_file_id,
           payload: {
-            fileId: target.id,
-            driveFileId: target.driveFileId,
+            fileId: liveTarget.id,
+            driveFileId: liveTarget.drive_file_id,
           } satisfies FileDeleteOutboxPayload,
         });
       }
 
-      const commitFileMove = (op: PlannedFileMove) => {
+      const updateResultPath = (fileId: string, newPath: string, skipped?: boolean) => {
+        const res = plan.results.find((r) => r.kind === 'file' && r.id === fileId);
+        if (!res) return;
+        res.newPath = newPath;
+        if (skipped !== undefined) {
+          res.skipped = skipped;
+        }
+      };
+
+      const commitFileMove = (op: PlannedFileMove): 'committed' | 'skipped' => {
+        const liveSource = selectLiveFileById.get(op.fileId, poolId) as
+          | {
+              id: string;
+              virtual_path: string;
+              name: string;
+              size_bytes: number;
+              account_id: string;
+              drive_file_id: string;
+              updated_at: number;
+            }
+          | undefined;
+        if (!liveSource || liveSource.virtual_path !== op.oldVirtualPath) {
+          throw new ItemConflictError(
+            `Source file "${op.oldVirtualPath}" was concurrently modified or moved`
+          );
+        }
+
+        if (selectLiveFolderAtPath.get(poolId, op.newVirtualPath)) {
+          throw new ItemConflictError(
+            `A folder already exists at destination path "${op.newVirtualPath}"`
+          );
+        }
+
+        const liveDest = selectLiveActiveFileAtPath.get(poolId, op.newVirtualPath) as
+          | {
+              id: string;
+              account_id: string;
+              drive_file_id: string;
+              size_bytes: number;
+              updated_at: number;
+            }
+          | undefined;
+
+        if (liveDest && liveDest.id !== op.fileId) {
+          if (conflictMode === 'reject') {
+            throw new MoveConflictError(
+              [
+                {
+                  sourceFileId: op.fileId,
+                  sourcePath: op.oldVirtualPath,
+                  sourceName: op.newName,
+                  sourceSizeBytes: liveSource.size_bytes,
+                  sourceUpdatedAt: liveSource.updated_at,
+                  destPath: op.newVirtualPath,
+                  existingFileId: liveDest.id,
+                  existingSizeBytes: liveDest.size_bytes,
+                  existingUpdatedAt: liveDest.updated_at,
+                  canOverwrite: true,
+                },
+              ],
+              0
+            );
+          }
+          if (conflictMode === 'skip') {
+            updateResultPath(op.fileId, op.oldVirtualPath, true);
+            return 'skipped';
+          }
+          if (conflictMode === 'keep_both') {
+            const keepBothPath = allocateKeepBothMovePath(
+              poolId,
+              op.destFolder,
+              op.newName,
+              new Set(),
+              new Set()
+            );
+            const keepBothName = path.posix.basename(keepBothPath);
+            const parentDir = path.posix.dirname(keepBothPath);
+            op.newVirtualPath = keepBothPath;
+            op.newName = keepBothName;
+            op.renameOnDrive = true;
+            op.destFolder = parentDir === '.' ? '/' : parentDir;
+            op.folderId =
+              parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
+            updateResultPath(op.fileId, keepBothPath);
+          } else {
+            // overwrite concurrently created file
+            stmts.deleteFileById.run(liveDest.id);
+            stmts.decrementAccountQuotaUsed.run(liveDest.size_bytes, liveDest.account_id);
+            accountsWithOverwrites.add(liveDest.account_id);
+            outboxEntries.push({
+              accountId: liveDest.account_id,
+              poolId,
+              opType: 'file_delete',
+              driveFileId: liveDest.drive_file_id,
+              payload: {
+                fileId: liveDest.id,
+                driveFileId: liveDest.drive_file_id,
+              } satisfies FileDeleteOutboxPayload,
+            });
+          }
+        }
+
         if (op.destFolder !== '/' && op.destFolder !== '.') {
           assertFolderPathNotOccupiedByFile(op.destFolder, poolId);
           ensureLocalFolderPath(op.destFolder, poolId);
         }
         displaceTrashedFileAtPath(poolId, op.newVirtualPath, { excludeFileId: op.fileId });
         stmts.updateMovedOrRenamedFile.run(op.newName, op.newVirtualPath, op.folderId, op.fileId);
+        return 'committed';
       };
 
       for (const op of plan.plannedOps) {
         if (op.kind === 'file') {
-          commitFileMove(op);
+          const outcome = commitFileMove(op);
+          if (outcome === 'skipped') {
+            continue;
+          }
           outboxEntries.push({
             accountId: op.accountId,
             poolId,
@@ -104,10 +231,44 @@ export async function moveItems(
             } satisfies FileMoveOutboxPayload,
           });
         } else if (op.kind === 'folder') {
+          const liveFolder = selectLiveFolderById.get(op.folderId, poolId) as
+            | { id: string; virtual_path: string }
+            | undefined;
+          if (!liveFolder || liveFolder.virtual_path !== op.oldFolderPath) {
+            throw new ItemConflictError(
+              `Source folder "${op.oldFolderPath}" was concurrently modified or moved`
+            );
+          }
+          if (
+            selectLiveFolderAtPath.get(poolId, op.newFolderPath) ||
+            selectLiveActiveFileAtPath.get(poolId, op.newFolderPath)
+          ) {
+            throw new ItemConflictError(
+              `Destination path "${op.newFolderPath}" is now occupied`
+            );
+          }
+
+          // Re-read descendants inside the immediate transaction so concurrently added items move atomically.
+          const oldBounds = buildDirectoryPrefixBounds(op.oldFolderPath);
+          const liveDescendantFolders = stmts.selectDescendantFolders.all(
+            poolId,
+            oldBounds.lower,
+            oldBounds.upper
+          ) as DescendantFolderRow[];
+          const liveDescendantFiles = stmts.selectDescendantFiles.all(
+            poolId,
+            oldBounds.lower,
+            oldBounds.upper,
+            formatFolderId(poolId, op.oldFolderPath)
+          ) as DescendantFileRow[];
+
           stmts.updateFolderMove.run(op.newFolderId, op.newFolderPath, op.parentId, op.folderId);
 
-          for (const sub of op.descendantFolders) {
+          for (const sub of liveDescendantFolders) {
             const subNewPath = op.newFolderPath + sub.virtual_path.slice(op.oldFolderPath.length);
+            if (selectLiveActiveFileAtPath.get(poolId, subNewPath)) {
+              throw new ItemConflictError(`Destination path "${subNewPath}" is occupied by a file`);
+            }
             const subParent = path.posix.dirname(subNewPath);
             const subParentId = subParent === '/' ? null : formatFolderId(poolId, subParent);
             const subNewId = formatFolderId(poolId, subNewPath);
@@ -119,10 +280,18 @@ export async function moveItems(
             Array<{ id: string; driveFileId: string; newVirtualPath: string }>
           >();
 
-          for (const f of op.descendantFiles) {
+          for (const f of liveDescendantFiles) {
             const fileNewPath = f.virtual_path.startsWith(op.oldFolderPath + '/')
               ? op.newFolderPath + f.virtual_path.slice(op.oldFolderPath.length)
               : path.posix.join(op.newFolderPath, f.name);
+            if (!f.is_trashed) {
+              const blockingFile = selectLiveActiveFileAtPath.get(poolId, fileNewPath) as
+                | { id: string }
+                | undefined;
+              if ((blockingFile && blockingFile.id !== f.id) || selectLiveFolderAtPath.get(poolId, fileNewPath)) {
+                throw new ItemConflictError(`Destination path "${fileNewPath}" is now occupied`);
+              }
+            }
             const fileParent = path.posix.dirname(fileNewPath);
             const fileParentId = fileParent === '/' ? null : formatFolderId(poolId, fileParent);
             displaceTrashedFileAtPath(poolId, fileNewPath, { excludeFileId: f.id });
@@ -173,7 +342,10 @@ export async function moveItems(
           >();
 
           for (const fm of op.fileMoves) {
-            commitFileMove(fm);
+            const outcome = commitFileMove(fm);
+            if (outcome === 'skipped') {
+              continue;
+            }
             let list = filesByAccount.get(fm.accountId);
             if (!list) {
               list = [];

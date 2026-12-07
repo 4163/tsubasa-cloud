@@ -2,15 +2,13 @@ import crypto, { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { and, eq } from 'drizzle-orm';
 import { bumpPoolRevision, db, sqlite } from '../db/index.js';
-import { accounts, files, type FileRecord } from '../db/schema.js';
+import { files, type FileRecord } from '../db/schema.js';
 import {
   FileExceedsCeilingError,
   invalidatePooledStorageOverview,
   MAX_SINGLE_FILE_BYTES,
   recordTransferSync,
-  reserveAccountCapacity,
-  selectPlacementForFile,
-  validateTargetPlacement,
+  validateAndReserveTargetPlacement,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
@@ -21,15 +19,24 @@ import { normalizeMd5 } from './jobHelpers.js';
 import { ensureRemoteFolderHierarchy } from './mirror.js';
 import { allocateUniqueVirtualPath, displaceTrashedFileAtPath } from './operationsDb.js';
 import { enqueueDriveOutbox } from './outbox.js';
-import { deleteRemoteFileIgnoreNotFound } from './outboxExecutors.js';
-import { isSharePoolId } from './poolRegistry.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { ensureLocalParentFolders, formatFolderId } from './sync.js';
 import {
-  SharePoolReadOnlyError,
+  claimInFlightUploadPathForOwner,
+  deleteRemoteDriveFileWithFallback,
+  getTransferInFlightUploadPathsSnapshot,
+  hasInFlightUploadPath,
+  releaseInFlightUploadPath,
+  resetTransferStateForTests,
+  resolveUploadPoolIdSync,
+  selectOrValidateAndReserveUploadAccount,
+  tryClaimInFlightUploadPath,
   UploadConflictError,
+  UploadIntegrityError,
   UploadValidationError,
 } from './transfer.js';
+
+export { UploadIntegrityError };
 
 export const SMALL_UPLOAD_FAST_PATH_BYTES = 5 * 1024 * 1024;
 export const CHUNK_ALIGNMENT_BYTES = 256 * 1024;
@@ -38,14 +45,6 @@ export const MAX_CHUNK_SIZE_BYTES = 32 * 1024 * 1024;
 const MAX_AGGREGATE_IN_FLIGHT_CHUNK_BYTES = 32 * 1024 * 1024;
 
 export type ResumableUploadConflictMode = 'reject' | 'replace' | 'keep_both' | 'skip';
-
-export class UploadIntegrityError extends Error {
-  readonly code = 'CHECKSUM_MISMATCH' as const;
-  constructor(message: string) {
-    super(message);
-    this.name = 'UploadIntegrityError';
-  }
-}
 
 export class UploadSessionExpiredError extends Error {
   readonly code = 'UPLOAD_SESSION_EXPIRED' as const;
@@ -154,17 +153,25 @@ interface UploadJobMetadata {
   remoteParentFolderId: string;
   driveSessionUri: string;
   expectedMd5: string | null;
+  recordedTransferBytes?: number;
 }
 
 interface ActiveHashTracker {
   hash: crypto.Hash;
   nextOffset: number;
+  lastCompletedMd5?: string;
+}
+
+interface ActiveUploadReservation {
+  releaseCapacity: () => void;
+  poolId: number;
+  virtualPath: string;
+  inFlightKey: string;
+  token: string;
 }
 
 const activeUploadHashes = new Map<string, ActiveHashTracker>();
-const inFlightUploadPaths = new Map<string, string>();
-const activeUploadReservations = new Map<string, { releaseCapacity: () => void; inFlightKey: string; token: string }>();
-const recordedTransferBytesByJob = new Map<string, number>();
+const activeUploadReservations = new Map<string, ActiveUploadReservation>();
 const jobChunkChains = new Map<string, Promise<unknown>>();
 
 let inFlightChunkBytesTotal = 0;
@@ -192,7 +199,7 @@ export function getResumableUploadDebugSnapshot(): ResumableUploadDebugSnapshot 
     reservations[jobId] = entry.inFlightKey;
   }
   return {
-    inFlightUploadPaths: Array.from(inFlightUploadPaths.keys()).sort(),
+    inFlightUploadPaths: getTransferInFlightUploadPathsSnapshot(),
     inFlightChunkBytesTotal,
     chunkBudgetWaiterCount: chunkBudgetWaiters.length,
     activeUploadReservations: reservations,
@@ -210,8 +217,7 @@ export function resetResumableUploadStateForTests(): void {
   }
   activeUploadReservations.clear();
   activeUploadHashes.clear();
-  inFlightUploadPaths.clear();
-  recordedTransferBytesByJob.clear();
+  resetTransferStateForTests();
   jobChunkChains.clear();
   inFlightChunkBytesTotal = 0;
 
@@ -265,6 +271,7 @@ async function acquireChunkMemoryBudget(chunkBytes: number, signal?: AbortSignal
           const idx = chunkBudgetWaiters.indexOf(waiter);
           if (idx !== -1) {
             chunkBudgetWaiters.splice(idx, 1);
+            drainChunkBudgetWaiters();
           }
           reject(signal.reason ?? new Error('Upload chunk aborted while waiting for memory budget'));
         };
@@ -306,10 +313,45 @@ function releaseUploadJobResources(jobId: string): void {
   if (res) {
     activeUploadReservations.delete(jobId);
     res.releaseCapacity();
-    if (inFlightUploadPaths.get(res.inFlightKey) === res.token) {
-      inFlightUploadPaths.delete(res.inFlightKey);
-    }
+    releaseInFlightUploadPath(res.poolId, res.virtualPath, res.token);
   }
+}
+
+function readPersistedUploadMetadata(jobId: string): Partial<UploadJobMetadata> {
+  const row = sqlite
+    .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ? LIMIT 1')
+    .get(jobId) as { metadataJson: string | null } | undefined;
+  if (!row?.metadataJson) {
+    return {};
+  }
+  try {
+    return JSON.parse(row.metadataJson) as Partial<UploadJobMetadata>;
+  } catch {
+    return {};
+  }
+}
+
+function recordUnloggedUploadBytesInTx(
+  jobId: string,
+  accountId: string,
+  poolId: number,
+  totalUploadedSoFar: number,
+  existingMeta?: Partial<UploadJobMetadata>
+): { recordedTotal: number; metadata: Partial<UploadJobMetadata> } {
+  const meta = existingMeta ? { ...existingMeta } : readPersistedUploadMetadata(jobId);
+  const alreadyRecorded =
+    typeof meta.recordedTransferBytes === 'number' && Number.isFinite(meta.recordedTransferBytes)
+      ? Math.max(0, Math.round(meta.recordedTransferBytes))
+      : 0;
+  const safeTotal = Math.max(0, Math.round(totalUploadedSoFar));
+  const delta = safeTotal - alreadyRecorded;
+  const nextRecorded = delta > 0 ? alreadyRecorded + delta : alreadyRecorded;
+
+  if (delta > 0) {
+    recordTransferSync(accountId, 'upload', delta, Date.now(), poolId);
+  }
+  meta.recordedTransferBytes = nextRecorded;
+  return { recordedTotal: nextRecorded, metadata: meta };
 }
 
 function recordUnloggedUploadBytes(
@@ -318,15 +360,13 @@ function recordUnloggedUploadBytes(
   poolId: number,
   totalUploadedSoFar: number
 ): void {
-  const safeTotal = Math.max(0, Math.round(totalUploadedSoFar));
-  const alreadyRecorded = recordedTransferBytesByJob.get(jobId) ?? 0;
-  const delta = safeTotal - alreadyRecorded;
-  if (delta <= 0) {
-    return;
-  }
   try {
-    recordTransferSync(accountId, 'upload', delta, Date.now(), poolId);
-    recordedTransferBytesByJob.set(jobId, alreadyRecorded + delta);
+    sqlite.transaction(() => {
+      const { metadata } = recordUnloggedUploadBytesInTx(jobId, accountId, poolId, totalUploadedSoFar);
+      sqlite
+        .prepare('UPDATE transfer_jobs SET metadata_json = ?, updated_at = unixepoch() WHERE id = ?')
+        .run(JSON.stringify(metadata), jobId);
+    }).immediate();
   } catch (err) {
     console.warn(`Failed to record partial upload bytes for job ${jobId} (${accountId}):`, err);
   }
@@ -358,32 +398,9 @@ function allocateKeepBothUploadPath(poolId: number, basePath: string): string {
     style: 'numbered',
     startCounter: 1,
     isTaken: (candidatePath) =>
-      inFlightUploadPaths.has(`${poolId}:${candidatePath}`) ||
+      hasInFlightUploadPath(poolId, candidatePath) ||
       Boolean(checkActiveStmt.get(poolId, candidatePath)),
   });
-}
-
-async function deleteRemoteDriveFileWithFallback(
-  accountId: string,
-  poolId: number,
-  fileId: string,
-  driveFileId: string
-): Promise<void> {
-  try {
-    const drive = getDriveClient(accountId);
-    await deleteRemoteFileIgnoreNotFound(drive, driveFileId);
-  } catch (err) {
-    console.warn(`Failed to delete mismatched/aborted Drive file ${driveFileId} on ${accountId}:`, err);
-    enqueueDriveOutbox([
-      {
-        accountId,
-        poolId,
-        opType: 'file_delete',
-        driveFileId,
-        payload: { fileId, driveFileId },
-      },
-    ]);
-  }
 }
 
 function commitUploadedFileToSqlite(params: {
@@ -396,6 +413,7 @@ function commitUploadedFileToSqlite(params: {
   resolvedHash: string | null;
   accountId: string;
   driveFileId: string;
+  conflictMode?: ResumableUploadConflictMode;
   jobId?: string;
   itemId?: string;
   verifiedHash?: string | null;
@@ -410,6 +428,7 @@ function commitUploadedFileToSqlite(params: {
     resolvedHash,
     accountId,
     driveFileId,
+    conflictMode = 'reject',
     jobId,
     itemId,
     verifiedHash,
@@ -418,11 +437,7 @@ function commitUploadedFileToSqlite(params: {
   const parentDir = path.posix.dirname(virtualPath);
   const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
 
-  ensureLocalParentFolders(virtualPath, poolId);
-
   sqlite.transaction(() => {
-    displaceTrashedFileAtPath(poolId, virtualPath, { appendShortId: true });
-
     const oldActiveRow = sqlite
       .prepare(
         'SELECT id, account_id, drive_file_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0'
@@ -430,6 +445,15 @@ function commitUploadedFileToSqlite(params: {
       .get(poolId, virtualPath) as
       | { id: string; account_id: string; drive_file_id: string; size_bytes: number }
       | undefined;
+
+    if (oldActiveRow && (conflictMode === 'reject' || conflictMode === 'skip')) {
+      throw new UploadConflictError(
+        `A file named "${fileName}" already exists at ${virtualPath}`
+      );
+    }
+
+    ensureLocalParentFolders(virtualPath, poolId);
+    displaceTrashedFileAtPath(poolId, virtualPath, { appendShortId: true });
 
     if (oldActiveRow && oldActiveRow.drive_file_id !== driveFileId) {
       enqueueDriveOutbox([
@@ -495,10 +519,12 @@ function commitUploadedFileToSqlite(params: {
         .run(sizeBytes, accountId);
     }
 
-    const alreadyRecorded = jobId ? (recordedTransferBytesByJob.get(jobId) ?? 0) : 0;
-    const remainingToRecord = Math.max(0, sizeBytes - alreadyRecorded);
-    if (remainingToRecord > 0) {
-      recordTransferSync(accountId, 'upload', remainingToRecord, Date.now(), poolId);
+    let updatedMetaJson: string | null = null;
+    if (jobId) {
+      const { metadata } = recordUnloggedUploadBytesInTx(jobId, accountId, poolId, sizeBytes);
+      updatedMetaJson = JSON.stringify(metadata);
+    } else if (sizeBytes > 0) {
+      recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
     }
 
     if (itemId) {
@@ -525,16 +551,16 @@ function commitUploadedFileToSqlite(params: {
                failed_items = 0,
                transferred_bytes = ?,
                last_error = NULL,
+               metadata_json = COALESCE(?, metadata_json),
                completed_at = unixepoch(),
                updated_at = unixepoch()
            WHERE id = ?`
         )
-        .run(sizeBytes, jobId);
+        .run(sizeBytes, updatedMetaJson, jobId);
     }
   }).immediate();
 
   if (jobId) {
-    recordedTransferBytesByJob.delete(jobId);
     releaseUploadJobResources(jobId);
   }
 
@@ -617,23 +643,14 @@ export async function executeVerifiedSmallUpload(
   }
 
   const initialVirtualPath = validateUploadPath(options.virtualPath);
-  let poolId = options.poolId ?? 1;
-  if (options.targetAccountId) {
-    const accRow = await db.query.accounts.findFirst({ where: eq(accounts.id, options.targetAccountId) });
-    if (accRow) {
-      poolId = accRow.poolId;
-    }
-  }
-  if (isSharePoolId(poolId)) {
-    throw new SharePoolReadOnlyError('Uploading directly to Share Pool is disabled');
-  }
+  const poolId = resolveUploadPoolIdSync(options.poolId, options.targetAccountId);
 
   const existingActive = sqlite
     .prepare('SELECT id, account_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0')
     .get(poolId, initialVirtualPath) as { id: string; account_id: string; size_bytes: number } | undefined;
 
   let virtualPath = initialVirtualPath;
-  const initialInFlight = inFlightUploadPaths.has(`${poolId}:${initialVirtualPath}`);
+  const initialInFlight = hasInFlightUploadPath(poolId, initialVirtualPath);
 
   if (existingActive) {
     if (conflictMode === 'reject') {
@@ -658,31 +675,26 @@ export async function executeVerifiedSmallUpload(
     }
   }
 
-  const inFlightKey = `${poolId}:${virtualPath}`;
   const uploadToken = randomUUID();
-  inFlightUploadPaths.set(inFlightKey, uploadToken);
+  if (!tryClaimInFlightUploadPath(poolId, virtualPath, uploadToken)) {
+    throw new UploadConflictError(
+      `An upload for "${path.posix.basename(virtualPath)}" is already in progress at ${virtualPath}`
+    );
+  }
 
   let releaseCapacity: () => void = () => {};
 
   try {
-    let accountId: string;
-    if (options.targetAccountId) {
-      await validateTargetPlacement(options.targetAccountId, sizeBytes, Date.now(), poolId);
-      accountId = options.targetAccountId;
-    } else if (conflictMode === 'replace' && existingActive) {
-      try {
-        await validateTargetPlacement(existingActive.account_id, sizeBytes, Date.now(), poolId);
-        accountId = existingActive.account_id;
-      } catch {
-        const decision = await selectPlacementForFile({ virtualPath, sizeBytes }, undefined, Date.now(), undefined, poolId);
-        accountId = decision.accountId;
-      }
-    } else {
-      const decision = await selectPlacementForFile({ virtualPath, sizeBytes }, undefined, Date.now(), undefined, poolId);
-      accountId = decision.accountId;
-    }
-
-    releaseCapacity = reserveAccountCapacity(accountId, sizeBytes);
+    const reserved = selectOrValidateAndReserveUploadAccount({
+      poolId,
+      virtualPath,
+      sizeBytes,
+      conflictMode,
+      targetAccountId: options.targetAccountId,
+      existingActiveAccountId: existingActive?.account_id,
+    });
+    const accountId = reserved.accountId;
+    releaseCapacity = reserved.releaseCapacity;
 
     const md5Hasher = crypto.createHash('md5');
     const chunks: Uint8Array[] = [];
@@ -778,7 +790,10 @@ export async function executeVerifiedSmallUpload(
     const driveMd5 = driveData.md5Checksum?.toLowerCase() ?? null;
     const driveSize = driveData.size !== undefined ? Number(driveData.size) : null;
 
-    if ((driveMd5 && driveMd5 !== localMd5) || (driveSize !== null && driveSize !== sizeBytes)) {
+    if (
+      (driveMd5 && driveMd5 !== localMd5) ||
+      (driveSize !== null && (!Number.isFinite(driveSize) || driveSize !== sizeBytes))
+    ) {
       if (sizeBytes > 0) {
         try {
           recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
@@ -793,23 +808,34 @@ export async function executeVerifiedSmallUpload(
     }
 
     const resolvedHash = hash || driveMd5 || localMd5;
-    return commitUploadedFileToSqlite({
-      fileId,
-      poolId,
-      virtualPath,
-      fileName,
-      sizeBytes,
-      mimeType,
-      resolvedHash,
-      accountId,
-      driveFileId: driveData.id,
-      verifiedHash: driveMd5 ?? localMd5,
-    });
+    try {
+      return commitUploadedFileToSqlite({
+        fileId,
+        poolId,
+        virtualPath,
+        fileName,
+        sizeBytes,
+        mimeType,
+        resolvedHash,
+        accountId,
+        driveFileId: driveData.id,
+        conflictMode,
+        verifiedHash: driveMd5 ?? localMd5,
+      });
+    } catch (commitErr) {
+      if (sizeBytes > 0) {
+        try {
+          recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
+        } catch {
+          // Best-effort accounting for uploaded bytes before commit rollback.
+        }
+      }
+      await deleteRemoteDriveFileWithFallback(accountId, poolId, fileId, driveData.id);
+      throw commitErr;
+    }
   } finally {
     releaseCapacity();
-    if (inFlightUploadPaths.get(inFlightKey) === uploadToken) {
-      inFlightUploadPaths.delete(inFlightKey);
-    }
+    releaseInFlightUploadPath(poolId, virtualPath, uploadToken);
   }
 }
 
@@ -891,24 +917,14 @@ export async function initChunkedResumableUpload(
 
   const initialVirtualPath = validateUploadPath(options.virtualPath);
   const expectedMd5 = normalizeMd5(options.expectedMd5);
-
-  let poolId = options.poolId ?? 1;
-  if (options.targetAccountId) {
-    const accRow = await db.query.accounts.findFirst({ where: eq(accounts.id, options.targetAccountId) });
-    if (accRow) {
-      poolId = accRow.poolId;
-    }
-  }
-  if (isSharePoolId(poolId)) {
-    throw new SharePoolReadOnlyError('Uploading directly to Share Pool is disabled');
-  }
+  const poolId = resolveUploadPoolIdSync(options.poolId, options.targetAccountId);
 
   const existingActive = sqlite
     .prepare('SELECT id, account_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0')
     .get(poolId, initialVirtualPath) as { id: string; account_id: string; size_bytes: number } | undefined;
 
   let virtualPath = initialVirtualPath;
-  const initialInFlight = inFlightUploadPaths.has(`${poolId}:${initialVirtualPath}`);
+  const initialInFlight = hasInFlightUploadPath(poolId, initialVirtualPath);
 
   if (existingActive) {
     if (conflictMode === 'skip') {
@@ -944,29 +960,25 @@ export async function initChunkedResumableUpload(
 
   const inFlightKey = `${poolId}:${virtualPath}`;
   const jobId = randomUUID();
-  inFlightUploadPaths.set(inFlightKey, jobId);
+  if (!tryClaimInFlightUploadPath(poolId, virtualPath, jobId)) {
+    throw new UploadConflictError(
+      `An upload for "${path.posix.basename(virtualPath)}" is already in progress at ${virtualPath}`
+    );
+  }
 
   let releaseCapacity: () => void = () => {};
 
   try {
-    let accountId: string;
-    if (options.targetAccountId) {
-      await validateTargetPlacement(options.targetAccountId, sizeBytes, Date.now(), poolId);
-      accountId = options.targetAccountId;
-    } else if (conflictMode === 'replace' && existingActive) {
-      try {
-        await validateTargetPlacement(existingActive.account_id, sizeBytes, Date.now(), poolId);
-        accountId = existingActive.account_id;
-      } catch {
-        const decision = await selectPlacementForFile({ virtualPath, sizeBytes }, undefined, Date.now(), undefined, poolId);
-        accountId = decision.accountId;
-      }
-    } else {
-      const decision = await selectPlacementForFile({ virtualPath, sizeBytes }, undefined, Date.now(), undefined, poolId);
-      accountId = decision.accountId;
-    }
-
-    releaseCapacity = reserveAccountCapacity(accountId, sizeBytes);
+    const reserved = selectOrValidateAndReserveUploadAccount({
+      poolId,
+      virtualPath,
+      sizeBytes,
+      conflictMode,
+      targetAccountId: options.targetAccountId,
+      existingActiveAccountId: existingActive?.account_id,
+    });
+    const accountId = reserved.accountId;
+    releaseCapacity = reserved.releaseCapacity;
 
     const rootFolderId = await getAccountRootFolderId(accountId);
     const drive = getDriveClient(accountId);
@@ -997,6 +1009,7 @@ export async function initChunkedResumableUpload(
       remoteParentFolderId,
       driveSessionUri,
       expectedMd5,
+      recordedTransferBytes: 0,
     };
 
     sqlite.transaction(() => {
@@ -1033,7 +1046,7 @@ export async function initChunkedResumableUpload(
         );
     }).immediate();
 
-    activeUploadReservations.set(jobId, { releaseCapacity, inFlightKey, token: jobId });
+    activeUploadReservations.set(jobId, { releaseCapacity, poolId, virtualPath, inFlightKey, token: jobId });
     activeUploadHashes.set(jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
 
     return {
@@ -1052,9 +1065,7 @@ export async function initChunkedResumableUpload(
     };
   } catch (err) {
     releaseCapacity();
-    if (inFlightUploadPaths.get(inFlightKey) === jobId) {
-      inFlightUploadPaths.delete(inFlightKey);
-    }
+    releaseInFlightUploadPath(poolId, virtualPath, jobId);
     throw err;
   }
 }
@@ -1160,6 +1171,10 @@ function loadUploadJob(jobId: string): LoadedUploadJob {
     remoteParentFolderId: parsedMeta.remoteParentFolderId ?? '',
     driveSessionUri,
     expectedMd5: item.expectedHash ?? parsedMeta.expectedMd5 ?? null,
+    recordedTransferBytes:
+      typeof parsedMeta.recordedTransferBytes === 'number' && Number.isFinite(parsedMeta.recordedTransferBytes)
+        ? Math.max(0, Math.round(parsedMeta.recordedTransferBytes))
+        : 0,
   };
 
   return {
@@ -1198,7 +1213,6 @@ function markUploadJobFailed(
   errorMessage: string
 ): void {
   recordUnloggedUploadBytes(jobId, accountId, poolId, uploadedBytesSoFar);
-  recordedTransferBytesByJob.delete(jobId);
   releaseUploadJobResources(jobId);
   sqlite.transaction(() => {
     sqlite
@@ -1302,13 +1316,18 @@ async function uploadResumableChunkInternal(params: {
   const releaseChunkBudget = await acquireChunkMemoryBudget(chunkLength, params.signal);
 
   try {
+    // Hash into a per-attempt clone so mid-chunk retries never poison the confirmed tracker state.
+    let workingHash: crypto.Hash | null = null;
     if (start === 0) {
       activeUploadHashes.set(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
-    }
-    const tracker = activeUploadHashes.get(loaded.jobId);
-    const canHashSequentially = Boolean(tracker && tracker.nextOffset === start);
-    if (tracker && !canHashSequentially) {
-      activeUploadHashes.delete(loaded.jobId);
+      workingHash = crypto.createHash('md5');
+    } else {
+      const existingTracker = activeUploadHashes.get(loaded.jobId);
+      if (existingTracker && existingTracker.nextOffset === start) {
+        workingHash = existingTracker.hash.copy();
+      } else if (existingTracker) {
+        activeUploadHashes.delete(loaded.jobId);
+      }
     }
 
     let streamedBytes = 0;
@@ -1327,8 +1346,8 @@ async function uploadResumableChunkInternal(params: {
                   );
                   return;
                 }
-                if (canHashSequentially && tracker) {
-                  tracker.hash.update(chunk);
+                if (workingHash) {
+                  workingHash.update(chunk);
                 }
                 controller.enqueue(chunk);
               },
@@ -1357,6 +1376,12 @@ async function uploadResumableChunkInternal(params: {
     try {
       driveRes = await fetch(loaded.driveSessionUri, requestInit);
     } catch (err) {
+      if (workingHash && isFinalChunk && streamedBytes === chunkLength) {
+        const tracker = activeUploadHashes.get(loaded.jobId);
+        if (tracker && tracker.nextOffset === start) {
+          tracker.lastCompletedMd5 = workingHash.digest('hex').toLowerCase();
+        }
+      }
       recordUnloggedUploadBytes(
         loaded.jobId,
         loaded.accountId,
@@ -1381,11 +1406,29 @@ async function uploadResumableChunkInternal(params: {
     }
 
     if (driveRes.status === 308) {
-      if (canHashSequentially && tracker) {
-        tracker.nextOffset = end + 1;
+      // Missing Range header on HTTP 308 means Drive has confirmed 0 bytes received.
+      const confirmedOffset = Math.min(total, parseDrive308Offset(driveRes.headers.get('Range'), 0));
+
+      if (workingHash && streamedBytes === chunkLength && confirmedOffset === end + 1) {
+        activeUploadHashes.set(loaded.jobId, { hash: workingHash, nextOffset: confirmedOffset });
+      } else if (confirmedOffset === 0) {
+        activeUploadHashes.set(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
+      } else if (confirmedOffset === start) {
+        const tracker = activeUploadHashes.get(loaded.jobId);
+        if (tracker && tracker.nextOffset === start) {
+          tracker.lastCompletedMd5 = undefined;
+        }
+      } else {
+        activeUploadHashes.delete(loaded.jobId);
       }
-      const confirmedOffset = parseDrive308Offset(driveRes.headers.get('Range'), end + 1);
+
       sqlite.transaction(() => {
+        const { metadata } = recordUnloggedUploadBytesInTx(
+          loaded.jobId,
+          loaded.accountId,
+          loaded.poolId,
+          confirmedOffset
+        );
         sqlite
           .prepare(
             `UPDATE transfer_job_items SET transferred_bytes = ?, status = 'running', updated_at = unixepoch() WHERE id = ?`
@@ -1393,9 +1436,9 @@ async function uploadResumableChunkInternal(params: {
           .run(confirmedOffset, loaded.itemId);
         sqlite
           .prepare(
-            `UPDATE transfer_jobs SET transferred_bytes = ?, status = 'running', pause_reason = NULL, updated_at = unixepoch() WHERE id = ?`
+            `UPDATE transfer_jobs SET transferred_bytes = ?, status = 'running', pause_reason = NULL, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
           )
-          .run(confirmedOffset, loaded.jobId);
+          .run(confirmedOffset, JSON.stringify(metadata), loaded.jobId);
       }).immediate();
 
       return {
@@ -1442,8 +1485,8 @@ async function uploadResumableChunkInternal(params: {
     }
 
     let serverComputedMd5: string | null = null;
-    if (canHashSequentially && tracker && (total === 0 || end + 1 === total)) {
-      serverComputedMd5 = tracker.hash.digest('hex').toLowerCase();
+    if (workingHash && (total === 0 || end + 1 === total)) {
+      serverComputedMd5 = workingHash.digest('hex').toLowerCase();
     }
     activeUploadHashes.delete(loaded.jobId);
 
@@ -1459,7 +1502,10 @@ async function uploadResumableChunkInternal(params: {
       throw new UploadIntegrityError(msg);
     }
 
-    if ((expectedMd5 && driveMd5 && expectedMd5 !== driveMd5) || (driveSize !== null && driveSize !== total)) {
+    if (
+      (expectedMd5 && driveMd5 && expectedMd5 !== driveMd5) ||
+      (driveSize !== null && (!Number.isFinite(driveSize) || driveSize !== total))
+    ) {
       await deleteRemoteDriveFileWithFallback(loaded.accountId, loaded.poolId, loaded.metadata.fileId, driveData.id);
       const msg = `Drive verification failed for "${loaded.metadata.virtualPath}": expected md5=${expectedMd5} size=${total}, got md5=${driveMd5} size=${driveSize}; remote file deleted`;
       markUploadJobFailed(loaded.jobId, loaded.itemId, loaded.accountId, loaded.poolId, total, msg);
@@ -1467,20 +1513,35 @@ async function uploadResumableChunkInternal(params: {
     }
 
     const resolvedHash = driveMd5 || expectedMd5 || driveData.sha256Checksum || null;
-    const savedFile = commitUploadedFileToSqlite({
-      fileId: loaded.metadata.fileId,
-      poolId: loaded.poolId,
-      virtualPath: loaded.metadata.virtualPath,
-      fileName: loaded.metadata.fileName,
-      sizeBytes: total,
-      mimeType: loaded.metadata.mimeType,
-      resolvedHash,
-      accountId: loaded.accountId,
-      driveFileId: driveData.id,
-      jobId: loaded.jobId,
-      itemId: loaded.itemId,
-      verifiedHash: driveMd5 ?? expectedMd5,
-    });
+    let savedFile: FileRecord;
+    try {
+      savedFile = commitUploadedFileToSqlite({
+        fileId: loaded.metadata.fileId,
+        poolId: loaded.poolId,
+        virtualPath: loaded.metadata.virtualPath,
+        fileName: loaded.metadata.fileName,
+        sizeBytes: total,
+        mimeType: loaded.metadata.mimeType,
+        resolvedHash,
+        accountId: loaded.accountId,
+        driveFileId: driveData.id,
+        conflictMode: loaded.metadata.conflictMode,
+        jobId: loaded.jobId,
+        itemId: loaded.itemId,
+        verifiedHash: driveMd5 ?? expectedMd5,
+      });
+    } catch (commitErr) {
+      await deleteRemoteDriveFileWithFallback(loaded.accountId, loaded.poolId, loaded.metadata.fileId, driveData.id);
+      markUploadJobFailed(
+        loaded.jobId,
+        loaded.itemId,
+        loaded.accountId,
+        loaded.poolId,
+        total,
+        commitErr instanceof Error ? commitErr.message : String(commitErr)
+      );
+      throw commitErr;
+    }
 
     return {
       jobId: loaded.jobId,
@@ -1505,7 +1566,7 @@ export function uploadResumableChunk(params: {
   return serializeJobChunk(params.jobId, () => uploadResumableChunkInternal(params));
 }
 
-export async function probeOrResumeUploadJob(
+async function probeOrResumeUploadJobInternal(
   jobId: string,
   verifyLocal?: { localPath?: string; sizeBytes?: number; mtimeMs?: number; localMd5?: string }
 ): Promise<ProbeUploadResult> {
@@ -1559,15 +1620,52 @@ export async function probeOrResumeUploadJob(
   });
 
   if (probeRes.status === 308) {
-    const offsetBytes = parseDrive308Offset(probeRes.headers.get('Range'), 0);
-    activeUploadHashes.delete(loaded.jobId);
+    const offsetBytes = Math.min(loaded.sizeBytes, parseDrive308Offset(probeRes.headers.get('Range'), 0));
+    const existingTracker = activeUploadHashes.get(loaded.jobId);
+    if (existingTracker && existingTracker.nextOffset === offsetBytes) {
+      existingTracker.lastCompletedMd5 = undefined;
+    } else if (offsetBytes === 0) {
+      activeUploadHashes.set(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
+    } else {
+      activeUploadHashes.delete(loaded.jobId);
+    }
+
     if (!activeUploadReservations.has(loaded.jobId)) {
       const inFlightKey = `${loaded.poolId}:${loaded.metadata.virtualPath}`;
-      const releaseCapacity = reserveAccountCapacity(loaded.accountId, Math.max(0, loaded.sizeBytes - offsetBytes));
-      inFlightUploadPaths.set(inFlightKey, loaded.jobId);
-      activeUploadReservations.set(loaded.jobId, { releaseCapacity, inFlightKey, token: loaded.jobId });
+      if (!claimInFlightUploadPathForOwner(loaded.poolId, loaded.metadata.virtualPath, loaded.jobId)) {
+        throw new UploadConflictError(
+          `An upload for "${loaded.metadata.fileName}" is already in progress at ${loaded.metadata.virtualPath}`
+        );
+      }
+      const remainingBytes = Math.max(0, loaded.sizeBytes - offsetBytes);
+      let releaseCapacity: () => void;
+      try {
+        ({ release: releaseCapacity } = validateAndReserveTargetPlacement(
+          loaded.accountId,
+          remainingBytes,
+          Date.now(),
+          loaded.poolId
+        ));
+      } catch (err) {
+        releaseInFlightUploadPath(loaded.poolId, loaded.metadata.virtualPath, loaded.jobId);
+        throw err;
+      }
+      activeUploadReservations.set(loaded.jobId, {
+        releaseCapacity,
+        poolId: loaded.poolId,
+        virtualPath: loaded.metadata.virtualPath,
+        inFlightKey,
+        token: loaded.jobId,
+      });
     }
+
     sqlite.transaction(() => {
+      const { metadata } = recordUnloggedUploadBytesInTx(
+        loaded.jobId,
+        loaded.accountId,
+        loaded.poolId,
+        offsetBytes
+      );
       sqlite
         .prepare(
           `UPDATE transfer_job_items SET transferred_bytes = ?, status = 'running', updated_at = unixepoch() WHERE id = ?`
@@ -1575,9 +1673,9 @@ export async function probeOrResumeUploadJob(
         .run(offsetBytes, loaded.itemId);
       sqlite
         .prepare(
-          `UPDATE transfer_jobs SET transferred_bytes = ?, status = 'running', pause_reason = NULL, updated_at = unixepoch() WHERE id = ?`
+          `UPDATE transfer_jobs SET transferred_bytes = ?, status = 'running', pause_reason = NULL, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
         )
-        .run(offsetBytes, loaded.jobId);
+        .run(offsetBytes, JSON.stringify(metadata), loaded.jobId);
     }).immediate();
 
     return {
@@ -1595,55 +1693,78 @@ export async function probeOrResumeUploadJob(
 
   if (probeRes.status === 404 || probeRes.status === 410) {
     recordUnloggedUploadBytes(loaded.jobId, loaded.accountId, loaded.poolId, loaded.transferredBytes);
-    recordedTransferBytesByJob.delete(loaded.jobId);
     releaseUploadJobResources(loaded.jobId);
 
-    await validateTargetPlacement(loaded.accountId, loaded.sizeBytes, Date.now(), loaded.poolId);
-    const rootFolderId = await getAccountRootFolderId(loaded.accountId);
-    const drive = getDriveClient(loaded.accountId);
-    const remoteParentFolderId =
-      loaded.metadata.remoteParentFolderId ||
-      (await ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(loaded.metadata.virtualPath)));
-
-    const newSessionUri = await openDriveResumableSession({
-      accountId: loaded.accountId,
-      remoteParentFolderId,
-      fileName: loaded.metadata.fileName,
-      fileId: loaded.metadata.fileId,
-      sizeBytes: loaded.sizeBytes,
-      mimeType: loaded.metadata.mimeType,
-      expectedMd5: loaded.metadata.expectedMd5,
-    });
-
-    const updatedMeta: UploadJobMetadata = {
-      ...loaded.metadata,
-      remoteParentFolderId,
-      driveSessionUri: newSessionUri,
-    };
-
     const inFlightKey = `${loaded.poolId}:${loaded.metadata.virtualPath}`;
-    const releaseCapacity = reserveAccountCapacity(loaded.accountId, loaded.sizeBytes);
-    inFlightUploadPaths.set(inFlightKey, loaded.jobId);
-    activeUploadReservations.set(loaded.jobId, { releaseCapacity, inFlightKey, token: loaded.jobId });
-    activeUploadHashes.set(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
+    if (!claimInFlightUploadPathForOwner(loaded.poolId, loaded.metadata.virtualPath, loaded.jobId)) {
+      throw new UploadConflictError(
+        `An upload for "${loaded.metadata.fileName}" is already in progress at ${loaded.metadata.virtualPath}`
+      );
+    }
 
-    sqlite.transaction(() => {
-      sqlite
-        .prepare(
-          `UPDATE transfer_job_items
-           SET drive_session_uri = ?, transferred_bytes = 0, status = 'running', last_error = NULL, updated_at = unixepoch()
-           WHERE id = ?`
-        )
-        .run(newSessionUri, loaded.itemId);
-      sqlite
-        .prepare(
-          `UPDATE transfer_jobs
-           SET status = 'running', transferred_bytes = 0, failed_items = 0, pause_reason = NULL, last_error = NULL,
-               metadata_json = ?, updated_at = unixepoch()
-           WHERE id = ?`
-        )
-        .run(JSON.stringify(updatedMeta), loaded.jobId);
-    }).immediate();
+    let releaseCapacity: () => void = () => {};
+    try {
+      ({ release: releaseCapacity } = validateAndReserveTargetPlacement(
+        loaded.accountId,
+        loaded.sizeBytes,
+        Date.now(),
+        loaded.poolId
+      ));
+
+      const rootFolderId = await getAccountRootFolderId(loaded.accountId);
+      const drive = getDriveClient(loaded.accountId);
+      const remoteParentFolderId =
+        loaded.metadata.remoteParentFolderId ||
+        (await ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(loaded.metadata.virtualPath)));
+
+      const newSessionUri = await openDriveResumableSession({
+        accountId: loaded.accountId,
+        remoteParentFolderId,
+        fileName: loaded.metadata.fileName,
+        fileId: loaded.metadata.fileId,
+        sizeBytes: loaded.sizeBytes,
+        mimeType: loaded.metadata.mimeType,
+        expectedMd5: loaded.metadata.expectedMd5,
+      });
+
+      const updatedMeta: UploadJobMetadata = {
+        ...loaded.metadata,
+        remoteParentFolderId,
+        driveSessionUri: newSessionUri,
+        recordedTransferBytes: 0,
+      };
+
+      sqlite.transaction(() => {
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items
+             SET drive_session_uri = ?, transferred_bytes = 0, status = 'running', last_error = NULL, updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(newSessionUri, loaded.itemId);
+        sqlite
+          .prepare(
+            `UPDATE transfer_jobs
+             SET status = 'running', transferred_bytes = 0, failed_items = 0, pause_reason = NULL, last_error = NULL,
+                 metadata_json = ?, updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(JSON.stringify(updatedMeta), loaded.jobId);
+      }).immediate();
+
+      activeUploadReservations.set(loaded.jobId, {
+        releaseCapacity,
+        poolId: loaded.poolId,
+        virtualPath: loaded.metadata.virtualPath,
+        inFlightKey,
+        token: loaded.jobId,
+      });
+      activeUploadHashes.set(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
+    } catch (err) {
+      releaseCapacity();
+      releaseInFlightUploadPath(loaded.poolId, loaded.metadata.virtualPath, loaded.jobId);
+      throw err;
+    }
 
     return {
       jobId: loaded.jobId,
@@ -1666,29 +1787,60 @@ export async function probeOrResumeUploadJob(
       md5Checksum?: string;
       sha256Checksum?: string;
     };
-    const expectedMd5 = normalizeMd5(verifyLocal?.localMd5) || normalizeMd5(loaded.expectedHash);
+    const serverCompletedMd5 = activeUploadHashes.get(loaded.jobId)?.lastCompletedMd5 ?? null;
+    activeUploadHashes.delete(loaded.jobId);
+
+    const clientMd5 = normalizeMd5(verifyLocal?.localMd5);
+    const expectedMd5 = clientMd5 || serverCompletedMd5 || normalizeMd5(loaded.expectedHash);
     const driveMd5 = driveData.md5Checksum?.toLowerCase() ?? null;
-    if (expectedMd5 && driveMd5 && expectedMd5 !== driveMd5) {
+    const driveSize = driveData.size !== undefined ? Number(driveData.size) : null;
+
+    if (clientMd5 && serverCompletedMd5 && clientMd5 !== serverCompletedMd5) {
       await deleteRemoteDriveFileWithFallback(loaded.accountId, loaded.poolId, loaded.metadata.fileId, driveData.id);
-      const msg = `Drive checksum mismatch on completed session probe: expected ${expectedMd5}, got ${driveMd5}`;
+      const msg = `Client MD5 (${clientMd5}) disagrees with streamed MD5 (${serverCompletedMd5}) on completed session probe`;
       markUploadJobFailed(loaded.jobId, loaded.itemId, loaded.accountId, loaded.poolId, loaded.sizeBytes, msg);
       throw new UploadIntegrityError(msg);
     }
 
-    const savedFile = commitUploadedFileToSqlite({
-      fileId: loaded.metadata.fileId,
-      poolId: loaded.poolId,
-      virtualPath: loaded.metadata.virtualPath,
-      fileName: loaded.metadata.fileName,
-      sizeBytes: loaded.sizeBytes,
-      mimeType: loaded.metadata.mimeType,
-      resolvedHash: driveMd5 || expectedMd5 || driveData.sha256Checksum || null,
-      accountId: loaded.accountId,
-      driveFileId: driveData.id,
-      jobId: loaded.jobId,
-      itemId: loaded.itemId,
-      verifiedHash: driveMd5 ?? expectedMd5,
-    });
+    if (
+      (expectedMd5 && driveMd5 && expectedMd5 !== driveMd5) ||
+      (driveSize !== null && (!Number.isFinite(driveSize) || driveSize !== loaded.sizeBytes))
+    ) {
+      await deleteRemoteDriveFileWithFallback(loaded.accountId, loaded.poolId, loaded.metadata.fileId, driveData.id);
+      const msg = `Drive verification failed on completed session probe: expected md5=${expectedMd5} size=${loaded.sizeBytes}, got md5=${driveMd5} size=${driveSize}`;
+      markUploadJobFailed(loaded.jobId, loaded.itemId, loaded.accountId, loaded.poolId, loaded.sizeBytes, msg);
+      throw new UploadIntegrityError(msg);
+    }
+
+    let savedFile: FileRecord;
+    try {
+      savedFile = commitUploadedFileToSqlite({
+        fileId: loaded.metadata.fileId,
+        poolId: loaded.poolId,
+        virtualPath: loaded.metadata.virtualPath,
+        fileName: loaded.metadata.fileName,
+        sizeBytes: loaded.sizeBytes,
+        mimeType: loaded.metadata.mimeType,
+        resolvedHash: driveMd5 || expectedMd5 || driveData.sha256Checksum || null,
+        accountId: loaded.accountId,
+        driveFileId: driveData.id,
+        conflictMode: loaded.metadata.conflictMode,
+        jobId: loaded.jobId,
+        itemId: loaded.itemId,
+        verifiedHash: driveMd5 ?? expectedMd5,
+      });
+    } catch (commitErr) {
+      await deleteRemoteDriveFileWithFallback(loaded.accountId, loaded.poolId, loaded.metadata.fileId, driveData.id);
+      markUploadJobFailed(
+        loaded.jobId,
+        loaded.itemId,
+        loaded.accountId,
+        loaded.poolId,
+        loaded.sizeBytes,
+        commitErr instanceof Error ? commitErr.message : String(commitErr)
+      );
+      throw commitErr;
+    }
 
     return {
       jobId: loaded.jobId,
@@ -1708,13 +1860,19 @@ export async function probeOrResumeUploadJob(
   throw new Error(`Drive upload resume probe failed (${probeRes.status}): ${errText}`);
 }
 
-export async function cancelUploadJob(jobId: string): Promise<{ jobId: string; status: 'cancelled' }> {
+export function probeOrResumeUploadJob(
+  jobId: string,
+  verifyLocal?: { localPath?: string; sizeBytes?: number; mtimeMs?: number; localMd5?: string }
+): Promise<ProbeUploadResult> {
+  return serializeJobChunk(jobId, () => probeOrResumeUploadJobInternal(jobId, verifyLocal));
+}
+
+async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; status: 'cancelled' }> {
   const loaded = loadUploadJob(jobId);
 
   if (loaded.status !== 'completed') {
     recordUnloggedUploadBytes(loaded.jobId, loaded.accountId, loaded.poolId, loaded.transferredBytes);
   }
-  recordedTransferBytesByJob.delete(jobId);
   releaseUploadJobResources(jobId);
 
   if (loaded.status !== 'completed' && loaded.driveSessionUri) {
@@ -1749,4 +1907,8 @@ export async function cancelUploadJob(jobId: string): Promise<{ jobId: string; s
   }).immediate();
 
   return { jobId, status: 'cancelled' };
+}
+
+export function cancelUploadJob(jobId: string): Promise<{ jobId: string; status: 'cancelled' }> {
+  return serializeJobChunk(jobId, () => cancelUploadJobInternal(jobId));
 }

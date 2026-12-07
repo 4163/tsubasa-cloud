@@ -9,8 +9,8 @@ import {
   invalidatePooledStorageOverview,
   MAX_SINGLE_FILE_BYTES,
   recordTransferSync,
-  reserveAccountCapacity,
-  selectPlacementForFile,
+  selectAndReservePlacementForFile,
+  validateAndReserveTargetPlacement,
 } from '../storage/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
@@ -30,11 +30,14 @@ import { invalidateDiscrepancyCache } from './discrepancyCache.js';
 import {
   getDriveErrorStatus,
   isDriveNotFoundError,
+  ItemConflictError,
   ItemNotFoundError,
   withDriveRetry,
 } from './errors.js';
+import { revokeOrphanedTempPermissions } from './crossAccountCopy.js';
 import {
   deleteDriveFileWithOutboxFallback,
+  findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
   normalizeMd5,
   reconcileTransferJobCounters,
@@ -852,6 +855,7 @@ async function streamExternalFileToTarget(params: {
     };
   }
 
+  const sourceAbortController = new AbortController();
   const sourceRes = await fetch(
     buildDriveMediaDownloadUrl(params.sourceDriveFileId, { supportsAllDrives: true }),
     {
@@ -859,11 +863,15 @@ async function streamExternalFileToTarget(params: {
       headers: {
         Authorization: `Bearer ${sourceAccessToken}`,
       },
+      signal: sourceAbortController.signal,
     }
   );
 
   if (!sourceRes.ok || !sourceRes.body) {
-    await sourceRes.body?.cancel().catch(() => {});
+    sourceAbortController.abort();
+    if (sourceRes.body && !sourceRes.body.locked) {
+      await sourceRes.body.cancel().catch(() => {});
+    }
     throw new Error(`Source Drive download failed (${sourceRes.status}) for ${params.sourceDriveFileId}`);
   }
 
@@ -872,6 +880,7 @@ async function streamExternalFileToTarget(params: {
       transform(chunk, controller) {
         streamedBytes += chunk.byteLength;
         if (streamedBytes > params.sizeBytes) {
+          sourceAbortController.abort();
           controller.error(
             new UploadValidationError(
               `Source Drive stream exceeded expected size (${streamedBytes} > ${params.sizeBytes} bytes)`
@@ -884,6 +893,13 @@ async function streamExternalFileToTarget(params: {
       },
     })
   );
+
+  const abortSourceStream = async () => {
+    sourceAbortController.abort();
+    if (!hashedStream.locked) {
+      await hashedStream.cancel().catch(() => {});
+    }
+  };
 
   const uploadInit: RequestInit & { duplex?: string } = {
     method: 'PUT',
@@ -900,7 +916,7 @@ async function streamExternalFileToTarget(params: {
   try {
     uploadRes = await fetch(uploadLocation, uploadInit);
   } catch (err) {
-    await sourceRes.body.cancel().catch(() => {});
+    await abortSourceStream();
     if (streamedBytes > 0) {
       recordTransferSync(params.targetAccountId, 'upload', streamedBytes, Date.now(), params.poolId);
     }
@@ -912,7 +928,7 @@ async function streamExternalFileToTarget(params: {
   }
 
   if (!uploadRes.ok) {
-    await sourceRes.body.cancel().catch(() => {});
+    await abortSourceStream();
     if (streamedBytes > 0) {
       recordTransferSync(params.targetAccountId, 'upload', streamedBytes, Date.now(), params.poolId);
     }
@@ -1071,7 +1087,9 @@ async function executeImportDriveJobInternal(
 
   const pendingItems = sqlite
     .prepare(
-      `SELECT id, source_drive_file_id as sourceDriveFileId, source_parent_id as shareScopeFolderId,
+      `SELECT id, source_file_id as sourceFileId, target_account_id as targetAccountId,
+              source_drive_file_id as sourceDriveFileId, source_parent_id as shareScopeFolderId,
+              dest_drive_file_id as destDriveFileId, attempts,
               virtual_path as destVirtualPath, file_name as fileName, mime_type as mimeType,
               size_bytes as sizeBytes, expected_hash as expectedHash, transfer_mode as transferMode
        FROM transfer_job_items
@@ -1080,8 +1098,12 @@ async function executeImportDriveJobInternal(
     )
     .all(jobId) as Array<{
     id: string;
+    sourceFileId: string | null;
+    targetAccountId: string | null;
     sourceDriveFileId: string;
     shareScopeFolderId: string | null;
+    destDriveFileId: string | null;
+    attempts: number;
     destVirtualPath: string;
     fileName: string;
     mimeType: string;
@@ -1097,16 +1119,23 @@ async function executeImportDriveJobInternal(
   let fatalError: string | null = null;
   let shareRevokeWarning: string | null = null;
 
+  const checkExistingActiveFileStmt = sqlite.prepare(
+    'SELECT id, account_id as accountId, drive_file_id as driveFileId, size_bytes as sizeBytes, hash FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
+  );
+  const checkExistingFolderStmt = sqlite.prepare(
+    'SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
+  );
+
   try {
     for (const item of pendingItems) {
       if (cancelledImportJobs.has(jobId)) {
         break;
       }
 
+      let currentDestVirtualPath = item.destVirtualPath;
+
       // Check conflict policy dynamically in case target changed since scan.
-      const existingActive = sqlite
-        .prepare('SELECT id, account_id as accountId, drive_file_id as driveFileId, size_bytes as sizeBytes, hash FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1')
-        .get(poolId, item.destVirtualPath) as
+      const existingActive = checkExistingActiveFileStmt.get(poolId, currentDestVirtualPath) as
         | { id: string; accountId: string; driveFileId: string; sizeBytes: number; hash: string | null }
         | undefined;
 
@@ -1125,7 +1154,7 @@ async function executeImportDriveJobInternal(
           continue;
         }
         if (meta.conflictMode === 'reject') {
-          const msg = `Destination path already exists: ${item.destVirtualPath}`;
+          const msg = `Destination path already exists: ${currentDestVirtualPath}`;
           fatalError = fatalError ?? msg;
           sqlite.transaction(() => {
             sqlite
@@ -1137,18 +1166,61 @@ async function executeImportDriveJobInternal(
           }).immediate();
           continue;
         }
+        if (meta.conflictMode === 'keep_both') {
+          currentDestVirtualPath = allocateUniqueVirtualPath({
+            targetDir: path.posix.dirname(currentDestVirtualPath),
+            baseName: path.posix.basename(currentDestVirtualPath),
+            kind: 'file',
+            style: 'numbered',
+            startCounter: 1,
+            isTaken: (cand) =>
+              Boolean(checkExistingActiveFileStmt.get(poolId, cand)) ||
+              Boolean(checkExistingFolderStmt.get(poolId, cand)),
+          });
+          sqlite
+            .prepare(
+              `UPDATE transfer_job_items
+               SET virtual_path = ?, file_name = ?, updated_at = unixepoch()
+               WHERE id = ?`
+            )
+            .run(currentDestVirtualPath, path.posix.basename(currentDestVirtualPath), item.id);
+        }
       }
 
       let targetAccountId: string;
+      let releaseCapacity: () => void = () => {};
       try {
-        const decision = await selectPlacementForFile(
-          { virtualPath: item.destVirtualPath, sizeBytes: item.sizeBytes },
-          undefined,
-          Date.now(),
-          undefined,
-          poolId
-        );
-        targetAccountId = decision.accountId;
+        if (item.targetAccountId && (item.destDriveFileId || item.attempts > 0)) {
+          try {
+            const reservedExisting = validateAndReserveTargetPlacement(
+              item.targetAccountId,
+              item.sizeBytes,
+              Date.now(),
+              poolId
+            );
+            targetAccountId = reservedExisting.account.id;
+            releaseCapacity = reservedExisting.release;
+          } catch (existingAccErr) {
+            if (isDailyTransferCapError(existingAccErr)) {
+              throw existingAccErr;
+            }
+            const reserved = selectAndReservePlacementForFile(
+              { virtualPath: currentDestVirtualPath, sizeBytes: item.sizeBytes },
+              Date.now(),
+              poolId
+            );
+            targetAccountId = reserved.decision.accountId;
+            releaseCapacity = reserved.release;
+          }
+        } else {
+          const reserved = selectAndReservePlacementForFile(
+            { virtualPath: currentDestVirtualPath, sizeBytes: item.sizeBytes },
+            Date.now(),
+            poolId
+          );
+          targetAccountId = reserved.decision.accountId;
+          releaseCapacity = reserved.release;
+        }
       } catch (placeErr) {
         if (isDailyTransferCapError(placeErr)) {
           pausedForDailyCap = true;
@@ -1169,27 +1241,26 @@ async function executeImportDriveJobInternal(
         continue;
       }
 
-      const releaseCapacity = reserveAccountCapacity(targetAccountId, item.sizeBytes);
+      const fileId = item.sourceFileId ?? randomUUID();
       sqlite
         .prepare(
           `UPDATE transfer_job_items
-           SET status = 'running', target_account_id = ?, attempts = attempts + 1, updated_at = unixepoch()
+           SET status = 'running', source_file_id = ?, target_account_id = ?, attempts = attempts + 1, updated_at = unixepoch()
            WHERE id = ?`
         )
-        .run(targetAccountId, item.id);
+        .run(fileId, targetAccountId, item.id);
 
       try {
         const driveTarget = getDriveClient(targetAccountId);
         const targetRootFolderId = await getAccountRootFolderId(targetAccountId);
-        const destParentDir = path.posix.dirname(item.destVirtualPath);
-        const destFileName = path.posix.basename(item.destVirtualPath);
+        const destParentDir = path.posix.dirname(currentDestVirtualPath);
+        const destFileName = path.posix.basename(currentDestVirtualPath);
         const targetRemoteFolderId = await ensureRemoteFolderHierarchy(
           driveTarget,
           targetRootFolderId,
           destParentDir
         );
 
-        const fileId = randomUUID();
         const appProperties = buildTsubasaAppProperties({
           virtualId: fileId,
           checksum: item.expectedHash ?? undefined,
@@ -1202,112 +1273,198 @@ async function executeImportDriveJobInternal(
           !item.shareScopeFolderId ||
           streamFallbackFolders.has(item.shareScopeFolderId);
 
-        if (!useStream && item.shareScopeFolderId) {
-          const targetEmail = accountEmailMap.get(targetAccountId);
-          if (!targetEmail) {
-            useStream = true;
-          } else {
-            try {
-              await ensureExternalFolderShare({
-                jobId,
-                sourceDrive: sourceAuth.drive,
-                sourceFolderId: item.shareScopeFolderId,
-                targetAccountId,
-                targetAccountEmail: targetEmail,
-              });
-            } catch (shareErr) {
-              const status = getDriveErrorStatus(shareErr);
-              if (status === 403 || status === 400) {
-                // writersCanShare=false, non-owned Shared-with-me tree, or non-shareable folder: fall back to stream.
-                streamFallbackFolders.add(item.shareScopeFolderId);
-                useStream = true;
-              } else {
-                throw shareErr;
-              }
-            }
-          }
-        }
-
         let transferred: {
           id: string;
           size: number | null;
           md5Checksum: string | null;
           streamedMd5?: string;
           streamedBytes?: number;
-        };
+        } | null = null;
 
-        if (useStream) {
-          transferred = await streamExternalFileToTarget({
-            sourceAuth,
-            sourceDriveFileId: item.sourceDriveFileId,
-            targetAccountId,
-            poolId,
-            targetRemoteFolderId,
-            destFileName,
-            mimeType: item.mimeType,
-            sizeBytes: item.sizeBytes,
-            appProperties,
-          });
-        } else {
-          transferred = await copyExternalFileWithAclBackoff({
+        if (item.targetAccountId === targetAccountId) {
+          transferred = await findOrVerifyExistingRemoteCopy({
             driveTarget,
-            sourceDriveFileId: item.sourceDriveFileId,
+            targetAccountId,
+            targetPoolId: poolId,
             targetRemoteFolderId,
-            destFileName,
-            appProperties,
+            virtualId: fileId,
+            existingDestDriveFileId: item.destDriveFileId,
+            previousAttempts: item.attempts,
+            expectedSizeBytes: item.sizeBytes,
+            expectedHash: item.expectedHash,
+            expectedTrashed: false,
+            contextLabel: 'Import',
           });
+        }
+
+        if (!transferred) {
+          if (!useStream && item.shareScopeFolderId) {
+            const targetEmail = accountEmailMap.get(targetAccountId);
+            if (!targetEmail) {
+              useStream = true;
+            } else {
+              try {
+                await ensureExternalFolderShare({
+                  jobId,
+                  sourceDrive: sourceAuth.drive,
+                  sourceFolderId: item.shareScopeFolderId,
+                  targetAccountId,
+                  targetAccountEmail: targetEmail,
+                });
+              } catch (shareErr) {
+                const status = getDriveErrorStatus(shareErr);
+                if (status === 403 || status === 400) {
+                  // writersCanShare=false, non-owned Shared-with-me tree, or non-shareable folder: fall back to stream.
+                  streamFallbackFolders.add(item.shareScopeFolderId);
+                  useStream = true;
+                } else {
+                  throw shareErr;
+                }
+              }
+            }
+          }
+
+          if (useStream) {
+            transferred = await streamExternalFileToTarget({
+              sourceAuth,
+              sourceDriveFileId: item.sourceDriveFileId,
+              targetAccountId,
+              poolId,
+              targetRemoteFolderId,
+              destFileName,
+              mimeType: item.mimeType,
+              sizeBytes: item.sizeBytes,
+              appProperties,
+            });
+          } else {
+            transferred = await copyExternalFileWithAclBackoff({
+              driveTarget,
+              sourceDriveFileId: item.sourceDriveFileId,
+              targetRemoteFolderId,
+              destFileName,
+              appProperties,
+            });
+          }
+
+          const expectedMd5 = normalizeMd5(item.expectedHash) ?? transferred.streamedMd5 ?? null;
+          const actualSize = transferred.size ?? transferred.streamedBytes ?? null;
+
+          if (
+            (expectedMd5 && transferred.md5Checksum && transferred.md5Checksum !== expectedMd5) ||
+            (actualSize !== null && actualSize !== item.sizeBytes)
+          ) {
+            const uploadedBytes = transferred.streamedBytes ?? actualSize ?? item.sizeBytes;
+            if (uploadedBytes > 0) {
+              recordTransferSync(targetAccountId, 'upload', uploadedBytes, Date.now(), poolId);
+            }
+            await deleteDriveFileWithOutboxFallback(driveTarget, {
+              accountId: targetAccountId,
+              poolId,
+              fileId,
+              driveFileId: transferred.id,
+              contextLabel: 'import verification cleanup',
+            });
+            throw new Error(
+              `Import verification failed for "${currentDestVirtualPath}": expected md5=${expectedMd5} size=${item.sizeBytes}, got md5=${transferred.md5Checksum} size=${actualSize}`
+            );
+          }
         }
 
         const expectedMd5 = normalizeMd5(item.expectedHash) ?? transferred.streamedMd5 ?? null;
-        const actualSize = transferred.size ?? transferred.streamedBytes ?? null;
-
-        if (
-          (expectedMd5 && transferred.md5Checksum && transferred.md5Checksum !== expectedMd5) ||
-          (actualSize !== null && actualSize !== item.sizeBytes)
-        ) {
-          const uploadedBytes = transferred.streamedBytes ?? actualSize ?? item.sizeBytes;
-          if (uploadedBytes > 0) {
-            recordTransferSync(targetAccountId, 'upload', uploadedBytes, Date.now(), poolId);
-          }
-          await deleteDriveFileWithOutboxFallback(driveTarget, {
-            accountId: targetAccountId,
-            poolId,
-            fileId,
-            driveFileId: transferred.id,
-            contextLabel: 'import verification cleanup',
-          });
-          throw new Error(
-            `Import verification failed for "${item.destVirtualPath}": expected md5=${expectedMd5} size=${item.sizeBytes}, got md5=${transferred.md5Checksum} size=${actualSize}`
-          );
-        }
-
         const resolvedHash = transferred.md5Checksum ?? expectedMd5;
-        const destFolderId =
-          destParentDir === '/' || destParentDir === '.' ? null : formatFolderId(poolId, destParentDir);
-        ensureLocalParentFolders(item.destVirtualPath, poolId);
 
-        sqlite.transaction(() => {
-          displaceTrashedFileAtPath(poolId, item.destVirtualPath, { appendShortId: true });
+        // Persist dest_drive_file_id before final SQLite commit so a pre-commit crash resumes without duplicating.
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items
+             SET dest_drive_file_id = ?, verified_hash = ?, transfer_mode = ?, updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(transferred.id, resolvedHash, useStream ? 'stream' : 'copy', item.id);
 
-          const oldActive = sqlite
-            .prepare(
-              'SELECT id, account_id as accountId, drive_file_id as driveFileId, size_bytes as sizeBytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
-            )
-            .get(poolId, item.destVirtualPath) as
-            | { id: string; accountId: string; driveFileId: string; sizeBytes: number }
+        type ImportCommitOutcome =
+          | { kind: 'committed' }
+          | { kind: 'skipped' }
+          | { kind: 'conflict_error'; message: string };
+
+        const commitOutcome = sqlite.transaction((): ImportCommitOutcome => {
+          let finalDestPath = currentDestVirtualPath;
+          let finalDestFileName = destFileName;
+
+          const existingFolder = checkExistingFolderStmt.get(poolId, finalDestPath);
+          if (existingFolder) {
+            return {
+              kind: 'conflict_error',
+              message: `Destination folder already exists at "${finalDestPath}"`,
+            };
+          }
+
+          const oldActive = checkExistingActiveFileStmt.get(poolId, finalDestPath) as
+            | { id: string; accountId: string; driveFileId: string; sizeBytes: number; hash: string | null }
             | undefined;
 
-          if (oldActive && oldActive.driveFileId !== transferred.id) {
-            enqueueDriveOutbox([
-              {
-                accountId: oldActive.accountId,
-                poolId,
-                opType: 'file_delete',
-                driveFileId: oldActive.driveFileId,
-                payload: { fileId: oldActive.id, driveFileId: oldActive.driveFileId },
-              },
-            ]);
+          if (oldActive) {
+            if (meta.conflictMode === 'skip') {
+              sqlite
+                .prepare(
+                  `UPDATE transfer_job_items
+                   SET status = 'skipped', dest_drive_file_id = NULL, skip_reason = 'skipped_conflict', updated_at = unixepoch()
+                   WHERE id = ?`
+                )
+                .run(item.id);
+              incrementTransferJobProgress(jobId, { skippedDelta: 1 });
+              return { kind: 'skipped' };
+            }
+            if (meta.conflictMode === 'reject') {
+              return {
+                kind: 'conflict_error',
+                message: `Destination path already exists: ${finalDestPath}`,
+              };
+            }
+            if (meta.conflictMode === 'keep_both') {
+              finalDestPath = allocateUniqueVirtualPath({
+                targetDir: path.posix.dirname(finalDestPath),
+                baseName: path.posix.basename(finalDestPath),
+                kind: 'file',
+                style: 'numbered',
+                startCounter: 1,
+                isTaken: (cand) =>
+                  Boolean(checkExistingActiveFileStmt.get(poolId, cand)) ||
+                  Boolean(checkExistingFolderStmt.get(poolId, cand)),
+              });
+              finalDestFileName = path.posix.basename(finalDestPath);
+              enqueueDriveOutbox([
+                {
+                  accountId: targetAccountId,
+                  poolId,
+                  opType: 'file_rename',
+                  driveFileId: transferred.id,
+                  payload: {
+                    fileId,
+                    driveFileId: transferred.id,
+                    newName: finalDestFileName,
+                    newVirtualPath: finalDestPath,
+                  },
+                },
+              ]);
+            } else if (oldActive.driveFileId !== transferred.id) {
+              enqueueDriveOutbox([
+                {
+                  accountId: oldActive.accountId,
+                  poolId,
+                  opType: 'file_delete',
+                  driveFileId: oldActive.driveFileId,
+                  payload: { fileId: oldActive.id, driveFileId: oldActive.driveFileId },
+                },
+              ]);
+            }
           }
+
+          const finalParentDir = path.posix.dirname(finalDestPath);
+          const destFolderId =
+            finalParentDir === '/' || finalParentDir === '.' ? null : formatFolderId(poolId, finalParentDir);
+          ensureLocalParentFolders(finalDestPath, poolId);
+          displaceTrashedFileAtPath(poolId, finalDestPath, { appendShortId: true });
 
           sqlite
             .prepare(
@@ -1331,8 +1488,8 @@ async function executeImportDriveJobInternal(
             .run(
               fileId,
               poolId,
-              item.destVirtualPath,
-              destFileName,
+              finalDestPath,
+              finalDestFileName,
               item.sizeBytes,
               item.mimeType,
               resolvedHash,
@@ -1341,7 +1498,7 @@ async function executeImportDriveJobInternal(
               destFolderId
             );
 
-          if (oldActive) {
+          if (oldActive && meta.conflictMode === 'replace') {
             if (oldActive.accountId === targetAccountId) {
               sqlite
                 .prepare(
@@ -1374,6 +1531,8 @@ async function executeImportDriveJobInternal(
             .prepare(
               `UPDATE transfer_job_items
                SET status = 'completed',
+                   virtual_path = ?,
+                   file_name = ?,
                    dest_drive_file_id = ?,
                    verified_hash = ?,
                    transferred_bytes = ?,
@@ -1382,10 +1541,44 @@ async function executeImportDriveJobInternal(
                    updated_at = unixepoch()
                WHERE id = ?`
             )
-            .run(transferred.id, resolvedHash, item.sizeBytes, useStream ? 'stream' : 'copy', item.id);
+            .run(
+              finalDestPath,
+              finalDestFileName,
+              transferred.id,
+              resolvedHash,
+              item.sizeBytes,
+              useStream ? 'stream' : 'copy',
+              item.id
+            );
 
           incrementTransferJobProgress(jobId, { completedDelta: 1, bytesDelta: item.sizeBytes });
+          return { kind: 'committed' };
         }).immediate();
+
+        if (commitOutcome.kind === 'skipped') {
+          await deleteDriveFileWithOutboxFallback(driveTarget, {
+            accountId: targetAccountId,
+            poolId,
+            fileId,
+            driveFileId: transferred.id,
+            contextLabel: 'import skip conflict cleanup',
+          });
+          continue;
+        }
+
+        if (commitOutcome.kind === 'conflict_error') {
+          await deleteDriveFileWithOutboxFallback(driveTarget, {
+            accountId: targetAccountId,
+            poolId,
+            fileId,
+            driveFileId: transferred.id,
+            contextLabel: 'import reject conflict cleanup',
+          });
+          sqlite
+            .prepare(`UPDATE transfer_job_items SET dest_drive_file_id = NULL, updated_at = unixepoch() WHERE id = ?`)
+            .run(item.id);
+          throw new ItemConflictError(commitOutcome.message);
+        }
 
         touchedAccounts.add(targetAccountId);
       } catch (err) {
@@ -1733,7 +1926,7 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
       `SELECT id, kind, metadata_json as metadataJson
        FROM transfer_jobs
        WHERE status = 'running'
-         AND kind IN ('account_evacuate', 'cross_pool_move', 'import_drive')`
+         AND kind IN ('upload', 'account_evacuate', 'cross_pool_move', 'import_drive')`
     )
     .all() as Array<{ id: string; kind: string; metadataJson: string | null }>;
 
@@ -1806,33 +1999,61 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
     }
   }
 
+  const orphanedTempPermRes = await revokeOrphanedTempPermissions();
+  revokedShares += orphanedTempPermRes.revokedCount;
+  failedShareRevocations += orphanedTempPermRes.failedCount;
+
   const orphanedJobIds = new Set(orphanedJobs.map((j) => j.id));
 
   for (const job of orphanedJobs) {
     const shareWarning = shareWarningByJob.get(job.id);
-    const recoveryMessage = shareWarning
-      ? `Paused after server restart recovery; resume with 'tsubasa job resume'. Warning: ${shareWarning}.`
-      : "Paused after server restart recovery; resume with 'tsubasa job resume'.";
+    const recoveryMessage =
+      job.kind === 'upload'
+        ? 'Paused after server restart recovery; probe/resume upload or cancel.'
+        : shareWarning
+          ? `Paused after server restart recovery; resume with 'tsubasa job resume'. Warning: ${shareWarning}.`
+          : "Paused after server restart recovery; resume with 'tsubasa job resume'.";
 
     sqlite.transaction(() => {
-      sqlite
-        .prepare(
-          `UPDATE transfer_job_items
-           SET status = 'pending', updated_at = unixepoch()
-           WHERE job_id = ? AND status = 'running'`
-        )
-        .run(job.id);
-      sqlite
-        .prepare(
-          `UPDATE transfer_jobs
-           SET status = 'paused',
-               pause_reason = 'SERVER_RESTART_RECOVERY',
-               last_error = ?,
-               updated_at = unixepoch()
-           WHERE id = ?`
-        )
-        .run(recoveryMessage, job.id);
-      reconcileTransferJobCounters(job.id);
+      if (job.kind === 'upload') {
+        // Preserve partial transferred_bytes and drive_session_uri on upload jobs so probe/resume continues cleanly.
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items
+             SET status = 'paused', updated_at = unixepoch()
+             WHERE job_id = ? AND status = 'running'`
+          )
+          .run(job.id);
+        sqlite
+          .prepare(
+            `UPDATE transfer_jobs
+             SET status = 'paused',
+                 pause_reason = 'SERVER_RESTART_RECOVERY',
+                 last_error = ?,
+                 updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(recoveryMessage, job.id);
+      } else {
+        sqlite
+          .prepare(
+            `UPDATE transfer_job_items
+             SET status = 'pending', updated_at = unixepoch()
+             WHERE job_id = ? AND status = 'running'`
+          )
+          .run(job.id);
+        sqlite
+          .prepare(
+            `UPDATE transfer_jobs
+             SET status = 'paused',
+                 pause_reason = 'SERVER_RESTART_RECOVERY',
+                 last_error = ?,
+                 updated_at = unixepoch()
+             WHERE id = ?`
+          )
+          .run(recoveryMessage, job.id);
+        reconcileTransferJobCounters(job.id);
+      }
     }).immediate();
   }
 
