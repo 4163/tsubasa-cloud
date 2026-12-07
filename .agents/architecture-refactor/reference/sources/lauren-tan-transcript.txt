@@ -150,7 +150,6 @@ environment.
 but another thing that we just started
 looking at is property-based testing as
 well for UIs.
-Uh, so we use this library called
-Bombadil (https://github.com/antithesishq/bombadil).
+Uh, so we use this library called Bombadil.
 Um, and this has also caught a few UI
 bugs for us already.

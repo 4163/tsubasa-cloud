@@ -62,7 +62,10 @@ flowchart LR
         M --> S
         R -. "FORBIDDEN: not even types" .- M
     end
+```
 
+```mermaid
+flowchart LR
     subgraph Tibo["tibo.dog (filename suffix as context)"]
         T["src/sim/tick.hot.ts"]
         T1["runs every tick"]
