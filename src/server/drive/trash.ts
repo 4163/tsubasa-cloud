@@ -15,13 +15,14 @@ export async function trashFile(fileId: string): Promise<FileRecord> {
 
   sqlite.transaction(() => {
     const row = sqlite
-      .prepare('SELECT id, pool_id, account_id, drive_file_id, is_trashed FROM files WHERE id = ?')
+      .prepare('SELECT id, pool_id, account_id, drive_file_id, virtual_path, is_trashed FROM files WHERE id = ?')
       .get(fileId) as
       | {
           id: string;
           pool_id: number;
           account_id: string;
           drive_file_id: string;
+          virtual_path: string;
           is_trashed: number;
         }
       | undefined;
@@ -51,6 +52,7 @@ export async function trashFile(fileId: string): Promise<FileRecord> {
         payload: {
           fileId: row.id,
           driveFileId: row.drive_file_id,
+          virtualPath: row.virtual_path,
         },
       },
     ]);

@@ -1,3 +1,5 @@
+import type Database from 'better-sqlite3';
+import type { drive_v3 } from 'googleapis';
 import { clearOrphanAppProperties } from './appProperties.js';
 import {
   clearAccountSyncError,
@@ -6,9 +8,10 @@ import {
   refreshAccountLiveQuota,
 } from './client.js';
 import { resolveRemoteFolderTree } from './remoteTree.js';
-import { runBoundedConcurrency, withDriveRetry } from './errors.js';
+import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from './errors.js';
 import { db, sqlite, bumpPoolRevision } from '../db/index.js';
 import {
+  getPendingDriveSyncDriveIds,
   getPendingOutboxDeleteDriveIds,
   getPendingOutboxDriveIds,
   getPendingOutboxSuppressedFolderPaths,
@@ -53,8 +56,10 @@ export interface DiscoveredFile {
   poolId?: number;
 }
 
-let _insertFolderStmt: ReturnType<typeof sqlite.prepare> | null = null;
-export function getInsertFolderStmt() {
+type SqliteStatement = Database.Statement<unknown[], unknown>;
+
+let _insertFolderStmt: SqliteStatement | null = null;
+export function getInsertFolderStmt(): SqliteStatement {
   if (!_insertFolderStmt) {
     _insertFolderStmt = sqlite.prepare(`
       INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id, updated_at)
@@ -73,13 +78,13 @@ export function getInsertFolderStmt() {
 }
 
 export const insertFolderStmt = {
-  run(...args: any[]) {
-    return (getInsertFolderStmt() as any).run(...args);
+  run(...args: unknown[]): Database.RunResult {
+    return getInsertFolderStmt().run(...args);
   },
 };
 
-let _upsertFileStmt: ReturnType<typeof sqlite.prepare> | null = null;
-export function getUpsertFileStmt() {
+let _upsertFileStmt: SqliteStatement | null = null;
+export function getUpsertFileStmt(): SqliteStatement {
   if (!_upsertFileStmt) {
     _upsertFileStmt = sqlite.prepare(`
       INSERT INTO files (
@@ -110,13 +115,13 @@ export function getUpsertFileStmt() {
 }
 
 export const upsertFileStmt = {
-  run(...args: any[]) {
-    return (getUpsertFileStmt() as any).run(...args);
+  run(...args: unknown[]): Database.RunResult {
+    return getUpsertFileStmt().run(...args);
   },
 };
 
-let _deleteFileStmt: ReturnType<typeof sqlite.prepare> | null = null;
-export function getDeleteFileStmt() {
+let _deleteFileStmt: SqliteStatement | null = null;
+export function getDeleteFileStmt(): SqliteStatement {
   if (!_deleteFileStmt) {
     _deleteFileStmt = sqlite.prepare(`
       DELETE FROM files WHERE drive_file_id = ? AND account_id = ?
@@ -126,13 +131,13 @@ export function getDeleteFileStmt() {
 }
 
 export const deleteFileStmt = {
-  run(...args: any[]) {
-    return (getDeleteFileStmt() as any).run(...args);
+  run(...args: unknown[]): Database.RunResult {
+    return getDeleteFileStmt().run(...args);
   },
 };
 
-let _trashFileStmt: ReturnType<typeof sqlite.prepare> | null = null;
-export function getTrashFileStmt() {
+let _trashFileStmt: SqliteStatement | null = null;
+export function getTrashFileStmt(): SqliteStatement {
   if (!_trashFileStmt) {
     _trashFileStmt = sqlite.prepare(`
       UPDATE files SET is_trashed = 1, trashed_at = unixepoch(), updated_at = unixepoch()
@@ -143,13 +148,13 @@ export function getTrashFileStmt() {
 }
 
 export const trashFileStmt = {
-  run(...args: any[]) {
-    return (getTrashFileStmt() as any).run(...args);
+  run(...args: unknown[]): Database.RunResult {
+    return getTrashFileStmt().run(...args);
   },
 };
 
-let _selectFileByPathStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectFileByPathStmt(): any {
+let _selectFileByPathStmt: SqliteStatement | null = null;
+function getSelectFileByPathStmt(): SqliteStatement {
   if (!_selectFileByPathStmt) {
     _selectFileByPathStmt = sqlite.prepare(
       'SELECT id, account_id, drive_file_id, is_trashed FROM files WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
@@ -158,8 +163,8 @@ function getSelectFileByPathStmt(): any {
   return _selectFileByPathStmt;
 }
 
-let _selectFileByDriveIdStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectFileByDriveIdStmt(): any {
+let _selectFileByDriveIdStmt: SqliteStatement | null = null;
+function getSelectFileByDriveIdStmt(): SqliteStatement {
   if (!_selectFileByDriveIdStmt) {
     _selectFileByDriveIdStmt = sqlite.prepare(
       'SELECT id, virtual_path, account_id, is_trashed FROM files WHERE pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1'
@@ -168,42 +173,32 @@ function getSelectFileByDriveIdStmt(): any {
   return _selectFileByDriveIdStmt;
 }
 
-let _updateTrashedPathStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getUpdateTrashedPathStmt(): any {
+let _updateTrashedPathStmt: SqliteStatement | null = null;
+function getUpdateTrashedPathStmt(): SqliteStatement {
   if (!_updateTrashedPathStmt) {
     _updateTrashedPathStmt = sqlite.prepare('UPDATE files SET virtual_path = ? WHERE id = ?');
   }
   return _updateTrashedPathStmt;
 }
 
-let _selectFileByIdStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectFileByIdStmt(): any {
+let _selectFileByIdStmt: SqliteStatement | null = null;
+function getSelectFileByIdStmt(): SqliteStatement {
   if (!_selectFileByIdStmt) {
     _selectFileByIdStmt = sqlite.prepare('SELECT id, drive_file_id, account_id FROM files WHERE id = ? LIMIT 1');
   }
   return _selectFileByIdStmt;
 }
 
-let _updateMovedFileStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getUpdateMovedFileStmt(): any {
+let _updateMovedFileStmt: SqliteStatement | null = null;
+function getUpdateMovedFileStmt(): SqliteStatement {
   if (!_updateMovedFileStmt) {
     _updateMovedFileStmt = sqlite.prepare('UPDATE files SET virtual_path = ?, folder_id = ? WHERE id = ?');
   }
   return _updateMovedFileStmt;
 }
 
-let _selectPendingDriveSyncStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectPendingDriveSyncStmt(): any {
-  if (!_selectPendingDriveSyncStmt) {
-    _selectPendingDriveSyncStmt = sqlite.prepare(
-      'SELECT drive_file_id FROM pending_drive_sync WHERE account_id = ?'
-    );
-  }
-  return _selectPendingDriveSyncStmt;
-}
-
-let _deletePendingDriveSyncStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getDeletePendingDriveSyncStmt(): any {
+let _deletePendingDriveSyncStmt: SqliteStatement | null = null;
+function getDeletePendingDriveSyncStmt(): SqliteStatement {
   if (!_deletePendingDriveSyncStmt) {
     _deletePendingDriveSyncStmt = sqlite.prepare(
       'DELETE FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ?'
@@ -212,12 +207,24 @@ function getDeletePendingDriveSyncStmt(): any {
   return _deletePendingDriveSyncStmt;
 }
 
-let _selectFolderExistsStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectFolderExistsStmt(): any {
+let _selectFolderExistsStmt: SqliteStatement | null = null;
+function getSelectFolderExistsStmt(): SqliteStatement {
   if (!_selectFolderExistsStmt) {
     _selectFolderExistsStmt = sqlite.prepare('SELECT 1 FROM folders WHERE id = ? LIMIT 1');
   }
   return _selectFolderExistsStmt;
+}
+
+let _updateAccountSyncCompleteStmt: SqliteStatement | null = null;
+function getUpdateAccountSyncCompleteStmt(): SqliteStatement {
+  if (!_updateAccountSyncCompleteStmt) {
+    _updateAccountSyncCompleteStmt = sqlite.prepare(`
+      UPDATE accounts
+      SET sync_state = 'idle', last_sync_token = ?, updated_at = unixepoch()
+      WHERE id = ?
+    `);
+  }
+  return _updateAccountSyncCompleteStmt;
 }
 
 export function extractFolderPaths(virtualPath: string): string[] {
@@ -368,9 +375,62 @@ export function resetSyncStateForTests(): void {
   _updateTrashedPathStmt = null;
   _selectFileByIdStmt = null;
   _updateMovedFileStmt = null;
-  _selectPendingDriveSyncStmt = null;
   _deletePendingDriveSyncStmt = null;
   _selectFolderExistsStmt = null;
+  _updateAccountSyncCompleteStmt = null;
+}
+
+async function isRemoteFolderInsidePool(
+  drive: drive_v3.Drive,
+  rootFolderId: string,
+  folderId: string,
+  memo: Map<string, boolean>,
+  visiting: Set<string>
+): Promise<boolean> {
+  if (folderId === rootFolderId) {
+    return true;
+  }
+  const cached = memo.get(folderId);
+  if (cached !== undefined) {
+    return cached;
+  }
+  if (visiting.has(folderId)) {
+    return false;
+  }
+
+  visiting.add(folderId);
+  try {
+    const res = await withDriveRetry(() =>
+      drive.files.get({
+        fileId: folderId,
+        fields: 'id, parents, trashed',
+        supportsAllDrives: false,
+      })
+    );
+    const folder = res.data;
+    if (!folder.id || folder.trashed || !folder.parents?.length) {
+      memo.set(folderId, false);
+      return false;
+    }
+
+    for (const parentId of folder.parents) {
+      if (await isRemoteFolderInsidePool(drive, rootFolderId, parentId, memo, visiting)) {
+        memo.set(folderId, true);
+        return true;
+      }
+    }
+
+    memo.set(folderId, false);
+    return false;
+  } catch (err) {
+    if (isDriveNotFoundError(err)) {
+      memo.set(folderId, false);
+      return false;
+    }
+    throw err;
+  } finally {
+    visiting.delete(folderId);
+  }
 }
 
 export function runColdReconciliationLocked(accountId: string): Promise<ColdSyncReport> {
@@ -423,14 +483,20 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     }
 
     const poolId = accountRecord.poolId ?? 1;
-    // Capture outbox state before Drive calls so ops that finish mid-crawl still suppress stale remote state.
+    // Capture outbox, pending stamp, and local file state before Drive calls so ops and uploads
+    // that complete mid-crawl are neither pruned nor stripped as false orphans.
     const suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
     const pendingOutboxDeleteIdsBefore = getPendingOutboxDeleteDriveIds(accountId);
     const pendingOutboxDriveIdsBefore = getPendingOutboxDriveIds(accountId);
+    const pendingAppPropertyDriveIdsBefore = new Set<string>(pendingAppPropertyDriveIds);
+    const pendingDbDriveIdsBefore = getPendingDriveSyncDriveIds(accountId);
+    const localAccountFilesBefore = await db.query.files.findMany({
+      where: and(eq(files.accountId, accountId), eq(files.poolId, poolId)),
+    });
 
     const folderTree = await resolveRemoteFolderTree(drive, accountRecord.rootFolderId);
     const validFolderIds = folderTree.folderIds;
-    const orphanDriveIds: string[] = [];
+    const candidateOrphans: Array<{ id: string; parents: string[] }> = [];
 
     const folderIdList = Array.from(validFolderIds);
     const folderChunks: Array<{ chunk: string[]; index: number }> = [];
@@ -441,7 +507,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       });
     }
 
-    const chunkResults: Array<Array<{ file: DiscoveredFile; isStamped: boolean }>> = Array.from(
+    const chunkResults: Array<DiscoveredFile[]> = Array.from(
       { length: folderChunks.length },
       () => []
     );
@@ -455,7 +521,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         let pageToken: string | undefined = undefined;
 
         do {
-          const res: any = await withDriveRetry(() =>
+          const res: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
             drive.files.list({
               q: query,
               fields:
@@ -469,6 +535,10 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
 
           for (const item of res.data.files || []) {
             if (!item.id || !item.name) continue;
+            // Match delta sync: leave unstamped external files for the discrepancy scanner.
+            if (item.appProperties?.tsubasa_managed !== 'true') {
+              continue;
+            }
 
             const sizeBytes = Number(item.size || 0);
             if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
@@ -476,26 +546,23 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
             }
 
             const parentFolderPath =
-              item.parents?.map((p: string) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
+              item.parents?.map((p) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
             const computedPath = parentFolderPath === '/' ? `/${item.name}` : `${parentFolderPath}/${item.name}`;
             const virtualPath = normalizeVirtualPath(computedPath);
             const fileId = item.appProperties?.tsubasa_virtual_id || item.id;
             const hash = item.appProperties?.tsubasa_checksum || item.md5Checksum || item.sha256Checksum || null;
 
             chunkResults[index].push({
-              file: {
-                id: fileId,
-                virtualPath,
-                name: item.name,
-                sizeBytes,
-                mimeType: item.mimeType || 'application/octet-stream',
-                hash,
-                accountId,
-                driveFileId: item.id,
-                isTrashed: Boolean(item.trashed),
-                poolId,
-              },
-              isStamped: item.appProperties?.tsubasa_managed === 'true',
+              id: fileId,
+              virtualPath,
+              name: item.name,
+              sizeBytes,
+              mimeType: item.mimeType || 'application/octet-stream',
+              hash,
+              accountId,
+              driveFileId: item.id,
+              isTrashed: Boolean(item.trashed),
+              poolId,
             });
           }
 
@@ -508,7 +575,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       let pageToken: string | undefined = undefined;
 
       do {
-        const res: any = await withDriveRetry(() =>
+        const res: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
           drive.files.list({
             q: "appProperties has { key='tsubasa_managed' and value='true' } and mimeType != 'application/vnd.google-apps.folder'",
             fields: 'nextPageToken, files(id, parents)',
@@ -521,9 +588,10 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
 
         for (const item of res.data.files || []) {
           if (!item.id) continue;
-          const isInside = Boolean(item.parents?.some((p: string) => validFolderIds.has(p)));
+          const parents = item.parents ?? [];
+          const isInside = parents.some((p) => validFolderIds.has(p));
           if (!isInside) {
-            orphanDriveIds.push(item.id);
+            candidateOrphans.push({ id: item.id, parents });
           }
         }
 
@@ -534,35 +602,26 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     await Promise.all([scanMirroredFolders, scanOrphanStampedFiles]);
 
     const discoveredDriveIds = new Set<string>();
-    const stampedDiscoveredDriveIds = new Set<string>();
-    const stampedEntries: DiscoveredFile[] = [];
-    const unstampedEntries: DiscoveredFile[] = [];
+    const discoveredFiles: DiscoveredFile[] = [];
 
     for (const entries of chunkResults) {
-      for (const entry of entries) {
-        if (discoveredDriveIds.has(entry.file.driveFileId)) {
+      for (const file of entries) {
+        if (discoveredDriveIds.has(file.driveFileId)) {
           continue;
         }
-        discoveredDriveIds.add(entry.file.driveFileId);
-        if (entry.isStamped) {
-          stampedDiscoveredDriveIds.add(entry.file.driveFileId);
-          stampedEntries.push(entry.file);
-        } else {
-          unstampedEntries.push(entry.file);
-        }
+        discoveredDriveIds.add(file.driveFileId);
+        discoveredFiles.push(file);
       }
     }
 
-    const discoveredFiles: DiscoveredFile[] = [...stampedEntries, ...unstampedEntries];
-
-    await clearOrphanAppProperties(drive, orphanDriveIds);
-
-    const localAccountFiles = await db.query.files.findMany({
-      where: and(eq(files.accountId, accountId), eq(files.poolId, poolId)),
-    });
-
-    const pendingRows = getSelectPendingDriveSyncStmt().all(accountId) as Array<{ drive_file_id: string }>;
-    const pendingDbDriveIds = new Set(pendingRows.map((r) => r.drive_file_id));
+    const pendingDbDriveIds = new Set<string>([
+      ...pendingDbDriveIdsBefore,
+      ...getPendingDriveSyncDriveIds(accountId),
+    ]);
+    const pendingAppPropertyIds = new Set<string>([
+      ...pendingAppPropertyDriveIdsBefore,
+      ...pendingAppPropertyDriveIds,
+    ]);
     const pendingOutboxDeleteIds = new Set<string>([
       ...pendingOutboxDeleteIdsBefore,
       ...getPendingOutboxDeleteDriveIds(accountId),
@@ -576,6 +635,50 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
     ]);
 
+    const orphanDriveIds: string[] = [];
+    if (candidateOrphans.length > 0) {
+      const folderInsidePoolMemo = new Map<string, boolean>();
+      for (const folderId of validFolderIds) {
+        folderInsidePoolMemo.set(folderId, true);
+      }
+      const seenCandidateIds = new Set<string>();
+      for (const candidate of candidateOrphans) {
+        if (seenCandidateIds.has(candidate.id)) continue;
+        seenCandidateIds.add(candidate.id);
+
+        if (
+          discoveredDriveIds.has(candidate.id) ||
+          pendingOutboxDriveIds.has(candidate.id) ||
+          pendingOutboxDeleteIds.has(candidate.id) ||
+          pendingAppPropertyIds.has(candidate.id) ||
+          pendingDbDriveIds.has(candidate.id)
+        ) {
+          continue;
+        }
+
+        let isInsidePool = false;
+        for (const parentId of candidate.parents) {
+          if (
+            await isRemoteFolderInsidePool(
+              drive,
+              accountRecord.rootFolderId,
+              parentId,
+              folderInsidePoolMemo,
+              new Set()
+            )
+          ) {
+            isInsidePool = true;
+            break;
+          }
+        }
+        if (!isInsidePool) {
+          orphanDriveIds.push(candidate.id);
+        }
+      }
+    }
+
+    await clearOrphanAppProperties(drive, orphanDriveIds);
+
     let indexedCount = 0;
     let conflictsDetected = 0;
     let indexedActiveBytes = 0;
@@ -587,10 +690,10 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       indexedActiveBytes = 0;
       indexedFolderPaths.clear();
 
-      for (const lf of localAccountFiles) {
+      for (const lf of localAccountFilesBefore) {
         if (
           !discoveredDriveIds.has(lf.driveFileId) &&
-          !pendingAppPropertyDriveIds.has(lf.driveFileId) &&
+          !pendingAppPropertyIds.has(lf.driveFileId) &&
           !pendingDbDriveIds.has(lf.driveFileId) &&
           !pendingOutboxDriveIds.has(lf.driveFileId)
         ) {
@@ -598,7 +701,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         }
       }
 
-      for (const driveFileId of stampedDiscoveredDriveIds) {
+      for (const driveFileId of discoveredDriveIds) {
         if (pendingDbDriveIds.has(driveFileId)) {
           getDeletePendingDriveSyncStmt().run(accountId, driveFileId);
         }
@@ -637,12 +740,6 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         if (pendingOutboxDeleteIds.has(f.driveFileId) || pendingOutboxDriveIds.has(f.driveFileId)) {
           continue;
         }
-        if (
-          !stampedDiscoveredDriveIds.has(f.driveFileId) &&
-          (pendingAppPropertyDriveIds.has(f.driveFileId) || pendingDbDriveIds.has(f.driveFileId))
-        ) {
-          continue;
-        }
 
         if (!f.isTrashed) {
           const parentFolders = extractFolderPaths(f.virtualPath);
@@ -679,20 +776,13 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
           }
         }
       }
+
+      getUpdateAccountSyncCompleteStmt().run(startToken, accountId);
     });
 
     applySync();
     bumpPoolRevision(poolId);
     invalidateDiscrepancyCache(accountId);
-
-    await db
-      .update(accounts)
-      .set({
-        syncState: 'idle',
-        lastSyncToken: startToken,
-        updatedAt: new Date(),
-      })
-      .where(eq(accounts.id, accountId));
     clearAccountSyncError(accountId);
 
     await refreshAccountLiveQuota(accountId).catch((err) => {

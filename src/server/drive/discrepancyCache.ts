@@ -134,6 +134,12 @@ export function findCachedSiblingAtPath(
   if (conflictMatch?.existingFile.driveFileId && conflictMatch.existingFile.driveFileId !== excludeDriveFileId) {
     return { driveFileId: conflictMatch.existingFile.driveFileId };
   }
+  const otherConflictMatch = report.conflicts.find(
+    (item) => item.driveFileId !== excludeDriveFileId && normalizeVirtualPath(item.virtualPath) === normalizedTarget
+  );
+  if (otherConflictMatch) {
+    return { driveFileId: otherConflictMatch.driveFileId };
+  }
   return null;
 }
 

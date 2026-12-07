@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import type Database from 'better-sqlite3';
 import { sqlite } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { listBackgroundJobs, type TrackedBackgroundJob } from './backgroundJobs.js';
@@ -24,6 +25,8 @@ export interface FileMoveOutboxPayload {
   destFolder: string;
   wasTrashed: boolean;
   newName?: string;
+  oldVirtualPath?: string;
+  sourceFolder?: string;
 }
 
 export interface FileRenameOutboxPayload {
@@ -37,6 +40,8 @@ export interface FileTrashOutboxPayload {
   fileId: string;
   driveFileId: string;
   clearAppProperties?: boolean;
+  virtualPath?: string;
+  sourceFolder?: string;
 }
 
 export interface FileRestoreOutboxPayload {
@@ -188,7 +193,7 @@ export interface OutboxTargets {
 export const MAX_OUTBOX_ATTEMPTS = 8;
 export const ITEM_BATCH_CONCURRENCY = 8;
 
-type SqliteStmt = ReturnType<typeof sqlite.prepare<any[], any>>;
+type SqliteStmt = Database.Statement;
 
 let cachedStmts: {
   insert: SqliteStmt;
@@ -202,6 +207,7 @@ let cachedStmts: {
   selectMinNextRetryAt: SqliteStmt;
   countActiveForAccount: SqliteStmt;
   countDeadForAccount: SqliteStmt;
+  selectActiveFailedSummaryForAccount: SqliteStmt;
   selectFileVirtualPath: SqliteStmt;
   selectPendingDeleteDriveIds: SqliteStmt;
   selectPendingDriveRows: SqliteStmt;
@@ -212,6 +218,7 @@ let cachedStmts: {
   retryByAccount: SqliteStmt;
   flushFailedForAccount: SqliteStmt;
   selectDuePendingDriveSync: SqliteStmt;
+  selectPendingDriveSyncIdsForAccount: SqliteStmt;
   deletePendingDriveSync: SqliteStmt;
   markPendingDriveSyncFailed: SqliteStmt;
   selectMinPendingDriveSyncRetryAt: SqliteStmt;
@@ -269,6 +276,13 @@ export function getStmts() {
     countDeadForAccount: sqlite.prepare(
       `SELECT COUNT(*) AS cnt FROM drive_outbox WHERE account_id = ? AND status = 'dead'`
     ),
+    selectActiveFailedSummaryForAccount: sqlite.prepare(
+      `SELECT attempts, next_retry_at, last_error
+       FROM drive_outbox
+       WHERE account_id = ? AND status = 'failed'
+       ORDER BY next_retry_at ASC, rowid ASC
+       LIMIT 1`
+    ),
     selectFileVirtualPath: sqlite.prepare(
       `SELECT virtual_path FROM files WHERE id = ?`
     ),
@@ -324,6 +338,9 @@ export function getStmts() {
        WHERE attempts < ? AND next_retry_at <= ?
        ORDER BY next_retry_at ASC, created_at ASC`
     ),
+    selectPendingDriveSyncIdsForAccount: sqlite.prepare(
+      `SELECT drive_file_id FROM pending_drive_sync WHERE account_id = ?`
+    ),
     deletePendingDriveSync: sqlite.prepare(
       `DELETE FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ?`
     ),
@@ -378,13 +395,38 @@ const accountDrainWaiters = new Map<string, Array<() => void>>();
 
 let scheduleDrainTrigger: ((delayMs?: number) => void) | null = null;
 let drainAccountTrigger: ((accountId: string) => Promise<void>) | null = null;
+let isWorkerStoppedTrigger: (() => boolean) | null = null;
+let subscribeStopTrigger: ((listener: () => void) => () => void) | null = null;
 
 export function registerOutboxDrainTriggers(triggers: {
   scheduleDrain: (delayMs?: number) => void;
   drainAccount: (accountId: string) => Promise<void>;
+  isWorkerStopped?: () => boolean;
+  subscribeStop?: (listener: () => void) => () => void;
 }): void {
   scheduleDrainTrigger = triggers.scheduleDrain;
   drainAccountTrigger = triggers.drainAccount;
+  isWorkerStoppedTrigger = triggers.isWorkerStopped ?? null;
+  subscribeStopTrigger = triggers.subscribeStop ?? null;
+}
+
+function addNormalizedFolderTarget(folderPaths: string[], rawPath: unknown): void {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) {
+    return;
+  }
+  const normalized = normalizeFolderPath(rawPath);
+  if (normalized !== '/' && !folderPaths.includes(normalized)) {
+    folderPaths.push(normalized);
+  }
+}
+
+function addNormalizedParentFolderTarget(folderPaths: string[], rawVirtualPath: unknown): void {
+  if (typeof rawVirtualPath !== 'string' || !rawVirtualPath.trim()) {
+    return;
+  }
+  const normalizedPath = normalizeVirtualPath(rawVirtualPath);
+  const dir = path.posix.dirname(normalizedPath);
+  addNormalizedFolderTarget(folderPaths, dir === '.' ? '/' : dir);
 }
 
 export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
@@ -409,26 +451,34 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
             if (typeof fileObj.driveFileId === 'string' && fileObj.driveFileId) {
               driveIds.add(fileObj.driveFileId);
             }
-            if (typeof fileObj.destFolder === 'string' && fileObj.destFolder) {
-              folderPaths.push(fileObj.destFolder);
-            }
+            addNormalizedFolderTarget(folderPaths, fileObj.destFolder);
           }
         }
       }
 
       switch (row.op_type) {
         case 'file_move': {
-          if (typeof payload.destFolder === 'string' && payload.destFolder) {
-            folderPaths.push(payload.destFolder);
-          }
-          if (typeof payload.newVirtualPath === 'string' && payload.newVirtualPath) {
-            folderPaths.push(path.posix.dirname(payload.newVirtualPath));
-          }
+          addNormalizedFolderTarget(folderPaths, payload.destFolder);
+          addNormalizedParentFolderTarget(folderPaths, payload.newVirtualPath);
+          addNormalizedFolderTarget(folderPaths, payload.sourceFolder);
+          addNormalizedParentFolderTarget(folderPaths, payload.oldVirtualPath);
           break;
         }
         case 'file_rename': {
-          if (typeof payload.newVirtualPath === 'string' && payload.newVirtualPath) {
-            folderPaths.push(path.posix.dirname(payload.newVirtualPath));
+          addNormalizedParentFolderTarget(folderPaths, payload.newVirtualPath);
+          break;
+        }
+        case 'file_trash': {
+          const hadExplicitPath =
+            (typeof payload.sourceFolder === 'string' && payload.sourceFolder.trim().length > 0) ||
+            (typeof payload.virtualPath === 'string' && payload.virtualPath.trim().length > 0);
+          addNormalizedFolderTarget(folderPaths, payload.sourceFolder);
+          addNormalizedParentFolderTarget(folderPaths, payload.virtualPath);
+          if (!hadExplicitPath && typeof payload.fileId === 'string' && payload.fileId) {
+            const fileRow = getStmts().selectFileVirtualPath.get(payload.fileId) as
+              | { virtual_path: string }
+              | undefined;
+            addNormalizedParentFolderTarget(folderPaths, fileRow?.virtual_path);
           }
           break;
         }
@@ -439,50 +489,53 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
               : typeof payload.newVirtualPath === 'string'
                 ? payload.newVirtualPath
                 : undefined;
-          if (target) {
-            folderPaths.push(path.posix.dirname(target));
-          }
+          addNormalizedParentFolderTarget(folderPaths, target);
           break;
         }
         case 'file_delete': {
-          if (typeof payload.virtualPath === 'string' && payload.virtualPath) {
-            folderPaths.push(normalizeFolderPath(path.posix.dirname(normalizeVirtualPath(payload.virtualPath))));
+          if (typeof payload.virtualPath === 'string' && payload.virtualPath.trim().length > 0) {
+            addNormalizedParentFolderTarget(folderPaths, payload.virtualPath);
+          } else if (typeof payload.fileId === 'string' && payload.fileId) {
+            const fileRow = getStmts().selectFileVirtualPath.get(payload.fileId) as
+              | { virtual_path: string }
+              | undefined;
+            addNormalizedParentFolderTarget(folderPaths, fileRow?.virtual_path);
           }
           break;
         }
         case 'folder_rename_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
-          if (typeof payload.newFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.newFolderPath));
+          addNormalizedFolderTarget(folderPaths, payload.oldFolderPath);
+          addNormalizedFolderTarget(folderPaths, payload.newFolderPath);
           break;
         }
         case 'folder_move_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
-          if (typeof payload.newFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.newFolderPath));
-          if (typeof payload.destFolder === 'string') folderPaths.push(normalizeFolderPath(payload.destFolder));
+          addNormalizedFolderTarget(folderPaths, payload.oldFolderPath);
+          addNormalizedFolderTarget(folderPaths, payload.newFolderPath);
+          addNormalizedFolderTarget(folderPaths, payload.destFolder);
           break;
         }
         case 'folder_merge_account': {
-          if (typeof payload.oldFolderPath === 'string') folderPaths.push(normalizeFolderPath(payload.oldFolderPath));
+          addNormalizedFolderTarget(folderPaths, payload.oldFolderPath);
           if (Array.isArray(payload.sourceFolderPathsToPrune)) {
             for (const p of payload.sourceFolderPathsToPrune) {
-              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
+              addNormalizedFolderTarget(folderPaths, p);
             }
           }
           if (Array.isArray(payload.ensuredFolderPaths)) {
             for (const p of payload.ensuredFolderPaths) {
-              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
+              addNormalizedFolderTarget(folderPaths, p);
             }
           }
           break;
         }
         case 'folder_trash_account': {
-          if (typeof payload.normPath === 'string') folderPaths.push(normalizeFolderPath(payload.normPath));
+          addNormalizedFolderTarget(folderPaths, payload.normPath);
           break;
         }
         case 'folder_prune_account': {
           if (Array.isArray(payload.sourceFolderPathsToPrune)) {
             for (const p of payload.sourceFolderPathsToPrune) {
-              if (typeof p === 'string') folderPaths.push(normalizeFolderPath(p));
+              addNormalizedFolderTarget(folderPaths, p);
             }
           }
           break;
@@ -497,9 +550,14 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
 }
 
 function folderPathsOverlap(a: string, b: string): boolean {
-  if (a === b) return true;
-  if (a !== '/' && b.startsWith(a + '/')) return true;
-  if (b !== '/' && a.startsWith(b + '/')) return true;
+  const normA = normalizeFolderPath(a);
+  const normB = normalizeFolderPath(b);
+  if (normA === '/' || normB === '/') {
+    return false;
+  }
+  if (normA === normB) return true;
+  if (normB.startsWith(`${normA}/`)) return true;
+  if (normA.startsWith(`${normB}/`)) return true;
   return false;
 }
 
@@ -593,6 +651,56 @@ function assertNoDeadForAccount(accountId: string): void {
   }
 }
 
+function awaitAccountDrainPass(
+  accountId: string,
+  passPromise: Promise<void>,
+  remainingMs: number
+): Promise<'completed' | 'stopped' | 'timedOut'> {
+  if (remainingMs <= 0) {
+    return Promise.resolve('timedOut');
+  }
+  if (isWorkerStoppedTrigger?.()) {
+    return Promise.resolve('stopped');
+  }
+
+  let timer: NodeJS.Timeout | null = null;
+  let unsubscribeStop: (() => void) | null = null;
+
+  return new Promise<'completed' | 'stopped' | 'timedOut'>((resolve) => {
+    let settled = false;
+    const finish = (outcome: 'completed' | 'stopped' | 'timedOut') => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (unsubscribeStop) {
+        unsubscribeStop();
+        unsubscribeStop = null;
+      }
+      resolve(outcome);
+    };
+
+    if (subscribeStopTrigger) {
+      unsubscribeStop = subscribeStopTrigger(() => finish('stopped'));
+    }
+
+    timer = setTimeout(() => finish('timedOut'), remainingMs);
+    timer.unref?.();
+
+    void passPromise.then(
+      () => finish('completed'),
+      (err) => {
+        console.error(`Drive outbox drain failed for account ${accountId}:`, err);
+        finish('completed');
+      }
+    );
+  });
+}
+
 export async function drainOutboxForAccount(accountId: string, timeoutMs = 60_000): Promise<void> {
   const stmts = getStmts();
   const initialRow = stmts.countActiveForAccount.get(accountId) as { cnt: number } | undefined;
@@ -601,42 +709,102 @@ export async function drainOutboxForAccount(accountId: string, timeoutMs = 60_00
     return;
   }
 
-  stmts.flushFailedForAccount.run(accountId);
-  if (drainAccountTrigger) {
-    void drainAccountTrigger(accountId).catch((err) => {
-      console.error(`Drive outbox drain failed for account ${accountId}:`, err);
-    });
+  if (isWorkerStoppedTrigger?.()) {
+    throw new Error(`Drive outbox worker is stopped; cannot drain account ${accountId}`);
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const checkRow = stmts.countActiveForAccount.get(accountId) as { cnt: number } | undefined;
-    if ((checkRow?.cnt ?? 0) === 0) {
-      resolve();
-      return;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+
+  if (!drainAccountTrigger) {
+    stmts.flushFailedForAccount.run(accountId);
+    await new Promise<void>((resolve, reject) => {
+      const checkRow = stmts.countActiveForAccount.get(accountId) as { cnt: number } | undefined;
+      if ((checkRow?.cnt ?? 0) === 0) {
+        resolve();
+        return;
+      }
+
+      const waiters = accountDrainWaiters.get(accountId) ?? [];
+      const onDone = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+
+      const timer = setTimeout(() => {
+        const list = accountDrainWaiters.get(accountId);
+        if (list) {
+          const idx = list.indexOf(onDone);
+          if (idx !== -1) list.splice(idx, 1);
+          if (list.length === 0) accountDrainWaiters.delete(accountId);
+        }
+        reject(new Error(`Timed out waiting for drive outbox drain on account ${accountId}`));
+      }, Math.max(0, timeoutMs));
+      timer.unref?.();
+
+      waiters.push(onDone);
+      accountDrainWaiters.set(accountId, waiters);
+    });
+
+    assertNoDeadForAccount(accountId);
+    return;
+  }
+
+  while (true) {
+    const activeRow = stmts.countActiveForAccount.get(accountId) as { cnt: number } | undefined;
+    if ((activeRow?.cnt ?? 0) === 0) {
+      break;
     }
 
-    const waiters = accountDrainWaiters.get(accountId) ?? [];
-    const onDone = () => {
-      clearTimeout(timer);
-      resolve();
-    };
+    if (isWorkerStoppedTrigger?.()) {
+      throw new Error(`Drive outbox worker is stopped; cannot drain account ${accountId}`);
+    }
 
-    const timer = setTimeout(() => {
-      const list = accountDrainWaiters.get(accountId);
-      if (list) {
-        const idx = list.indexOf(onDone);
-        if (idx !== -1) list.splice(idx, 1);
-        if (list.length === 0) accountDrainWaiters.delete(accountId);
-      }
-      reject(new Error(`Timed out waiting for drive outbox drain on account ${accountId}`));
-    }, timeoutMs);
-    timer.unref?.();
+    const timeLeft = deadline - Date.now();
+    if (timeLeft <= 0) {
+      throw new Error(`Timed out waiting for drive outbox drain on account ${accountId}`);
+    }
 
-    waiters.push(onDone);
-    accountDrainWaiters.set(accountId, waiters);
-  });
+    stmts.flushFailedForAccount.run(accountId);
+    const outcome = await awaitAccountDrainPass(accountId, drainAccountTrigger(accountId), timeLeft);
+    if (outcome === 'stopped' || isWorkerStoppedTrigger?.()) {
+      throw new Error(`Drive outbox worker stopped while draining account ${accountId}`);
+    }
+    if (outcome === 'timedOut') {
+      throw new Error(`Timed out waiting for drive outbox drain on account ${accountId}`);
+    }
+
+    const afterRow = stmts.countActiveForAccount.get(accountId) as { cnt: number } | undefined;
+    const remainingActive = afterRow?.cnt ?? 0;
+    if (remainingActive === 0) {
+      break;
+    }
+
+    // If no item is immediately ready, remaining rows are waiting in retry backoff or blocked behind one.
+    if (!selectNextReadyForAccount(accountId, Date.now())) {
+      const failedSummary = stmts.selectActiveFailedSummaryForAccount.get(accountId) as
+        | { attempts: number; next_retry_at: number; last_error: string | null }
+        | undefined;
+      const errDetail = failedSummary?.last_error ? ` (last error: ${failedSummary.last_error})` : '';
+      throw new Error(
+        `Drive outbox drain paused for account ${accountId}: ${remainingActive} item(s) waiting for retry backoff${errDetail}`
+      );
+    }
+  }
 
   assertNoDeadForAccount(accountId);
+}
+
+export function getPendingDriveSyncDriveIds(accountId: string): Set<string> {
+  const rows = getStmts().selectPendingDriveSyncIdsForAccount.all(accountId) as Array<{
+    drive_file_id: string;
+  }>;
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (row.drive_file_id) {
+      ids.add(row.drive_file_id);
+    }
+  }
+  return ids;
 }
 
 export function getPendingOutboxDeleteDriveIds(accountId: string): Set<string> {
@@ -662,22 +830,30 @@ export function getPendingOutboxDriveIds(accountId: string): Set<string> {
     if (row.drive_file_id) {
       ids.add(row.drive_file_id);
     }
-    if (
-      row.op_type === 'folder_rename_account' ||
-      row.op_type === 'folder_move_account' ||
-      row.op_type === 'folder_merge_account' ||
-      row.op_type === 'folder_trash_account'
-    ) {
-      try {
-        const parsed = JSON.parse(row.payload_json) as { files?: Array<{ driveFileId?: string }> };
-        for (const f of parsed.files || []) {
-          if (f.driveFileId) {
-            ids.add(f.driveFileId);
+    try {
+      const parsed = JSON.parse(row.payload_json) as {
+        driveFileId?: string;
+        files?: Array<{ driveFileId?: string }>;
+      };
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.driveFileId === 'string' && parsed.driveFileId) {
+          ids.add(parsed.driveFileId);
+        }
+        if (
+          row.op_type === 'folder_rename_account' ||
+          row.op_type === 'folder_move_account' ||
+          row.op_type === 'folder_merge_account' ||
+          row.op_type === 'folder_trash_account'
+        ) {
+          for (const f of parsed.files || []) {
+            if (f.driveFileId) {
+              ids.add(f.driveFileId);
+            }
           }
         }
-      } catch {
-        // Ignore malformed payload JSON during read protection
       }
+    } catch {
+      // Ignore malformed payload JSON during read protection
     }
   }
 

@@ -39,6 +39,8 @@ export interface PlannedFileMove {
   driveFileId: string;
   newName: string;
   renameOnDrive: boolean;
+  oldVirtualPath: string;
+  sourceFolder: string;
   newVirtualPath: string;
   destFolder: string;
   folderId: string | null;
@@ -274,6 +276,7 @@ export async function planMoveItems(
         hash: source.hash,
       });
       cleanCount++;
+      const sourceParentDir = path.posix.dirname(normalizeVirtualPath(source.virtualPath));
       const parentDir = path.posix.dirname(desiredPath);
       const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
       return {
@@ -285,6 +288,8 @@ export async function planMoveItems(
           driveFileId: source.driveFileId,
           newName: source.name,
           renameOnDrive: false,
+          oldVirtualPath: source.virtualPath,
+          sourceFolder: sourceParentDir === '.' ? '/' : sourceParentDir,
           newVirtualPath: desiredPath,
           destFolder: parentDir === '.' ? '/' : parentDir,
           folderId,
@@ -354,6 +359,7 @@ export async function planMoveItems(
         sizeBytes: existingActive.sizeBytes,
       });
       claimedFilePaths.add(desiredPath);
+      const sourceParentDir = path.posix.dirname(normalizeVirtualPath(source.virtualPath));
       const parentDir = path.posix.dirname(desiredPath);
       const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
       return {
@@ -365,6 +371,8 @@ export async function planMoveItems(
           driveFileId: source.driveFileId,
           newName: source.name,
           renameOnDrive: false,
+          oldVirtualPath: source.virtualPath,
+          sourceFolder: sourceParentDir === '.' ? '/' : sourceParentDir,
           newVirtualPath: desiredPath,
           destFolder: parentDir === '.' ? '/' : parentDir,
           folderId,
@@ -383,6 +391,7 @@ export async function planMoveItems(
     );
     claimedFilePaths.add(keepBothPath);
     const keepBothName = path.posix.basename(keepBothPath);
+    const sourceParentDir = path.posix.dirname(normalizeVirtualPath(source.virtualPath));
     const parentDir = path.posix.dirname(keepBothPath);
     const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
     return {
@@ -394,6 +403,8 @@ export async function planMoveItems(
         driveFileId: source.driveFileId,
         newName: keepBothName,
         renameOnDrive: keepBothName !== source.name,
+        oldVirtualPath: source.virtualPath,
+        sourceFolder: sourceParentDir === '.' ? '/' : sourceParentDir,
         newVirtualPath: keepBothPath,
         destFolder: parentDir === '.' ? '/' : parentDir,
         folderId,

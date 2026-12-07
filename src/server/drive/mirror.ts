@@ -68,8 +68,28 @@ export function setCachedRemoteFolder(
     return;
   }
   const normalized = normalizeVirtualPath(virtualPath);
-  remoteFolderCache.set(`${rootFolderId}:${normalized}`, driveFolderId);
-  driveIdToPathCache.set(`${rootFolderId}:${driveFolderId}`, {
+  const pathKey = `${rootFolderId}:${normalized}`;
+  const driveKey = `${rootFolderId}:${driveFolderId}`;
+
+  const previousDriveId = remoteFolderCache.get(pathKey);
+  if (previousDriveId && previousDriveId !== driveFolderId) {
+    const previousDriveKey = `${rootFolderId}:${previousDriveId}`;
+    const previousReverse = driveIdToPathCache.get(previousDriveKey);
+    if (previousReverse && previousReverse.virtualPath === normalized) {
+      driveIdToPathCache.delete(previousDriveKey);
+    }
+  }
+
+  const previousEntry = driveIdToPathCache.get(driveKey);
+  if (previousEntry && previousEntry.virtualPath !== normalized) {
+    const previousPathKey = `${rootFolderId}:${previousEntry.virtualPath}`;
+    if (remoteFolderCache.get(previousPathKey) === driveFolderId) {
+      remoteFolderCache.delete(previousPathKey);
+    }
+  }
+
+  remoteFolderCache.set(pathKey, driveFolderId);
+  driveIdToPathCache.set(driveKey, {
     rootFolderId,
     virtualPath: normalized,
   });
@@ -183,10 +203,17 @@ export async function ensureRemoteFolderHierarchy(
         const capturedGeneration = currentGeneration;
         const parentIdForSegment = currentParentId;
         const pathForSegment = accumulatedPath;
+        const priorPromise = existingInFlight?.promise ?? null;
 
         const newPromise = (async () => {
+          // Wait for an older-generation lookup on the same path so a cache-generation
+          // bump never starts a concurrent files.list + files.create duplicate race.
+          if (priorPromise) {
+            await priorPromise.catch(() => undefined);
+          }
+
           const recheckedId = remoteFolderCache.get(segmentCacheKey);
-          if (recheckedId) {
+          if (recheckedId && getCacheGeneration(rootFolderId) === capturedGeneration) {
             return recheckedId;
           }
 
@@ -247,9 +274,7 @@ export async function ensureRemoteFolderHierarchy(
             }
           }
 
-          if (getCacheGeneration(rootFolderId) === capturedGeneration) {
-            setCachedRemoteFolder(rootFolderId, pathForSegment, folderId);
-          }
+          setCachedRemoteFolder(rootFolderId, pathForSegment, folderId, capturedGeneration);
           return folderId;
         })().finally(() => {
           const active = inFlightFolderPromises.get(segmentCacheKey);
@@ -281,9 +306,7 @@ export async function ensureRemoteFolderHierarchy(
       continue;
     }
 
-    if (getCacheGeneration(rootFolderId) === startGeneration) {
-      setCachedRemoteFolder(rootFolderId, normalized, currentParentId);
-    }
+    setCachedRemoteFolder(rootFolderId, normalized, currentParentId, startGeneration);
     return currentParentId;
   }
 

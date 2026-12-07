@@ -7,23 +7,28 @@ import {
   getDriveClient,
   refreshAccountLiveQuota,
 } from './client.js';
-import { CLEARED_TSUBASA_APP_PROPERTIES, buildTsubasaAppProperties } from './appProperties.js';
+import { buildTsubasaAppProperties } from './appProperties.js';
 import { resolveRemoteParentPath } from './remoteTree.js';
 import { ItemConflictError, withDriveRetry, runBoundedConcurrency } from './errors.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import { FileExceedsCeilingError, MAX_SINGLE_FILE_BYTES } from '../storage/index.js';
 import { allocateUniqueVirtualPath } from './operationsDb.js';
+import { pendingAppPropertyDriveIds } from './sync.js';
+import { enqueueDriveOutbox } from './outbox.js';
 import {
   bumpScanGeneration,
   collectCachedDiscrepancyPaths,
   findCachedDiscrepancyItem,
   findCachedSiblingAtPath,
+  getCachedDiscrepancyReport,
   hasOtherCachedConflictAtPath,
   invalidateDiscrepancyCache,
   removeDriveIdFromCachedReport,
 } from './discrepancyCache.js';
 import {
-  commitIndexedFileTx,
+  clearPendingDriveSync,
+  getClearedAppPropertiesRequest,
+  scanAccountDiscrepancies,
   upsertIndexedFileInCurrentTx,
   performEjectFileToDriveRoot,
   DRIVE_BATCH_CONCURRENCY,
@@ -37,6 +42,127 @@ export interface PreScannedBatchItem {
   sizeBytes: number;
   mimeType?: string;
   hash?: string | null;
+}
+
+interface RawFileRow {
+  id: string;
+  pool_id: number;
+  virtual_path: string;
+  name: string;
+  size_bytes: number;
+  mime_type: string;
+  hash: string | null;
+  account_id: string;
+  drive_file_id: string;
+  folder_id: string | null;
+  is_trashed: number;
+  trashed_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface CommitRollbackSnapshot {
+  committedFileId: string;
+  accountId: string;
+  driveFileId: string;
+  previousReplacedRow: RawFileRow | null;
+  previousRemoteRow: RawFileRow | null;
+  displacedTrashedRow: { id: string; poolId: number; originalVirtualPath: string } | null;
+}
+
+function captureCommitSnapshot(
+  poolId: number,
+  accountId: string,
+  driveFileId: string,
+  virtualPath: string,
+  replacedFileId: string | null
+): CommitRollbackSnapshot {
+  const previousReplacedRow = replacedFileId
+    ? ((sqlite.prepare('SELECT * FROM files WHERE id = ? LIMIT 1').get(replacedFileId) as
+        | RawFileRow
+        | undefined) ?? null)
+    : null;
+  const previousRemoteRow =
+    (sqlite
+      .prepare('SELECT * FROM files WHERE drive_file_id = ? AND account_id = ? LIMIT 1')
+      .get(driveFileId, accountId) as RawFileRow | undefined) ?? null;
+  const trashedAtPath = sqlite
+    .prepare('SELECT id, virtual_path FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 1 LIMIT 1')
+    .get(poolId, virtualPath) as { id: string; virtual_path: string } | undefined;
+
+  return {
+    committedFileId: '',
+    accountId,
+    driveFileId,
+    previousReplacedRow,
+    previousRemoteRow,
+    displacedTrashedRow: trashedAtPath
+      ? { id: trashedAtPath.id, poolId, originalVirtualPath: trashedAtPath.virtual_path }
+      : null,
+  };
+}
+
+function restoreRawFileRow(row: RawFileRow): void {
+  sqlite
+    .prepare(
+      `INSERT OR IGNORE INTO files (
+        id, pool_id, virtual_path, name, size_bytes, mime_type, hash,
+        account_id, drive_file_id, folder_id, is_trashed, trashed_at, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      row.id,
+      row.pool_id,
+      row.virtual_path,
+      row.name,
+      row.size_bytes,
+      row.mime_type,
+      row.hash,
+      row.account_id,
+      row.drive_file_id,
+      row.folder_id,
+      row.is_trashed,
+      row.trashed_at,
+      row.created_at,
+      row.updated_at
+    );
+}
+
+function rollbackCommittedFile(snapshot: CommitRollbackSnapshot): void {
+  if (!sqlite.open) {
+    return;
+  }
+  sqlite
+    .transaction(() => {
+      sqlite
+        .prepare('DELETE FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ?')
+        .run(snapshot.accountId, snapshot.driveFileId);
+      if (snapshot.committedFileId) {
+        sqlite
+          .prepare('DELETE FROM files WHERE id = ? AND account_id = ? AND drive_file_id = ?')
+          .run(snapshot.committedFileId, snapshot.accountId, snapshot.driveFileId);
+      }
+      if (snapshot.displacedTrashedRow) {
+        const occupied = sqlite
+          .prepare('SELECT 1 FROM files WHERE pool_id = ? AND virtual_path = ? LIMIT 1')
+          .get(snapshot.displacedTrashedRow.poolId, snapshot.displacedTrashedRow.originalVirtualPath);
+        if (!occupied) {
+          sqlite
+            .prepare('UPDATE files SET virtual_path = ? WHERE id = ?')
+            .run(snapshot.displacedTrashedRow.originalVirtualPath, snapshot.displacedTrashedRow.id);
+        }
+      }
+      if (snapshot.previousReplacedRow) {
+        restoreRawFileRow(snapshot.previousReplacedRow);
+      }
+      if (
+        snapshot.previousRemoteRow &&
+        snapshot.previousRemoteRow.id !== snapshot.previousReplacedRow?.id
+      ) {
+        restoreRawFileRow(snapshot.previousRemoteRow);
+      }
+    })
+    .immediate();
 }
 
 function buildOccupiedPathsForKeepBoth(
@@ -101,12 +227,13 @@ export async function resolvePathConflict(
         fileId: driveFileId,
         requestBody: {
           trashed: true,
-          appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
+          appProperties: getClearedAppPropertiesRequest(),
         },
         supportsAllDrives: false,
       })
     );
     await db.delete(files).where(and(eq(files.driveFileId, driveFileId), eq(files.accountId, accountId)));
+    clearPendingDriveSync(accountId, driveFileId);
     await refreshAccountLiveQuota(accountId).catch(() => {});
     removeDriveIdFromCachedReport(accountId, driveFileId);
     bumpScanGeneration(accountId);
@@ -168,36 +295,64 @@ export async function resolvePathConflict(
   if (resolution === 'keep_both') {
     const parentDir = path.posix.dirname(baseVirtualPath);
     const baseName = path.posix.basename(baseVirtualPath);
-    const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId, remoteId);
-    const newVirtualPath = reserveAvailableCopyPath(parentDir, baseName, occupiedPaths);
-    const newFileName = path.posix.basename(newVirtualPath);
-    const fileId = resolveNonCollidingFileId();
+    let newVirtualPath = '';
+    let newFileName = '';
+    let fileId = '';
+    let snapshot: CommitRollbackSnapshot | null = null;
 
-    await withDriveRetry(() =>
-      drive.files.update({
-        fileId: remoteId,
-        requestBody: {
-          name: newFileName,
-          appProperties: buildTsubasaAppProperties({
-            virtualId: fileId,
-            checksum,
-          }),
-        },
-        supportsAllDrives: false,
-      })
-    );
+    try {
+      sqlite
+        .transaction(() => {
+          const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId, remoteId);
+          newVirtualPath = reserveAvailableCopyPath(parentDir, baseName, occupiedPaths);
+          newFileName = path.posix.basename(newVirtualPath);
+          fileId = resolveNonCollidingFileId();
+          snapshot = captureCommitSnapshot(poolId, accountId, remoteId, newVirtualPath, null);
+          upsertIndexedFileInCurrentTx({
+            poolId,
+            accountId,
+            driveFileId: remoteId,
+            virtualPath: newVirtualPath,
+            fileName: newFileName,
+            sizeBytes,
+            mimeType,
+            hash: checksum,
+            resolvedFileId: fileId,
+            markPendingDriveSync: true,
+          });
+          snapshot.committedFileId = fileId;
+        })
+        .immediate();
+    } catch (err) {
+      if (err instanceof ItemConflictError) {
+        invalidateDiscrepancyCache(accountId);
+      }
+      throw err;
+    }
 
-    commitIndexedFileTx({
-      poolId,
-      accountId,
-      driveFileId: remoteId,
-      virtualPath: newVirtualPath,
-      fileName: newFileName,
-      sizeBytes,
-      mimeType,
-      hash: checksum,
-      resolvedFileId: fileId,
-    });
+    pendingAppPropertyDriveIds.add(remoteId);
+    try {
+      await withDriveRetry(() =>
+        drive.files.update({
+          fileId: remoteId,
+          requestBody: {
+            name: newFileName,
+            appProperties: buildTsubasaAppProperties({
+              virtualId: fileId,
+              checksum,
+            }),
+          },
+          supportsAllDrives: false,
+        })
+      );
+      clearPendingDriveSync(accountId, remoteId);
+    } catch (err) {
+      if (snapshot) {
+        rollbackCommittedFile(snapshot);
+      }
+      pendingAppPropertyDriveIds.delete(remoteId);
+      throw err;
+    }
 
     removeDriveIdFromCachedReport(accountId, driveFileId);
     bumpScanGeneration(accountId);
@@ -211,23 +366,33 @@ export async function resolvePathConflict(
     };
   }
 
-  const hadSiblingConflicts = hasOtherCachedConflictAtPath(accountId, baseVirtualPath, remoteId);
   const existingActive = await db.query.files.findFirst({
     where: and(eq(files.poolId, poolId), eq(files.virtualPath, baseVirtualPath), eq(files.isTrashed, false)),
   });
 
-  let replacedTarget: { id: string; accountId: string; driveFileId: string } | null = null;
+  let replacedTarget: { id: string; accountId: string; driveFileId: string; virtualPath: string } | null = null;
   if (existingActive && existingActive.driveFileId !== remoteId) {
+    if (replacedDriveFileId && replacedDriveFileId !== existingActive.driveFileId) {
+      invalidateDiscrepancyCache(accountId);
+      throw new ItemConflictError(`An active file already exists at "${baseVirtualPath}"`);
+    }
     replacedTarget = {
       id: existingActive.id,
       accountId: existingActive.accountId,
       driveFileId: existingActive.driveFileId,
+      virtualPath: baseVirtualPath,
     };
   } else if (!existingActive) {
-    const candidateSiblingDriveId =
+    let candidateSiblingDriveId =
       replacedDriveFileId && replacedDriveFileId !== remoteId
         ? replacedDriveFileId
         : findCachedSiblingAtPath(accountId, baseVirtualPath, remoteId)?.driveFileId;
+
+    if (!candidateSiblingDriveId && !getCachedDiscrepancyReport(accountId)) {
+      await scanAccountDiscrepancies(accountId, true);
+      candidateSiblingDriveId = findCachedSiblingAtPath(accountId, baseVirtualPath, remoteId)?.driveFileId;
+    }
+
     if (candidateSiblingDriveId && candidateSiblingDriveId !== remoteId) {
       const siblingRow = sqlite
         .prepare('SELECT id, account_id, drive_file_id FROM files WHERE drive_file_id = ? AND account_id = ? LIMIT 1')
@@ -238,68 +403,140 @@ export async function resolvePathConflict(
         id: siblingRow?.id ?? '',
         accountId,
         driveFileId: candidateSiblingDriveId,
+        virtualPath: baseVirtualPath,
       };
     }
   }
 
-  let trashReplacedFailed = false;
-  if (replacedTarget) {
+  const hadSiblingConflicts = hasOtherCachedConflictAtPath(accountId, baseVirtualPath, remoteId);
+  const fileName = path.posix.basename(baseVirtualPath);
+  let fileId = '';
+  let snapshot: CommitRollbackSnapshot | null = null;
+
+  try {
+    sqlite
+      .transaction(() => {
+        const currentActive = sqlite
+          .prepare(
+            'SELECT id, account_id, drive_file_id FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
+          )
+          .get(poolId, baseVirtualPath) as { id: string; account_id: string; drive_file_id: string } | undefined;
+
+        if (currentActive && (currentActive.drive_file_id !== remoteId || currentActive.account_id !== accountId)) {
+          if (
+            !replacedTarget ||
+            currentActive.drive_file_id !== replacedTarget.driveFileId ||
+            currentActive.account_id !== replacedTarget.accountId
+          ) {
+            throw new ItemConflictError(`An active file already exists at "${baseVirtualPath}"`);
+          }
+          replacedTarget = {
+            id: currentActive.id,
+            accountId: currentActive.account_id,
+            driveFileId: currentActive.drive_file_id,
+            virtualPath: baseVirtualPath,
+          };
+        }
+
+        fileId = resolveNonCollidingFileId();
+        snapshot = captureCommitSnapshot(poolId, accountId, remoteId, baseVirtualPath, replacedTarget?.id || null);
+        upsertIndexedFileInCurrentTx({
+          poolId,
+          accountId,
+          driveFileId: remoteId,
+          virtualPath: baseVirtualPath,
+          fileName,
+          sizeBytes,
+          mimeType,
+          hash: checksum,
+          resolvedFileId: fileId,
+          markPendingDriveSync: true,
+          replacedActiveFile: replacedTarget,
+          enqueueTrashForReplaced: false,
+        });
+        snapshot.committedFileId = fileId;
+      })
+      .immediate();
+  } catch (err) {
+    if (err instanceof ItemConflictError) {
+      invalidateDiscrepancyCache(accountId);
+    }
+    throw err;
+  }
+
+  pendingAppPropertyDriveIds.add(remoteId);
+  try {
+    await withDriveRetry(() =>
+      drive.files.update({
+        fileId: remoteId,
+        requestBody: {
+          name: fileName,
+          appProperties: buildTsubasaAppProperties({
+            virtualId: fileId,
+            checksum,
+          }),
+        },
+        supportsAllDrives: false,
+      })
+    );
+    clearPendingDriveSync(accountId, remoteId);
+  } catch (err) {
+    if (snapshot) {
+      rollbackCommittedFile(snapshot);
+    }
+    pendingAppPropertyDriveIds.delete(remoteId);
+    throw err;
+  }
+
+  const targetToTrash = replacedTarget as {
+    id: string;
+    accountId: string;
+    driveFileId: string;
+    virtualPath: string;
+  } | null;
+
+  if (targetToTrash) {
+    clearPendingDriveSync(targetToTrash.accountId, targetToTrash.driveFileId);
     try {
-      const prevDrive = getDriveClient(replacedTarget.accountId);
+      const prevDrive = getDriveClient(targetToTrash.accountId);
       await withDriveRetry(() =>
         prevDrive.files.update({
-          fileId: replacedTarget.driveFileId,
+          fileId: targetToTrash.driveFileId,
           requestBody: {
             trashed: true,
-            appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
+            appProperties: getClearedAppPropertiesRequest(),
           },
           supportsAllDrives: false,
         })
       );
-      await refreshAccountLiveQuota(replacedTarget.accountId).catch(() => {});
+      await refreshAccountLiveQuota(targetToTrash.accountId).catch(() => {});
     } catch (err) {
-      trashReplacedFailed = true;
       console.warn(
-        `Failed to trash replaced Drive file ${replacedTarget.driveFileId} on ${replacedTarget.accountId}:`,
+        `Failed to trash replaced Drive file ${targetToTrash.driveFileId} on ${targetToTrash.accountId}:`,
         err
       );
+      if (sqlite.open) {
+        enqueueDriveOutbox([
+          {
+            accountId: targetToTrash.accountId,
+            poolId,
+            opType: 'file_trash',
+            driveFileId: targetToTrash.driveFileId,
+            payload: {
+              fileId: targetToTrash.id || targetToTrash.driveFileId,
+              driveFileId: targetToTrash.driveFileId,
+              clearAppProperties: true,
+              virtualPath: targetToTrash.virtualPath,
+            },
+          },
+        ]);
+      }
     }
   }
 
-  const fileId = resolveNonCollidingFileId();
-  const fileName = path.posix.basename(baseVirtualPath);
-
-  await withDriveRetry(() =>
-    drive.files.update({
-      fileId: remoteId,
-      requestBody: {
-        name: fileName,
-        appProperties: buildTsubasaAppProperties({
-          virtualId: fileId,
-          checksum,
-        }),
-      },
-      supportsAllDrives: false,
-    })
-  );
-
-  commitIndexedFileTx({
-    poolId,
-    accountId,
-    driveFileId: remoteId,
-    virtualPath: baseVirtualPath,
-    fileName,
-    sizeBytes,
-    mimeType,
-    hash: checksum,
-    resolvedFileId: fileId,
-    replacedActiveFile: replacedTarget,
-    enqueueTrashForReplaced: trashReplacedFailed,
-  });
-
   removeDriveIdFromCachedReport(accountId, driveFileId);
-  if (replacedTarget && replacedTarget.accountId === accountId) {
-    removeDriveIdFromCachedReport(accountId, replacedTarget.driveFileId);
+  if (targetToTrash && targetToTrash.accountId === accountId) {
+    removeDriveIdFromCachedReport(accountId, targetToTrash.driveFileId);
   }
   if (hadSiblingConflicts) {
     invalidateDiscrepancyCache(accountId);
@@ -313,7 +550,7 @@ export async function resolvePathConflict(
     driveFileId,
     virtualPath: baseVirtualPath,
     file: inserted,
-    ...(replacedTarget ? { replacedDriveFileId: replacedTarget.driveFileId } : {}),
+    ...(targetToTrash ? { replacedDriveFileId: targetToTrash.driveFileId } : {}),
   };
 }
 
@@ -350,8 +587,6 @@ export async function resolvePathConflictsBatch(
   }> = new Array(items.length);
 
   if (resolution === 'keep_both') {
-    const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId);
-
     interface ResolvedKeepBothMeta {
       index: number;
       driveFileId: string;
@@ -447,7 +682,7 @@ export async function resolvePathConflictsBatch(
       });
     }
 
-    interface PreparedKeepBothItem {
+    interface CommittedKeepBothItem {
       index: number;
       driveFileId: string;
       fileId: string;
@@ -456,48 +691,91 @@ export async function resolvePathConflictsBatch(
       sizeBytes: number;
       mimeType: string;
       checksum: string | null;
+      snapshot: CommitRollbackSnapshot;
     }
 
-    const selectIdCollisionStmt = sqlite.prepare(
-      'SELECT id, drive_file_id, account_id FROM files WHERE id = ? LIMIT 1'
-    );
-    const reservedFileIds = new Set<string>();
-    const preparedItems: PreparedKeepBothItem[] = [];
+    resolvedMetas.sort((a, b) => a.index - b.index);
+    const committedItems: CommittedKeepBothItem[] = [];
 
-    for (const meta of resolvedMetas) {
-      const parentDir = path.posix.dirname(meta.baseVirtualPath);
-      const baseName = path.posix.basename(meta.baseVirtualPath);
-      const newVirtualPath = reserveAvailableCopyPath(parentDir, baseName, occupiedPaths);
-      const newFileName = path.posix.basename(newVirtualPath);
+    if (resolvedMetas.length > 0) {
+      const selectIdCollisionStmt = sqlite.prepare(
+        'SELECT id, drive_file_id, account_id FROM files WHERE id = ? LIMIT 1'
+      );
+      const ensuredFolders = new Set<string>();
+      const trashSuffix = `.trashed-${Date.now()}`;
 
-      let fileId = meta.candidateId || randomUUID();
-      if (meta.candidateId) {
-        const collision = selectIdCollisionStmt.get(meta.candidateId) as
-          | { id: string; drive_file_id: string; account_id: string }
-          | undefined;
-        if (
-          reservedFileIds.has(meta.candidateId) ||
-          (collision && (collision.drive_file_id !== meta.driveFileId || collision.account_id !== accountId))
-        ) {
-          fileId = randomUUID();
-        }
-      }
-      reservedFileIds.add(fileId);
+      sqlite
+        .transaction(() => {
+          const occupiedPaths = buildOccupiedPathsForKeepBoth(poolId, accountId);
+          const reservedFileIds = new Set<string>();
 
-      preparedItems.push({
-        index: meta.index,
-        driveFileId: meta.driveFileId,
-        fileId,
-        newVirtualPath,
-        newFileName,
-        sizeBytes: meta.sizeBytes,
-        mimeType: meta.mimeType,
-        checksum: meta.checksum,
-      });
+          for (const meta of resolvedMetas) {
+            const parentDir = path.posix.dirname(meta.baseVirtualPath);
+            const baseName = path.posix.basename(meta.baseVirtualPath);
+            const newVirtualPath = reserveAvailableCopyPath(parentDir, baseName, occupiedPaths);
+            const newFileName = path.posix.basename(newVirtualPath);
+
+            let fileId = meta.candidateId || randomUUID();
+            if (meta.candidateId) {
+              const collision = selectIdCollisionStmt.get(meta.candidateId) as
+                | { id: string; drive_file_id: string; account_id: string }
+                | undefined;
+              if (
+                reservedFileIds.has(meta.candidateId) ||
+                (collision && (collision.drive_file_id !== meta.driveFileId || collision.account_id !== accountId))
+              ) {
+                fileId = randomUUID();
+              }
+            }
+            reservedFileIds.add(fileId);
+
+            const snapshot = captureCommitSnapshot(poolId, accountId, meta.driveFileId, newVirtualPath, null);
+            try {
+              upsertIndexedFileInCurrentTx({
+                poolId,
+                accountId,
+                driveFileId: meta.driveFileId,
+                virtualPath: newVirtualPath,
+                fileName: newFileName,
+                sizeBytes: meta.sizeBytes,
+                mimeType: meta.mimeType,
+                hash: meta.checksum,
+                resolvedFileId: fileId,
+                trashSuffix,
+                ensuredFolders,
+                markPendingDriveSync: true,
+              });
+              snapshot.committedFileId = fileId;
+              committedItems.push({
+                index: meta.index,
+                driveFileId: meta.driveFileId,
+                fileId,
+                newVirtualPath,
+                newFileName,
+                sizeBytes: meta.sizeBytes,
+                mimeType: meta.mimeType,
+                checksum: meta.checksum,
+                snapshot,
+              });
+            } catch (err) {
+              if (err instanceof ItemConflictError) {
+                results[meta.index] = {
+                  driveFileId: meta.driveFileId,
+                  success: false,
+                  error: err.message,
+                };
+                continue;
+              }
+              throw err;
+            }
+          }
+        })
+        .immediate();
     }
 
-    const succeededItems: PreparedKeepBothItem[] = [];
-    await runBoundedConcurrency(preparedItems, DRIVE_BATCH_CONCURRENCY, async (item) => {
+    const finalizedItems: CommittedKeepBothItem[] = [];
+    await runBoundedConcurrency(committedItems, DRIVE_BATCH_CONCURRENCY, async (item) => {
+      pendingAppPropertyDriveIds.add(item.driveFileId);
       try {
         await withDriveRetry(() =>
           drive.files.update({
@@ -512,13 +790,16 @@ export async function resolvePathConflictsBatch(
             supportsAllDrives: false,
           })
         );
-        succeededItems.push(item);
+        clearPendingDriveSync(accountId, item.driveFileId);
+        finalizedItems.push(item);
         results[item.index] = {
           driveFileId: item.driveFileId,
           success: true,
           virtualPath: item.newVirtualPath,
         };
       } catch (err) {
+        rollbackCommittedFile(item.snapshot);
+        pendingAppPropertyDriveIds.delete(item.driveFileId);
         results[item.index] = {
           driveFileId: item.driveFileId,
           success: false,
@@ -527,48 +808,11 @@ export async function resolvePathConflictsBatch(
       }
     });
 
-    if (succeededItems.length > 0) {
-      const ensuredFolders = new Set<string>();
-      const trashSuffix = `.trashed-${Date.now()}`;
-      const committedItems: PreparedKeepBothItem[] = [];
-
-      sqlite.transaction(() => {
-        for (const item of succeededItems) {
-          try {
-            upsertIndexedFileInCurrentTx({
-              poolId,
-              accountId,
-              driveFileId: item.driveFileId,
-              virtualPath: item.newVirtualPath,
-              fileName: item.newFileName,
-              sizeBytes: item.sizeBytes,
-              mimeType: item.mimeType,
-              hash: item.checksum,
-              resolvedFileId: item.fileId,
-              trashSuffix,
-              ensuredFolders,
-            });
-            committedItems.push(item);
-          } catch (err) {
-            if (err instanceof ItemConflictError) {
-              results[item.index] = {
-                driveFileId: item.driveFileId,
-                success: false,
-                error: err.message,
-              };
-              continue;
-            }
-            throw err;
-          }
-        }
-      })();
-
-      for (const item of committedItems) {
-        removeDriveIdFromCachedReport(accountId, item.driveFileId);
-      }
-      if (committedItems.length > 0) {
-        bumpScanGeneration(accountId);
-      }
+    for (const item of finalizedItems) {
+      removeDriveIdFromCachedReport(accountId, item.driveFileId);
+    }
+    if (finalizedItems.length > 0) {
+      bumpScanGeneration(accountId);
     }
   } else {
     const indexedItems = items.map((item, index) => ({ index, driveFileId: item.driveFileId }));
@@ -581,7 +825,7 @@ export async function resolvePathConflictsBatch(
             fileId: driveFileId,
             requestBody: {
               trashed: true,
-              appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
+              appProperties: getClearedAppPropertiesRequest(),
             },
             supportsAllDrives: false,
           })
@@ -602,6 +846,7 @@ export async function resolvePathConflictsBatch(
       sqlite.transaction(() => {
         for (const driveFileId of succeededDriveIds) {
           deleteByDriveIdStmt.run(driveFileId, accountId);
+          clearPendingDriveSync(accountId, driveFileId);
         }
       })();
 

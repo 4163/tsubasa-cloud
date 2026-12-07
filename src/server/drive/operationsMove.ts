@@ -95,6 +95,8 @@ export async function moveItems(
             payload: {
               fileId: op.fileId,
               driveFileId: op.driveFileId,
+              oldVirtualPath: op.oldVirtualPath,
+              sourceFolder: op.sourceFolder,
               newVirtualPath: op.newVirtualPath,
               destFolder: op.destFolder,
               wasTrashed: op.wasTrashed,

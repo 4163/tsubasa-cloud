@@ -6,7 +6,6 @@ import {
   getDriveClient,
   refreshAccountLiveQuota,
 } from './client.js';
-import { CLEARED_TSUBASA_APP_PROPERTIES } from './appProperties.js';
 import { resolveRemoteParentPath } from './remoteTree.js';
 import { ItemConflictError, withDriveRetry, runBoundedConcurrency } from './errors.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
@@ -20,6 +19,8 @@ import {
   findCachedDiscrepancyItem,
 } from './discrepancyCache.js';
 import {
+  clearPendingDriveSync,
+  getClearedAppPropertiesRequest,
   scanAccountDiscrepancies,
   stampAcceptedAppProperties,
   commitIndexedFileTx,
@@ -313,6 +314,7 @@ export async function ejectFileToDriveRoot(accountId: string, driveFileId: strin
 
 export async function removeMissingFile(accountId: string, driveFileId: string): Promise<void> {
   await db.delete(files).where(and(eq(files.driveFileId, driveFileId), eq(files.accountId, accountId)));
+  clearPendingDriveSync(accountId, driveFileId);
   removeDriveIdFromCachedReport(accountId, driveFileId);
   bumpScanGeneration(accountId);
 
@@ -322,7 +324,7 @@ export async function removeMissingFile(accountId: string, driveFileId: string):
       drive.files.update({
         fileId: driveFileId,
         requestBody: {
-          appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
+          appProperties: getClearedAppPropertiesRequest(),
         },
         supportsAllDrives: false,
       })

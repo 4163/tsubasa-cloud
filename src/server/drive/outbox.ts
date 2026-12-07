@@ -1,5 +1,6 @@
+import type Database from 'better-sqlite3';
 import { sqlite } from '../db/index.js';
-import { getDriveClient } from './client.js';
+import { getDriveClient, markAccountSyncError } from './client.js';
 import { buildTsubasaAppProperties } from './appProperties.js';
 import { scaleDriveDelayMs } from './endpoint.js';
 import {
@@ -13,6 +14,7 @@ import {
 import { executeOutboxItem } from './outboxExecutors.js';
 import {
   getBlockedOutboxTargetsSnapshot,
+  getPendingOutboxDriveIds,
   getStmts,
   insertOutboxEntries,
   ITEM_BATCH_CONCURRENCY,
@@ -55,7 +57,7 @@ const activeAccountDrains = new Map<string, Promise<void>>();
 const accountDrainRescanRequested = new Set<string>();
 const stopListeners = new Set<() => void>();
 
-type SqliteStmt = ReturnType<typeof sqlite.prepare<any[], any>>;
+type SqliteStmt = Database.Statement;
 
 let standaloneStmts: {
   maxRowId: SqliteStmt;
@@ -63,6 +65,8 @@ let standaloneStmts: {
   countsSince: SqliteStmt;
   minRetryAll: SqliteStmt;
   minRetrySince: SqliteStmt;
+  pendingSyncCounts: SqliteStmt;
+  minPendingSyncRetry: SqliteStmt;
 } | null = null;
 
 function getStandaloneStmts() {
@@ -84,6 +88,18 @@ function getStandaloneStmts() {
         `SELECT MIN(next_retry_at) AS min_retry
          FROM drive_outbox
          WHERE rowid > ? AND status IN ('pending', 'failed')`
+      ),
+      pendingSyncCounts: sqlite.prepare(
+        `SELECT
+           SUM(CASE WHEN attempts = 0 THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN attempts > 0 AND attempts < ? THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS exhausted
+         FROM pending_drive_sync`
+      ),
+      minPendingSyncRetry: sqlite.prepare(
+        `SELECT MIN(next_retry_at) AS min_retry
+         FROM pending_drive_sync
+         WHERE attempts < ?`
       ),
     };
   }
@@ -229,11 +245,24 @@ async function drainPendingDriveSync(): Promise<void> {
     return;
   }
 
+  const pendingOutboxByAccount = new Map<string, Set<string>>();
+  const getPendingIdsForAccount = (accountId: string): Set<string> => {
+    let ids = pendingOutboxByAccount.get(accountId);
+    if (!ids) {
+      ids = getPendingOutboxDriveIds(accountId);
+      pendingOutboxByAccount.set(accountId, ids);
+    }
+    return ids;
+  };
+
   await runBoundedConcurrency(dueRows, ITEM_BATCH_CONCURRENCY, async (row) => {
     if (workerStopped) {
       return;
     }
-    if (stmts.hasPendingOutboxForDriveFile.get(row.account_id, row.drive_file_id)) {
+    if (
+      stmts.hasPendingOutboxForDriveFile.get(row.account_id, row.drive_file_id) ||
+      getPendingIdsForAccount(row.account_id).has(row.drive_file_id)
+    ) {
       return;
     }
 
@@ -258,8 +287,14 @@ async function drainPendingDriveSync(): Promise<void> {
           supportsAllDrives: false,
         })
       );
+      if (!sqlite.open) {
+        return;
+      }
       stmts.deletePendingDriveSync.run(row.account_id, row.drive_file_id);
     } catch (err) {
+      if (!sqlite.open) {
+        return;
+      }
       if (isDriveNotFoundError(err)) {
         stmts.deletePendingDriveSync.run(row.account_id, row.drive_file_id);
         return;
@@ -280,6 +315,9 @@ async function drainPendingDriveSync(): Promise<void> {
           row.account_id,
           row.drive_file_id
         );
+        if (isAuthInvalidError(err)) {
+          await markAccountSyncError(row.account_id, err);
+        }
       } else {
         const nextRetryAt = computeNextRetryAt(nextAttempts);
         stmts.markPendingDriveSyncFailed.run(
@@ -382,8 +420,14 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
 
         try {
           await executeOutboxItem(row);
+          if (!sqlite.open) {
+            return;
+          }
           stmts.deleteById.run(row.id);
         } catch (err) {
+          if (!sqlite.open) {
+            return;
+          }
           const nextAttempts = row.attempts + 1;
           const errMsg = formatDriveErrorMessage(err);
 
@@ -393,6 +437,9 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
               errMsg
             );
             stmts.markDead.run(nextAttempts, errMsg, row.id);
+            if (isAuthInvalidError(err)) {
+              await markAccountSyncError(row.account_id, err);
+            }
           } else {
             const nextRetryAt = computeNextRetryAt(nextAttempts);
             stmts.markFailed.run(nextAttempts, nextRetryAt, errMsg, row.id);
@@ -402,7 +449,9 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
       }
     } while (accountDrainRescanRequested.has(accountId) && !workerStopped);
 
-    notifyAccountDrainWaitersIfIdle(accountId);
+    if (sqlite.open) {
+      notifyAccountDrainWaitersIfIdle(accountId);
+    }
   })().finally(() => {
     activeAccountDrains.delete(accountId);
     accountDrainRescanRequested.delete(accountId);
@@ -412,7 +461,28 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
   return runPromise;
 }
 
-function readOutboxScopeCounts(minRowId?: number): {
+function readPendingDriveSyncCounts(): {
+  pending: number;
+  failed: number;
+  exhausted: number;
+} {
+  const row = getStandaloneStmts().pendingSyncCounts.get(
+    MAX_OUTBOX_ATTEMPTS,
+    MAX_OUTBOX_ATTEMPTS
+  ) as
+    | { pending: number | null; failed: number | null; exhausted: number | null }
+    | undefined;
+  return {
+    pending: Number(row?.pending ?? 0),
+    failed: Number(row?.failed ?? 0),
+    exhausted: Number(row?.exhausted ?? 0),
+  };
+}
+
+function readOutboxScopeCounts(
+  minRowId?: number,
+  baselineExhaustedPendingSync = 0
+): {
   pending: number;
   processing: number;
   failed: number;
@@ -427,15 +497,31 @@ function readOutboxScopeCounts(minRowId?: number): {
   for (const row of rows) {
     counts[row.status] = Number(row.cnt);
   }
+
+  const pendingSync = readPendingDriveSyncCounts();
+  counts.pending += pendingSync.pending;
+  counts.failed += pendingSync.failed;
+  counts.dead +=
+    minRowId !== undefined
+      ? Math.max(0, pendingSync.exhausted - baselineExhaustedPendingSync)
+      : pendingSync.exhausted;
+
   return counts;
 }
 
 function readMinRetryAt(minRowId?: number): number | null {
   const stmts = getStandaloneStmts();
-  const row = (
+  const outboxRow = (
     minRowId !== undefined ? stmts.minRetrySince.get(minRowId) : stmts.minRetryAll.get()
   ) as { min_retry: number | null } | undefined;
-  return row?.min_retry ?? null;
+  const pendingSyncRow = stmts.minPendingSyncRetry.get(MAX_OUTBOX_ATTEMPTS) as
+    | { min_retry: number | null }
+    | undefined;
+
+  const candidates = [outboxRow?.min_retry, pendingSyncRow?.min_retry].filter(
+    (v): v is number => v !== null && v !== undefined
+  );
+  return candidates.length > 0 ? Math.min(...candidates) : null;
 }
 
 async function waitInterruptible(ms: number): Promise<void> {
@@ -485,9 +571,11 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
   const minRowId = options.minId ?? options.sinceRowId;
   const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS);
   const deadline = Date.now() + timeoutMs;
+  const baselineExhaustedPendingSync =
+    minRowId !== undefined ? readPendingDriveSyncCounts().exhausted : 0;
 
   const buildResult = (timedOut: boolean): DrainOutboxResult => {
-    const c = readOutboxScopeCounts(minRowId);
+    const c = readOutboxScopeCounts(minRowId, baselineExhaustedPendingSync);
     const remaining = c.pending + c.processing + c.failed;
     return {
       drained: remaining === 0,
@@ -499,7 +587,7 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
     };
   };
 
-  const initialCounts = readOutboxScopeCounts(minRowId);
+  const initialCounts = readOutboxScopeCounts(minRowId, baselineExhaustedPendingSync);
   const initialRemaining = initialCounts.pending + initialCounts.processing + initialCounts.failed;
   if (initialRemaining === 0 && !activeDrainPromise && activeAccountDrains.size === 0) {
     return buildResult(false);
@@ -511,7 +599,7 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
   }
 
   while (!workerStopped) {
-    const counts = readOutboxScopeCounts(minRowId);
+    const counts = readOutboxScopeCounts(minRowId, baselineExhaustedPendingSync);
     const remaining = counts.pending + counts.processing + counts.failed;
 
     if (remaining === 0 && !activeDrainPromise && activeAccountDrains.size === 0) {
@@ -554,15 +642,22 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
 
     // If a scoped row is head-of-line blocked behind an older failed row waiting on backoff,
     // wait until that blocker's retry window (or a brief cap) instead of spinning.
-    const afterCounts = readOutboxScopeCounts(minRowId);
+    const afterCounts = readOutboxScopeCounts(minRowId, baselineExhaustedPendingSync);
     const afterRemaining = afterCounts.pending + afterCounts.processing + afterCounts.failed;
     if (afterRemaining > 0 && afterRemaining === remaining && !activeDrainPromise && activeAccountDrains.size === 0) {
       const afterNow = Date.now();
-      const globalRetryRow = getStmts().selectMinNextRetryAt.get() as { min_retry: number | null } | undefined;
+      const globalOutboxRetryRow = getStmts().selectMinNextRetryAt.get() as
+        | { min_retry: number | null }
+        | undefined;
+      const globalPendingSyncRetryRow = getStmts().selectMinPendingDriveSyncRetryAt.get(
+        MAX_OUTBOX_ATTEMPTS
+      ) as { min_retry: number | null } | undefined;
+      const futureRetries = [
+        globalOutboxRetryRow?.min_retry,
+        globalPendingSyncRetryRow?.min_retry,
+      ].filter((v): v is number => v !== null && v !== undefined && v > afterNow);
       const blockerWait =
-        globalRetryRow?.min_retry && globalRetryRow.min_retry > afterNow
-          ? globalRetryRow.min_retry - afterNow
-          : 50;
+        futureRetries.length > 0 ? Math.min(...futureRetries) - afterNow : 50;
       const waitMs = Math.min(blockerWait, Math.max(0, deadline - afterNow));
       if (waitMs <= 0) {
         return buildResult(true);
@@ -577,4 +672,11 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
 registerOutboxDrainTriggers({
   scheduleDrain: scheduleOutboxDrain,
   drainAccount: drainAccountQueue,
+  isWorkerStopped: () => workerStopped,
+  subscribeStop: (listener) => {
+    stopListeners.add(listener);
+    return () => {
+      stopListeners.delete(listener);
+    };
+  },
 });

@@ -1,4 +1,5 @@
 import path from 'node:path';
+import type { drive_v3 } from 'googleapis';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   getDriveClient,
@@ -76,20 +77,39 @@ function normalizeFolderPath(rawPath: string): string {
   return normalized.length > 1 ? normalized.replace(/\/+$/, '') || '/' : normalized;
 }
 
+function computeParentDiff(
+  currentParents: string[],
+  targetParentId: string
+): { addParents?: string; removeParents?: string } {
+  const hasTarget = currentParents.includes(targetParentId);
+  const parentsToRemove = currentParents.filter((parentId) => parentId !== targetParentId);
+  return {
+    ...(hasTarget ? {} : { addParents: targetParentId }),
+    ...(parentsToRemove.length > 0 ? { removeParents: parentsToRemove.join(',') } : {}),
+  };
+}
+
 async function hasActiveRemoteChildren(
   drive: ReturnType<typeof getDriveClient>,
   folderId: string
 ): Promise<boolean> {
-  const childRes = await withDriveRetry(() =>
-    drive.files.list({
-      q: `'${folderId}' in parents and trashed = false`,
-      fields: 'files(id)',
-      pageSize: 1,
-      spaces: 'drive',
-      supportsAllDrives: false,
-    })
-  );
-  return (childRes.data.files || []).length > 0;
+  try {
+    const childRes = await withDriveRetry(() =>
+      drive.files.list({
+        q: `'${folderId}' in parents and trashed = false`,
+        fields: 'files(id)',
+        pageSize: 1,
+        spaces: 'drive',
+        supportsAllDrives: false,
+      })
+    );
+    return (childRes.data.files || []).length > 0;
+  } catch (err) {
+    if (isDriveNotFoundError(err)) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 async function partitionDuplicateRemoteFolders(
@@ -196,12 +216,15 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
             supportsAllDrives: false,
           })
         );
-        const prevParents = (fileRes.data.parents || []).join(',');
+        const { addParents, removeParents } = computeParentDiff(
+          fileRes.data.parents || [],
+          targetRemoteFolderId
+        );
         await withDriveRetry(() =>
           drive.files.update({
             fileId: p.driveFileId,
-            addParents: targetRemoteFolderId,
-            ...(prevParents ? { removeParents: prevParents } : {}),
+            ...(addParents ? { addParents } : {}),
+            ...(removeParents ? { removeParents } : {}),
             requestBody: {
               ...(p.wasTrashed ? { trashed: false } : {}),
               ...(p.newName ? { name: p.newName } : {}),
@@ -273,13 +296,9 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
               supportsAllDrives: false,
             })
           );
-          const currentParents = fileRes.data.parents || [];
-          if (!(currentParents.length === 1 && currentParents[0] === targetRemoteFolderId)) {
-            addParents = targetRemoteFolderId;
-            if (currentParents.length > 0) {
-              removeParents = currentParents.join(',');
-            }
-          }
+          const parentDiff = computeParentDiff(fileRes.data.parents || [], targetRemoteFolderId);
+          addParents = parentDiff.addParents;
+          removeParents = parentDiff.removeParents;
         }
 
         await withDriveRetry(() =>
@@ -322,18 +341,23 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         const { keepIds, emptyDuplicateIds } = await partitionDuplicateRemoteFolders(drive, remoteFolderIds);
 
         await runBoundedConcurrency(keepIds, ITEM_BATCH_CONCURRENCY, async (remoteFolderId) => {
-          await withDriveRetry(() =>
-            drive.files.update({
-              fileId: remoteFolderId,
-              requestBody: {
-                name: p.newName,
-                appProperties: {
-                  tsubasa_managed: 'true',
+          try {
+            await withDriveRetry(() =>
+              drive.files.update({
+                fileId: remoteFolderId,
+                requestBody: {
+                  name: p.newName,
+                  appProperties: {
+                    tsubasa_managed: 'true',
+                  },
                 },
-              },
-              supportsAllDrives: false,
-            })
-          );
+                supportsAllDrives: false,
+              })
+            );
+          } catch (err) {
+            if (isDriveNotFoundError(err)) return;
+            throw err;
+          }
         });
 
         await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
@@ -358,27 +382,35 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         if (keepIds.length > 0) {
           const targetRemoteParentId = await ensureRemoteFolderHierarchy(drive, rootFolderId, p.destFolder);
           await runBoundedConcurrency(keepIds, ITEM_BATCH_CONCURRENCY, async (remoteFolderId) => {
-            const folderRes = await withDriveRetry(() =>
-              drive.files.get({
-                fileId: remoteFolderId,
-                fields: 'parents',
-                supportsAllDrives: false,
-              })
-            );
-            const prevParents = (folderRes.data.parents || []).join(',');
-            await withDriveRetry(() =>
-              drive.files.update({
-                fileId: remoteFolderId,
-                addParents: targetRemoteParentId,
-                ...(prevParents ? { removeParents: prevParents } : {}),
-                requestBody: {
-                  appProperties: {
-                    tsubasa_managed: 'true',
+            try {
+              const folderRes = await withDriveRetry(() =>
+                drive.files.get({
+                  fileId: remoteFolderId,
+                  fields: 'parents',
+                  supportsAllDrives: false,
+                })
+              );
+              const { addParents, removeParents } = computeParentDiff(
+                folderRes.data.parents || [],
+                targetRemoteParentId
+              );
+              await withDriveRetry(() =>
+                drive.files.update({
+                  fileId: remoteFolderId,
+                  ...(addParents ? { addParents } : {}),
+                  ...(removeParents ? { removeParents } : {}),
+                  requestBody: {
+                    appProperties: {
+                      tsubasa_managed: 'true',
+                    },
                   },
-                },
-                supportsAllDrives: false,
-              })
-            );
+                  supportsAllDrives: false,
+                })
+              );
+            } catch (err) {
+              if (isDriveNotFoundError(err)) return;
+              throw err;
+            }
           });
         }
 
@@ -398,29 +430,37 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       await runBoundedConcurrency(p.files, ITEM_BATCH_CONCURRENCY, async (f) => {
         if (!f.driveFileId) return;
         const targetRemoteFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, f.destFolder);
-        const fileRes = await withDriveRetry(() =>
-          drive.files.get({
-            fileId: f.driveFileId,
-            fields: 'parents',
-            supportsAllDrives: false,
-          })
-        );
-        const prevParents = (fileRes.data.parents || []).join(',');
-        await withDriveRetry(() =>
-          drive.files.update({
-            fileId: f.driveFileId,
-            addParents: targetRemoteFolderId,
-            ...(prevParents ? { removeParents: prevParents } : {}),
-            requestBody: {
-              ...(f.wasTrashed ? { trashed: false } : {}),
-              ...(f.newName ? { name: f.newName } : {}),
-              appProperties: buildTsubasaAppProperties({
-                virtualId: f.id,
-              }),
-            },
-            supportsAllDrives: false,
-          })
-        );
+        try {
+          const fileRes = await withDriveRetry(() =>
+            drive.files.get({
+              fileId: f.driveFileId,
+              fields: 'parents',
+              supportsAllDrives: false,
+            })
+          );
+          const { addParents, removeParents } = computeParentDiff(
+            fileRes.data.parents || [],
+            targetRemoteFolderId
+          );
+          await withDriveRetry(() =>
+            drive.files.update({
+              fileId: f.driveFileId,
+              ...(addParents ? { addParents } : {}),
+              ...(removeParents ? { removeParents } : {}),
+              requestBody: {
+                ...(f.wasTrashed ? { trashed: false } : {}),
+                ...(f.newName ? { name: f.newName } : {}),
+                appProperties: buildTsubasaAppProperties({
+                  virtualId: f.id,
+                }),
+              },
+              supportsAllDrives: false,
+            })
+          );
+        } catch (err) {
+          if (isDriveNotFoundError(err)) return;
+          throw err;
+        }
       });
 
       for (const folderPath of p.ensuredFolderPaths) {
@@ -482,7 +522,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         let pageToken: string | undefined = undefined;
 
         do {
-          const listRes: any = await withDriveRetry(() =>
+          const listRes: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
             drive.files.list({
               q: `'${rootFolderId}' in parents`,
               fields: isScoped ? 'nextPageToken, files(id, name)' : 'nextPageToken, files(id)',

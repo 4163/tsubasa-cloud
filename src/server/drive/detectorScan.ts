@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import type Database from 'better-sqlite3';
+import type { drive_v3 } from 'googleapis';
 import { db, sqlite } from '../db/index.js';
 import { accounts, files, type Account, type FileRecord } from '../db/schema.js';
 import { eq, and } from 'drizzle-orm';
@@ -7,9 +9,11 @@ import { getDriveClient } from './client.js';
 import { scaleDriveDelayMs } from './endpoint.js';
 import { resolvePoolDriveFolderName } from './poolRegistry.js';
 import { CLEARED_TSUBASA_APP_PROPERTIES, buildTsubasaAppProperties } from './appProperties.js';
-import { resolveRemoteFolderTree } from './remoteTree.js';
+import { resolveRemoteFolderTree, resolveRemoteParentPath } from './remoteTree.js';
 import {
   evaluateFileContentMatch,
+  formatDriveErrorMessage,
+  isDriveNotFoundError,
   ItemConflictError,
   withDriveRetry,
   runBoundedConcurrency,
@@ -27,9 +31,12 @@ import {
 } from './sync.js';
 import { enqueueDriveOutbox, scheduleOutboxDrain } from './outbox.js';
 import {
+  getPendingDriveSyncDriveIds,
   getPendingOutboxDeleteDriveIds,
   getPendingOutboxDriveIds,
 } from './outboxQueue.js';
+import { getTransferInFlightUploadPathsSnapshot } from './transfer.js';
+import { getResumableUploadDebugSnapshot } from './resumableUpload.js';
 import {
   DISCREPANCY_CACHE_TTL_MS,
   discrepancyCache,
@@ -40,6 +47,11 @@ import {
   getCachedDiscrepancyReport,
   removeDriveIdFromCachedReport,
 } from './discrepancyCache.js';
+
+// Google Drive clears appProperties keys when set to null, but googleapis types values as string.
+export function getClearedAppPropertiesRequest(): Record<string, string> {
+  return CLEARED_TSUBASA_APP_PROPERTIES as unknown as Record<string, string>;
+}
 
 export interface ExternalFileDiscrepancy {
   driveFileId: string;
@@ -124,16 +136,19 @@ export interface CommitIndexedFileParams {
   trashSuffix?: string;
   ensuredFolders?: Set<string>;
   markPendingDriveSync?: boolean;
-  replacedActiveFile?: { id: string; accountId: string; driveFileId: string } | null;
+  replacedActiveFile?: { id: string; accountId: string; driveFileId: string; virtualPath?: string } | null;
   enqueueTrashForReplaced?: boolean;
 }
 
 const SCAN_CHUNK_CONCURRENCY = 5;
 export const DRIVE_BATCH_CONCURRENCY = 10;
 const PENDING_SYNC_RETRY_DELAY_MS = 60_000;
+const PENDING_SYNC_GRACE_WINDOW_MS = 30_000;
 
-let _upsertPendingDriveSyncStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getUpsertPendingDriveSyncStmt() {
+type SqliteStmt = Database.Statement<unknown[], unknown>;
+
+let _upsertPendingDriveSyncStmt: SqliteStmt | null = null;
+function getUpsertPendingDriveSyncStmt(): SqliteStmt {
   if (!_upsertPendingDriveSyncStmt) {
     _upsertPendingDriveSyncStmt = sqlite.prepare(`
       INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at)
@@ -146,21 +161,21 @@ function getUpsertPendingDriveSyncStmt() {
         next_retry_at = excluded.next_retry_at
     `);
   }
-  return _upsertPendingDriveSyncStmt as any;
+  return _upsertPendingDriveSyncStmt;
 }
 
-let _deletePendingDriveSyncStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getDeletePendingDriveSyncStmt() {
+let _deletePendingDriveSyncStmt: SqliteStmt | null = null;
+function getDeletePendingDriveSyncStmt(): SqliteStmt {
   if (!_deletePendingDriveSyncStmt) {
     _deletePendingDriveSyncStmt = sqlite.prepare(
       'DELETE FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ?'
     );
   }
-  return _deletePendingDriveSyncStmt as any;
+  return _deletePendingDriveSyncStmt;
 }
 
-let _markPendingDriveSyncFailedStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getMarkPendingDriveSyncFailedStmt() {
+let _markPendingDriveSyncFailedStmt: SqliteStmt | null = null;
+function getMarkPendingDriveSyncFailedStmt(): SqliteStmt {
   if (!_markPendingDriveSyncFailedStmt) {
     _markPendingDriveSyncFailedStmt = sqlite.prepare(`
       UPDATE pending_drive_sync
@@ -168,51 +183,68 @@ function getMarkPendingDriveSyncFailedStmt() {
       WHERE account_id = ? AND drive_file_id = ?
     `);
   }
-  return _markPendingDriveSyncFailedStmt as any;
+  return _markPendingDriveSyncFailedStmt;
 }
 
-let _selectActiveByPathStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectActiveByPathStmt() {
+let _selectActiveByPathStmt: SqliteStmt | null = null;
+function getSelectActiveByPathStmt(): SqliteStmt {
   if (!_selectActiveByPathStmt) {
     _selectActiveByPathStmt = sqlite.prepare(
       'SELECT id, account_id, drive_file_id FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
     );
   }
-  return _selectActiveByPathStmt as any;
+  return _selectActiveByPathStmt;
 }
 
-let _selectIdByDriveIdStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectIdByDriveIdStmt() {
+let _selectIdByDriveIdStmt: SqliteStmt | null = null;
+function getSelectIdByDriveIdStmt(): SqliteStmt {
   if (!_selectIdByDriveIdStmt) {
     _selectIdByDriveIdStmt = sqlite.prepare(
       'SELECT id FROM files WHERE drive_file_id = ? AND account_id = ? LIMIT 1'
     );
   }
-  return _selectIdByDriveIdStmt as any;
+  return _selectIdByDriveIdStmt;
 }
 
-let _deleteByDriveIdStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getDeleteByDriveIdStmt() {
+let _deleteByDriveIdStmt: SqliteStmt | null = null;
+function getDeleteByDriveIdStmt(): SqliteStmt {
   if (!_deleteByDriveIdStmt) {
     _deleteByDriveIdStmt = sqlite.prepare('DELETE FROM files WHERE drive_file_id = ? AND account_id = ?');
   }
-  return _deleteByDriveIdStmt as any;
+  return _deleteByDriveIdStmt;
 }
 
-let _deleteByIdStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getDeleteByIdStmt() {
+let _deleteByIdStmt: SqliteStmt | null = null;
+function getDeleteByIdStmt(): SqliteStmt {
   if (!_deleteByIdStmt) {
     _deleteByIdStmt = sqlite.prepare('DELETE FROM files WHERE id = ?');
   }
-  return _deleteByIdStmt as any;
+  return _deleteByIdStmt;
 }
 
-let _selectIdOwnerStmt: ReturnType<typeof sqlite.prepare> | null = null;
-function getSelectIdOwnerStmt() {
+let _selectIdOwnerStmt: SqliteStmt | null = null;
+function getSelectIdOwnerStmt(): SqliteStmt {
   if (!_selectIdOwnerStmt) {
     _selectIdOwnerStmt = sqlite.prepare('SELECT id, drive_file_id, account_id FROM files WHERE id = ? LIMIT 1');
   }
-  return _selectIdOwnerStmt as any;
+  return _selectIdOwnerStmt;
+}
+
+let _selectActiveAccountFilesStmt: SqliteStmt | null = null;
+function getSelectActiveAccountFilesStmt(): SqliteStmt {
+  if (!_selectActiveAccountFilesStmt) {
+    _selectActiveAccountFilesStmt = sqlite.prepare(
+      'SELECT id, drive_file_id, virtual_path FROM files WHERE pool_id = ? AND account_id = ? AND is_trashed = 0'
+    );
+  }
+  return _selectActiveAccountFilesStmt;
+}
+
+export function clearPendingDriveSync(accountId: string, driveFileId: string): void {
+  pendingAppPropertyDriveIds.delete(driveFileId);
+  if (sqlite.open) {
+    getDeletePendingDriveSyncStmt().run(accountId, driveFileId);
+  }
 }
 
 export function resetDetectorScanStmtsForTests(): void {
@@ -224,6 +256,7 @@ export function resetDetectorScanStmtsForTests(): void {
   _deleteByDriveIdStmt = null;
   _deleteByIdStmt = null;
   _selectIdOwnerStmt = null;
+  _selectActiveAccountFilesStmt = null;
 }
 
 export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): string {
@@ -260,6 +293,7 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
             fileId: replacedActiveFile.id || replacedActiveFile.driveFileId,
             driveFileId: replacedActiveFile.driveFileId,
             clearAppProperties: true,
+            virtualPath: replacedActiveFile.virtualPath ?? virtualPath,
           },
         },
       ]);
@@ -325,7 +359,13 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
 
   if (markPendingDriveSync) {
     // Grace window avoids racing the immediate background stampAcceptedAppProperties call.
-    getUpsertPendingDriveSyncStmt().run(accountId, driveFileId, virtualPath, fileId, Date.now() + 30_000);
+    getUpsertPendingDriveSyncStmt().run(
+      accountId,
+      driveFileId,
+      virtualPath,
+      fileId,
+      Date.now() + scaleDriveDelayMs(PENDING_SYNC_GRACE_WINDOW_MS)
+    );
   }
 
   return fileId;
@@ -353,16 +393,26 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
             supportsAllDrives: false,
           })
         );
-        getDeletePendingDriveSyncStmt().run(accountId, stamp.driveFileId);
+        if (sqlite.open) {
+          getDeletePendingDriveSyncStmt().run(accountId, stamp.driveFileId);
+        }
       } catch (err) {
+        if (isDriveNotFoundError(err)) {
+          if (sqlite.open) {
+            getDeletePendingDriveSyncStmt().run(accountId, stamp.driveFileId);
+          }
+          return;
+        }
         anyFailed = true;
-        const message = err instanceof Error ? err.message : String(err);
-        getMarkPendingDriveSyncFailedStmt().run(
-          message,
-          Date.now() + retryDelayMs,
-          accountId,
-          stamp.driveFileId
-        );
+        const message = formatDriveErrorMessage(err);
+        if (sqlite.open) {
+          getMarkPendingDriveSyncFailedStmt().run(
+            message,
+            Date.now() + retryDelayMs,
+            accountId,
+            stamp.driveFileId
+          );
+        }
         console.warn(`Failed to stamp appProperties on ${stamp.driveFileId} (${accountId}):`, err);
       } finally {
         pendingAppPropertyDriveIds.delete(stamp.driveFileId);
@@ -372,11 +422,13 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
       scheduleOutboxDrain(retryDelayMs);
     }
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
+    const message = formatDriveErrorMessage(err);
     const nextRetryAt = Date.now() + retryDelayMs;
     console.warn(`Failed to initialize Drive client for appProperties stamp (${accountId}):`, err);
     for (const stamp of stamps) {
-      getMarkPendingDriveSyncFailedStmt().run(message, nextRetryAt, accountId, stamp.driveFileId);
+      if (sqlite.open) {
+        getMarkPendingDriveSyncFailedStmt().run(message, nextRetryAt, accountId, stamp.driveFileId);
+      }
       pendingAppPropertyDriveIds.delete(stamp.driveFileId);
     }
     if (stamps.length > 0) {
@@ -395,36 +447,39 @@ export async function performEjectFileToDriveRoot(accountId: string, driveFileId
   }
 
   const drive = getDriveClient(accountId);
-  const cacheKey = `${accountId}:${driveFileId}`;
-  let cachedParents = driveFileParentsCache.get(cacheKey);
-  driveFileParentsCache.delete(cacheKey);
+  driveFileParentsCache.delete(`${accountId}:${driveFileId}`);
 
-  if (!cachedParents) {
-    const fileRes = await withDriveRetry(() =>
-      drive.files.get({
-        fileId: driveFileId,
-        fields: 'parents',
-        supportsAllDrives: false,
-      })
-    );
-    cachedParents = fileRes.data.parents || [];
-  }
-
-  const parentsToRemove = cachedParents.join(',');
+  // Always read live parents so an external folder move after the last scan cannot leave the file in the pool.
+  const fileRes = await withDriveRetry(() =>
+    drive.files.get({
+      fileId: driveFileId,
+      fields: 'parents',
+      supportsAllDrives: false,
+    })
+  );
+  const currentParents = fileRes.data.parents || [];
+  const removableParents = currentParents.filter((parentId) => parentId !== 'root');
+  const removeParents =
+    removableParents.length > 0
+      ? removableParents.join(',')
+      : currentParents.includes('root')
+        ? undefined
+        : account.rootFolderId;
 
   await withDriveRetry(() =>
     drive.files.update({
       fileId: driveFileId,
       addParents: 'root',
-      removeParents: parentsToRemove || account.rootFolderId!,
+      ...(removeParents ? { removeParents } : {}),
       requestBody: {
-        appProperties: CLEARED_TSUBASA_APP_PROPERTIES as any,
+        appProperties: getClearedAppPropertiesRequest(),
       },
       supportsAllDrives: false,
     })
   );
 
   await db.delete(files).where(and(eq(files.driveFileId, driveFileId), eq(files.accountId, accountId)));
+  clearPendingDriveSync(accountId, driveFileId);
   removeDriveIdFromCachedReport(accountId, driveFileId);
   bumpScanGeneration(accountId);
 }
@@ -465,6 +520,13 @@ function compareByPathThenDriveId(
   return 0;
 }
 
+function collectInFlightUploadPaths(): Set<string> {
+  return new Set<string>([
+    ...getTransferInFlightUploadPathsSnapshot(),
+    ...getResumableUploadDebugSnapshot().inFlightUploadPaths,
+  ]);
+}
+
 export async function scanAccountDiscrepancies(
   accountId: string,
   forceRefresh = false
@@ -496,11 +558,16 @@ export async function scanAccountDiscrepancies(
     const drive = getDriveClient(accountId);
     const poolId = account.poolId ?? 1;
 
-    // Capture outbox state before Drive calls so ops that finish mid-scan still suppress stale remote state.
+    // Capture outbox, pending sync, and in-flight upload state before Drive calls so ops finishing mid-scan stay guarded.
     const pendingOutboxIdsBefore = new Set<string>([
       ...getPendingOutboxDeleteDriveIds(accountId),
       ...getPendingOutboxDriveIds(accountId),
     ]);
+    const pendingDriveIdsBefore = new Set<string>([
+      ...pendingAppPropertyDriveIds,
+      ...getPendingDriveSyncDriveIds(accountId),
+    ]);
+    const inFlightUploadPathsBefore = collectInFlightUploadPaths();
 
     const [folderTree, poolAccounts, allPoolActiveFiles] = await Promise.all([
       resolveRemoteFolderTree(drive, account.rootFolderId),
@@ -512,13 +579,11 @@ export async function scanAccountDiscrepancies(
 
     const validFolderIds = folderTree.folderIds;
 
-    const pendingRows = sqlite
-      .prepare('SELECT drive_file_id FROM pending_drive_sync WHERE account_id = ?')
-      .all(accountId) as Array<{ drive_file_id: string }>;
-    const pendingDriveIdsForAccount = new Set<string>(pendingAppPropertyDriveIds);
-    for (const row of pendingRows) {
-      pendingDriveIdsForAccount.add(row.drive_file_id);
-    }
+    const pendingDriveIdsForAccount = new Set<string>([
+      ...pendingDriveIdsBefore,
+      ...pendingAppPropertyDriveIds,
+      ...getPendingDriveSyncDriveIds(accountId),
+    ]);
 
     const accountMap = new Map<string, Account>(poolAccounts.map((a) => [a.id, a]));
 
@@ -558,7 +623,7 @@ export async function scanAccountDiscrepancies(
           let pageToken: string | undefined = undefined;
 
           do {
-            const listRes: any = await withDriveRetry(() =>
+            const listRes: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
               drive.files.list({
                 q: `(${parentQuery}) and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
                 fields: 'nextPageToken, files(id, name, size, mimeType, md5Checksum, sha256Checksum, modifiedTime, parents, appProperties)',
@@ -709,15 +774,66 @@ export async function scanAccountDiscrepancies(
       ...getPendingOutboxDeleteDriveIds(accountId),
       ...getPendingOutboxDriveIds(accountId),
     ]);
+    const pendingDriveIdsAfter = new Set<string>([
+      ...pendingDriveIdsForAccount,
+      ...pendingAppPropertyDriveIds,
+      ...getPendingDriveSyncDriveIds(accountId),
+    ]);
+    const inFlightUploadPaths = new Set<string>([
+      ...inFlightUploadPathsBefore,
+      ...collectInFlightUploadPaths(),
+    ]);
 
-    const filteredConflicts = conflicts.filter((item) => !pendingOutboxIds.has(item.driveFileId));
-    const filteredOverCeiling = overCeiling.filter((item) => !pendingOutboxIds.has(item.driveFileId));
+    const activeAfterRows = getSelectActiveAccountFilesStmt().all(poolId, accountId) as Array<{
+      id: string;
+      drive_file_id: string;
+      virtual_path: string;
+    }>;
+    const activeAfterByDriveId = new Map<string, { id: string; virtualPath: string }>();
+    const activeAfterById = new Map<string, { driveFileId: string; virtualPath: string }>();
+    for (const row of activeAfterRows) {
+      activeAfterByDriveId.set(row.drive_file_id, { id: row.id, virtualPath: row.virtual_path });
+      activeAfterById.set(row.id, { driveFileId: row.drive_file_id, virtualPath: row.virtual_path });
+    }
+
+    const isMidScanCommittedAtPath = (driveFileId: string, virtualPath: string): boolean => {
+      if (knownMapByDriveId.has(driveFileId)) {
+        return false;
+      }
+      const committed = activeAfterByDriveId.get(driveFileId);
+      return Boolean(committed && normalizeVirtualPath(committed.virtualPath) === virtualPath);
+    };
+
+    const filteredConflicts = conflicts.filter(
+      (item) =>
+        !pendingOutboxIds.has(item.driveFileId) &&
+        !inFlightUploadPaths.has(`${poolId}:${item.virtualPath}`) &&
+        !isMidScanCommittedAtPath(item.driveFileId, item.virtualPath)
+    );
+    const filteredOverCeiling = overCeiling.filter(
+      (item) =>
+        !pendingOutboxIds.has(item.driveFileId) &&
+        !inFlightUploadPaths.has(`${poolId}:${item.virtualPath}`)
+    );
 
     // Group non-indexed acceptable files by virtualPath after all chunk workers finish so sibling
     // collisions (duplicate files, duplicate Drive folders, or path normalization collisions) classify deterministically.
     const candidatesByPath = new Map<string, ScanAcceptableCandidate[]>();
     for (const candidate of acceptableCandidates) {
       if (pendingOutboxIds.has(candidate.item.driveFileId)) continue;
+      if (inFlightUploadPaths.has(`${poolId}:${candidate.item.virtualPath}`)) continue;
+      if (
+        candidate.item.discrepancyType === 'unindexed' &&
+        isMidScanCommittedAtPath(candidate.item.driveFileId, candidate.item.virtualPath)
+      ) {
+        continue;
+      }
+      if (
+        candidate.item.discrepancyType === 'modified' &&
+        pendingDriveIdsAfter.has(candidate.item.driveFileId)
+      ) {
+        continue;
+      }
       const group = candidatesByPath.get(candidate.item.virtualPath);
       if (group) {
         group.push(candidate);
@@ -783,16 +899,76 @@ export async function scanAccountDiscrepancies(
     filteredModified.sort(compareByPathThenDriveId);
     filteredOverCeiling.sort(compareByPathThenDriveId);
 
-    const missingRemote: MissingFileDiscrepancy[] = [];
+    const missingCandidates: FileRecord[] = [];
     for (const kf of knownFiles) {
-      if (!foundRemoteIds.has(kf.driveFileId) && !pendingOutboxIds.has(kf.driveFileId)) {
-        missingRemote.push({
-          fileId: kf.id,
-          driveFileId: kf.driveFileId,
-          virtualPath: kf.virtualPath,
-          accountId,
-        });
+      if (foundRemoteIds.has(kf.driveFileId)) continue;
+      if (pendingOutboxIds.has(kf.driveFileId)) continue;
+      if (pendingDriveIdsAfter.has(kf.driveFileId)) continue;
+      if (inFlightUploadPaths.has(`${poolId}:${normalizeVirtualPath(kf.virtualPath)}`)) continue;
+      const stillActive = activeAfterById.get(kf.id);
+      if (!stillActive || stillActive.driveFileId !== kf.driveFileId) continue;
+      missingCandidates.push(kf);
+    }
+
+    const missingRemote: MissingFileDiscrepancy[] = [];
+    if (missingCandidates.length > 0) {
+      const verifyParentCache = new Map<string, string | null>();
+      for (const [folderId, folderPath] of folderTree.folderPathById.entries()) {
+        verifyParentCache.set(folderId, folderPath);
       }
+      const rootFolderId = account.rootFolderId;
+
+      await runBoundedConcurrency(missingCandidates, SCAN_CHUNK_CONCURRENCY, async (kf) => {
+        try {
+          const remoteRes = await withDriveRetry(() =>
+            drive.files.get({
+              fileId: kf.driveFileId,
+              fields: 'id, trashed, parents',
+              supportsAllDrives: false,
+            })
+          );
+          const remote = remoteRes.data;
+          if (!remote.id || remote.trashed || !remote.parents?.length) {
+            missingRemote.push({
+              fileId: kf.id,
+              driveFileId: kf.driveFileId,
+              virtualPath: kf.virtualPath,
+              accountId,
+            });
+            return;
+          }
+
+          let insidePool = false;
+          for (const parentId of remote.parents) {
+            const parentRes = await resolveRemoteParentPath(drive, rootFolderId, parentId, verifyParentCache);
+            if (parentRes.isInsidePool) {
+              insidePool = true;
+              break;
+            }
+          }
+          if (!insidePool) {
+            missingRemote.push({
+              fileId: kf.id,
+              driveFileId: kf.driveFileId,
+              virtualPath: kf.virtualPath,
+              accountId,
+            });
+          }
+        } catch (err) {
+          if (isDriveNotFoundError(err)) {
+            missingRemote.push({
+              fileId: kf.id,
+              driveFileId: kf.driveFileId,
+              virtualPath: kf.virtualPath,
+              accountId,
+            });
+            return;
+          }
+          throw err;
+        }
+      });
+
+      missingRemote.sort(compareByPathThenDriveId);
     }
 
     const report: DiscrepancyReport = {
