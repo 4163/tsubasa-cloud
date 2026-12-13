@@ -200,8 +200,9 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerAccount(accountId: string, email: string, poolId = 1): FakeDriveAccountHandle {

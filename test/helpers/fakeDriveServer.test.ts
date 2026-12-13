@@ -17,7 +17,12 @@ import {
   getPackageRootDir,
 } from '../../src/server/paths.js';
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
-import { startFakeDriveServer, type FakeDriveServer } from './fakeDriveServer.js';
+import {
+  startFakeDriveServer,
+  type FakeDriveBarrierRule,
+  type FakeDriveFaultRule,
+  type FakeDriveServer,
+} from './fakeDriveServer.js';
 import {
   createServerTestEnv,
   type ServerTestEnv,
@@ -58,7 +63,7 @@ describe('FakeDriveServer protocol and control API', () => {
   });
 
   after(async () => {
-    await fakeDrive.close();
+    await fakeDrive?.close();
   });
 
   beforeEach(() => {
@@ -620,7 +625,7 @@ describe('FakeDriveServer protocol and control API', () => {
     const { file: seeded } = (await seedRes.json()) as { file: { id: string } };
 
     // Fault injection: 429 + Retry-After
-    await fetch(`${fakeDrive.url}/_control/faults`, {
+    const fault429Res = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -632,6 +637,7 @@ describe('FakeDriveServer protocol and control API', () => {
         once: true,
       }),
     });
+    assert.equal(fault429Res.status, 200);
     const res429 = await fetch(`${fakeDrive.url}/drive/v3/about?fields=user`, {
       headers: { Authorization: `Bearer ${account.accessToken}` },
     });
@@ -639,7 +645,7 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(res429.headers.get('Retry-After'), '3');
 
     // Fault injection: mid-stream socket abort on download
-    await fetch(`${fakeDrive.url}/_control/faults`, {
+    const faultAbortRes = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -650,6 +656,7 @@ describe('FakeDriveServer protocol and control API', () => {
         once: true,
       }),
     });
+    assert.equal(faultAbortRes.status, 200);
     await assert.rejects(async () => {
       const r = await fetch(`${fakeDrive.url}/drive/v3/files/${seeded.id}?alt=media`, {
         headers: { Authorization: `Bearer ${account.accessToken}` },
@@ -658,7 +665,7 @@ describe('FakeDriveServer protocol and control API', () => {
     });
 
     // Fault injection: remote MD5 & size corruption on multipart upload
-    await fetch(`${fakeDrive.url}/_control/faults`, {
+    const faultCorruptRes = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -669,6 +676,7 @@ describe('FakeDriveServer protocol and control API', () => {
         once: true,
       }),
     });
+    assert.equal(faultCorruptRes.status, 200);
     const mp = buildMultipartBody({ name: 'corrupt.txt' }, Buffer.from('abc', 'utf8'));
     const corruptRes = await fetch(
       `${fakeDrive.url}/upload/drive/v3/files?uploadType=multipart&fields=id,size,md5Checksum`,
@@ -734,6 +742,70 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(resetRes.status, 200);
     assert.equal(fakeDrive.getState().accounts.length, 0);
   });
+
+  it('rejects unknown keys, invalid types, bad regexes, and malformed /_control/* payloads', async () => {
+    assert.throws(
+      () =>
+        fakeDrive.addBarrier({
+          match: { method: 'GET', pathPrefix: '/drive/v3/about' },
+          once: true,
+        } as unknown as FakeDriveBarrierRule),
+      /Unknown FakeDriveBarrierRule key "match"/
+    );
+    assert.throws(
+      () =>
+        fakeDrive.addBarrier({
+          pathRegex: '[unterminated',
+        }),
+      /FakeDriveBarrierRule\.pathRegex is invalid/
+    );
+    assert.throws(
+      () =>
+        fakeDrive.addFault({
+          match: { method: 'GET' },
+          status: 500,
+        } as unknown as FakeDriveFaultRule),
+      /Unknown FakeDriveFaultRule key "match"/
+    );
+    assert.throws(
+      () =>
+        fakeDrive.addFault({
+          abortSocket: 'invalidMode' as unknown as 'beforeHeaders',
+        }),
+      /FakeDriveFaultRule\.abortSocket/
+    );
+    assert.throws(
+      () =>
+        fakeDrive.addFault({
+          queryMatch: { alt: 123 } as unknown as Record<string, string>,
+        }),
+      /FakeDriveFaultRule\.queryMatch\.alt must be a string/
+    );
+
+    const badBarrierRes = await fetch(`${fakeDrive.url}/_control/barriers`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ match: { method: 'GET' }, once: true }),
+    });
+    assert.equal(badBarrierRes.status, 400);
+
+    const badFaultJsonRes = await fetch(`${fakeDrive.url}/_control/faults`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    assert.equal(badFaultJsonRes.status, 400);
+
+    const emptyAccountRes = await fetch(`${fakeDrive.url}/_control/accounts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptyAccountRes.status, 400);
+
+    assert.equal(fakeDrive.getState().barriers.length, 0);
+    assert.equal(fakeDrive.getState().faults.length, 0);
+  });
 });
 
 describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/debug/state', () => {
@@ -780,9 +852,9 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
   });
 
   after(async () => {
-    resetDriveRuntimeStateForTests();
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   beforeEach(() => {

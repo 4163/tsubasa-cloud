@@ -241,7 +241,7 @@ function collectFiles(rootDir, relDir, out) {
       collectFiles(rootDir, nextRel, out);
     } else if (entry.isFile()) {
       const ext = path.extname(entry.name).toLowerCase();
-      if (SOURCE_EXTENSIONS.has(ext) && !entry.name.endsWith('.d.ts')) {
+      if (SOURCE_EXTENSIONS.has(ext) && !/\.d\.[cm]?ts$/i.test(entry.name)) {
         out.push(nextRel);
       }
     }

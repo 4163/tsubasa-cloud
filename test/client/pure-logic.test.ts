@@ -478,8 +478,18 @@ describe('moveProgress NDJSON and state reducer', () => {
     assert.equal(job.completedFiles, 1);
     assert.equal(job.movedBytes, 1000);
 
-    job = applyMoveProgressEvent(job, { type: 'file_error', fileId: 'f2', error: 'quota exceeded' });
-    job = applyMoveProgressEvent(job, { type: 'file_error', fileId: 'f2', error: 'quota exceeded' });
+    job = applyMoveProgressEvent(job, {
+      type: 'file_error',
+      fileId: 'f2',
+      virtualPath: '/folder/file-2.bin',
+      error: 'quota exceeded',
+    });
+    job = applyMoveProgressEvent(job, {
+      type: 'file_error',
+      fileId: 'f2',
+      virtualPath: '/folder/file-2.bin',
+      error: 'quota exceeded',
+    });
     assert.equal(job.failedFiles, 1);
     assert.equal(job.status, 'running');
 
@@ -488,7 +498,6 @@ describe('moveProgress NDJSON and state reducer', () => {
       movedCount: 1,
       failedCount: 1,
       movedBytes: 1000,
-      results: [],
     });
     assert.equal(partialDone.status, 'partial');
     assert.equal(partialDone.activePath, null);
@@ -498,7 +507,6 @@ describe('moveProgress NDJSON and state reducer', () => {
       movedCount: 0,
       failedCount: 1,
       movedBytes: 0,
-      results: [],
     });
     assert.equal(allError.status, 'error');
 
@@ -507,7 +515,6 @@ describe('moveProgress NDJSON and state reducer', () => {
       movedCount: 1,
       failedCount: 0,
       movedBytes: 1000,
-      results: [],
     });
     assert.equal(allDone.status, 'done');
   });

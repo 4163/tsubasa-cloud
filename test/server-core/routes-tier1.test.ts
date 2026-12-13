@@ -33,16 +33,18 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       },
     });
 
-    const [dbMod, driveMod, instanceMod, storageMod, redactMod] = await Promise.all([
+    const [dbMod, driveMod, driveDebugMod, instanceMod, storageMod, redactMod] = await Promise.all([
       import('../../src/server/db/index.js'),
       import('../../src/server/drive/index.js'),
+      import('../../src/server/drive/debugState.js'),
       import('../../src/server/routes/instance.js'),
       import('../../src/server/storage/index.js'),
       import('../../src/server/storage/redact.js'),
     ]);
 
     bumpPoolRevision = dbMod.bumpPoolRevision;
-    resetDriveRuntimeStateForTests = driveMod.resetDriveRuntimeStateForTests;
+    resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
+    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
     authPool = driveMod.authPool;
     recordAuthCompleted = instanceMod.recordAuthCompleted;
     calculateUsableLimit = storageMod.calculateUsableLimit;
@@ -55,8 +57,9 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function seedAccount(
@@ -876,7 +879,8 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       seedAccount(imported.accountId!, fakeAcc.email, 1, QUOTA_15GB, 0);
 
       const barrierId = fakeDrive.addBarrier({
-        match: { method: 'GET', pathPrefix: '/drive/v3/about' },
+        method: 'GET',
+        pathPrefix: '/drive/v3/about',
         once: true,
       });
 

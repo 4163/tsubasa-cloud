@@ -61,7 +61,7 @@ export function resolveDemoModuleImport(
   rootDir: string = ROOT_DIR,
 ): string | null {
   const cleanSource = source.split(/[?#]/, 1)[0];
-  if (!cleanSource.includes('demo')) return null;
+  if (!cleanSource.toLowerCase().includes('demo')) return null;
 
   const srcDir = path.resolve(rootDir, './src');
   const demoDir = path.resolve(srcDir, './client/demo');

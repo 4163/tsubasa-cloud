@@ -103,8 +103,9 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerPoolAccount(

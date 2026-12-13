@@ -163,7 +163,7 @@ describe('serverTestEnv and server core contracts', () => {
   });
 
   after(async () => {
-    await env.cleanup();
+    await env?.cleanup();
   });
 
   it('matches CURRENT_SCHEMA_VERSION with PRAGMA user_version', () => {
@@ -267,6 +267,11 @@ describe('serverTestEnv and server core contracts', () => {
       extraResetCalled = true;
     });
     assert.equal(extraResetCalled, true);
+
+    assert.throws(
+      () => env.reset(undefined as unknown as () => void),
+      TypeError
+    );
 
     const afterResetRes = await app.request('/api/debug/state');
     assert.equal(afterResetRes.status, 200);

@@ -124,8 +124,9 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
     for (const dir of extraDirs) {
       await removeTempDir(dir);
     }

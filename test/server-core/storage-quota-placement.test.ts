@@ -103,7 +103,7 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
   });
 
   after(async () => {
-    await env.cleanup();
+    await env?.cleanup();
   });
 
   describe('normalizeVirtualPath', () => {

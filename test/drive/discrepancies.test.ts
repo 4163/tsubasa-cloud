@@ -116,8 +116,9 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerAccountWithPoolRoot(

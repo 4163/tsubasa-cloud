@@ -279,6 +279,9 @@ export async function createServerTestEnv(
   }
 
   function reset(extraReset?: () => void): void {
+    if (arguments.length > 0 && typeof extraReset !== 'function') {
+      throw new TypeError('env.reset(extraReset) expects a function when an argument is provided');
+    }
     truncateTables();
     resetServerCoreStateForTests();
     extraReset?.();

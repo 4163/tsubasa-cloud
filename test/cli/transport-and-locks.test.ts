@@ -24,10 +24,6 @@ import {
 
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function getUnusedLoopbackUrl(): Promise<string> {
   return new Promise((resolve, reject) => {
     const srv = http.createServer();
@@ -138,8 +134,8 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    await env?.cleanup();
+    await fakeDrive?.close();
     for (const dir of extraHomes) {
       await removeTempDir(dir);
     }
@@ -466,39 +462,45 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
         stderr += chunk.toString('utf8');
       });
 
-      await new Promise<void>((resolve, reject) => {
-        child.stdout?.on('data', (chunk: Buffer) => {
-          if (chunk.toString('utf8').includes('LOCK_HELD')) {
-            resolve();
+      try {
+        await new Promise<void>((resolve, reject) => {
+          child.stdout?.on('data', (chunk: Buffer) => {
+            if (chunk.toString('utf8').includes('LOCK_HELD')) {
+              resolve();
+            }
+          });
+          child.once('error', reject);
+          child.once('close', (code) => {
+            reject(new Error(`Signal helper exited early (code=${code}): ${stderr}`));
+          });
+        });
+
+        assert.ok(readWriterLock(lockPath), `Expected writer.lock to exist before ${signal}`);
+
+        const exitPromise = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>(
+          (resolve) => {
+            child.once('close', (code, sig) => resolve({ code, sig }));
           }
-        });
-        child.once('error', reject);
-        child.once('close', (code) => {
-          reject(new Error(`Signal helper exited early (code=${code}): ${stderr}`));
-        });
-      });
+        );
 
-      assert.ok(readWriterLock(lockPath), `Expected writer.lock to exist before ${signal}`);
-
-      const exitPromise = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>(
-        (resolve) => {
-          child.once('close', (code, sig) => resolve({ code, sig }));
+        if (process.platform === 'win32') {
+          child.stdin?.write('EMIT_SIGNAL\n');
+        } else {
+          child.kill(signal);
         }
-      );
 
-      if (process.platform === 'win32') {
-        child.stdin?.write('EMIT_SIGNAL\n');
-      } else {
-        child.kill(signal);
+        const { code } = await exitPromise;
+        assert.equal(code, expectedCode, `Expected exit code ${expectedCode} on ${signal}; stderr=${stderr}`);
+        assert.equal(
+          fs.existsSync(lockPath),
+          false,
+          `writer.lock must be removed after ${signal}`
+        );
+      } finally {
+        if (child.exitCode === null && !child.killed) {
+          child.kill('SIGKILL');
+        }
       }
-
-      const { code } = await exitPromise;
-      assert.equal(code, expectedCode, `Expected exit code ${expectedCode} on ${signal}; stderr=${stderr}`);
-      assert.equal(
-        fs.existsSync(lockPath),
-        false,
-        `writer.lock must be removed after ${signal}`
-      );
     }
   });
 
@@ -658,7 +660,5 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     } finally {
       fakeDrive.removeFault(quietFaultId);
     }
-
-    await sleep(10);
   });
 });

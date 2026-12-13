@@ -227,6 +227,7 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
       resolve(settledResult);
     });
   });
+  exitPromise.catch(() => {});
 
   const waitForOutput = (
     stream: 'stdout' | 'stderr',
@@ -240,6 +241,16 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
     const initial = readStream();
     if (matches(initial)) {
       return Promise.resolve(initial);
+    }
+    if (spawnError) {
+      return Promise.reject(spawnError);
+    }
+    if (settledResult) {
+      return Promise.reject(
+        new Error(
+          `CLI process exited (code=${settledResult.exitCode}, signal=${settledResult.signal}) before ${stream} matched ${String(match)}.\nstdout:\n${settledResult.stdout}\nstderr:\n${settledResult.stderr}`
+        )
+      );
     }
 
     return new Promise<string>((resolve, reject) => {

@@ -108,8 +108,9 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerAccount(
@@ -471,7 +472,14 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       '--json',
     ]);
 
-    await fakeDrive.waitForBarrierHit(barrier1);
+    await Promise.race([
+      fakeDrive.waitForBarrierHit(barrier1),
+      uploadPromise.then((early) => {
+        throw new Error(
+          `upload exited early (${early.exitCode}) before chunk 1 barrier.\nstdout:\n${early.stdout}\nstderr:\n${early.stderr}`
+        );
+      }),
+    ]);
     // Register second one-shot barrier for chunk 2 before releasing chunk 1.
     const barrier2 = fakeDrive.addBarrier({
       method: 'PUT',
@@ -480,7 +488,14 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     });
     fakeDrive.releaseBarrier(barrier1);
 
-    await fakeDrive.waitForBarrierHit(barrier2);
+    await Promise.race([
+      fakeDrive.waitForBarrierHit(barrier2),
+      uploadPromise.then((early) => {
+        throw new Error(
+          `upload exited early (${early.exitCode}) before chunk 2 barrier.\nstdout:\n${early.stdout}\nstderr:\n${early.stderr}`
+        );
+      }),
+    ]);
     const openSession = fakeDrive
       .getState()
       .uploadSessions.find((s) => s.status === 'open');
@@ -585,7 +600,14 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       '--json',
     ]);
 
-    await fakeDrive.waitForBarrierHit(barrier);
+    await Promise.race([
+      fakeDrive.waitForBarrierHit(barrier),
+      uploadPromise.then((early) => {
+        throw new Error(
+          `upload exited early (${early.exitCode}) before shrink barrier.\nstdout:\n${early.stdout}\nstderr:\n${early.stderr}`
+        );
+      }),
+    ]);
     fs.truncateSync(localFile, 1 * MIB);
     fakeDrive.releaseBarrier(barrier);
 

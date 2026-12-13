@@ -6,7 +6,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { readWriterLock } from '../../src/server/lock.js';
-import { resolveWriterLockPath } from '../../src/server/paths.js';
+import { getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
 import {
   createServerTestEnv,
   createTempHomeDir,
@@ -81,8 +81,12 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       },
     });
 
-    const driveMod = await import('../../src/server/drive/index.js');
-    resetDriveRuntimeStateForTests = driveMod.resetDriveRuntimeStateForTests;
+    const [driveMod, driveDebugMod] = await Promise.all([
+      import('../../src/server/drive/index.js'),
+      import('../../src/server/drive/debugState.js'),
+    ]);
+    resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
+    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
     authPool = driveMod.authPool;
   });
 
@@ -97,8 +101,9 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         child.kill('SIGKILL');
       }
     }
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
     for (const dir of extraTempDirs) {
       await removeTempDir(dir);
     }
@@ -260,7 +265,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
 
       // Pause the cross-account permission/copy call so we can verify incremental chunk arrival before completion
       const barrierId = fakeDrive.addBarrier({
-        match: { method: 'POST', pathPrefix: '/drive/v3/files/' },
+        method: 'POST',
+        pathPrefix: '/drive/v3/files/',
         once: true,
       });
 
@@ -446,20 +452,22 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         'utf8'
       );
 
-      const tsxCli = path.resolve(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
-      const serverEntry = path.resolve(process.cwd(), 'src', 'server', 'index.ts');
+      const repoRoot = getPackageRootDir();
+      const tsxCli = path.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+      const serverEntry = path.join(repoRoot, 'src', 'server', 'index.ts');
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TSUBASA_HOME: childHome,
+        PORT: '0',
+        TSUBASA_HOSTNAME: '127.0.0.1',
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      };
+      delete childEnv.TSUBASA_DB_PATH;
 
       const child = spawn(process.execPath, [tsxCli, serverEntry], {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        env: {
-          ...process.env,
-          TSUBASA_HOME: childHome,
-          TSUBASA_DB_PATH: undefined,
-          PORT: '0',
-          TSUBASA_HOSTNAME: '127.0.0.1',
-          TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
-          TSUBASA_DRIVE_RETRY_SCALE: '0.01',
-        },
+        env: childEnv,
       });
       spawnedChildren.push(child);
 
@@ -469,29 +477,42 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         stderrOutput += d.toString('utf8');
       });
 
-      const waitForIpc = (type: string, timeoutMs = 10_000) =>
+      const waitForIpc = (type: string, timeoutMs = 25_000) =>
         new Promise<Record<string, unknown>>((resolve, reject) => {
           const existing = ipcMessages.find((m) => m.type === type);
           if (existing) {
             resolve(existing);
             return;
           }
-          const timer = setTimeout(() => {
+          const cleanupListeners = () => {
+            clearTimeout(timer);
             child.off('message', onMsg);
+            child.off('exit', onEarlyExit);
+          };
+          const timer = setTimeout(() => {
+            cleanupListeners();
             reject(new Error(`Timed out waiting for IPC '${type}'. stderr=${stderrOutput}`));
           }, timeoutMs);
+          const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
+            cleanupListeners();
+            reject(
+              new Error(
+                `Child exited before IPC '${type}' (code=${String(code)}, signal=${String(signal)}). stderr=${stderrOutput}`
+              )
+            );
+          };
           const onMsg = (msg: unknown) => {
             if (msg && typeof msg === 'object') {
               const rec = msg as Record<string, unknown>;
               ipcMessages.push(rec);
               if (rec.type === type) {
-                clearTimeout(timer);
-                child.off('message', onMsg);
+                cleanupListeners();
                 resolve(rec);
               }
             }
           };
           child.on('message', onMsg);
+          child.once('exit', onEarlyExit);
         });
 
       const ready = await waitForIpc('tsubasa-server-ready');

@@ -104,11 +104,18 @@ function startStaticServer(rootDir) {
   const resolvedRoot = path.resolve(rootDir);
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-    const rawPath = decodeURIComponent(reqUrl.pathname);
+    let rawPath;
+    try {
+      rawPath = decodeURIComponent(reqUrl.pathname);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
     const relativePath = rawPath === '/' ? 'index.html' : rawPath.replace(/^\/+/, '');
     let filePath = path.resolve(resolvedRoot, relativePath);
 
-    if (!filePath.startsWith(resolvedRoot)) {
+    if (filePath !== resolvedRoot && !filePath.startsWith(resolvedRoot + path.sep)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -234,46 +241,51 @@ export async function runCapture(options) {
   const errors = [];
   const writtenFiles = [];
 
-  const browser = await launchChromium();
+  let browser = null;
   try {
+    browser = await launchChromium();
     for (const [breakpoint, viewport] of Object.entries(VIEWPORTS)) {
       const context = await browser.newContext({ viewport });
-      const page = await context.newPage();
+      try {
+        const page = await context.newPage();
 
-      page.on('pageerror', (err) => {
-        errors.push(`[${breakpoint}] pageerror: ${err.message}`);
-      });
-      page.on('console', (msg) => {
-        if (msg.type() === 'error') {
-          errors.push(`[${breakpoint}] console.error: ${msg.text()}`);
+        page.on('pageerror', (err) => {
+          errors.push(`[${breakpoint}] pageerror: ${err.message}`);
+        });
+        page.on('console', (msg) => {
+          if (msg.type() === 'error') {
+            errors.push(`[${breakpoint}] console.error: ${msg.text()}`);
+          }
+        });
+
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
+        await waitForWorkspaceIdle(page);
+
+        for (const theme of THEMES) {
+          await applyTheme(page, theme);
+          for (const surface of options.surfaces) {
+            await prepareSurface(page, breakpoint, surface.name);
+            const outputPath = buildCapturePath({
+              outDir: options.outDir,
+              surface: surface.name,
+              state: surface.state,
+              breakpoint,
+              theme,
+            });
+            fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+            await page.screenshot({ path: outputPath, animations: 'disabled' });
+            writtenFiles.push(outputPath);
+            await cleanupSurface(page, breakpoint, surface.name);
+          }
         }
-      });
-
-      await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-      await waitForWorkspaceIdle(page);
-
-      for (const theme of THEMES) {
-        await applyTheme(page, theme);
-        for (const surface of options.surfaces) {
-          await prepareSurface(page, breakpoint, surface.name);
-          const outputPath = buildCapturePath({
-            outDir: options.outDir,
-            surface: surface.name,
-            state: surface.state,
-            breakpoint,
-            theme,
-          });
-          fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-          await page.screenshot({ path: outputPath, animations: 'disabled' });
-          writtenFiles.push(outputPath);
-          await cleanupSurface(page, breakpoint, surface.name);
-        }
+      } finally {
+        await context.close();
       }
-
-      await context.close();
     }
   } finally {
-    await browser.close();
+    if (browser) {
+      await browser.close();
+    }
     if (staticHost) {
       await new Promise((resolve) => staticHost.server.close(resolve));
     }

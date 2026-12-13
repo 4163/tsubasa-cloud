@@ -304,6 +304,7 @@ interface InternalUploadSession {
 interface InternalFault extends FakeDriveFaultRule {
   id: string;
   remaining?: number;
+  compiledPathRegex?: RegExp;
 }
 
 interface InternalBarrier extends FakeDriveBarrierRule {
@@ -314,6 +315,217 @@ interface InternalBarrier extends FakeDriveBarrierRule {
   releasePromise: Promise<void>;
   resolveRelease: () => void;
   hitWaiters: Array<() => void>;
+  compiledPathRegex?: RegExp;
+}
+
+class ControlValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ControlValidationError';
+  }
+}
+
+const BARRIER_RULE_KEYS = new Set([
+  'id',
+  'method',
+  'pathPrefix',
+  'pathRegex',
+  'account',
+  'queryMatch',
+  'once',
+]);
+
+const FAULT_RULE_KEYS = new Set([
+  ...BARRIER_RULE_KEYS,
+  'remaining',
+  'delayMs',
+  'abortSocket',
+  'status',
+  'reason',
+  'message',
+  'retryAfter',
+  'headers',
+  'body',
+  'corruptMd5',
+  'corruptSize',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function validateStringRecord(value: unknown, fieldName: string, ruleLabel: string): Record<string, string> {
+  if (!isPlainObject(value)) {
+    throw new ControlValidationError(`${ruleLabel}.${fieldName} must be a plain object of strings`);
+  }
+  const normalized: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry !== 'string') {
+      throw new ControlValidationError(`${ruleLabel}.${fieldName}.${key} must be a string`);
+    }
+    normalized[key] = entry;
+  }
+  return normalized;
+}
+
+function validateMatcherRuleFields(
+  raw: unknown,
+  allowedKeys: Set<string>,
+  ruleLabel: string
+): { record: Record<string, unknown>; compiledPathRegex?: RegExp } {
+  if (!isPlainObject(raw)) {
+    throw new ControlValidationError(`${ruleLabel} must be a plain object`);
+  }
+  for (const key of Object.keys(raw)) {
+    if (!allowedKeys.has(key)) {
+      throw new ControlValidationError(
+        `Unknown ${ruleLabel} key "${key}" (allowed: ${Array.from(allowedKeys).join(', ')})`
+      );
+    }
+  }
+
+  for (const strKey of ['id', 'method', 'pathPrefix', 'pathRegex', 'account'] as const) {
+    if (raw[strKey] !== undefined && typeof raw[strKey] !== 'string') {
+      throw new ControlValidationError(`${ruleLabel}.${strKey} must be a string`);
+    }
+  }
+
+  let compiledPathRegex: RegExp | undefined;
+  if (typeof raw.pathRegex === 'string' && raw.pathRegex.length > 0) {
+    try {
+      compiledPathRegex = new RegExp(raw.pathRegex);
+    } catch (err) {
+      throw new ControlValidationError(
+        `${ruleLabel}.pathRegex is invalid: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  if (raw.queryMatch !== undefined) {
+    validateStringRecord(raw.queryMatch, 'queryMatch', ruleLabel);
+  }
+  if (raw.once !== undefined && typeof raw.once !== 'boolean') {
+    throw new ControlValidationError(`${ruleLabel}.once must be a boolean`);
+  }
+
+  return { record: raw, compiledPathRegex };
+}
+
+function validateBarrierRule(raw: unknown): { rule: FakeDriveBarrierRule; compiledPathRegex?: RegExp } {
+  const { record, compiledPathRegex } = validateMatcherRuleFields(raw, BARRIER_RULE_KEYS, 'FakeDriveBarrierRule');
+  return {
+    rule: {
+      ...(record.id !== undefined ? { id: record.id as string } : {}),
+      ...(record.method !== undefined ? { method: record.method as string } : {}),
+      ...(record.pathPrefix !== undefined ? { pathPrefix: record.pathPrefix as string } : {}),
+      ...(record.pathRegex !== undefined ? { pathRegex: record.pathRegex as string } : {}),
+      ...(record.account !== undefined ? { account: record.account as string } : {}),
+      ...(record.queryMatch !== undefined
+        ? { queryMatch: validateStringRecord(record.queryMatch, 'queryMatch', 'FakeDriveBarrierRule') }
+        : {}),
+      ...(record.once !== undefined ? { once: record.once as boolean } : {}),
+    },
+    compiledPathRegex,
+  };
+}
+
+function validateFaultRule(raw: unknown): { rule: FakeDriveFaultRule; compiledPathRegex?: RegExp } {
+  const { record, compiledPathRegex } = validateMatcherRuleFields(raw, FAULT_RULE_KEYS, 'FakeDriveFaultRule');
+
+  if (
+    record.remaining !== undefined &&
+    (typeof record.remaining !== 'number' || !Number.isInteger(record.remaining) || record.remaining < 0)
+  ) {
+    throw new ControlValidationError('FakeDriveFaultRule.remaining must be a non-negative integer');
+  }
+  if (
+    record.delayMs !== undefined &&
+    (typeof record.delayMs !== 'number' || !Number.isFinite(record.delayMs) || record.delayMs < 0)
+  ) {
+    throw new ControlValidationError('FakeDriveFaultRule.delayMs must be a non-negative finite number');
+  }
+  if (
+    record.abortSocket !== undefined &&
+    record.abortSocket !== 'beforeHeaders' &&
+    record.abortSocket !== 'midStream'
+  ) {
+    throw new ControlValidationError("FakeDriveFaultRule.abortSocket must be 'beforeHeaders' or 'midStream'");
+  }
+  if (
+    record.status !== undefined &&
+    (typeof record.status !== 'number' || !Number.isInteger(record.status) || record.status < 100 || record.status > 599)
+  ) {
+    throw new ControlValidationError('FakeDriveFaultRule.status must be an HTTP status integer between 100 and 599');
+  }
+  for (const strKey of ['reason', 'message', 'corruptMd5'] as const) {
+    if (record[strKey] !== undefined && typeof record[strKey] !== 'string') {
+      throw new ControlValidationError(`FakeDriveFaultRule.${strKey} must be a string`);
+    }
+  }
+  for (const strOrNumKey of ['retryAfter', 'corruptSize'] as const) {
+    const val = record[strOrNumKey];
+    if (
+      val !== undefined &&
+      typeof val !== 'string' &&
+      (typeof val !== 'number' || !Number.isFinite(val))
+    ) {
+      throw new ControlValidationError(`FakeDriveFaultRule.${strOrNumKey} must be a string or finite number`);
+    }
+  }
+  if (record.headers !== undefined) {
+    validateStringRecord(record.headers, 'headers', 'FakeDriveFaultRule');
+  }
+
+  return {
+    rule: {
+      ...(record.id !== undefined ? { id: record.id as string } : {}),
+      ...(record.method !== undefined ? { method: record.method as string } : {}),
+      ...(record.pathPrefix !== undefined ? { pathPrefix: record.pathPrefix as string } : {}),
+      ...(record.pathRegex !== undefined ? { pathRegex: record.pathRegex as string } : {}),
+      ...(record.account !== undefined ? { account: record.account as string } : {}),
+      ...(record.queryMatch !== undefined
+        ? { queryMatch: validateStringRecord(record.queryMatch, 'queryMatch', 'FakeDriveFaultRule') }
+        : {}),
+      ...(record.once !== undefined ? { once: record.once as boolean } : {}),
+      ...(record.remaining !== undefined ? { remaining: record.remaining as number } : {}),
+      ...(record.delayMs !== undefined ? { delayMs: record.delayMs as number } : {}),
+      ...(record.abortSocket !== undefined
+        ? { abortSocket: record.abortSocket as 'beforeHeaders' | 'midStream' }
+        : {}),
+      ...(record.status !== undefined ? { status: record.status as number } : {}),
+      ...(record.reason !== undefined ? { reason: record.reason as string } : {}),
+      ...(record.message !== undefined ? { message: record.message as string } : {}),
+      ...(record.retryAfter !== undefined ? { retryAfter: record.retryAfter as string | number } : {}),
+      ...(record.headers !== undefined
+        ? { headers: validateStringRecord(record.headers, 'headers', 'FakeDriveFaultRule') }
+        : {}),
+      ...(record.body !== undefined ? { body: record.body } : {}),
+      ...(record.corruptMd5 !== undefined ? { corruptMd5: record.corruptMd5 as string } : {}),
+      ...(record.corruptSize !== undefined ? { corruptSize: record.corruptSize as number | string } : {}),
+    },
+    compiledPathRegex,
+  };
+}
+
+function serializeFaultRule(fault: InternalFault): FakeDriveFaultRule & { id: string } {
+  const { compiledPathRegex: _compiled, ...publicRule } = fault;
+  return publicRule;
+}
+
+async function parseControlJsonObject(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRequestBody(req)).toString('utf8');
+  let parsed: unknown;
+  try {
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch (err) {
+    throw new ControlValidationError(
+      `Invalid JSON request body: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new ControlValidationError('Control request body must be a JSON object');
+  }
+  return parsed;
 }
 
 interface QueryToken {
@@ -1036,6 +1248,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       method?: string;
       pathPrefix?: string;
       pathRegex?: string;
+      compiledPathRegex?: RegExp;
       account?: string;
       queryMatch?: Record<string, string>;
     },
@@ -1049,7 +1262,11 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     if (rule.pathPrefix && !reqUrl.pathname.startsWith(rule.pathPrefix)) {
       return false;
     }
-    if (rule.pathRegex) {
+    if (rule.compiledPathRegex) {
+      if (!rule.compiledPathRegex.test(`${reqUrl.pathname}${reqUrl.search}`)) {
+        return false;
+      }
+    } else if (rule.pathRegex) {
       const re = new RegExp(rule.pathRegex);
       if (!re.test(`${reqUrl.pathname}${reqUrl.search}`)) {
         return false;
@@ -1422,9 +1639,10 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
   }
 
   function addFault(rule: FakeDriveFaultRule): string {
-    const id = rule.id ?? allocId('fault');
-    const remaining = rule.remaining ?? (rule.once ? 1 : undefined);
-    faults.push({ ...rule, id, remaining });
+    const { rule: validated, compiledPathRegex } = validateFaultRule(rule);
+    const id = validated.id ?? allocId('fault');
+    const remaining = validated.remaining ?? (validated.once ? 1 : undefined);
+    faults.push({ ...validated, id, remaining, compiledPathRegex });
     return id;
   }
 
@@ -1440,20 +1658,22 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
   }
 
   function addBarrier(rule: FakeDriveBarrierRule): string {
-    const id = rule.id ?? allocId('barrier');
+    const { rule: validated, compiledPathRegex } = validateBarrierRule(rule);
+    const id = validated.id ?? allocId('barrier');
     let resolveRelease!: () => void;
     const releasePromise = new Promise<void>((resolve) => {
       resolveRelease = resolve;
     });
     barriers.set(id, {
-      ...rule,
+      ...validated,
       id,
-      once: rule.once ?? true,
+      once: validated.once ?? true,
       hitCount: 0,
       released: false,
       releasePromise,
       resolveRelease,
       hitWaiters: [],
+      compiledPathRegex,
     });
     return id;
   }
@@ -1550,7 +1770,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         status: s.status,
         completedFileId: s.completedFileId,
       })),
-      faults: faults.map((f) => ({ ...f })),
+      faults: faults.map(serializeFaultRule),
       barriers: Array.from(barriers.values()).map((b) => ({
         id: b.id,
         hitCount: b.hitCount,
@@ -1613,17 +1833,39 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     }
 
     if (pathname === '/_control/accounts' && method === 'POST') {
-      const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as Record<string, unknown>;
-      if (body.oauthClient && typeof body.oauthClient === 'object') {
-        registerOAuthClient(body.oauthClient as FakeDriveOAuthClientInput);
+      const body = await parseControlJsonObject(req);
+      let handled = false;
+      if (body.oauthClient !== undefined) {
+        if (!isPlainObject(body.oauthClient) || typeof body.oauthClient.clientId !== 'string' || !body.oauthClient.clientId.trim()) {
+          throw new ControlValidationError('oauthClient must be an object with a non-empty clientId string');
+        }
+        registerOAuthClient(body.oauthClient as unknown as FakeDriveOAuthClientInput);
+        handled = true;
       }
-      if (body.authCode && typeof body.authCode === 'object') {
-        const ac = body.authCode as FakeDriveAuthCodeInput & { code: string };
+      if (body.authCode !== undefined) {
+        if (
+          !isPlainObject(body.authCode) ||
+          typeof body.authCode.code !== 'string' ||
+          !body.authCode.code.trim() ||
+          typeof body.authCode.email !== 'string' ||
+          !body.authCode.email.trim()
+        ) {
+          throw new ControlValidationError('authCode must be an object with non-empty code and email strings');
+        }
+        const ac = body.authCode as unknown as FakeDriveAuthCodeInput & { code: string };
         issueAuthCode(ac.code, ac);
+        handled = true;
       }
       let account: FakeDriveAccountHandle | undefined;
-      if (typeof body.email === 'string') {
+      if (body.email !== undefined) {
+        if (typeof body.email !== 'string' || !body.email.trim()) {
+          throw new ControlValidationError('email must be a non-empty string');
+        }
         account = addAccount(body as unknown as FakeDriveAccountInput);
+        handled = true;
+      }
+      if (!handled) {
+        throw new ControlValidationError('/_control/accounts requires email, oauthClient, or authCode');
       }
       sendJson(res, 200, { ok: true, account });
       return;
@@ -1631,12 +1873,12 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
 
     if (pathname === '/_control/faults') {
       if (method === 'GET') {
-        sendJson(res, 200, { faults: faults.map((f) => ({ ...f })) });
+        sendJson(res, 200, { faults: faults.map(serializeFaultRule) });
         return;
       }
       if (method === 'POST') {
-        const rule = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as FakeDriveFaultRule;
-        const id = addFault(rule);
+        const rule = await parseControlJsonObject(req);
+        const id = addFault(rule as unknown as FakeDriveFaultRule);
         sendJson(res, 200, { ok: true, id });
         return;
       }
@@ -1667,8 +1909,8 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         return;
       }
       if (method === 'POST') {
-        const rule = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as FakeDriveBarrierRule;
-        const id = addBarrier(rule);
+        const rule = await parseControlJsonObject(req);
+        const id = addBarrier(rule as unknown as FakeDriveBarrierRule);
         sendJson(res, 200, { ok: true, id });
         return;
       }
@@ -1687,7 +1929,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     }
 
     if (pathname === '/_control/mutate' && method === 'POST') {
-      const body = JSON.parse((await readRequestBody(req)).toString('utf8') || '{}') as Record<string, unknown>;
+      const body = await parseControlJsonObject(req);
       const action = String(body.action ?? '');
       const accountKey = typeof body.account === 'string' ? body.account : '';
 
@@ -2697,7 +2939,8 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         try {
           await handleControlRequest(req, res, reqUrl);
         } catch (err) {
-          sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+          const status = err instanceof ControlValidationError ? 400 : 500;
+          sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
         }
         return;
       }
@@ -2734,7 +2977,10 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       const matchedFault = consumeMatchingFault(method, reqUrl, effectiveAccount);
       if (matchedFault) {
         if (matchedFault.delayMs && matchedFault.delayMs > 0) {
-          await new Promise<void>((resolve) => setTimeout(resolve, matchedFault.delayMs));
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, matchedFault.delayMs);
+            timer.unref?.();
+          });
         }
         if (matchedFault.abortSocket === 'beforeHeaders') {
           recordEntry.status = 0;

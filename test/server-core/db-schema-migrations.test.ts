@@ -124,7 +124,7 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
   });
 
   after(async () => {
-    await env.cleanup();
+    await env?.cleanup();
   });
 
   beforeEach(() => {
@@ -148,8 +148,8 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
     });
 
     it('matches Drizzle schema.ts tables, columns, nullability, defaults, FKs, and indexes against init.ts DDL', () => {
-      const drizzleTables = Object.values(schemaMod).filter((value): value is SQLiteTable =>
-        is(value, SQLiteTable)
+      const drizzleTables = Object.values(schemaMod as Record<string, unknown>).filter(
+        (value): value is SQLiteTable => is(value, SQLiteTable)
       );
       assert.equal(drizzleTables.length, APP_TABLES.length);
 

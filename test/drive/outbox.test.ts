@@ -80,8 +80,9 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerAccount(

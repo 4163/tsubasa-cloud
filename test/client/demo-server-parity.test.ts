@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createDemoFetch, resetDemoState } from '../../src/client/demo/index.js';
 import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers.js';
 import { readNdjsonEvents } from '../../src/client/utils/moveProgress.js';
@@ -313,79 +314,18 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     });
 
     env = await createServerTestEnv();
-    const driveMod = await import('../../src/server/drive/index.js');
-    resetDriveRuntimeStateForTests = driveMod.resetDriveRuntimeStateForTests;
+    const driveDebugMod = await import('../../src/server/drive/debugState.js');
+    resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
+    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
     serverApp = env.createApp({ enableHttpLogger: false });
     demoFetch = createDemoFetch();
     await resetDemoState();
   });
 
-  after(async () => {
-    resetDriveRuntimeStateForTests?.();
-    await env.cleanup();
-    if (previousIndexedDb === undefined) {
-      delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
-    } else {
-      Object.defineProperty(globalThis, 'indexedDB', {
-        value: previousIndexedDb,
-        configurable: true,
-        writable: true,
-      });
-    }
-    if (previousBroadcastChannel === undefined) {
-      delete (globalThis as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
-    } else {
-      Object.defineProperty(globalThis, 'BroadcastChannel', {
-        value: previousBroadcastChannel,
-        configurable: true,
-        writable: true,
-      });
-    }
-  });
-
-  it('handles every non-binary /api/* route invoked by src/client without 404 Unhandled demo endpoint', async () => {
-    const clientRoot = path.resolve(process.cwd(), 'src', 'client');
-    const routes = extractClientApiRoutes(clientRoot);
-    assert.ok(routes.length >= 35, `Expected at least 35 client API routes, found ${routes.length}`);
-
-    for (const route of routes) {
-      const key = `${route.method} ${route.pattern}`;
-      if (DEMO_INTERCEPTED_BINARY_ROUTES.has(key)) {
-        continue;
-      }
-
-      const url = materializeRoutePath(route.pattern);
-      const res = await demoFetch(url, {
-        method: route.method,
-        ...(route.method === 'POST' || route.method === 'PATCH'
-          ? {
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({}),
-            }
-          : {}),
-      });
-
-      const bodyText = await res.text();
-      assert.ok(
-        !(res.status === 404 && bodyText.includes('Unhandled demo endpoint')),
-        `Demo transport returned unhandled 404 for client route ${key} (${url}): ${bodyText}`
-      );
-    }
-  });
-
-  it('matches server SHARE_POOL_SLUG constant', async () => {
-    const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(
-      '../../src/server/storage/poolSlug.js'
-    );
-    assert.equal(DEMO_SHARE_POOL_SLUG, SERVER_SHARE_POOL_SLUG);
-  });
-
-  it('matches status codes and top-level payload shapes for pools, storage, placement, folders, files, move 409, trash, and external changes', async () => {
+  async function seedServerParityFixture(): Promise<void> {
     const { accounts, files, folders } = await import('../../src/server/db/schema.js');
 
-    env.reset();
-    await resetDemoState();
-
+    env.reset(resetDriveRuntimeStateForTests);
     const now = new Date();
     env.db.insert(accounts).values([
       {
@@ -465,6 +405,72 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         updatedAt: now,
       },
     ]).run();
+  }
+
+  after(async () => {
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    if (previousIndexedDb === undefined) {
+      delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
+    } else {
+      Object.defineProperty(globalThis, 'indexedDB', {
+        value: previousIndexedDb,
+        configurable: true,
+        writable: true,
+      });
+    }
+    if (previousBroadcastChannel === undefined) {
+      delete (globalThis as { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel;
+    } else {
+      Object.defineProperty(globalThis, 'BroadcastChannel', {
+        value: previousBroadcastChannel,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('handles every non-binary /api/* route invoked by src/client without 404 Unhandled demo endpoint', async () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const clientRoot = path.join(repoRoot, 'src', 'client');
+    const routes = extractClientApiRoutes(clientRoot);
+    assert.ok(routes.length >= 35, `Expected at least 35 client API routes, found ${routes.length}`);
+
+    for (const route of routes) {
+      const key = `${route.method} ${route.pattern}`;
+      if (DEMO_INTERCEPTED_BINARY_ROUTES.has(key)) {
+        continue;
+      }
+
+      const url = materializeRoutePath(route.pattern);
+      const res = await demoFetch(url, {
+        method: route.method,
+        ...(route.method === 'POST' || route.method === 'PATCH'
+          ? {
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({}),
+            }
+          : {}),
+      });
+
+      const bodyText = await res.text();
+      assert.ok(
+        !(res.status === 404 && bodyText.includes('Unhandled demo endpoint')),
+        `Demo transport returned unhandled 404 for client route ${key} (${url}): ${bodyText}`
+      );
+    }
+  });
+
+  it('matches server SHARE_POOL_SLUG constant', async () => {
+    const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(
+      '../../src/server/storage/poolSlug.js'
+    );
+    assert.equal(DEMO_SHARE_POOL_SLUG, SERVER_SHARE_POOL_SLUG);
+  });
+
+  it('matches status codes and top-level payload shapes for pools, storage, placement, folders, files, move 409, trash, and external changes', async () => {
+    await seedServerParityFixture();
+    await resetDemoState();
 
     // 1. Pools GET / POST / PATCH / DELETE
     const [srvPoolsRes, demoPoolsRes] = await Promise.all([
@@ -748,6 +754,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
   });
 
   it('streams NDJSON rebalance events and handles share inspect/validate/execute and external changes', async () => {
+    await seedServerParityFixture();
     await resetDemoState();
 
     // Rebalance NDJSON stream in demo
@@ -858,31 +865,32 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'POST /api/share/validate (valid)'
     );
 
-    if (selectedAccountIds.length > 0 && validateBody.valid === true) {
-      const executeRes = await demoFetch('/api/share/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sourcePoolId: 1, items: shareItem, selectedAccountIds }),
-      });
-      assert.equal(executeRes.status, 200);
-      const executeBody = (await executeRes.json()) as Record<string, unknown>;
-      assertKeySuperset(
-        executeBody,
-        ['sharePoolId', 'batchFolderName', 'links'],
-        'POST /api/share/execute'
-      );
+    assert.ok(selectedAccountIds.length > 0, 'Expected at least one empty account in demo share inspect');
+    assert.equal(validateBody.valid, true, 'Expected demo share validate to succeed for selected empty account');
 
-      const [srvLinksRes, demoLinksRes] = await Promise.all([
-        serverApp.request('/api/share/links'),
-        demoFetch(`/api/share/links?poolId=${String(executeBody.sharePoolId)}`),
-      ]);
-      assert.equal(demoLinksRes.status, srvLinksRes.status);
-      assertKeySuperset(
-        (await demoLinksRes.json()) as Record<string, unknown>,
-        Object.keys((await srvLinksRes.json()) as Record<string, unknown>),
-        'GET /api/share/links'
-      );
-    }
+    const executeRes = await demoFetch('/api/share/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourcePoolId: 1, items: shareItem, selectedAccountIds }),
+    });
+    assert.equal(executeRes.status, 200);
+    const executeBody = (await executeRes.json()) as Record<string, unknown>;
+    assertKeySuperset(
+      executeBody,
+      ['sharePoolId', 'batchFolderName', 'links'],
+      'POST /api/share/execute'
+    );
+
+    const [srvLinksRes, demoLinksRes] = await Promise.all([
+      serverApp.request('/api/share/links'),
+      demoFetch(`/api/share/links?poolId=${String(executeBody.sharePoolId)}`),
+    ]);
+    assert.equal(demoLinksRes.status, srvLinksRes.status);
+    assertKeySuperset(
+      (await demoLinksRes.json()) as Record<string, unknown>,
+      Object.keys((await srvLinksRes.json()) as Record<string, unknown>),
+      'GET /api/share/links'
+    );
 
     // External changes report shape
     const extRes = await demoFetch(

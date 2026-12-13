@@ -176,9 +176,9 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   });
 
   after(async () => {
-    stopOutboxWorker();
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function createPool(id: number, name: string, slug: string): void {

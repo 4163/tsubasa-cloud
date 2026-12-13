@@ -20,7 +20,7 @@ function md5Hex(buf: Buffer): string {
   return crypto.createHash('md5').update(buf).digest('hex');
 }
 
-function makePatternBuffer(sizeBytes: number, seed = 17): Buffer {
+function makePatternBuffer(sizeBytes: number, seed = 17): Buffer<ArrayBuffer> {
   const buf = Buffer.allocUnsafe(sizeBytes);
   for (let i = 0; i < sizeBytes; i++) {
     buf[i] = (i * 31 + seed) & 0xff;
@@ -138,8 +138,9 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   });
 
   after(async () => {
-    await env.cleanup();
-    await fakeDrive.close();
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
   });
 
   function registerAccount(

@@ -144,7 +144,7 @@ export function enqueueDriveOutbox(entries: EnqueueOutboxEntry[]): string[] {
 }
 
 export function scheduleOutboxDrain(delayMs = 0): void {
-  if (workerStopped) {
+  if (workerStopped || !sqlite.open) {
     return;
   }
 
@@ -231,7 +231,7 @@ export function resetOutboxStateForTests(): void {
 }
 
 async function drainPendingDriveSync(): Promise<void> {
-  if (workerStopped) {
+  if (workerStopped || !sqlite.open) {
     return;
   }
 
@@ -256,7 +256,7 @@ async function drainPendingDriveSync(): Promise<void> {
   };
 
   await runBoundedConcurrency(dueRows, ITEM_BATCH_CONCURRENCY, async (row) => {
-    if (workerStopped) {
+    if (workerStopped || !sqlite.open) {
       return;
     }
     if (
@@ -334,7 +334,7 @@ async function drainPendingDriveSync(): Promise<void> {
 }
 
 export async function runDrainCycle(): Promise<void> {
-  if (workerStopped) {
+  if (workerStopped || !sqlite.open) {
     return;
   }
 
@@ -348,7 +348,7 @@ export async function runDrainCycle(): Promise<void> {
     try {
       do {
         drainRequestedDuringRun = false;
-        if (workerStopped) {
+        if (workerStopped || !sqlite.open) {
           break;
         }
         const stmts = getStmts();
@@ -357,18 +357,18 @@ export async function runDrainCycle(): Promise<void> {
 
         if (accountIds.length > 0) {
           await runBoundedConcurrency(accountIds, ACCOUNT_DRAIN_CONCURRENCY, async (accountId) => {
-            if (!workerStopped) {
+            if (!workerStopped && sqlite.open) {
               await drainAccountQueue(accountId);
             }
           });
         }
 
-        if (!workerStopped) {
+        if (!workerStopped && sqlite.open) {
           await drainPendingDriveSync();
         }
-      } while (drainRequestedDuringRun && !workerStopped);
+      } while (drainRequestedDuringRun && !workerStopped && sqlite.open);
 
-      if (!workerStopped) {
+      if (!workerStopped && sqlite.open) {
         const stmts = getStmts();
         const minOutboxRow = stmts.selectMinNextRetryAt.get() as { min_retry: number | null } | undefined;
         const minPendingSyncRow = stmts.selectMinPendingDriveSyncRetryAt.get(MAX_OUTBOX_ATTEMPTS) as
@@ -384,7 +384,7 @@ export async function runDrainCycle(): Promise<void> {
       }
     } finally {
       activeDrainPromise = null;
-      if (!workerStopped && nextScheduledRetryAt !== null) {
+      if (!workerStopped && sqlite.open && nextScheduledRetryAt !== null) {
         scheduleOutboxDrain(Math.max(0, nextScheduledRetryAt - Date.now()));
       }
     }
