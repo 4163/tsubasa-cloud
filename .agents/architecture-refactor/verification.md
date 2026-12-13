@@ -39,6 +39,8 @@ Installed at the Antigravity skill path `.agents/skills/verify-tsubasa/SKILL.md`
    - Stop ONLY the exact PIDs recorded in `$RUN_DIR/run.json` (on Windows, send graceful IPC/`SIGINT` first, then `taskkill /PID <pid> /T /F`; never kill by process name such as `node.exe` or `electron.exe`). Remove `$RUN_DIR`, confirm `data/tsubasa.writer.lock` is gone, and confirm `.agents/verification-evidence/<run-id>/` survived intact.
 6. **Helpers.**
    - Expose a thin wrapper `scripts/verify-env.mjs` (`up`, `doctor`, `down`) built directly on Phase 0's `test/helpers/serverTestEnv.ts` and `test/helpers/fakeDriveServer.ts`, invoked verbatim by `SKILL.md`.
+7. **Maintenance (replaces standalone `/maintain-verification-skill` as YAGNI).**
+   - When a drive hits a shifted ARIA handle, moved route, changed CLI flag, or new precondition, update the affected `features/0N-*.md` file (or `scripts/verify-env.mjs`) in the same task, and add a new feature file when a new user-facing flow ships. Never weaken a failing journey or paper over a real app bug in `Gotchas`, and keep `verify-tsubasa` self-contained with zero dependency on `.agents/architecture-refactor/`.
 
 > [!IMPORTANT]
 > **Prove-before-handover gate:** Before marking `.agents/skills/verify-tsubasa/` ready in Phase 3 (`U3-V`), execute the complete chain (`Launch -> Doctor -> Drive 1 feature -> Evidence -> Cleanup`) end-to-end and verify evidence survives cleanup with zero leftover processes or lockfiles.
@@ -53,3 +55,15 @@ The upstream skill ([reference/sources/upstream-skills/no-comments/SKILL.md](ref
   2. **`Encode-then-Delete`:** Constraint comments (`do not remove`, `must stay in sync`, `keep in sync`, `IMPORTANT`, `never import X`) describing an internal Tsubasa~ Cloud invariant. Propose the cheapest concrete encoding (shared TypeScript constant/type, `oxlint`/`dependency-cruiser` rule, or targeted test from [e2e-specs.md](e2e-specs.md)), wait for user approval when interactive, encode it, and delete the comment.
   3. **`Keep-with-Proof`:** Only comments documenting external API, browser, or OS boundaries we cannot change (Google Drive API 124-byte `appProperties` cap, 0-byte `Range` HTTP 416, Windows `fs.renameSync`/UIPI/drive-letter rules, Chromium Top-Layer `<dialog>` WAAPI behavior, `sendBeacon`/`keepalive` on `pagehide`, cross-origin `window.top.location`, IndexedDB `deleteDatabase` blocked fallback) plus verified `better-sqlite3` async-to-sync race guards ([guardrails.md](guardrails.md)). Register every surviving entry in `scripts/check-guardrails.mjs` `RULE_ALLOWLISTS` (`{ count, reason }`, never inline escape tags). Delete ambiguous keeps; any kept comment must pass [unslop/SKILL.md](../../.agents/skills/unslop/SKILL.md).
 - **Guardrails:** Never widen edits beyond the requested scope, never bolt on symptom guards, and always report exact counts (`deleted`, `encoded`, `kept-with-proof`, `suppressions-removed`, `open-constraints`).
+
+## 4. Post-refactor Layer 2-4 maintenance handoff in `U3-V`
+
+So `.agents/architecture-refactor/` can retire cleanly after merge without adding a separate `/maintain-verification-skill` or pyramid-maintenance skill (both skipped as YAGNI), `U3-V` updates two permanent files:
+
+- **[AGENTS.md](../../.agents/AGENTS.md):**
+  - Align line 6 (`Self-documenting code`) with Stage 2 `no-unallowlisted-comment` (`scripts/check-guardrails.mjs` `RULE_ALLOWLISTS`, zero inline escapes).
+  - Revise line 34 (`No new test harnesses during implementation`, keeping line 33 `Targeted testing` intact) to **"Extend existing test suites; no throwaway harnesses or shallow mocks."** Authorize adding or updating focused regression and contract tests in existing `test/` suites (reusing `test/helpers/serverTestEnv.ts`, `test/helpers/fakeDriveServer.ts`, and Playwright) once behavior stabilizes; ban parallel mock stacks, `better-sqlite3`/`drive_v3.Drive`/`fetch` mocks, compiler-redundant assertions, and StyleX/full-DOM/pixel snapshots (distilling [e2e-specs.md](e2e-specs.md) Section 5); and preserve the `45b3ecf` SQLite isolation rule (`createServerTestEnv()` / temp `TSUBASA_HOME`, never touch repo `data/tsubasa.db`).
+  - Trim boundary prose already enforced by `dependency-cruiser`, `oxlint`, and `scripts/check-guardrails.mjs`, and promote recurring patterns into Layer 2 rules or tests instead of adding prose. Periodic test pruning belongs to the user's separate planned `'trim low value tests'` skill.
+- **[align-documentation/SKILL.md](../../.agents/skills/align-documentation/SKILL.md):**
+  - Add `.agents/skills/verify-tsubasa/features/*.md` as a conditional target under `## Targets` (only when user-facing UI handles, routes, CLI flags, or desktop/site contracts change), keeping all other `.agents/skills/` files skipped and line 28's ban on editing `AGENTS.md` guardrails intact.
+  - Note under `## Rules` to delete redundant prose from `.agents/AGENTS.md` whenever an invariant moves into Layer 2 static checks.

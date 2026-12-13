@@ -97,7 +97,7 @@ flowchart LR
     H --> P2
 ```
 
-Tsubasa~ Cloud's 7-feature map and `.agents/skills/verify-tsubasa/` blueprint live in [verification.md](verification.md).
+Tsubasa~ Cloud's 7-feature map and `.agents/skills/verify-tsubasa/` blueprint live in [verification.md](verification.md). Upstream `/maintain-verification-skill` is skipped as YAGNI in favor of a `Maintenance` section inside `verify-tsubasa/SKILL.md` plus `.agents/skills/align-documentation/SKILL.md`, while recurring Layer 4 rules promote into Layer 2 static checks and tests over time.
 
 ## Slide 5: Formal verification and UI fuzzing (parked as YAGNI)
 
