@@ -5,40 +5,72 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
-const SERVER_ENTRY = path.join(PROJECT_ROOT, 'dist', 'server', 'index.js');
-const CLIENT_ENTRY = path.join(PROJECT_ROOT, 'dist', 'index.html');
-const SHUTDOWN_TIMEOUT_MS = 5000;
+export const SHUTDOWN_TIMEOUT_MS = 5000;
 
-function ensureBuildArtifacts() {
-  const missing = [];
-  if (!fs.existsSync(SERVER_ENTRY)) {
-    missing.push('dist/server/index.js');
+function normalizeEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  let real = resolved;
+  try {
+    real = (fs.realpathSync.native ?? fs.realpathSync)(resolved);
+  } catch {
+    real = resolved;
   }
-  if (!fs.existsSync(CLIENT_ENTRY)) {
-    missing.push('dist/index.html');
-  }
+  const normalized = path.normalize(real);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
 
-  if (missing.length > 0) {
-    console.error(`Missing compiled bundle: ${missing.join(', ')}.`);
-    console.error('Run `npm run build` first, then retry `npm start`.');
-    process.exit(1);
+function isMainModule(metaUrl) {
+  const entryArg = process.argv[1];
+  if (!entryArg) {
+    return false;
+  }
+  try {
+    return normalizeEntryPath(fileURLToPath(metaUrl)) === normalizeEntryPath(entryArg);
+  } catch {
+    return false;
   }
 }
 
-function main() {
-  ensureBuildArtifacts();
+export function findMissingBuildArtifacts(projectRoot = PROJECT_ROOT) {
+  const missing = [];
+  if (!fs.existsSync(path.join(projectRoot, 'dist', 'server', 'index.js'))) {
+    missing.push('dist/server/index.js');
+  }
+  if (!fs.existsSync(path.join(projectRoot, 'dist', 'index.html'))) {
+    missing.push('dist/index.html');
+  }
+  return missing;
+}
 
-  const child = spawn(process.execPath, [SERVER_ENTRY], {
-    cwd: PROJECT_ROOT,
+export function runStart(options = {}) {
+  const projectRoot = options.projectRoot ?? PROJECT_ROOT;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? SHUTDOWN_TIMEOUT_MS;
+  const exit = options.exit ?? ((code) => process.exit(code));
+  const env = options.env ?? process.env;
+  const stdio = options.stdio ?? ['inherit', 'inherit', 'inherit', 'ipc'];
+
+  const missing = findMissingBuildArtifacts(projectRoot);
+  if (missing.length > 0) {
+    console.error(`Missing compiled bundle: ${missing.join(', ')}.`);
+    console.error('Run `npm run build` first, then retry `npm start`.');
+    exit(1);
+    return null;
+  }
+
+  const serverEntry = path.join(projectRoot, 'dist', 'server', 'index.js');
+  const child = spawn(process.execPath, [serverEntry], {
+    cwd: projectRoot,
     env: {
-      ...process.env,
+      ...env,
       TSUBASA_SERVE_STATIC: '1',
     },
-    stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+    stdio,
   });
 
   let shuttingDown = false;
+  let shutdownSignal = 'SIGINT';
   let forceKillTimer = null;
+  let finished = false;
 
   const clearForceKillTimer = () => {
     if (forceKillTimer) {
@@ -47,48 +79,107 @@ function main() {
     }
   };
 
-  const requestGracefulShutdown = (signal) => {
+  const sendShutdownIpc = (signal) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    if (child.connected) {
+      try {
+        child.send({ type: 'tsubasa-server-shutdown' }, (err) => {
+          if (err && child.exitCode === null && child.signalCode === null) {
+            child.kill(signal);
+          }
+        });
+        return;
+      } catch {
+        child.kill(signal);
+        return;
+      }
+    }
+    child.kill(signal);
+  };
+
+  const requestGracefulShutdown = (signal = 'SIGINT') => {
     if (shuttingDown || child.exitCode !== null || child.signalCode !== null) {
       return;
     }
     shuttingDown = true;
+    shutdownSignal = signal;
 
-    // On Windows, child.kill('SIGINT') calls TerminateProcess and skips cleanup;
-    // IPC lets dist/server/index.js close SQLite and release data/tsubasa.writer.lock.
-    if (child.connected) {
-      try {
-        child.send({ type: 'tsubasa-server-shutdown' });
-      } catch {
-        child.kill(signal);
-      }
-    } else {
-      child.kill(signal);
-    }
+    sendShutdownIpc(signal);
 
     forceKillTimer = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
       }
-    }, SHUTDOWN_TIMEOUT_MS);
+    }, shutdownTimeoutMs);
     forceKillTimer.unref();
   };
 
-  process.on('SIGINT', () => requestGracefulShutdown('SIGINT'));
-  process.on('SIGTERM', () => requestGracefulShutdown('SIGTERM'));
+  const onSigint = () => requestGracefulShutdown('SIGINT');
+  const onSigterm = () => requestGracefulShutdown('SIGTERM');
+  const onParentMessage = (msg) => {
+    if (msg && typeof msg === 'object' && msg.type === 'tsubasa-server-shutdown') {
+      requestGracefulShutdown('SIGINT');
+    }
+  };
+
+  const cleanupListeners = () => {
+    clearForceKillTimer();
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    if (typeof process.send === 'function') {
+      process.off('message', onParentMessage);
+    }
+  };
+
+  const finish = (code) => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    cleanupListeners();
+    exit(code);
+  };
+
+  child.on('message', (msg) => {
+    if (msg && typeof msg === 'object' && msg.type === 'tsubasa-server-ready' && shuttingDown) {
+      sendShutdownIpc(shutdownSignal);
+    }
+    if (typeof process.send === 'function') {
+      try {
+        process.send(msg);
+      } catch {
+        return;
+      }
+    }
+  });
+
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
+  if (typeof process.send === 'function') {
+    process.on('message', onParentMessage);
+  }
 
   child.once('error', (err) => {
-    clearForceKillTimer();
     console.error(`Failed to start server: ${err.message}`);
-    process.exit(1);
+    finish(1);
   });
 
   child.once('exit', (code, signal) => {
-    clearForceKillTimer();
     if (signal) {
-      process.exit(signal === 'SIGINT' ? 130 : 143);
+      finish(signal === 'SIGINT' ? 130 : 143);
+      return;
     }
-    process.exit(code ?? 1);
+    finish(code ?? 1);
   });
+
+  return {
+    child,
+    requestGracefulShutdown,
+  };
 }
 
-main();
+if (isMainModule(import.meta.url)) {
+  runStart();
+}

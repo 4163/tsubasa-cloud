@@ -10,10 +10,48 @@ const SQLITE_BUILD_DIR = path.join(PROJECT_ROOT, 'node_modules', 'better-sqlite3
 const SQLITE_BINARY_PATH = path.join(SQLITE_BUILD_DIR, 'Release', 'better_sqlite3.node');
 const STAGING_DIR = path.join(PROJECT_ROOT, '.build');
 const RELEASE_DIR = path.join(PROJECT_ROOT, 'release');
-const PORTABLE_MARKER_NAME = '.portable';
-const PORTABLE_MARKER_CONTENT = 'Portable mode marker for Tsubasa~ Cloud.\n';
+export const PORTABLE_MARKER_NAME = '.portable';
+export const PORTABLE_MARKER_CONTENT = 'Portable mode marker for Tsubasa~ Cloud.\n';
+const DEFAULT_TERMINATE_TIMEOUT_MS = 5000;
 
-// Probe in a child process so Windows does not lock native .node binaries inside this process.
+function normalizeEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  let real = resolved;
+  try {
+    real = (fs.realpathSync.native ?? fs.realpathSync)(resolved);
+  } catch {
+    real = resolved;
+  }
+  const normalized = path.normalize(real);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isMainModule(metaUrl) {
+  const entryArg = process.argv[1];
+  if (!entryArg) {
+    return false;
+  }
+  try {
+    return normalizeEntryPath(fileURLToPath(metaUrl)) === normalizeEntryPath(entryArg);
+  } catch {
+    return false;
+  }
+}
+
+function isChildRunning(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null);
+}
+
+function removeDirIfEmpty(dirPath) {
+  try {
+    if (fs.existsSync(dirPath) && fs.readdirSync(dirPath).length === 0) {
+      fs.rmdirSync(dirPath);
+    }
+  } catch {
+    return;
+  }
+}
+
 function canSystemNodeLoadSqlite() {
   const probe = spawnSync(
     process.execPath,
@@ -35,8 +73,6 @@ function createSqliteBackup() {
   const backupBuildDir = path.join(tempRoot, 'build');
   fs.cpSync(SQLITE_BUILD_DIR, backupBuildDir, { recursive: true });
 
-  // Move any live compiled .node binary off build/ on the same volume so electron-builder can
-  // rebuild even when another Node process (such as dev:server) has it mapped on Windows.
   let movedNodePath = null;
   let createdStagingDir = false;
   if (fs.existsSync(SQLITE_BINARY_PATH)) {
@@ -89,7 +125,7 @@ function spawnElectronBuilder(extraArgs) {
   });
 }
 
-function findRecentZipArtifacts(releaseDir, buildStartMs) {
+export function findRecentZipArtifacts(releaseDir, buildStartMs) {
   if (!fs.existsSync(releaseDir)) {
     return [];
   }
@@ -115,6 +151,18 @@ function findRecentZipArtifacts(releaseDir, buildStartMs) {
 export function injectPortableMarkerIntoZip(zipPath) {
   if (process.platform !== 'win32') {
     throw new Error('injectPortableMarkerIntoZip requires Windows PowerShell');
+  }
+
+  let stat = null;
+  if (typeof zipPath === 'string' && zipPath.trim().length > 0) {
+    try {
+      stat = fs.statSync(zipPath);
+    } catch {
+      stat = null;
+    }
+  }
+  if (!stat || !stat.isFile()) {
+    throw new Error(`ZIP archive not found: ${String(zipPath)}`);
   }
 
   const psScript = [
@@ -162,6 +210,127 @@ export function injectPortableMarkerIntoZip(zipPath) {
   }
 }
 
+export async function terminateChildTree(child, options = {}) {
+  if (!isChildRunning(child)) {
+    return { killed: false, timedOut: false };
+  }
+
+  const signal = options.signal ?? 'SIGTERM';
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TERMINATE_TIMEOUT_MS;
+  const platform = options.platform ?? process.platform;
+
+  let onChildDone;
+  const childExitPromise = new Promise((resolve) => {
+    onChildDone = () => resolve();
+    child.once('exit', onChildDone);
+    child.once('error', onChildDone);
+  });
+
+  let taskkillProc = null;
+  let treeWaitPromise = childExitPromise;
+  let timer = null;
+  let timedOut = false;
+
+  try {
+    if (platform === 'win32' && typeof child.pid === 'number') {
+      const taskkillPromise = new Promise((resolve) => {
+        taskkillProc = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+
+        const finishTaskkill = (shouldFallback) => {
+          if (shouldFallback && isChildRunning(child)) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              resolve();
+              return;
+            }
+          }
+          resolve();
+        };
+
+        taskkillProc.once('error', () => finishTaskkill(true));
+        taskkillProc.once('close', (code) => finishTaskkill(code !== 0));
+      });
+
+      treeWaitPromise = Promise.all([taskkillPromise, childExitPromise]).then(() => undefined);
+    } else {
+      try {
+        child.kill(signal);
+      } catch {
+        return { killed: false, timedOut: false };
+      }
+    }
+
+    await Promise.race([
+      treeWaitPromise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          if (isChildRunning(child)) {
+            try {
+              child.kill('SIGKILL');
+            } catch {
+              timedOut = true;
+            }
+          }
+          if (isChildRunning(taskkillProc)) {
+            try {
+              taskkillProc.kill('SIGKILL');
+            } catch {
+              timedOut = true;
+            }
+          }
+          resolve();
+        }, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    child.off('exit', onChildDone);
+    child.off('error', onChildDone);
+  }
+
+  return { killed: true, timedOut };
+}
+
+export function createSignalTerminationHandler(options) {
+  const {
+    getActiveChild,
+    restoreSqlite,
+    exit = (code) => process.exit(code),
+    timeoutMs = DEFAULT_TERMINATE_TIMEOUT_MS,
+    platform = process.platform,
+    logError = (message, err) => console.error(message, err),
+  } = options;
+
+  let inFlight = null;
+
+  return (signal) => {
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const exitCode = signal === 'SIGINT' ? 130 : 143;
+    inFlight = (async () => {
+      await terminateChildTree(getActiveChild(), { signal, timeoutMs, platform });
+      try {
+        await restoreSqlite();
+      } catch (err) {
+        logError('Failed to restore better-sqlite3 after signal:', err);
+      }
+      exit(exitCode);
+    })();
+
+    return inFlight;
+  };
+}
+
 async function main() {
   const extraArgs = process.argv.slice(2);
   const hadBuildDir = fs.existsSync(SQLITE_BUILD_DIR);
@@ -169,6 +338,7 @@ async function main() {
   let backup = null;
   let cleanedUp = false;
   let activeChild = null;
+  let signalShutdownPromise = null;
 
   if (hadBuildDir && systemNodeLoadedBefore) {
     backup = createSqliteBackup();
@@ -189,7 +359,6 @@ async function main() {
           fs.renameSync(backup.movedNodePath, SQLITE_BINARY_PATH);
         }
       } else if (!hadBuildDir) {
-        // Restore prebuild-only state if electron-builder generated a local build/ directory.
         fs.rmSync(SQLITE_BUILD_DIR, { recursive: true, force: true });
         if (!canSystemNodeLoadSqlite()) {
           rebuildSqliteForSystemNode();
@@ -201,32 +370,26 @@ async function main() {
       if (backup) {
         fs.rmSync(backup.tempRoot, { recursive: true, force: true });
         if (backup.createdStagingDir) {
-          try {
-            if (fs.existsSync(STAGING_DIR) && fs.readdirSync(STAGING_DIR).length === 0) {
-              fs.rmdirSync(STAGING_DIR);
-            }
-          } catch {
-            // Leave .build intact if another process is using it.
-          }
+          removeDirIfEmpty(STAGING_DIR);
         }
       }
     }
   };
 
-  const handleTerminationSignal = (signal) => {
-    if (activeChild && activeChild.exitCode === null && activeChild.signalCode === null) {
-      activeChild.kill(signal);
-    }
-    try {
-      restoreSqlite();
-    } catch (err) {
-      console.error('Failed to restore better-sqlite3 after signal:', err);
-    }
-    process.exit(signal === 'SIGINT' ? 130 : 143);
+  const handleTerminationSignal = createSignalTerminationHandler({
+    getActiveChild: () => activeChild,
+    restoreSqlite,
+  });
+
+  const onSigint = () => {
+    signalShutdownPromise = handleTerminationSignal('SIGINT');
+  };
+  const onSigterm = () => {
+    signalShutdownPromise = handleTerminationSignal('SIGTERM');
   };
 
-  process.once('SIGINT', () => handleTerminationSignal('SIGINT'));
-  process.once('SIGTERM', () => handleTerminationSignal('SIGTERM'));
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
 
   let exitCode = 0;
   const buildStartMs = Date.now();
@@ -245,7 +408,13 @@ async function main() {
       });
     });
   } finally {
-    restoreSqlite();
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+    if (signalShutdownPromise) {
+      await signalShutdownPromise;
+    } else {
+      restoreSqlite();
+    }
   }
 
   if (!canSystemNodeLoadSqlite()) {
@@ -258,7 +427,6 @@ async function main() {
     process.exit(exitCode);
   }
 
-  // Inject `.portable` only into freshly built `.zip` archives; never touch `release/win-unpacked/`.
   const zipArtifacts = findRecentZipArtifacts(RELEASE_DIR, buildStartMs);
   for (const zipPath of zipArtifacts) {
     injectPortableMarkerIntoZip(zipPath);
@@ -266,10 +434,7 @@ async function main() {
   }
 }
 
-const isMain =
-  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-
-if (isMain) {
+if (isMainModule(import.meta.url)) {
   main().catch((err) => {
     console.error(err instanceof Error ? err.message : err);
     process.exit(1);

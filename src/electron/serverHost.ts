@@ -1,16 +1,25 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import type { AuthCompletedEvent } from '../server/app.js';
-import { readWriterLock } from '../server/lock.js';
+import { isProcessAlive, readWriterLock } from '../server/lock.js';
 import { computeDbFingerprint, resolveDbPath, resolveWriterLockPath } from '../server/paths.js';
 import { getDefaultServerPort, getDefaultWebDevUrl, isValidPort } from '../server/ports.js';
+
+export interface ServerHostExitEvent {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  error?: Error;
+}
 
 export interface StartServerHostOptions {
   isPackaged: boolean;
   homeDir: string;
   packageRoot: string;
   preferredPort?: number;
+  probeTimeoutMs?: number;
+  viteDevUrl?: string;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
+  onUnexpectedExit?: (event: ServerHostExitEvent) => void;
 }
 
 export interface ServerHostHandle {
@@ -38,26 +47,107 @@ interface AuthCompletedIpcMessage {
   payload: AuthCompletedEvent;
 }
 
-const PROBE_TIMEOUT_MS = 350;
+const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
+const DEFAULT_HTML_PROBE_TIMEOUT_MS = 2_000;
 const SPAWN_READY_TIMEOUT_MS = 15_000;
 const SPAWN_SHUTDOWN_TIMEOUT_MS = 5_000;
-const VITE_DEV_URL = `${getDefaultWebDevUrl()}/`;
+const DEFAULT_VITE_DEV_URL = `${getDefaultWebDevUrl()}/`;
 
-type BackendProbeResult =
+const UNREACHABLE_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EADDRNOTAVAIL',
+]);
+
+const TIMEOUT_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+export type BackendProbeResult =
   | { status: 'attach'; serverUrl: string }
   | { status: 'occupied' }
+  | { status: 'timeout' }
   | { status: 'free' };
 
-async function probeExistingBackend(
+function resolveProbeTimeoutMs(override: number | undefined, fallback: number): number {
+  if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
+    return Math.floor(override);
+  }
+  return fallback;
+}
+
+function classifyProbeFetchError(err: unknown): 'free' | 'timeout' | 'occupied' {
+  const queue: unknown[] = [err];
+  const seen = new Set<unknown>();
+  const codes: string[] = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) {
+      continue;
+    }
+    seen.add(current);
+
+    const record = current as {
+      name?: unknown;
+      code?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+
+    if (record.name === 'TimeoutError' || record.name === 'AbortError') {
+      return 'timeout';
+    }
+
+    if (typeof record.code === 'string') {
+      if (TIMEOUT_ERROR_CODES.has(record.code)) {
+        return 'timeout';
+      }
+      codes.push(record.code);
+    }
+
+    if (record.cause !== undefined) {
+      queue.push(record.cause);
+    }
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        queue.push(nested);
+      }
+    }
+  }
+
+  if (codes.length > 0 && codes.every((code) => UNREACHABLE_ERROR_CODES.has(code))) {
+    return 'free';
+  }
+
+  return 'occupied';
+}
+
+export function resolveHostDbPath(homeDir: string): string {
+  const envDbPath = process.env.TSUBASA_DB_PATH?.trim();
+  if (envDbPath) {
+    return envDbPath === ':memory:' ? ':memory:' : path.resolve(envDbPath);
+  }
+  return resolveDbPath(homeDir);
+}
+
+export async function probeExistingBackend(
   port: number,
-  expectedFingerprint: string
+  expectedFingerprint: string,
+  timeoutMs: number = DEFAULT_HEALTH_PROBE_TIMEOUT_MS
 ): Promise<BackendProbeResult> {
   const serverUrl = `http://127.0.0.1:${port}`;
+  const effectiveTimeoutMs = resolveProbeTimeoutMs(timeoutMs, DEFAULT_HEALTH_PROBE_TIMEOUT_MS);
   try {
     const res = await fetch(`${serverUrl}/api/health`, {
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { status: 'occupied' };
     }
     try {
@@ -65,45 +155,53 @@ async function probeExistingBackend(
       if (body.service === 'tsubasa-backend' && body.dbFingerprint === expectedFingerprint) {
         return { status: 'attach', serverUrl };
       }
-    } catch {
-      // Non-JSON response still indicates an active HTTP listener on this port.
+    } catch (err) {
+      if (classifyProbeFetchError(err) === 'timeout') {
+        return { status: 'timeout' };
+      }
     }
     return { status: 'occupied' };
-  } catch {
-    // No HTTP server responded on preferredPort.
-    return { status: 'free' };
+  } catch (err) {
+    return { status: classifyProbeFetchError(err) };
   }
 }
 
-async function isHtmlEndpointAvailable(url: string): Promise<boolean> {
+async function isHtmlEndpointAvailable(url: string, timeoutMs: number): Promise<boolean> {
   try {
     const res = await fetch(url, {
       method: 'GET',
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) {
-      return false;
-    }
     const contentType = res.headers.get('content-type') ?? '';
-    return contentType.toLowerCase().includes('text/html');
+    const available = res.ok && contentType.toLowerCase().includes('text/html');
+    await res.body?.cancel().catch(() => {});
+    return available;
   } catch {
     return false;
   }
 }
 
-async function resolveAttachedRendererUrl(serverUrl: string): Promise<string> {
+export async function resolveAttachedRendererUrl(
+  serverUrl: string,
+  options: {
+    viteDevUrl?: string;
+    probeTimeoutMs?: number;
+  } = {}
+): Promise<string> {
   const envRendererUrl = process.env.TSUBASA_RENDERER_URL?.trim();
   if (envRendererUrl) {
     return envRendererUrl;
   }
 
+  const timeoutMs = resolveProbeTimeoutMs(options.probeTimeoutMs, DEFAULT_HTML_PROBE_TIMEOUT_MS);
   const staticRootUrl = `${serverUrl}/`;
-  if (await isHtmlEndpointAvailable(staticRootUrl)) {
+  if (await isHtmlEndpointAvailable(staticRootUrl, timeoutMs)) {
     return staticRootUrl;
   }
 
-  if (await isHtmlEndpointAvailable(VITE_DEV_URL)) {
-    return VITE_DEV_URL;
+  const viteDevUrl = options.viteDevUrl?.trim() || DEFAULT_VITE_DEV_URL;
+  if (await isHtmlEndpointAvailable(viteDevUrl, timeoutMs)) {
+    return viteDevUrl;
   }
 
   return staticRootUrl;
@@ -175,6 +273,7 @@ async function startSpawnedDevServer(options: {
   staticDir: string;
   preferredPort: number;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
+  onUnexpectedExit?: (event: ServerHostExitEvent) => void;
 }): Promise<ServerHostHandle> {
   const serverEntryPath = path.join(options.packageRoot, 'dist', 'server', 'index.js');
   const child = spawn('node', [serverEntryPath], {
@@ -191,10 +290,52 @@ async function startSpawnedDevServer(options: {
     },
   });
 
+  let closing = false;
+  let unexpectedExitNotified = false;
   let closePromise: Promise<void> | null = null;
+
+  const notifyUnexpectedExit = (event: ServerHostExitEvent) => {
+    if (closing || unexpectedExitNotified) {
+      return;
+    }
+    unexpectedExitNotified = true;
+    const detail = event.error
+      ? `error=${event.error.message}`
+      : `code=${String(event.code)}, signal=${String(event.signal)}`;
+    console.error(`Spawned Tsubasa server exited unexpectedly (${detail}).`);
+    try {
+      options.onUnexpectedExit?.(event);
+    } catch {
+      return;
+    }
+  };
+
+  const onRuntimeError = (err: Error) => {
+    notifyUnexpectedExit({
+      code: child.exitCode,
+      signal: child.signalCode,
+      error: err,
+    });
+  };
+
+  let onMessage: ((msg: unknown) => void) | null = null;
+
+  const onRuntimeExit = (code: number | null, signal: NodeJS.Signals | null) => {
+    if (onMessage) {
+      child.off('message', onMessage);
+    }
+    notifyUnexpectedExit({ code, signal });
+  };
+
   const close = (): Promise<void> => {
+    closing = true;
     if (!closePromise) {
-      closePromise = shutdownSpawnedServer(child);
+      closePromise = shutdownSpawnedServer(child).finally(() => {
+        if (onMessage) {
+          child.off('message', onMessage);
+        }
+        child.off('exit', onRuntimeExit);
+      });
     }
     return closePromise;
   };
@@ -212,6 +353,9 @@ async function startSpawnedDevServer(options: {
       if (settled) return;
       settled = true;
       cleanupStartupListeners();
+      if (onMessage) {
+        child.off('message', onMessage);
+      }
       reject(new Error(`Failed to spawn Tsubasa server process: ${err.message}`));
     };
 
@@ -219,6 +363,9 @@ async function startSpawnedDevServer(options: {
       if (settled) return;
       settled = true;
       cleanupStartupListeners();
+      if (onMessage) {
+        child.off('message', onMessage);
+      }
       reject(
         new Error(
           `Tsubasa server process exited before ready (code=${String(code)}, signal=${String(signal)})`
@@ -234,10 +381,15 @@ async function startSpawnedDevServer(options: {
       reject(new Error('Timed out waiting for Tsubasa server startup'));
     }, SPAWN_READY_TIMEOUT_MS);
 
-    child.on('message', (msg: unknown) => {
+    onMessage = (msg: unknown) => {
       if (isServerReadyMessage(msg) && !settled) {
         settled = true;
         cleanupStartupListeners();
+        child.on('error', onRuntimeError);
+        child.once('exit', onRuntimeExit);
+        if (child.exitCode !== null || child.signalCode !== null) {
+          onRuntimeExit(child.exitCode, child.signalCode);
+        }
         resolve(msg);
         return;
       }
@@ -248,8 +400,9 @@ async function startSpawnedDevServer(options: {
           // Ignore renderer notification failures.
         }
       }
-    });
+    };
 
+    child.on('message', onMessage);
     child.once('error', onError);
     child.once('exit', onEarlyExit);
   });
@@ -266,11 +419,18 @@ async function startSpawnedDevServer(options: {
 
 export async function startServerHost(options: StartServerHostOptions): Promise<ServerHostHandle> {
   const preferredPort = options.preferredPort ?? getDefaultServerPort();
-  const expectedFingerprint = computeDbFingerprint(resolveDbPath(options.homeDir));
+  const probeTimeoutMs = resolveProbeTimeoutMs(
+    options.probeTimeoutMs,
+    DEFAULT_HEALTH_PROBE_TIMEOUT_MS
+  );
+  const expectedFingerprint = computeDbFingerprint(resolveHostDbPath(options.homeDir));
 
-  const probe = await probeExistingBackend(preferredPort, expectedFingerprint);
+  const probe = await probeExistingBackend(preferredPort, expectedFingerprint, probeTimeoutMs);
   if (probe.status === 'attach') {
-    const rendererUrl = await resolveAttachedRendererUrl(probe.serverUrl);
+    const rendererUrl = await resolveAttachedRendererUrl(probe.serverUrl, {
+      viteDevUrl: options.viteDevUrl,
+      probeTimeoutMs,
+    });
     return {
       mode: 'attached',
       port: preferredPort,
@@ -280,11 +440,23 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
     };
   }
 
-  const lockPort = readWriterLock(resolveWriterLockPath(options.homeDir))?.port;
+  const lock = readWriterLock(resolveWriterLockPath(options.homeDir));
+  const lockPort = lock?.port;
+  const lockHolderAlive = lock ? isProcessAlive(lock.pid) : false;
+
+  if (probe.status === 'timeout' && lock && lockHolderAlive && lockPort === preferredPort) {
+    throw new Error(
+      `Timed out probing existing Tsubasa server at http://127.0.0.1:${preferredPort} (pid ${lock.pid})`
+    );
+  }
+
   if (isValidPort(lockPort) && lockPort !== preferredPort) {
-    const lockProbe = await probeExistingBackend(lockPort, expectedFingerprint);
+    const lockProbe = await probeExistingBackend(lockPort, expectedFingerprint, probeTimeoutMs);
     if (lockProbe.status === 'attach') {
-      const rendererUrl = await resolveAttachedRendererUrl(lockProbe.serverUrl);
+      const rendererUrl = await resolveAttachedRendererUrl(lockProbe.serverUrl, {
+        viteDevUrl: options.viteDevUrl,
+        probeTimeoutMs,
+      });
       return {
         mode: 'attached',
         port: lockPort,
@@ -293,9 +465,14 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
         close: async () => {},
       };
     }
+    if (lockProbe.status === 'timeout' && lock && lockHolderAlive) {
+      throw new Error(
+        `Timed out probing existing Tsubasa server at http://127.0.0.1:${lockPort} (pid ${lock.pid})`
+      );
+    }
   }
 
-  const bindPort = probe.status === 'occupied' ? 0 : preferredPort;
+  const bindPort = probe.status === 'free' ? preferredPort : 0;
   const staticDir = path.join(options.packageRoot, 'dist');
 
   if (options.isPackaged) {
@@ -325,5 +502,6 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
     staticDir,
     preferredPort: bindPort,
     onAuthCompleted: options.onAuthCompleted,
+    onUnexpectedExit: options.onUnexpectedExit,
   });
 }
