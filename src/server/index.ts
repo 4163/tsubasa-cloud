@@ -105,7 +105,6 @@ export async function startTsubasaServer(
         typeof import('./db/init.js'),
         typeof import('./app.js'),
         typeof import('./drive/index.js'),
-        typeof import('./drive/importDrive.js'),
       ]
     | undefined;
 
@@ -117,7 +116,6 @@ export async function startTsubasaServer(
       import('./db/init.js'),
       import('./app.js'),
       import('./drive/index.js'),
-      import('./drive/importDrive.js'),
     ]);
   } catch (err) {
     process.off('exit', onProcessExit);
@@ -129,8 +127,7 @@ export async function startTsubasaServer(
     { sqlite },
     { initializeDatabase },
     { createApp },
-    { authPool, hydratePool1Startup, stopOutboxWorker },
-    { recoverOrphanedTransferJobsOnStartup },
+    { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup },
   ] = loadedModules;
 
   const cleanupResources = () => {

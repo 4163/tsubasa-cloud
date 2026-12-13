@@ -3,22 +3,19 @@ import {
   planCrossPoolMove,
   startCrossPoolMove,
   type CrossPoolMoveTarget,
-} from '../drive/crossPoolMove.js';
-import {
   planImportDrive,
   startImportDrive,
   type ImportDriveConflictMode,
   type ImportDriveMode,
-} from '../drive/importDrive.js';
-import { clearSourceTokens, listCachedSourceTokens } from '../drive/sourceAuth.js';
-import {
+  clearSourceTokens,
+  listCachedSourceTokens,
   initChunkedResumableUpload,
   probeOrResumeUploadJob,
   uploadResumableChunk,
   type ResumableUploadConflictMode,
-} from '../drive/resumableUpload.js';
-import type { MoveConflictMode } from '../drive/operationsMovePlan.js';
-import { isSharePoolId } from '../drive/poolRegistry.js';
+  type MoveConflictMode,
+  isSharePoolId,
+} from '../drive/index.js';
 import {
   planDryRunUpload,
   type UploadPlanCandidateItem,

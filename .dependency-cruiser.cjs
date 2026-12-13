@@ -178,6 +178,232 @@ module.exports = {
         path: '^src/server/',
       },
     },
+    {
+      name: 'no-drive-core-upward',
+      severity: 'error',
+      comment: 'drive/core/ is the L0 foundation and must not import higher drive domains.',
+      from: {
+        path: '^src/server/drive/core/',
+      },
+      to: {
+        path: '^src/server/drive/(outbox|accounts|operations|discrepancies|sync|transfers|share|jobs)/',
+      },
+    },
+    {
+      name: 'no-drive-outbox-upward',
+      severity: 'error',
+      comment: 'drive/outbox/ (L1) may import only drive/core/ and drive/outbox/.',
+      from: {
+        path: '^src/server/drive/outbox/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core|outbox)/',
+      },
+    },
+    {
+      name: 'no-drive-accounts-forbidden',
+      severity: 'error',
+      comment: 'drive/accounts/ (L2) may import only drive/core/, drive/accounts/, and drive/outbox/queue.ts.',
+      from: {
+        path: '^src/server/drive/accounts/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|accounts/|outbox/queue\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-operations-forbidden',
+      severity: 'error',
+      comment: 'drive/operations/ (L2) may import only drive/core/, drive/outbox/, and drive/operations/.',
+      from: {
+        path: '^src/server/drive/operations/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core|outbox|operations)/',
+      },
+    },
+    {
+      name: 'no-drive-discrepancies-forbidden',
+      severity: 'error',
+      comment: 'drive/discrepancies/ (L3) may import only drive/core/, drive/outbox/, drive/operations/db.ts, and drive/discrepancies/.',
+      from: {
+        path: '^src/server/drive/discrepancies/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|outbox/|discrepancies/|operations/db\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-discrepancy-cache-deps',
+      severity: 'error',
+      comment: 'drive/discrepancies/cache.ts may import only drive/discrepancies/types.ts within drive/ to keep the graph acyclic.',
+      from: {
+        path: '^src/server/drive/discrepancies/cache\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/discrepancies/types\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-sync-forbidden',
+      severity: 'error',
+      comment: 'drive/sync/ (L4) may import only drive/core/, drive/outbox/, drive/accounts/, drive/discrepancies/cache.ts, and drive/sync/.',
+      from: {
+        path: '^src/server/drive/sync/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|outbox/|accounts/|sync/|discrepancies/cache\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-transfers-forbidden',
+      severity: 'error',
+      comment: 'drive/transfers/ (L4) may import only drive/core/, drive/outbox/, drive/operations/db.ts, and drive/transfers/.',
+      from: {
+        path: '^src/server/drive/transfers/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|outbox/|transfers/|operations/db\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-share-forbidden',
+      severity: 'error',
+      comment: 'drive/share/ (L4) may import only drive/core/, drive/outbox/, drive/accounts/, drive/operations/db.ts, and drive/share/.',
+      from: {
+        path: '^src/server/drive/share/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|outbox/|accounts/|share/|operations/db\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-jobs-forbidden',
+      severity: 'error',
+      comment: 'drive/jobs/ (L5) may import only drive/core/, drive/outbox/, drive/operations/db.ts, drive/discrepancies/cache.ts, and allowed drive/jobs/ helpers.',
+      from: {
+        path: '^src/server/drive/jobs/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(core/|outbox/|jobs/|operations/db\\.ts$|discrepancies/cache\\.ts$)',
+      },
+    },
+    {
+      name: 'no-drive-jobs-leaf-siblings',
+      severity: 'error',
+      comment: 'drive/jobs/ leaf helpers and planners must not import sibling job modules.',
+      from: {
+        path: '^src/server/drive/jobs/(helpers|evacuatePlan|crossPoolMovePlan|importDriveScan|importDriveStream)\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/jobs/',
+      },
+    },
+    {
+      name: 'no-drive-jobs-rebalance-recovery-siblings',
+      severity: 'error',
+      comment: 'rebalance.ts and recovery.ts may import only drive/jobs/helpers.ts within drive/jobs/.',
+      from: {
+        path: '^src/server/drive/jobs/(rebalance|recovery)\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/jobs/',
+        pathNot: '^src/server/drive/jobs/helpers\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-jobs-evacuate-siblings',
+      severity: 'error',
+      comment: 'accountEvacuate.ts may import only helpers.ts and evacuatePlan.ts within drive/jobs/.',
+      from: {
+        path: '^src/server/drive/jobs/accountEvacuate\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/jobs/',
+        pathNot: '^src/server/drive/jobs/(helpers|evacuatePlan)\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-jobs-cross-pool-siblings',
+      severity: 'error',
+      comment: 'crossPoolMove.ts may import only helpers.ts and crossPoolMovePlan.ts within drive/jobs/.',
+      from: {
+        path: '^src/server/drive/jobs/crossPoolMove\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/jobs/',
+        pathNot: '^src/server/drive/jobs/(helpers|crossPoolMovePlan)\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-jobs-import-siblings',
+      severity: 'error',
+      comment: 'importDrive.ts may import only helpers.ts, importDriveScan.ts, and importDriveStream.ts within drive/jobs/.',
+      from: {
+        path: '^src/server/drive/jobs/importDrive\\.ts$',
+      },
+      to: {
+        path: '^src/server/drive/jobs/',
+        pathNot: '^src/server/drive/jobs/(helpers|importDriveScan|importDriveStream)\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-subfolders-to-root-facade',
+      severity: 'error',
+      comment: 'Drive domain subfolders must not import drive/index.ts or drive/debugState.ts.',
+      from: {
+        path: '^src/server/drive/(core|outbox|accounts|operations|discrepancies|sync|transfers|share|jobs)/',
+      },
+      to: {
+        path: '^src/server/drive/(index|debugState)\\.ts$',
+      },
+    },
+    {
+      name: 'no-external-drive-deep-imports',
+      severity: 'error',
+      comment: 'Import Drive capabilities through src/server/drive/index.ts rather than domain subfolders.',
+      from: {
+        path: '^src/',
+        pathNot: '^(src/server/drive/|src/cli/transport\\.ts$|src/cli/commands/auth\\.ts$)',
+      },
+      to: {
+        path: '^src/server/drive/',
+        pathNot: '^src/server/drive/(index|debugState)\\.ts$',
+      },
+    },
+    {
+      name: 'no-external-drive-debug-state',
+      severity: 'error',
+      comment: 'Only src/server/routes/debug.ts may import src/server/drive/debugState.ts.',
+      from: {
+        path: '^src/',
+        pathNot: '^(src/server/drive/|src/server/routes/debug\\.ts$)',
+      },
+      to: {
+        path: '^src/server/drive/debugState\\.ts$',
+      },
+    },
+    {
+      name: 'no-drive-circular',
+      severity: 'error',
+      comment: 'src/server/drive/ must remain strictly acyclic.',
+      from: {
+        path: '^src/server/drive/',
+      },
+      to: {
+        path: '^src/server/drive/',
+        circular: true,
+      },
+    },
   ],
   options: {
     doNotFollow: {

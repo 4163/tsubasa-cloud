@@ -7,11 +7,11 @@ import {
   buildDriveUploadFilesUrl,
   createDriveClient,
   createOAuth2Client,
-} from '../../src/server/drive/endpoint.js';
+} from '../../src/server/drive/core/endpoint.js';
 import {
   getDriveRetryErrorLogSnapshot,
   withDriveRetry,
-} from '../../src/server/drive/errors.js';
+} from '../../src/server/drive/core/errors.js';
 import {
   canonicalizePathForFingerprint,
   getPackageRootDir,
@@ -811,12 +811,12 @@ describe('FakeDriveServer protocol and control API', () => {
 describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/debug/state', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
-  let extractEmailFromIdToken: typeof import('../../src/server/drive/auth.js').extractEmailFromIdToken;
-  let verifyDesktopAppClientId: typeof import('../../src/server/drive/auth.js').verifyDesktopAppClientId;
+  let extractEmailFromIdToken: typeof import('../../src/server/drive/core/auth.js').extractEmailFromIdToken;
+  let verifyDesktopAppClientId: typeof import('../../src/server/drive/core/auth.js').verifyDesktopAppClientId;
   let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
-  let markAccountSyncError: typeof import('../../src/server/drive/client.js').markAccountSyncError;
-  let setCachedRemoteFolder: typeof import('../../src/server/drive/mirror.js').setCachedRemoteFolder;
+  let markAccountSyncError: typeof import('../../src/server/drive/core/client.js').markAccountSyncError;
+  let setCachedRemoteFolder: typeof import('../../src/server/drive/core/mirror.js').setCachedRemoteFolder;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -838,10 +838,10 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
     );
 
     const [authMod, debugStateMod, clientMod, mirrorMod] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/client.js'),
-      import('../../src/server/drive/mirror.js'),
+      import('../../src/server/drive/core/client.js'),
+      import('../../src/server/drive/core/mirror.js'),
     ]);
     extractEmailFromIdToken = authMod.extractEmailFromIdToken;
     verifyDesktopAppClientId = authMod.verifyDesktopAppClientId;

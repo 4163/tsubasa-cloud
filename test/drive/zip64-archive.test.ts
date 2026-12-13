@@ -147,18 +147,18 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
-  let createDownloadArchiveTicket: typeof import('../../src/server/drive/downloadArchive.js').createDownloadArchiveTicket;
-  let getDownloadArchiveTicket: typeof import('../../src/server/drive/downloadArchive.js').getDownloadArchiveTicket;
-  let openDownloadArchiveStream: typeof import('../../src/server/drive/downloadArchive.js').openDownloadArchiveStream;
-  let calculateZipLayout: typeof import('../../src/server/drive/zipStream.js').calculateZipLayout;
-  let createStreamingZip: typeof import('../../src/server/drive/zipStream.js').createStreamingZip;
-  let buildLocalFileHeader: typeof import('../../src/server/drive/zipStream.js').buildLocalFileHeader;
-  let buildDataDescriptor: typeof import('../../src/server/drive/zipStream.js').buildDataDescriptor;
-  let buildCentralDirectoryHeader: typeof import('../../src/server/drive/zipStream.js').buildCentralDirectoryHeader;
-  let buildEndRecords: typeof import('../../src/server/drive/zipStream.js').buildEndRecords;
+  let createDownloadArchiveTicket: typeof import('../../src/server/drive/transfers/downloadArchive.js').createDownloadArchiveTicket;
+  let getDownloadArchiveTicket: typeof import('../../src/server/drive/transfers/downloadArchive.js').getDownloadArchiveTicket;
+  let openDownloadArchiveStream: typeof import('../../src/server/drive/transfers/downloadArchive.js').openDownloadArchiveStream;
+  let calculateZipLayout: typeof import('../../src/server/drive/transfers/zipStream.js').calculateZipLayout;
+  let createStreamingZip: typeof import('../../src/server/drive/transfers/zipStream.js').createStreamingZip;
+  let buildLocalFileHeader: typeof import('../../src/server/drive/transfers/zipStream.js').buildLocalFileHeader;
+  let buildDataDescriptor: typeof import('../../src/server/drive/transfers/zipStream.js').buildDataDescriptor;
+  let buildCentralDirectoryHeader: typeof import('../../src/server/drive/transfers/zipStream.js').buildCentralDirectoryHeader;
+  let buildEndRecords: typeof import('../../src/server/drive/transfers/zipStream.js').buildEndRecords;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -171,10 +171,10 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     });
 
     const [authMod, debugMod, archiveMod, zipMod] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/downloadArchive.js'),
-      import('../../src/server/drive/zipStream.js'),
+      import('../../src/server/drive/transfers/downloadArchive.js'),
+      import('../../src/server/drive/transfers/zipStream.js'),
     ]);
 
     authPool = authMod.authPool;

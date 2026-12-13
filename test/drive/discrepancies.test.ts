@@ -36,22 +36,22 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let MAX_SINGLE_FILE_BYTES: number;
-  let ItemConflictError: typeof import('../../src/server/drive/errors.js').ItemConflictError;
-  let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/sync.js').pendingAppPropertyDriveIds;
-  let discrepancyCache: typeof import('../../src/server/drive/discrepancyCache.js').discrepancyCache;
-  let driveFileParentsCache: typeof import('../../src/server/drive/discrepancyCache.js').driveFileParentsCache;
-  let scanAccountDiscrepancies: typeof import('../../src/server/drive/detectorScan.js').scanAccountDiscrepancies;
-  let acceptExternalFile: typeof import('../../src/server/drive/detector.js').acceptExternalFile;
-  let ejectFileToDriveRoot: typeof import('../../src/server/drive/detector.js').ejectFileToDriveRoot;
-  let resolvePathConflict: typeof import('../../src/server/drive/detectorConflicts.js').resolvePathConflict;
-  let resolvePathConflictsBatch: typeof import('../../src/server/drive/detectorConflicts.js').resolvePathConflictsBatch;
-  let executeStreamingUpload: typeof import('../../src/server/drive/transfer.js').executeStreamingUpload;
-  let drainOutbox: typeof import('../../src/server/drive/outbox.js').drainOutbox;
-  let stopOutboxWorker: typeof import('../../src/server/drive/outbox.js').stopOutboxWorker;
-  let startOutboxWorker: typeof import('../../src/server/drive/outbox.js').startOutboxWorker;
+  let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
+  let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/core/localIndex.js').pendingAppPropertyDriveIds;
+  let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
+  let driveFileParentsCache: typeof import('../../src/server/drive/discrepancies/cache.js').driveFileParentsCache;
+  let scanAccountDiscrepancies: typeof import('../../src/server/drive/discrepancies/scan.js').scanAccountDiscrepancies;
+  let acceptExternalFile: typeof import('../../src/server/drive/discrepancies/actions.js').acceptExternalFile;
+  let ejectFileToDriveRoot: typeof import('../../src/server/drive/discrepancies/actions.js').ejectFileToDriveRoot;
+  let resolvePathConflict: typeof import('../../src/server/drive/discrepancies/conflicts.js').resolvePathConflict;
+  let resolvePathConflictsBatch: typeof import('../../src/server/drive/discrepancies/conflicts.js').resolvePathConflictsBatch;
+  let executeStreamingUpload: typeof import('../../src/server/drive/transfers/streaming.js').executeStreamingUpload;
+  let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
+  let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
+  let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -76,17 +76,17 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       transferMod,
       outboxMod,
     ] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
       import('../../src/server/storage/index.js'),
-      import('../../src/server/drive/errors.js'),
-      import('../../src/server/drive/sync.js'),
-      import('../../src/server/drive/discrepancyCache.js'),
-      import('../../src/server/drive/detectorScan.js'),
-      import('../../src/server/drive/detector.js'),
-      import('../../src/server/drive/detectorConflicts.js'),
-      import('../../src/server/drive/transfer.js'),
-      import('../../src/server/drive/outbox.js'),
+      import('../../src/server/drive/core/errors.js'),
+      import('../../src/server/drive/core/localIndex.js'),
+      import('../../src/server/drive/discrepancies/cache.js'),
+      import('../../src/server/drive/discrepancies/scan.js'),
+      import('../../src/server/drive/discrepancies/actions.js'),
+      import('../../src/server/drive/discrepancies/conflicts.js'),
+      import('../../src/server/drive/transfers/streaming.js'),
+      import('../../src/server/drive/outbox/worker.js'),
     ]);
 
     authPool = authMod.authPool;

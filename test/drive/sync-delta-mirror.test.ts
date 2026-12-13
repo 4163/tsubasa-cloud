@@ -16,25 +16,25 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
   let fakeDrive: FakeDriveServer;
 
   let getPoolRevision: typeof import('../../src/server/db/index.js').getPoolRevision;
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
-  let getDriveClient: typeof import('../../src/server/drive/client.js').getDriveClient;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
+  let getDriveClient: typeof import('../../src/server/drive/core/client.js').getDriveClient;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
-  let runColdReconciliation: typeof import('../../src/server/drive/sync.js').runColdReconciliation;
-  let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/sync.js').pendingAppPropertyDriveIds;
-  let runIncrementalSync: typeof import('../../src/server/drive/delta.js').runIncrementalSync;
-  let ensureRemoteFolderHierarchy: typeof import('../../src/server/drive/mirror.js').ensureRemoteFolderHierarchy;
-  let setCachedRemoteFolder: typeof import('../../src/server/drive/mirror.js').setCachedRemoteFolder;
-  let getCachedVirtualPathByDriveId: typeof import('../../src/server/drive/mirror.js').getCachedVirtualPathByDriveId;
-  let evictRemoteFolderByDriveId: typeof import('../../src/server/drive/mirror.js').evictRemoteFolderByDriveId;
-  let clearRemoteFolderCache: typeof import('../../src/server/drive/mirror.js').clearRemoteFolderCache;
-  let getRemoteFolderCacheDebugSnapshot: typeof import('../../src/server/drive/mirror.js').getRemoteFolderCacheDebugSnapshot;
-  let executeStreamingUpload: typeof import('../../src/server/drive/transfer.js').executeStreamingUpload;
-  let drainOutbox: typeof import('../../src/server/drive/outbox.js').drainOutbox;
-  let startOutboxWorker: typeof import('../../src/server/drive/outbox.js').startOutboxWorker;
-  let stopOutboxWorker: typeof import('../../src/server/drive/outbox.js').stopOutboxWorker;
-  let insertOutboxEntries: typeof import('../../src/server/drive/outboxQueue.js').insertOutboxEntries;
-  let discrepancyCache: typeof import('../../src/server/drive/discrepancyCache.js').discrepancyCache;
-  let getCachedDiscrepancyReport: typeof import('../../src/server/drive/discrepancyCache.js').getCachedDiscrepancyReport;
+  let runColdReconciliation: typeof import('../../src/server/drive/sync/cold.js').runColdReconciliation;
+  let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/core/localIndex.js').pendingAppPropertyDriveIds;
+  let runIncrementalSync: typeof import('../../src/server/drive/sync/delta.js').runIncrementalSync;
+  let ensureRemoteFolderHierarchy: typeof import('../../src/server/drive/core/mirror.js').ensureRemoteFolderHierarchy;
+  let setCachedRemoteFolder: typeof import('../../src/server/drive/core/mirror.js').setCachedRemoteFolder;
+  let getCachedVirtualPathByDriveId: typeof import('../../src/server/drive/core/mirror.js').getCachedVirtualPathByDriveId;
+  let evictRemoteFolderByDriveId: typeof import('../../src/server/drive/core/mirror.js').evictRemoteFolderByDriveId;
+  let clearRemoteFolderCache: typeof import('../../src/server/drive/core/mirror.js').clearRemoteFolderCache;
+  let getRemoteFolderCacheDebugSnapshot: typeof import('../../src/server/drive/core/mirror.js').getRemoteFolderCacheDebugSnapshot;
+  let executeStreamingUpload: typeof import('../../src/server/drive/transfers/streaming.js').executeStreamingUpload;
+  let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
+  let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
+  let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
+  let insertOutboxEntries: typeof import('../../src/server/drive/outbox/queue.js').insertOutboxEntries;
+  let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
+  let getCachedDiscrepancyReport: typeof import('../../src/server/drive/discrepancies/cache.js').getCachedDiscrepancyReport;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -51,6 +51,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       authMod,
       clientMod,
       debugMod,
+      localIndexMod,
       syncMod,
       deltaMod,
       mirrorMod,
@@ -60,16 +61,17 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       cacheMod,
     ] = await Promise.all([
       import('../../src/server/db/index.js'),
-      import('../../src/server/drive/auth.js'),
-      import('../../src/server/drive/client.js'),
+      import('../../src/server/drive/core/auth.js'),
+      import('../../src/server/drive/core/client.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/sync.js'),
-      import('../../src/server/drive/delta.js'),
-      import('../../src/server/drive/mirror.js'),
-      import('../../src/server/drive/transfer.js'),
-      import('../../src/server/drive/outbox.js'),
-      import('../../src/server/drive/outboxQueue.js'),
-      import('../../src/server/drive/discrepancyCache.js'),
+      import('../../src/server/drive/core/localIndex.js'),
+      import('../../src/server/drive/sync/cold.js'),
+      import('../../src/server/drive/sync/delta.js'),
+      import('../../src/server/drive/core/mirror.js'),
+      import('../../src/server/drive/transfers/streaming.js'),
+      import('../../src/server/drive/outbox/worker.js'),
+      import('../../src/server/drive/outbox/queue.js'),
+      import('../../src/server/drive/discrepancies/cache.js'),
     ]);
 
     getPoolRevision = dbMod.getPoolRevision;
@@ -77,7 +79,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     getDriveClient = clientMod.getDriveClient;
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
     runColdReconciliation = syncMod.runColdReconciliation;
-    pendingAppPropertyDriveIds = syncMod.pendingAppPropertyDriveIds;
+    pendingAppPropertyDriveIds = localIndexMod.pendingAppPropertyDriveIds;
     runIncrementalSync = deltaMod.runIncrementalSync;
     ensureRemoteFolderHierarchy = mirrorMod.ensureRemoteFolderHierarchy;
     setCachedRemoteFolder = mirrorMod.setCachedRemoteFolder;

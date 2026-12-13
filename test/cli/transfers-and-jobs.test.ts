@@ -63,10 +63,10 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   let server: StartedTsubasaServer;
   let workDir: string;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
-  let getSourceTokenCacheKey: typeof import('../../src/server/drive/sourceAuth.js').getSourceTokenCacheKey;
-  let getSourceTokenPath: typeof import('../../src/server/drive/sourceAuth.js').getSourceTokenPath;
+  let getSourceTokenCacheKey: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenCacheKey;
+  let getSourceTokenPath: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenPath;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -79,9 +79,9 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     });
 
     const [authMod, debugMod, sourceAuthMod] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/sourceAuth.js'),
+      import('../../src/server/drive/core/sourceAuth.js'),
     ]);
 
     authPool = authMod.authPool;

@@ -2,12 +2,12 @@ import { Hono } from 'hono';
 import { validator } from 'hono/validator';
 import { validatePoolSlug } from '../../shared/poolSlug.js';
 import { bumpPoolRevision } from '../db/index.js';
-import { getPoolDriveFolderName } from '../drive/index.js';
 import {
+  getPoolDriveFolderName,
   executeAutoRebalance,
   planAccountRebalance,
   type RebalanceOperationResult,
-} from '../drive/rebalance.js';
+} from '../drive/index.js';
 import { invalidatePooledStorageOverview } from '../storage/quota.js';
 import {
   createPool,

@@ -15,23 +15,23 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
-  let enqueueDriveOutbox: typeof import('../../src/server/drive/outbox.js').enqueueDriveOutbox;
-  let drainOutbox: typeof import('../../src/server/drive/outbox.js').drainOutbox;
-  let getMaxOutboxId: typeof import('../../src/server/drive/outbox.js').getMaxOutboxId;
-  let runDrainCycle: typeof import('../../src/server/drive/outbox.js').runDrainCycle;
-  let startOutboxWorker: typeof import('../../src/server/drive/outbox.js').startOutboxWorker;
-  let stopOutboxWorker: typeof import('../../src/server/drive/outbox.js').stopOutboxWorker;
-  let drainOutboxForAccount: typeof import('../../src/server/drive/outboxQueue.js').drainOutboxForAccount;
-  let getBlockedOutboxTargetsSnapshot: typeof import('../../src/server/drive/outboxQueue.js').getBlockedOutboxTargetsSnapshot;
-  let getPendingDriveSyncDriveIds: typeof import('../../src/server/drive/outboxQueue.js').getPendingDriveSyncDriveIds;
-  let insertOutboxEntries: typeof import('../../src/server/drive/outboxQueue.js').insertOutboxEntries;
+  let enqueueDriveOutbox: typeof import('../../src/server/drive/outbox/worker.js').enqueueDriveOutbox;
+  let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
+  let getMaxOutboxId: typeof import('../../src/server/drive/outbox/worker.js').getMaxOutboxId;
+  let runDrainCycle: typeof import('../../src/server/drive/outbox/worker.js').runDrainCycle;
+  let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
+  let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
+  let drainOutboxForAccount: typeof import('../../src/server/drive/outbox/queue.js').drainOutboxForAccount;
+  let getBlockedOutboxTargetsSnapshot: typeof import('../../src/server/drive/outbox/queue.js').getBlockedOutboxTargetsSnapshot;
+  let getPendingDriveSyncDriveIds: typeof import('../../src/server/drive/outbox/queue.js').getPendingDriveSyncDriveIds;
+  let insertOutboxEntries: typeof import('../../src/server/drive/outbox/queue.js').insertOutboxEntries;
   let MAX_OUTBOX_ATTEMPTS: number;
-  let selectNextReadyForAccount: typeof import('../../src/server/drive/outboxQueue.js').selectNextReadyForAccount;
-  let moveItems: typeof import('../../src/server/drive/operationsMove.js').moveItems;
-  let trashFile: typeof import('../../src/server/drive/trash.js').trashFile;
+  let selectNextReadyForAccount: typeof import('../../src/server/drive/outbox/queue.js').selectNextReadyForAccount;
+  let moveItems: typeof import('../../src/server/drive/operations/move.js').moveItems;
+  let trashFile: typeof import('../../src/server/drive/operations/trash.js').trashFile;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -44,12 +44,12 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     });
 
     const [authMod, debugMod, outboxMod, outboxQueueMod, moveMod, trashMod] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/outbox.js'),
-      import('../../src/server/drive/outboxQueue.js'),
-      import('../../src/server/drive/operationsMove.js'),
-      import('../../src/server/drive/trash.js'),
+      import('../../src/server/drive/outbox/worker.js'),
+      import('../../src/server/drive/outbox/queue.js'),
+      import('../../src/server/drive/operations/move.js'),
+      import('../../src/server/drive/operations/trash.js'),
     ]);
 
     authPool = authMod.authPool;

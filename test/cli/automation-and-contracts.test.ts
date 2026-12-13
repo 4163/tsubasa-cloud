@@ -90,7 +90,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
   let resetDriveRuntimeStateForTests: () => void;
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   const extraDirs: string[] = [];
 
   function allocTempDir(prefix: string): string {
@@ -109,7 +109,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     });
     const [debugMod, authMod] = await Promise.all([
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
     ]);
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
     authPool = authMod.authPool;

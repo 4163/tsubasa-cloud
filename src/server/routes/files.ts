@@ -11,11 +11,9 @@ import {
   ItemNotFoundError,
   formatFolderId,
   isSharePoolId,
-} from '../drive/index.js';
-import {
   executeVerifiedSmallUpload,
   UploadIntegrityError,
-} from '../drive/resumableUpload.js';
+} from '../drive/index.js';
 import {
   findActiveFileDownloadCandidate,
   findCatalogItems,

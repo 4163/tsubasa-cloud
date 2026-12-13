@@ -1,95 +1,97 @@
 import { sqlite } from '../db/index.js';
 import {
-  getAccountEvacuateDebugSnapshot,
-  resetAccountEvacuateStateForTests,
-} from './accountEvacuate.js';
-import {
   getAuthPoolDebugSnapshot,
   resetAuthPoolForTests,
   type AuthPoolDebugSnapshot,
-} from './auth.js';
+} from './core/auth.js';
 import {
   getActiveBackgroundJobsSnapshot,
   resetBackgroundJobsForTests,
   type BackgroundJobDebugSummary,
-} from './backgroundJobs.js';
+} from './core/backgroundJobs.js';
 import {
   getLastSyncErrorsSnapshot,
   resetClientStateForTests,
   type AccountSyncErrorEntry,
-} from './client.js';
-import {
-  getCrossPoolMoveDebugSnapshot,
-  resetCrossPoolMoveStateForTests,
-} from './crossPoolMove.js';
-import {
-  getInFlightIncrementalSyncAccountsSnapshot,
-  resetDeltaSyncStateForTests,
-} from './delta.js';
-import { resetDetectorScanStmtsForTests } from './detectorScan.js';
-import {
-  getDiscrepancyCacheDebugSnapshot,
-  resetDiscrepancyCacheStateForTests,
-  type DiscrepancyCacheDebugSnapshot,
-} from './discrepancyCache.js';
-import {
-  getDownloadArchiveDebugSnapshot,
-  resetDownloadArchiveStateForTests,
-  type DownloadArchiveDebugSnapshot,
-} from './downloadArchive.js';
+} from './core/client.js';
 import {
   getDriveRetryErrorLogSnapshot,
   resetDriveRetryErrorLogForTests,
   type DriveRetryErrorEvent,
-} from './errors.js';
+} from './core/errors.js';
 import {
-  getImportDriveDebugSnapshot,
-  resetImportDriveStateForTests,
-} from './importDrive.js';
+  getInFlightUploadPathsSnapshot,
+  getPendingAppPropertyDriveIdsSnapshot,
+  resetLocalIndexStateForTests,
+} from './core/localIndex.js';
 import {
   getRemoteFolderCacheDebugSnapshot,
   resetRemoteFolderCacheForTests,
   type RemoteFolderCacheDebugSnapshot,
-} from './mirror.js';
-import { resetOperationsDbStmtsForTests } from './operationsDb.js';
+} from './core/mirror.js';
 import {
-  getOutboxDebugSnapshot,
-  resetOutboxStateForTests,
-  type OutboxDebugSnapshot,
-} from './outbox.js';
+  getInFlightRootFolderAccountsSnapshot,
+  resetRemoteTreeStateForTests,
+} from './core/remoteTree.js';
+import {
+  getDiscrepancyCacheDebugSnapshot,
+  resetDiscrepancyCacheStateForTests,
+  type DiscrepancyCacheDebugSnapshot,
+} from './discrepancies/cache.js';
+import { resetDiscrepancyIndexingStmtsForTests } from './discrepancies/indexing.js';
+import { resetDiscrepancyScanStmtsForTests } from './discrepancies/scan.js';
+import {
+  getAccountEvacuateDebugSnapshot,
+  resetAccountEvacuateStateForTests,
+} from './jobs/accountEvacuate.js';
+import {
+  getCrossPoolMoveDebugSnapshot,
+  resetCrossPoolMoveStateForTests,
+} from './jobs/crossPoolMove.js';
+import {
+  getImportDriveDebugSnapshot,
+  resetImportDriveStateForTests,
+} from './jobs/importDrive.js';
+import {
+  getActiveRebalanceAccountsSnapshot,
+  resetRebalanceStateForTests,
+} from './jobs/rebalance.js';
+import { resetOperationsDbStmtsForTests } from './operations/db.js';
 import {
   getPendingDriveSyncSummary,
   resetOutboxQueueStateForTests,
   type PendingDriveSyncSummary,
-} from './outboxQueue.js';
+} from './outbox/queue.js';
 import {
-  getInFlightPoolSyncAccountsSnapshot,
-  resetPoolSyncStateForTests,
-} from './poolSync.js';
-import {
-  getActiveRebalanceAccountsSnapshot,
-  resetRebalanceStateForTests,
-} from './rebalance.js';
-import {
-  getInFlightRootFolderAccountsSnapshot,
-  resetRemoteTreeStateForTests,
-} from './remoteTree.js';
-import {
-  getResumableUploadDebugSnapshot,
-  resetResumableUploadStateForTests,
-} from './resumableUpload.js';
+  getOutboxDebugSnapshot,
+  resetOutboxStateForTests,
+  type OutboxDebugSnapshot,
+} from './outbox/worker.js';
 import {
   getInFlightShareBatchFolderNamesSnapshot,
   resetSharePlannerStateForTests,
-} from './sharePlanner.js';
+} from './share/planner.js';
 import {
   getSyncDebugSnapshot,
   resetSyncStateForTests,
-} from './sync.js';
+} from './sync/cold.js';
 import {
-  getTransferInFlightUploadPathsSnapshot,
-  resetTransferStateForTests,
-} from './transfer.js';
+  getInFlightIncrementalSyncAccountsSnapshot,
+  resetDeltaSyncStateForTests,
+} from './sync/delta.js';
+import {
+  getInFlightPoolSyncAccountsSnapshot,
+  resetPoolSyncStateForTests,
+} from './sync/pool.js';
+import {
+  getDownloadArchiveDebugSnapshot,
+  resetDownloadArchiveStateForTests,
+  type DownloadArchiveDebugSnapshot,
+} from './transfers/downloadArchive.js';
+import {
+  getResumableUploadDebugSnapshot,
+  resetResumableUploadStateForTests,
+} from './transfers/uploadBudget.js';
 
 export interface UnrevokedTransferJobShare {
   jobId: string;
@@ -160,10 +162,7 @@ function readUnrevokedTransferJobShares(): UnrevokedTransferJobShare[] {
 
 export function getDriveDebugState(): DriveDebugState {
   const resumable = getResumableUploadDebugSnapshot();
-  const transferUploadPaths = getTransferInFlightUploadPathsSnapshot();
-  const inFlightUploadPaths = Array.from(
-    new Set([...transferUploadPaths, ...resumable.inFlightUploadPaths])
-  );
+  const inFlightUploadPaths = getInFlightUploadPathsSnapshot();
   const syncSnapshot = getSyncDebugSnapshot();
   const evacuateSnapshot = getAccountEvacuateDebugSnapshot();
   const crossPoolSnapshot = getCrossPoolMoveDebugSnapshot();
@@ -194,7 +193,7 @@ export function getDriveDebugState(): DriveDebugState {
       inFlightColdSyncAccounts: syncSnapshot.inFlightColdSyncAccounts,
       inFlightIncrementalSyncAccounts: getInFlightIncrementalSyncAccountsSnapshot(),
       inFlightPoolSyncAccounts: getInFlightPoolSyncAccountsSnapshot(),
-      pendingAppPropertyDriveIds: syncSnapshot.pendingAppPropertyDriveIds,
+      pendingAppPropertyDriveIds: getPendingAppPropertyDriveIdsSnapshot(),
       inFlightRootFolderAccounts: getInFlightRootFolderAccountsSnapshot(),
     },
     discrepancyCache: getDiscrepancyCacheDebugSnapshot(),
@@ -207,7 +206,9 @@ export function getDriveDebugState(): DriveDebugState {
 export function resetDriveRuntimeStateForTests(): void {
   resetOutboxStateForTests();
   resetOutboxQueueStateForTests();
-  resetDetectorScanStmtsForTests();
+  resetDiscrepancyIndexingStmtsForTests();
+  resetDiscrepancyScanStmtsForTests();
+  resetLocalIndexStateForTests();
   resetSyncStateForTests();
   resetDeltaSyncStateForTests();
   resetPoolSyncStateForTests();
@@ -222,7 +223,6 @@ export function resetDriveRuntimeStateForTests(): void {
   resetSharePlannerStateForTests();
   resetClientStateForTests();
   resetAuthPoolForTests();
-  resetTransferStateForTests();
   resetResumableUploadStateForTests();
   resetDownloadArchiveStateForTests();
   resetImportDriveStateForTests();

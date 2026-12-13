@@ -401,8 +401,8 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     const [dbMod, initMod, authMod, outboxMod, appMod] = await Promise.all([
       import('../server/db/index.js'),
       import('../server/db/init.js'),
-      import('../server/drive/auth.js'),
-      import('../server/drive/outbox.js'),
+      import('../server/drive/core/auth.js'),
+      import('../server/drive/outbox/worker.js'),
       import('../server/app.js'),
     ]);
     openedSqlite = dbMod.sqlite;

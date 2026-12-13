@@ -2,22 +2,16 @@ import { Hono } from 'hono';
 import {
   cancelAccountEvacuationJob,
   resumeAccountEvacuationJob,
-} from '../drive/accountEvacuate.js';
-import { listBackgroundJobs } from '../drive/backgroundJobs.js';
-import {
+  listBackgroundJobs,
   cancelCrossPoolMoveJob,
   readTransferJobDiagnostics,
   resumeCrossPoolMoveJob,
   revokeJobShares,
-} from '../drive/crossPoolMove.js';
-import {
   cancelImportDriveJob,
   resumeImportDriveJob,
-} from '../drive/importDrive.js';
-import {
   cancelUploadJob,
   probeOrResumeUploadJob,
-} from '../drive/resumableUpload.js';
+} from '../drive/index.js';
 import {
   cancelGenericTransferJob,
   getPersistedTransferJobBasic,

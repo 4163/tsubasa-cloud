@@ -21,7 +21,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   }) => { seq: number; account: string; poolId: number; conflicts: number };
   let calculateUsableLimit: (limit: number) => number;
   let toAccountRef: (accountId: string) => string;
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();

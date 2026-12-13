@@ -18,14 +18,12 @@ import {
   DownloadValidationError,
   DownloadAuthError,
   type ShareTargetInput,
-} from '../drive/index.js';
-import { EvacuationInProgressError } from '../drive/accountEvacuate.js';
-import {
+  EvacuationInProgressError,
   LocalFileChangedError,
   UploadIntegrityError,
   UploadJobStateError,
   UploadSessionExpiredError,
-} from '../drive/resumableUpload.js';
+} from '../drive/index.js';
 import {
   FileExceedsCeilingError,
   InsufficientStorageError,

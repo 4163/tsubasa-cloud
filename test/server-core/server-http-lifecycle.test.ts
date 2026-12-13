@@ -67,7 +67,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
   let resetDriveRuntimeStateForTests: () => void;
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   const extraTempDirs: string[] = [];
   const spawnedChildren: ChildProcess[] = [];
 

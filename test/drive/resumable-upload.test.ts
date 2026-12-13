@@ -72,23 +72,23 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
-  let executeVerifiedSmallUpload: typeof import('../../src/server/drive/resumableUpload.js').executeVerifiedSmallUpload;
-  let initChunkedResumableUpload: typeof import('../../src/server/drive/resumableUpload.js').initChunkedResumableUpload;
-  let uploadResumableChunk: typeof import('../../src/server/drive/resumableUpload.js').uploadResumableChunk;
-  let probeOrResumeUploadJob: typeof import('../../src/server/drive/resumableUpload.js').probeOrResumeUploadJob;
-  let cancelUploadJob: typeof import('../../src/server/drive/resumableUpload.js').cancelUploadJob;
-  let getResumableUploadDebugSnapshot: typeof import('../../src/server/drive/resumableUpload.js').getResumableUploadDebugSnapshot;
-  let resetResumableUploadStateForTests: typeof import('../../src/server/drive/resumableUpload.js').resetResumableUploadStateForTests;
-  let UploadIntegrityError: typeof import('../../src/server/drive/resumableUpload.js').UploadIntegrityError;
-  let UploadSessionExpiredError: typeof import('../../src/server/drive/resumableUpload.js').UploadSessionExpiredError;
-  let UploadJobStateError: typeof import('../../src/server/drive/resumableUpload.js').UploadJobStateError;
-  let executeStreamingUpload: typeof import('../../src/server/drive/transfer.js').executeStreamingUpload;
-  let getStreamingDownload: typeof import('../../src/server/drive/transfer.js').getStreamingDownload;
-  let getTransferInFlightUploadPathsSnapshot: typeof import('../../src/server/drive/transfer.js').getTransferInFlightUploadPathsSnapshot;
-  let UploadConflictError: typeof import('../../src/server/drive/transfer.js').UploadConflictError;
-  let UploadValidationError: typeof import('../../src/server/drive/transfer.js').UploadValidationError;
+  let executeVerifiedSmallUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').executeVerifiedSmallUpload;
+  let initChunkedResumableUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').initChunkedResumableUpload;
+  let uploadResumableChunk: typeof import('../../src/server/drive/transfers/resumableUpload.js').uploadResumableChunk;
+  let probeOrResumeUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').probeOrResumeUploadJob;
+  let cancelUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').cancelUploadJob;
+  let getResumableUploadDebugSnapshot: typeof import('../../src/server/drive/transfers/uploadBudget.js').getResumableUploadDebugSnapshot;
+  let resetResumableUploadStateForTests: typeof import('../../src/server/drive/transfers/uploadBudget.js').resetResumableUploadStateForTests;
+  let UploadIntegrityError: typeof import('../../src/server/drive/core/errors.js').UploadIntegrityError;
+  let UploadSessionExpiredError: typeof import('../../src/server/drive/core/errors.js').UploadSessionExpiredError;
+  let UploadJobStateError: typeof import('../../src/server/drive/core/errors.js').UploadJobStateError;
+  let executeStreamingUpload: typeof import('../../src/server/drive/transfers/streaming.js').executeStreamingUpload;
+  let getStreamingDownload: typeof import('../../src/server/drive/transfers/streaming.js').getStreamingDownload;
+  let getTransferInFlightUploadPathsSnapshot: typeof import('../../src/server/drive/core/localIndex.js').getInFlightUploadPathsSnapshot;
+  let UploadConflictError: typeof import('../../src/server/drive/core/errors.js').UploadConflictError;
+  let UploadValidationError: typeof import('../../src/server/drive/core/errors.js').UploadValidationError;
   let InsufficientStorageError: typeof import('../../src/server/storage/index.js').InsufficientStorageError;
 
   before(async () => {
@@ -101,11 +101,14 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       },
     });
 
-    const [authMod, debugMod, resumableMod, transferMod, storageMod] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+    const [authMod, debugMod, errorsMod, localIndexMod, budgetMod, resumableMod, transferMod, storageMod] = await Promise.all([
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/resumableUpload.js'),
-      import('../../src/server/drive/transfer.js'),
+      import('../../src/server/drive/core/errors.js'),
+      import('../../src/server/drive/core/localIndex.js'),
+      import('../../src/server/drive/transfers/uploadBudget.js'),
+      import('../../src/server/drive/transfers/resumableUpload.js'),
+      import('../../src/server/drive/transfers/streaming.js'),
       import('../../src/server/storage/index.js'),
     ]);
 
@@ -116,16 +119,16 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     uploadResumableChunk = resumableMod.uploadResumableChunk;
     probeOrResumeUploadJob = resumableMod.probeOrResumeUploadJob;
     cancelUploadJob = resumableMod.cancelUploadJob;
-    getResumableUploadDebugSnapshot = resumableMod.getResumableUploadDebugSnapshot;
-    resetResumableUploadStateForTests = resumableMod.resetResumableUploadStateForTests;
-    UploadIntegrityError = resumableMod.UploadIntegrityError;
-    UploadSessionExpiredError = resumableMod.UploadSessionExpiredError;
-    UploadJobStateError = resumableMod.UploadJobStateError;
+    getResumableUploadDebugSnapshot = budgetMod.getResumableUploadDebugSnapshot;
+    resetResumableUploadStateForTests = budgetMod.resetResumableUploadStateForTests;
+    UploadIntegrityError = errorsMod.UploadIntegrityError;
+    UploadSessionExpiredError = errorsMod.UploadSessionExpiredError;
+    UploadJobStateError = errorsMod.UploadJobStateError;
     executeStreamingUpload = transferMod.executeStreamingUpload;
     getStreamingDownload = transferMod.getStreamingDownload;
-    getTransferInFlightUploadPathsSnapshot = transferMod.getTransferInFlightUploadPathsSnapshot;
-    UploadConflictError = transferMod.UploadConflictError;
-    UploadValidationError = transferMod.UploadValidationError;
+    getTransferInFlightUploadPathsSnapshot = localIndexMod.getInFlightUploadPathsSnapshot;
+    UploadConflictError = errorsMod.UploadConflictError;
+    UploadValidationError = errorsMod.UploadValidationError;
     InsufficientStorageError = storageMod.InsufficientStorageError;
   });
 

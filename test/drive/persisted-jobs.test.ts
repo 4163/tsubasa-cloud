@@ -38,43 +38,43 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
-  let authPool: typeof import('../../src/server/drive/auth.js').authPool;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
-  let drainOutbox: typeof import('../../src/server/drive/outbox.js').drainOutbox;
-  let stopOutboxWorker: typeof import('../../src/server/drive/outbox.js').stopOutboxWorker;
-  let startOutboxWorker: typeof import('../../src/server/drive/outbox.js').startOutboxWorker;
-  let startAccountEvacuation: typeof import('../../src/server/drive/accountEvacuate.js').startAccountEvacuation;
-  let resumeAccountEvacuationJob: typeof import('../../src/server/drive/accountEvacuate.js').resumeAccountEvacuationJob;
-  let cancelAccountEvacuationJob: typeof import('../../src/server/drive/accountEvacuate.js').cancelAccountEvacuationJob;
-  let planCrossPoolMove: typeof import('../../src/server/drive/crossPoolMove.js').planCrossPoolMove;
-  let startCrossPoolMove: typeof import('../../src/server/drive/crossPoolMove.js').startCrossPoolMove;
-  let resumeCrossPoolMoveJob: typeof import('../../src/server/drive/crossPoolMove.js').resumeCrossPoolMoveJob;
-  let cancelCrossPoolMoveJob: typeof import('../../src/server/drive/crossPoolMove.js').cancelCrossPoolMoveJob;
-  let startImportDrive: typeof import('../../src/server/drive/importDrive.js').startImportDrive;
-  let resumeImportDriveJob: typeof import('../../src/server/drive/importDrive.js').resumeImportDriveJob;
-  let cancelImportDriveJob: typeof import('../../src/server/drive/importDrive.js').cancelImportDriveJob;
-  let recoverOrphanedTransferJobsOnStartup: typeof import('../../src/server/drive/importDrive.js').recoverOrphanedTransferJobsOnStartup;
-  let getSourceTokenCacheKey: typeof import('../../src/server/drive/sourceAuth.js').getSourceTokenCacheKey;
-  let getSourceTokenPath: typeof import('../../src/server/drive/sourceAuth.js').getSourceTokenPath;
-  let rebalanceFile: typeof import('../../src/server/drive/rebalance.js').rebalanceFile;
-  let rebalanceFilesBatch: typeof import('../../src/server/drive/rebalance.js').rebalanceFilesBatch;
-  let prepareRebalanceBatch: typeof import('../../src/server/drive/rebalance.js').prepareRebalanceBatch;
-  let executeShare: typeof import('../../src/server/drive/share.js').executeShare;
-  let copyDriveFileCrossAccount: typeof import('../../src/server/drive/crossAccountCopy.js').copyDriveFileCrossAccount;
-  let listPendingTempPermissions: typeof import('../../src/server/drive/crossAccountCopy.js').listPendingTempPermissions;
-  let initChunkedResumableUpload: typeof import('../../src/server/drive/resumableUpload.js').initChunkedResumableUpload;
-  let uploadResumableChunk: typeof import('../../src/server/drive/resumableUpload.js').uploadResumableChunk;
-  let probeOrResumeUploadJob: typeof import('../../src/server/drive/resumableUpload.js').probeOrResumeUploadJob;
-  let cancelUploadJob: typeof import('../../src/server/drive/resumableUpload.js').cancelUploadJob;
-  let renameItem: typeof import('../../src/server/drive/operations.js').renameItem;
-  let moveItems: typeof import('../../src/server/drive/operationsMove.js').moveItems;
-  let copyItems: typeof import('../../src/server/drive/operationsCopy.js').copyItems;
-  let restoreFile: typeof import('../../src/server/drive/trash.js').restoreFile;
-  let ItemConflictError: typeof import('../../src/server/drive/errors.js').ItemConflictError;
-  let MoveConflictError: typeof import('../../src/server/drive/errors.js').MoveConflictError;
+  let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
+  let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
+  let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
+  let startAccountEvacuation: typeof import('../../src/server/drive/jobs/accountEvacuate.js').startAccountEvacuation;
+  let resumeAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').resumeAccountEvacuationJob;
+  let cancelAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').cancelAccountEvacuationJob;
+  let planCrossPoolMove: typeof import('../../src/server/drive/jobs/crossPoolMovePlan.js').planCrossPoolMove;
+  let startCrossPoolMove: typeof import('../../src/server/drive/jobs/crossPoolMove.js').startCrossPoolMove;
+  let resumeCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').resumeCrossPoolMoveJob;
+  let cancelCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').cancelCrossPoolMoveJob;
+  let startImportDrive: typeof import('../../src/server/drive/jobs/importDrive.js').startImportDrive;
+  let resumeImportDriveJob: typeof import('../../src/server/drive/jobs/importDrive.js').resumeImportDriveJob;
+  let cancelImportDriveJob: typeof import('../../src/server/drive/jobs/importDrive.js').cancelImportDriveJob;
+  let recoverOrphanedTransferJobsOnStartup: typeof import('../../src/server/drive/jobs/recovery.js').recoverOrphanedTransferJobsOnStartup;
+  let getSourceTokenCacheKey: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenCacheKey;
+  let getSourceTokenPath: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenPath;
+  let rebalanceFile: typeof import('../../src/server/drive/jobs/rebalance.js').rebalanceFile;
+  let rebalanceFilesBatch: typeof import('../../src/server/drive/jobs/rebalance.js').rebalanceFilesBatch;
+  let prepareRebalanceBatch: typeof import('../../src/server/drive/jobs/rebalance.js').prepareRebalanceBatch;
+  let executeShare: typeof import('../../src/server/drive/share/execute.js').executeShare;
+  let copyDriveFileCrossAccount: typeof import('../../src/server/drive/core/crossAccountCopy.js').copyDriveFileCrossAccount;
+  let listPendingTempPermissions: typeof import('../../src/server/drive/core/crossAccountCopy.js').listPendingTempPermissions;
+  let initChunkedResumableUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').initChunkedResumableUpload;
+  let uploadResumableChunk: typeof import('../../src/server/drive/transfers/resumableUpload.js').uploadResumableChunk;
+  let probeOrResumeUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').probeOrResumeUploadJob;
+  let cancelUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').cancelUploadJob;
+  let renameItem: typeof import('../../src/server/drive/operations/crud.js').renameItem;
+  let moveItems: typeof import('../../src/server/drive/operations/move.js').moveItems;
+  let copyItems: typeof import('../../src/server/drive/operations/copy.js').copyItems;
+  let restoreFile: typeof import('../../src/server/drive/operations/trash.js').restoreFile;
+  let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
+  let MoveConflictError: typeof import('../../src/server/drive/core/errors.js').MoveConflictError;
   let selectAndReservePlacementForFile: typeof import('../../src/server/storage/index.js').selectAndReservePlacementForFile;
   let InsufficientStorageError: typeof import('../../src/server/storage/index.js').InsufficientStorageError;
-  let ensureSharePoolExistsInDb: typeof import('../../src/server/drive/poolRegistry.js').ensureSharePoolExistsInDb;
+  let ensureSharePoolExistsInDb: typeof import('../../src/server/drive/core/poolRegistry.js').ensureSharePoolExistsInDb;
 
   before(async () => {
     fakeDrive = await startFakeDriveServer();
@@ -91,8 +91,10 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       debugMod,
       outboxMod,
       evacMod,
+      cpmPlanMod,
       cpmMod,
       importMod,
+      recoveryMod,
       sourceAuthMod,
       rebalanceMod,
       shareMod,
@@ -106,24 +108,26 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       storageMod,
       poolRegMod,
     ] = await Promise.all([
-      import('../../src/server/drive/auth.js'),
+      import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
-      import('../../src/server/drive/outbox.js'),
-      import('../../src/server/drive/accountEvacuate.js'),
-      import('../../src/server/drive/crossPoolMove.js'),
-      import('../../src/server/drive/importDrive.js'),
-      import('../../src/server/drive/sourceAuth.js'),
-      import('../../src/server/drive/rebalance.js'),
-      import('../../src/server/drive/share.js'),
-      import('../../src/server/drive/crossAccountCopy.js'),
-      import('../../src/server/drive/resumableUpload.js'),
-      import('../../src/server/drive/operations.js'),
-      import('../../src/server/drive/operationsMove.js'),
-      import('../../src/server/drive/operationsCopy.js'),
-      import('../../src/server/drive/trash.js'),
-      import('../../src/server/drive/errors.js'),
+      import('../../src/server/drive/outbox/worker.js'),
+      import('../../src/server/drive/jobs/accountEvacuate.js'),
+      import('../../src/server/drive/jobs/crossPoolMovePlan.js'),
+      import('../../src/server/drive/jobs/crossPoolMove.js'),
+      import('../../src/server/drive/jobs/importDrive.js'),
+      import('../../src/server/drive/jobs/recovery.js'),
+      import('../../src/server/drive/core/sourceAuth.js'),
+      import('../../src/server/drive/jobs/rebalance.js'),
+      import('../../src/server/drive/share/execute.js'),
+      import('../../src/server/drive/core/crossAccountCopy.js'),
+      import('../../src/server/drive/transfers/resumableUpload.js'),
+      import('../../src/server/drive/operations/crud.js'),
+      import('../../src/server/drive/operations/move.js'),
+      import('../../src/server/drive/operations/copy.js'),
+      import('../../src/server/drive/operations/trash.js'),
+      import('../../src/server/drive/core/errors.js'),
       import('../../src/server/storage/index.js'),
-      import('../../src/server/drive/poolRegistry.js'),
+      import('../../src/server/drive/core/poolRegistry.js'),
     ]);
 
     authPool = authMod.authPool;
@@ -134,14 +138,14 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     startAccountEvacuation = evacMod.startAccountEvacuation;
     resumeAccountEvacuationJob = evacMod.resumeAccountEvacuationJob;
     cancelAccountEvacuationJob = evacMod.cancelAccountEvacuationJob;
-    planCrossPoolMove = cpmMod.planCrossPoolMove;
+    planCrossPoolMove = cpmPlanMod.planCrossPoolMove;
     startCrossPoolMove = cpmMod.startCrossPoolMove;
     resumeCrossPoolMoveJob = cpmMod.resumeCrossPoolMoveJob;
     cancelCrossPoolMoveJob = cpmMod.cancelCrossPoolMoveJob;
     startImportDrive = importMod.startImportDrive;
     resumeImportDriveJob = importMod.resumeImportDriveJob;
     cancelImportDriveJob = importMod.cancelImportDriveJob;
-    recoverOrphanedTransferJobsOnStartup = importMod.recoverOrphanedTransferJobsOnStartup;
+    recoverOrphanedTransferJobsOnStartup = recoveryMod.recoverOrphanedTransferJobsOnStartup;
     getSourceTokenCacheKey = sourceAuthMod.getSourceTokenCacheKey;
     getSourceTokenPath = sourceAuthMod.getSourceTokenPath;
     rebalanceFile = rebalanceMod.rebalanceFile;

@@ -6,13 +6,11 @@ import {
   isSharePoolId,
   getOutboxStatusSummary,
   retryOutboxEntries,
-} from '../drive/index.js';
-import {
   deleteOutboxEntry,
   listOutboxEntries,
   purgeOutboxEntries,
   type OutboxStatus,
-} from '../drive/outboxQueue.js';
+} from '../drive/index.js';
 import { runLocalStorageAudit } from '../storage/localAudit.js';
 import {
   INVALID_POOL_ID_ERROR,

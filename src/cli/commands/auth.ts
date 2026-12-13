@@ -457,7 +457,7 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
       code = result.code;
     }
 
-    const { authPool } = await import('../../server/drive/auth.js');
+    const { authPool } = await import('../../server/drive/core/auth.js');
     const callbackRes = await authPool.handleCallback(
       imported.accountId,
       code,
