@@ -13,7 +13,7 @@ import {
   type ServerHostExitEvent,
   type ServerHostHandle,
 } from '../../src/electron/serverHost.js';
-import type { AuthCompletedEvent } from '../../src/server/app.js';
+import type { AuthCompletedEvent } from '../../src/shared/desktop.js';
 import { acquireWriterLock, readWriterLock } from '../../src/server/lock.js';
 import {
   computeDbFingerprint,

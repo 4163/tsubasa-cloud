@@ -29,13 +29,15 @@ let accentOnTitleBars = false;
 const IS_WINDOWS_11 =
   process.platform === 'win32' && Number(os.release().split('.')[2] ?? 0) >= 22000;
 
+const REG_QUERY_TIMEOUT_MS = 5_000;
+
 function readAccentOnTitleBars(): Promise<boolean> {
   if (process.platform !== 'win32') return Promise.resolve(false);
   return new Promise((resolve) => {
     execFile(
       'reg',
       ['query', 'HKCU\\Software\\Microsoft\\Windows\\DWM', '/v', 'ColorPrevalence'],
-      { windowsHide: true },
+      { windowsHide: true, timeout: REG_QUERY_TIMEOUT_MS },
       (err, stdout) => resolve(!err && /ColorPrevalence\s+REG_DWORD\s+0x1\b/.test(stdout))
     );
   });
