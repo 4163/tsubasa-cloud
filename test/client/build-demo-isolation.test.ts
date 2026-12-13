@@ -64,46 +64,54 @@ function extractBlockTokenColor(source: string, blockMarker: string, tokenName: 
 }
 
 describe('S3-1 build and demo isolation', () => {
-  const clientAppImporter = path.join(ROOT_DIR, 'src', 'client', 'App.tsx');
-  const clientHookImporter = path.join(ROOT_DIR, 'src', 'client', 'hooks', 'useAccountLifecycle.ts');
+  const clientApiImporter = path.join(ROOT_DIR, 'src', 'client', 'api.ts');
+  const clientShellImporter = path.join(ROOT_DIR, 'src', 'client', 'shell', 'App.tsx');
+  const clientFeatureImporter = path.join(
+    ROOT_DIR,
+    'src',
+    'client',
+    'features',
+    'sidebar',
+    'useAccountLifecycle.ts',
+  );
 
   it('intercepts allowed relative and alias demo entrypoints in non-demo builds', () => {
-    assert.equal(resolveDemoModuleImport('./demo/index', clientAppImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
-    assert.equal(resolveDemoModuleImport('./demo/index.js', clientAppImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
-    assert.equal(resolveDemoModuleImport('./demo/index.ts', clientAppImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
-    assert.equal(resolveDemoModuleImport('../demo/index.js', clientHookImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
-    assert.equal(resolveDemoModuleImport('@/client/demo/index', clientAppImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
-    assert.equal(resolveDemoModuleImport('@/client/demo/index.js', clientAppImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('./demo/index', clientApiImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('./demo/index.js', clientApiImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('./demo/index.ts', clientApiImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('../../demo/index.js', clientFeatureImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('@/client/demo/index', clientApiImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
+    assert.equal(resolveDemoModuleImport('@/client/demo/index.js', clientApiImporter, ROOT_DIR), DEMO_NOOP_VIRTUAL_ID);
 
     assert.equal(
-      resolveDemoModuleImport('./demo/backdrop', clientAppImporter, ROOT_DIR),
+      resolveDemoModuleImport('../demo/backdrop', clientShellImporter, ROOT_DIR),
       DEMO_BACKDROP_NOOP_VIRTUAL_ID,
     );
     assert.equal(
-      resolveDemoModuleImport('./demo/backdrop.js', clientAppImporter, ROOT_DIR),
+      resolveDemoModuleImport('../demo/backdrop.js', clientShellImporter, ROOT_DIR),
       DEMO_BACKDROP_NOOP_VIRTUAL_ID,
     );
     assert.equal(
-      resolveDemoModuleImport('@/client/demo/backdrop', clientAppImporter, ROOT_DIR),
+      resolveDemoModuleImport('@/client/demo/backdrop', clientShellImporter, ROOT_DIR),
       DEMO_BACKDROP_NOOP_VIRTUAL_ID,
     );
     assert.equal(
-      resolveDemoModuleImport('@/client/demo/backdrop.tsx', clientAppImporter, ROOT_DIR),
+      resolveDemoModuleImport('@/client/demo/backdrop.tsx', clientApiImporter, ROOT_DIR),
       DEMO_BACKDROP_NOOP_VIRTUAL_ID,
     );
 
-    assert.equal(resolveDemoModuleImport('./utils/demoLink.js', clientAppImporter, ROOT_DIR), null);
-    assert.equal(resolveDemoModuleImport('@/client/utils/demoLink.js', clientAppImporter, ROOT_DIR), null);
+    assert.equal(resolveDemoModuleImport('./utils/demoLink.js', clientApiImporter, ROOT_DIR), null);
+    assert.equal(resolveDemoModuleImport('@/client/utils/demoLink.js', clientApiImporter, ROOT_DIR), null);
   });
 
   it('fails non-demo builds on direct demo subpath imports', () => {
     const blockedImports: Array<[string, string]> = [
-      ['./demo/handlers.js', clientAppImporter],
-      ['./demo/db.ts', clientAppImporter],
-      ['../demo/seed.js', clientHookImporter],
-      ['@/client/demo/seed.js', clientAppImporter],
-      ['@/client/demo/handlers.ts', clientHookImporter],
-      ['/src/client/demo/transport.ts', clientAppImporter],
+      ['./demo/handlers/index.js', clientApiImporter],
+      ['./demo/db.ts', clientApiImporter],
+      ['../demo/seed.js', clientShellImporter],
+      ['@/client/demo/seed.js', clientShellImporter],
+      ['@/client/demo/handlers/index.ts', clientFeatureImporter],
+      ['/src/client/demo/transport.ts', clientApiImporter],
     ];
 
     for (const [specifier, importer] of blockedImports) {

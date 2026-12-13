@@ -1,7 +1,7 @@
 import type { AccountTransferStats, ExistingPoolFile, UploadConflictAction } from '../types.js';
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
 import { MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
-import type { DemoAccountRecord, DemoFileRecord, DemoTransferLogRecord } from './db.js';
+import type { DemoAccountRecord, DemoFileRecord, DemoTransferLogRecord } from './schema.js';
 import {
   buildEmptyTransferStats,
   calculateHeadroom,

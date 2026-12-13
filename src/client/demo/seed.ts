@@ -1,3 +1,4 @@
+import { getParentDir } from '../utils/virtualPath.js';
 import {
   DEMO_SEED_VERSION,
   type DemoAccountRecord,
@@ -7,7 +8,7 @@ import {
   type DemoPoolRecord,
   type DemoSeedDataset,
   type DemoTransferLogRecord,
-} from './db.js';
+} from './schema.js';
 import { HOCCHAN_SNAPSHOT_FILES } from './hocchanSnapshot.js';
 import { DEMO_ACCOUNT_ROSTER, type DemoPersona } from './roster.js';
 
@@ -269,12 +270,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
 
 // External non-Tsubasa Drive usage on Account #3 so total quota reaches ~14.70 GB (> 14.5 GB usable, <= 15 GB limit).
 const ACCOUNT_3_EXTERNAL_BYTES = Math.round(11.3 * GB);
-
-function getParentDir(virtualPath: string): string {
-  const slashIndex = virtualPath.lastIndexOf('/');
-  if (slashIndex <= 0) return '/';
-  return virtualPath.slice(0, slashIndex);
-}
 
 function getBaseName(virtualPath: string): string {
   const slashIndex = virtualPath.lastIndexOf('/');

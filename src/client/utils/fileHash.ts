@@ -1,4 +1,7 @@
 import { yieldToMain } from './queryCache.js';
+import type { FileContentVerification } from '../types.js';
+
+export type { FileContentVerification };
 
 const HASH_CHUNK_BYTES = 2 * 1024 * 1024;
 const HASH_YIELD_BUDGET_MS = 50;
@@ -8,7 +11,6 @@ function nowMs(): number {
 }
 
 export type ContentHashAlgorithm = 'md5' | 'sha256';
-export type FileContentVerification = 'identical' | 'different' | 'unverified';
 
 export interface ParsedContentHash {
   algo: ContentHashAlgorithm;

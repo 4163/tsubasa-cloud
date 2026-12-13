@@ -1,9 +1,12 @@
-import type { InferResponseType } from 'hono/client';
-import type { client, FileRecord, FolderRecord } from './api.js';
-import type { FileContentVerification } from './utils/fileHash.js';
-import type { AccountTransferStats, ClusterTransferOverview } from '../shared/domainTypes.js';
+import type {
+  AccountTransferStats,
+  ClusterTransferOverview,
+  EmptyShareAccount,
+} from '../shared/domainTypes.js';
 
 export type { AccountTransferStats, ClusterTransferOverview };
+
+export type FileContentVerification = 'identical' | 'different' | 'unverified';
 
 export interface PoolSummary {
   id: number;
@@ -37,16 +40,30 @@ export interface AccountItem {
   fileCount?: number;
 }
 
-export type ClientFileRecord = Omit<FileRecord, 'createdAt' | 'updatedAt' | 'trashedAt'> & {
-  createdAt: string | Date;
-  updatedAt: string | Date;
+export interface ClientFileRecord {
+  id: string;
+  poolId: number;
+  virtualPath: string;
+  name: string;
+  sizeBytes: number;
+  mimeType: string;
+  accountId: string;
+  folderId: string | null;
+  isTrashed: boolean;
   trashedAt?: string | Date | null;
-};
-
-export type ClientFolder = Omit<FolderRecord, 'createdAt' | 'updatedAt'> & {
   createdAt: string | Date;
   updatedAt: string | Date;
-};
+}
+
+export interface ClientFolder {
+  id: string;
+  poolId: number;
+  virtualPath: string;
+  name: string;
+  parentFolderId: string | null;
+  createdAt: string | Date;
+  updatedAt: string | Date;
+}
 
 export type SortColumn = 'name' | 'account' | 'size' | 'date';
 export type SortDirection = 'asc' | 'desc';
@@ -167,7 +184,24 @@ export type ShareTargetItem = {
   virtualPath: string;
 };
 
-export type ShareExecuteResult = InferResponseType<typeof client.api.share.execute.$post, 200>;
+export interface ShareAccountLinkResult {
+  accountId: string;
+  accountEmail: string;
+  accountDisplayName: string;
+  rootFolderId: string;
+  webViewLink: string | null;
+  filesCount: number;
+  bytesAllocated: number;
+}
+
+export interface ShareExecuteResult {
+  sharePoolId: number;
+  batchFolderName: string;
+  totalBytes: number;
+  fileCount: number;
+  folderCount: number;
+  links: ShareAccountLinkResult[];
+}
 
 export interface RenameTarget {
   kind: 'file' | 'folder' | 'pool';
@@ -298,5 +332,41 @@ export interface DiscoveredAccount {
   canSwitchPool?: boolean;
 }
 
-export type StoredShareLink = InferResponseType<typeof client.api.share.links.$get, 200>['links'][number];
-export type ShareInspectResponse = InferResponseType<typeof client.api.share.inspect.$post, 200>;
+export interface StoredShareLink {
+  batchFolderName: string;
+  accountId: string;
+  accountEmail: string;
+  accountDisplayName: string;
+  driveFolderId: string;
+  webViewLink: string;
+  filesCount: number;
+  bytesAllocated: number;
+}
+
+export interface ShareInspectResponse {
+  sourcePoolId: number;
+  sharePoolExists: boolean;
+  sharePoolId: number | null;
+  sharePoolFitsWithoutExpansion: boolean;
+  existingSharePoolAccountCount: number;
+  existingSharePoolHeadroomBytes: number;
+  shortfallBytes: number;
+  fitReason: string | null;
+  totalBytes: number;
+  fileCount: number;
+  folderCount: number;
+  topLevelItems: Array<{
+    kind: 'file' | 'folder';
+    id: string;
+    name: string;
+    sourceVirtualPath: string;
+    targetVirtualPath: string;
+  }>;
+  overCeilingFiles: Array<{
+    id: string;
+    name: string;
+    virtualPath: string;
+    sizeBytes: number;
+  }>;
+  emptyAccounts: EmptyShareAccount[];
+}

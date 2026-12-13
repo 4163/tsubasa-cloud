@@ -12,7 +12,7 @@ export {
   type DemoAuthorizeResult,
   type DemoUploadParams,
   type DemoUploadResult,
-} from './handlers.js';
+} from './handlers/index.js';
 export {
   runDemoBatchDownload,
   type DemoBatchDownloadResult,

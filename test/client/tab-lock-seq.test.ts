@@ -13,7 +13,7 @@ const {
   shouldTriggerVisibilityHeartbeat,
   snapshotAuthSeq,
   subscribeAuthCompleted,
-} = await import('../../src/client/utils/useTabLock.js');
+} = await import('../../src/client/hooks/useTabLock.js');
 
 type AuthCompletedPayload = Parameters<Parameters<typeof subscribeAuthCompleted>[0]>[0];
 

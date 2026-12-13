@@ -4,7 +4,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createDemoFetch, resetDemoState } from '../../src/client/demo/index.js';
-import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers.js';
+import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers/index.js';
 import { readNdjsonEvents } from '../../src/client/utils/moveProgress.js';
 import type { AccountMoveProgressEvent } from '../../src/client/types.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';

@@ -10,18 +10,21 @@ const sitePublicDir = path.join(rootDir, 'site', 'public');
 const targetDemoDir = path.join(sitePublicDir, 'demo');
 const RM_OPTIONS = { recursive: true, force: true, maxRetries: 3, retryDelay: 100 };
 
-export const BACKDROP_FILE = 'src/client/components/GhostWorkspaceBackdrop.tsx';
+export const BACKDROP_FILE = 'src/client/shell/GhostWorkspaceBackdrop.tsx';
 export const CHROME_SOURCE_FILES = [
-  'src/client/App.tsx',
-  'src/client/components/Sidebar.tsx',
-  'src/client/components/SidebarPoolSection.tsx',
-  'src/client/components/SidebarAccountCard.tsx',
-  'src/client/components/AccountTransferGauge.tsx',
-  'src/client/components/Header.tsx',
-  'src/client/components/ActionPortal.tsx',
-  'src/client/components/ActionPortalBars.tsx',
-  'src/client/components/FileTable.tsx',
-  'src/client/components/FileTableRows.tsx',
+  'src/client/shell/App.tsx',
+  'src/client/features/sidebar/Sidebar.tsx',
+  'src/client/features/sidebar/SidebarPoolSection.tsx',
+  'src/client/features/sidebar/SidebarAccountCard.tsx',
+  'src/client/features/sidebar/AccountTransferGauge.tsx',
+  'src/client/shell/Header.tsx',
+  'src/client/shell/ActionPortal.tsx',
+  'src/client/shell/ActionPortalBars.tsx',
+  'src/client/features/table/FileTable.tsx',
+  'src/client/features/table/FileTableHeader.tsx',
+  'src/client/features/table/FolderRow.tsx',
+  'src/client/features/table/FileRow.tsx',
+  'src/client/features/table/rowStyles.ts',
 ];
 const MAX_DRIFT_COMMITS_SHOWN = 5;
 

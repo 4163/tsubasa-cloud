@@ -13,12 +13,12 @@ Google Drive styling (bulky row padding, rounded pastel chips, low-density searc
 
 ### Desktop (`> 768px`)
 
-Fixed `100vw` by `100vh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/App.tsx` with isolated internal scroll containers:
+Fixed `100vw` by `100vh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/shell/App.tsx` with isolated internal scroll containers:
 
 - **Tracks:** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas).
-- **Sidebar (`Sidebar.tsx`):** Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), `<nav>` with All files and Trash, scrollable account cards with status pills, and bottom-anchored pool quota and 24-hour transfer gauges.
-- **Header (`Header.tsx`):** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link on the right.
-- **Action portal (`ActionPortal.tsx`):** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account/share badges truncate down to `3.5ch` before horizontal scrolling kicks in.
+- **Sidebar (`src/client/features/sidebar/Sidebar.tsx`):** Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), `<nav>` with All files and Trash, scrollable account cards with status pills, and bottom-anchored pool quota and 24-hour transfer gauges.
+- **Header (`src/client/shell/Header.tsx`):** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link on the right.
+- **Action portal (`src/client/shell/ActionPortal.tsx`):** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account/share badges truncate down to `3.5ch` before horizontal scrolling kicks in.
 - **Content canvas:** Flex column hosting the virtualized TanStack `FileTable`.
 
 ### Mobile (`<= 768px`)
@@ -78,26 +78,26 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 
 - **Grain overlay (`src/client/global.css`).** Fixed `pointer-events: none` layer (`z-index: 9999`) applied via `.grain-overlay` and `dialog:modal::after`. Light mode uses a 128x128 pre-attenuated PNG tile (`opacity: 0.8`); dark mode uses a 256px SVG `feTurbulence` tile (`opacity: 0.35`).
 - **Flat elevation.** No drop shadows or blurry card shadows. Define structure with 1px borders, distinct surface values, and 3px gold selection bars.
-- **Dither dividers (`src/client/components/DitherDivider.tsx`).** A `<div aria-hidden="true">` tiled with inline `crispEdges` SVG data URIs (`6px 4px` vertical, `4px 6px` horizontal, `6px` strip width/height) separates the sidebar from the workspace on desktop and hides at `<= 768px`.
+- **Dither dividers (`src/client/primitives/DitherDivider.tsx`).** A `<div aria-hidden="true">` tiled with inline `crispEdges` SVG data URIs (`6px 4px` vertical, `4px 6px` horizontal, `6px` strip width/height) separates the sidebar from the workspace on desktop and hides at `<= 768px`.
 - **Radius scale.** `0px` (table rows, nav rows, dividers, drawers), `4px` (`radius.compact`: inputs, selects, badges, checkboxes, modal/drawer buttons), `8px` (`radius.button` / `radius.card`: Action Portal buttons, cards, `ModalDialog` surfaces), `9999px` (avatars, pills). `radius.modal` (`12px`) and `radius.sheet` (`16px`) are defined in `tokens.stylex.ts` but currently unused.
 - **Scrollbars.** `6px` width/height, transparent track, pill thumb (`#8ea194` hover `#2d453b` light; `#2d453b` hover `#a6c2b5` dark).
 - **Motion and loading feedback.** Tokenized transitions run at `150ms` fast, `200ms` normal, and `100ms` tap. Window resizing applies `.resize-animation-stopper` for `150ms`, and `@media (prefers-reduced-motion: reduce)` collapses transitions and animations. Table loading uses `<progress data-loading-spinner="true">` with a `150ms` fade-in delay so fast local SQLite reads never flash a spinner.
 
 ## 6. Core component contracts
 
-### Virtualized file table (`src/client/components/FileTable.tsx`)
+### Virtualized file table (`src/client/features/table/FileTable.tsx`)
 
 - **Row heights:** `36px` desktop, `44px` on coarse pointers, `64px` on mobile (`<= 768px`). (`tableRowHeightCompact` `32px` is used only in `ExternalChangesDrawer`; `tableRowHeightComfort` is unused.)
-- **Desktop grid columns:** `16px 40px minmax(240px, 3fr) 160px 110px 156px 96px` (gutter, checkbox, name, account, size, modified, actions; actions widen to `120px` on coarse pointers).
+- **Desktop grid columns:** `16px 40px minmax(240px, 3fr) 160px 110px 156px 124px` from `layout.tableGridColumns` (gutter, checkbox, name, account, size, modified, actions; actions widen to `160px` on coarse pointers via `layout.tableGridColumnsCoarse`, and to `154px` or `200px` coarse while searching). Row grids drop the leading `16px` gutter via `layout.tableRowGridColumns` and `layout.tableRowGridColumnsCoarse`.
 - **Row states:** transparent idle, `rowHover` on hover, `selectionBg` + `3px` left `accentGold` border when selected (`selectionBorder` token is unused), and `2px` `focusRing` (`outline-offset: -2px`) on keyboard-focused row controls (checkbox, account select, row buttons, sort headers).
 
-### Overlays (`ModalDialog.tsx`, `DrawerPrimitives.tsx`, `ModalChrome.tsx`)
+### Overlays (`src/client/primitives/ModalDialog.tsx`, `DrawerPrimitives.tsx`, `ModalChrome.tsx`)
 
 All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalHeader` (`48px` height) and `modalChromeStyles` (`radius.card` `8px` shell, `1px` `border`).
 
-### Ghost workspace backdrop (`src/client/components/GhostWorkspaceBackdrop.tsx`)
+### Ghost workspace backdrop (`src/client/shell/GhostWorkspaceBackdrop.tsx`)
 
-One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Leave it alone during work-in-progress UI edits. Align its idle layout and chrome once changes to `App.tsx`, `Sidebar.tsx`, `SidebarPoolSection.tsx`, `SidebarAccountCard.tsx`, `AccountTransferGauge.tsx`, `Header.tsx`, `ActionPortal.tsx`, `ActionPortalBars.tsx`, `FileTable.tsx`, or `FileTableRows.tsx` are finalized, or before running `npm run sync:demo`.
+One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`src/client/shell/TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Leave it alone during work-in-progress UI edits. Align its idle layout and chrome once changes to `shell/{App,Header,ActionPortal,ActionPortalBars}.tsx`, `features/sidebar/{Sidebar,SidebarPoolSection,SidebarAccountCard,AccountTransferGauge}.tsx`, or `features/table/{FileTable,FileTableHeader,FolderRow,FileRow,rowStyles}` are finalized, or before running `npm run sync:demo`.
 
 ### Buttons and account meters
 

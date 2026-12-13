@@ -23,11 +23,3 @@ export const DEMO_ROSTER: readonly DemoPersona[] = [
 ] as const;
 
 export const DEMO_ACCOUNT_ROSTER = DEMO_ROSTER;
-
-const personaByEmail = new Map<string, DemoPersona>(
-  DEMO_ROSTER.map((persona) => [persona.email.toLowerCase(), persona])
-);
-
-export function getPersonaByEmail(email: string): DemoPersona | undefined {
-  return personaByEmail.get(email.toLowerCase());
-}

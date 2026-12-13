@@ -16,6 +16,8 @@ const MESSAGES = {
     'Fix the React, DOM, or lifecycle root cause instead of patching timing with requestIdleCallback, setTimeout(..., 0), or nested requestAnimationFrame.',
   'no-nested-raf':
     'Fix the React, DOM, or lifecycle root cause instead of patching timing with requestIdleCallback, setTimeout(..., 0), or nested requestAnimationFrame.',
+  'no-tsx-raw-timer':
+    'Keep .tsx components declarative; fix the lifecycle callback or move legitimate UI timers into a named hook under hooks/.',
   'no-comment-suppression':
     'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
   'no-comment-banner':
@@ -29,16 +31,9 @@ const MESSAGES = {
 const RULE_ALLOWLISTS = {
   'no-zero-delay-set-timeout': new Map([
     ['src/client/utils/queryCache.ts', { count: 1, reason: 'permanent: yieldToMain' }],
-    ['src/client/hooks/useWorkspaceData.ts', { count: 1, reason: 'temporary Phase 0 baseline (U2-D3)' }],
   ]),
   'no-nested-raf': new Map([
-    ['src/client/hooks/useResolvedTheme.ts', { count: 1, reason: 'temporary Phase 0 baseline (U2-D3)' }],
-    ['src/client/main.tsx', { count: 1, reason: 'temporary Phase 0 baseline (U2-D3)' }],
     ['site/src/theme.ts', { count: 1, reason: 'temporary Phase 0 baseline (U2-D5)' }],
-  ]),
-  'no-comment-banner': new Map([
-    ['src/client/demo/handlers.ts', { count: 9, reason: 'temporary Stage 1 baseline (U2-D3)' }],
-    ['src/client/demo/transport.ts', { count: 9, reason: 'temporary Stage 1 baseline (U2-D3)' }],
   ]),
 };
 
@@ -183,6 +178,7 @@ function getApplicableChecks(relPath) {
   const checkUiTimers =
     (relPath.startsWith('src/client/') && !relPath.startsWith('src/client/demo/')) ||
     relPath.startsWith('site/src/');
+  const checkTsxRawTimers = relPath.startsWith('src/client/') && relPath.endsWith('.tsx');
   const checkStage1Comments = isInScope;
 
   return {
@@ -190,6 +186,7 @@ function getApplicableChecks(relPath) {
     checkRouteSqlitePrepare,
     checkInlineStyle,
     checkUiTimers,
+    checkTsxRawTimers,
     checkStage1Comments,
   };
 }
@@ -205,6 +202,7 @@ export function checkSourceText(relPathInput, sourceText) {
     checkRouteSqlitePrepare,
     checkInlineStyle,
     checkUiTimers,
+    checkTsxRawTimers,
     checkStage1Comments,
   } = getApplicableChecks(relPath);
   if (
@@ -212,6 +210,7 @@ export function checkSourceText(relPathInput, sourceText) {
     !checkRouteSqlitePrepare &&
     !checkInlineStyle &&
     !checkUiTimers &&
+    !checkTsxRawTimers &&
     !checkStage1Comments
   ) {
     return [];
@@ -238,7 +237,7 @@ export function checkSourceText(relPathInput, sourceText) {
   };
   const recordHit = (rule, node) => recordHitAtPos(rule, node.getStart(sourceFile));
 
-  if (checkProcessCwd || checkRouteSqlitePrepare || checkInlineStyle || checkUiTimers) {
+  if (checkProcessCwd || checkRouteSqlitePrepare || checkInlineStyle || checkUiTimers || checkTsxRawTimers) {
     function visit(node, rafDepth) {
       if (checkInlineStyle) {
         if (
@@ -257,6 +256,15 @@ export function checkSourceText(relPathInput, sourceText) {
 
         if (checkRouteSqlitePrepare && isSqlitePrepareCall(node)) {
           recordHit('no-route-sqlite-prepare', node);
+        }
+
+        if (
+          checkTsxRawTimers &&
+          (isGlobalTimerCall(node, 'setTimeout') ||
+            isGlobalTimerCall(node, 'setInterval') ||
+            isGlobalTimerCall(node, 'requestAnimationFrame'))
+        ) {
+          recordHit('no-tsx-raw-timer', node);
         }
 
         if (checkUiTimers) {
@@ -356,6 +364,7 @@ export function runGuardrails(rootDir) {
       !checks.checkRouteSqlitePrepare &&
       !checks.checkInlineStyle &&
       !checks.checkUiTimers &&
+      !checks.checkTsxRawTimers &&
       !checks.checkStage1Comments
     ) {
       continue;

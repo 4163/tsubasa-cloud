@@ -3,18 +3,19 @@ import ReactDOM from 'react-dom/client';
 import * as stylex from '@stylexjs/stylex';
 import { colors, darkColors } from './tokens.stylex.js';
 import { useResolvedTheme } from './hooks/useResolvedTheme.js';
+import { useDemoReadySignal } from './hooks/useDemoReadySignal.js';
 import { readThemeChoice } from './utils/theme.js';
 import { DemoWorkspaceBackdrop } from './demo/backdrop.js';
-import { ErrorBoundary } from './components/ErrorBoundary.js';
+import { ErrorBoundary } from './primitives/ErrorBoundary.js';
 import { installTsubasaDebugHook } from './utils/debugHook.js';
 import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
-import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './utils/useTabLock.js';
+import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './hooks/useTabLock.js';
 import { applyWindowTitle, BASE_WINDOW_TITLE } from './utils/windowTitle.js';
 import './global.css';
 
-const App = React.lazy(() => import('./App.js'));
+const App = React.lazy(() => import('./shell/App.js'));
 const TabBlockedModal = React.lazy(() =>
-  import('./components/TabBlockedModal.js').then((m) => ({ default: m.TabBlockedModal }))
+  import('./shell/TabBlockedModal.js').then((m) => ({ default: m.TabBlockedModal }))
 );
 
 const gateStyles = stylex.create({
@@ -68,21 +69,7 @@ function TabLockGate() {
 }
 
 function DemoReadyGate({ children }: { children: React.ReactNode }) {
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || window.parent === window) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => {
-        window.parent.postMessage({ type: 'tsubasa:demo-ready' }, window.location.origin);
-      });
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      window.cancelAnimationFrame(raf2);
-    };
-  }, []);
-
+  useDemoReadySignal();
   return <>{children}</>;
 }
 

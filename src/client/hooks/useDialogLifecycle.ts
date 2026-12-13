@@ -5,6 +5,7 @@ export interface UseDialogLifecycleOptions {
   isLocked?: boolean;
   onClose: () => void;
   onCloseStart?: () => void;
+  onAfterOpen?: () => void;
   initialFocusRef?: React.RefObject<HTMLElement | null>;
   restoreFocusOnUnmount?: boolean;
   respectDiscreteTransitions?: boolean;
@@ -59,6 +60,7 @@ export function useDialogLifecycle({
   isLocked = false,
   onClose,
   onCloseStart,
+  onAfterOpen,
   initialFocusRef,
   restoreFocusOnUnmount = false,
   respectDiscreteTransitions = false,
@@ -77,6 +79,8 @@ export function useDialogLifecycle({
   isLockedRef.current = isLocked;
   const onCloseStartRef = useRef(onCloseStart);
   onCloseStartRef.current = onCloseStart;
+  const onAfterOpenRef = useRef(onAfterOpen);
+  onAfterOpenRef.current = onAfterOpen;
   const afterCloseRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -153,6 +157,7 @@ export function useDialogLifecycle({
         dialog.showModal();
       }
       initialFocusRef?.current?.focus();
+      onAfterOpenRef.current?.();
     } else if (dialog.open) {
       if (shouldSkipExitAnimation(respectDiscreteTransitions, skipExitAnimation)) {
         dialog.removeAttribute('data-closing');

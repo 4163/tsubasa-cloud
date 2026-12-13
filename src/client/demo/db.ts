@@ -1,116 +1,40 @@
-import type { DiscrepancyReport } from '../types.js';
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
+import {
+  DEMO_SEED_VERSION,
+  type DemoAccountRecord,
+  type DemoDatabaseState,
+  type DemoDiscrepancyRecord,
+  type DemoFileRecord,
+  type DemoFolderRecord,
+  type DemoMetaRecord,
+  type DemoPoolRecord,
+  type DemoSeedDataset,
+  type DemoShareLinkRecord,
+  type DemoSyncEvent,
+  type DemoSyncEventType,
+  type DemoTransferLogRecord,
+} from './schema.js';
 import { buildInitialDemoDataset } from './seed.js';
 
 export const DEMO_DB_NAME = 'tsubasa-demo-v1';
 export const DEMO_DB_VERSION = 1;
-export const DEMO_SEED_VERSION = 2;
 const DEMO_SYNC_CHANNEL_NAME = 'tsubasa-demo-sync';
 
-export type DemoSyncEventType = 'mutated' | 'reset';
-
-export interface DemoSyncEvent {
-  type: DemoSyncEventType;
-  senderId: string;
-  ts: number;
-}
-
-export interface DemoMetaRecord {
-  key: 'state';
-  seedVersion: number;
-  nextPoolId: number;
-  usedPersonaEmails: string[];
-}
-
-export interface DemoPoolRecord {
-  id: number;
-  name: string;
-  slug: string;
-  sortOrder: number;
-  driveFolderName: string;
-  isSharePool: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DemoAccountRecord {
-  id: string;
-  email: string;
-  displayName: string;
-  avatarUrl: string | null;
-  poolId: number;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  syncState: 'idle' | 'syncing' | 'error';
-  isDisabled: boolean;
-  authorized: boolean;
-  sourceFile: string;
-  clientId: string;
-  mtimeMs: number;
-  rootFolderId: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface DemoFolderRecord {
-  id: string;
-  poolId: number;
-  virtualPath: string;
-  name: string;
-  parentFolderId: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DemoFileRecord {
-  id: string;
-  poolId: number;
-  virtualPath: string;
-  name: string;
-  sizeBytes: number;
-  mimeType: string;
-  hash: string | null;
-  accountId: string;
-  driveFileId: string;
-  folderId: string | null;
-  isTrashed: boolean;
-  trashedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  contentText?: string;
-}
-
-export interface DemoTransferLogRecord {
-  id: string;
-  accountId: string;
-  transferType: 'upload' | 'download';
-  byteCount: number;
-  timestamp: number;
-}
-
-export type DemoDiscrepancyRecord = DiscrepancyReport;
-
-export interface DemoShareLinkRecord {
-  id: string;
-  poolId: number;
-  batchFolderName: string;
-  accountId: string;
-  driveFolderId: string;
-  webViewLink: string;
-  filesCount: number;
-  bytesAllocated: number;
-}
-
-export interface DemoSeedDataset {
-  meta: DemoMetaRecord;
-  pools: DemoPoolRecord[];
-  accounts: DemoAccountRecord[];
-  folders: DemoFolderRecord[];
-  files: DemoFileRecord[];
-  transferLogs: DemoTransferLogRecord[];
-  discrepancies: DemoDiscrepancyRecord[];
-  shareLinks: DemoShareLinkRecord[];
-}
+export {
+  DEMO_SEED_VERSION,
+  type DemoAccountRecord,
+  type DemoDatabaseState,
+  type DemoDiscrepancyRecord,
+  type DemoFileRecord,
+  type DemoFolderRecord,
+  type DemoMetaRecord,
+  type DemoPoolRecord,
+  type DemoSeedDataset,
+  type DemoShareLinkRecord,
+  type DemoSyncEvent,
+  type DemoSyncEventType,
+  type DemoTransferLogRecord,
+};
 
 export const DEMO_STORES = [
   'meta',
@@ -124,17 +48,6 @@ export const DEMO_STORES = [
 ] as const;
 
 export type DemoStoreName = (typeof DEMO_STORES)[number];
-
-export interface DemoDatabaseState {
-  meta: DemoMetaRecord;
-  pools: DemoPoolRecord[];
-  accounts: DemoAccountRecord[];
-  folders: DemoFolderRecord[];
-  files: DemoFileRecord[];
-  transferLogs: DemoTransferLogRecord[];
-  discrepancies: DemoDiscrepancyRecord[];
-  shareLinks: DemoShareLinkRecord[];
-}
 
 export function formatDemoFolderId(poolId: number, virtualPath: string): string {
   return `${poolId}:${normalizeVirtualPath(virtualPath)}`;
@@ -421,18 +334,6 @@ export async function getRecordByKey<T>(storeName: DemoStoreName, key: IDBValidK
   const row = (await requestToPromise(tx.objectStore(storeName).get(key))) as T | undefined;
   await transactionToPromise(tx);
   return row;
-}
-
-export async function getRecordsByIndex<T>(
-  storeName: DemoStoreName,
-  indexName: string,
-  query: IDBValidKey | IDBKeyRange
-): Promise<T[]> {
-  const db = await getDemoDb();
-  const tx = db.transaction(storeName, 'readonly');
-  const rows = (await requestToPromise(tx.objectStore(storeName).index(indexName).getAll(query))) as T[];
-  await transactionToPromise(tx);
-  return rows;
 }
 
 export async function runStoreMutation(

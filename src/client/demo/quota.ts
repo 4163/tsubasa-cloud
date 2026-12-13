@@ -5,7 +5,7 @@ import type {
   DemoFileRecord,
   DemoPoolRecord,
   DemoTransferLogRecord,
-} from './db.js';
+} from './schema.js';
 
 import {
   SAFETY_BUFFER_BYTES,
@@ -171,7 +171,6 @@ export function buildPooledStorageOverview(
   transferLogs: DemoTransferLogRecord[],
   nowMs = Date.now()
 ): StorageOverview & { poolId: number; accounts: AccountStorageSummary[] } {
-  // Match server behavior: only hydrated (authorized) accounts appear in storage overview.
   const poolAccounts = allAccounts
     .filter((acc) => acc.poolId === poolId && acc.authorized)
     .sort((a, b) => a.email.localeCompare(b.email));

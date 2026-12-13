@@ -49,7 +49,7 @@ import {
   handleSyncAll,
   handleTrashFile,
   mapDemoErrorToHttp,
-} from './handlers.js';
+} from './handlers/index.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -148,7 +148,6 @@ async function dispatchDemoRequest(
   const pathname = url.pathname;
   const query = url.searchParams;
 
-  // --- Health & instance (safe fallbacks; multi-tab lock is bypassed in demo mode) ---
   if (method === 'GET' && pathname === '/api/health') {
     return jsonResponse({
       status: 'ok',
@@ -168,7 +167,6 @@ async function dispatchDemoRequest(
     return jsonResponse({ released: true });
   }
 
-  // --- Pools ---
   if (method === 'GET' && pathname === '/api/pools') {
     return jsonResponse(await handleListPools());
   }
@@ -205,7 +203,6 @@ async function dispatchDemoRequest(
     }
   }
 
-  // --- Storage & Placement ---
   if (method === 'GET' && (pathname === '/api/storage' || pathname === '/api/storage/overview')) {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleStorageOverview(poolId));
@@ -240,7 +237,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Accounts ---
   if (method === 'GET' && (pathname === '/api/accounts' || pathname === '/api/accounts/pool')) {
     const poolId = parseOptionalPoolId(query.get('poolId'));
     return jsonResponse(await handleGetAccounts(poolId));
@@ -289,7 +285,6 @@ async function dispatchDemoRequest(
     return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
   }
 
-  // --- Files & Folders ---
   if (method === 'GET' && pathname === '/api/files') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     const folderPath = query.get('path') || '/';
@@ -326,7 +321,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Items (Move, Copy, Rename) ---
   if (method === 'POST' && pathname === '/api/items/move') {
     const body = await readJsonBody(input, init);
     if (!Array.isArray(body.items) || typeof body.targetFolderPath !== 'string') {
@@ -380,7 +374,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Trash & Permanent Purge ---
   if (method === 'GET' && pathname === '/api/trash') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleListTrash(poolId));
@@ -404,7 +397,6 @@ async function dispatchDemoRequest(
     }
   }
 
-  // --- Sync, External Changes & Rebalance ---
   if (method === 'POST' && pathname === '/api/sync/all') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleSyncAll(poolId));
@@ -601,7 +593,6 @@ async function dispatchDemoRequest(
     return jsonResponse(await handleSyncAccount(decodeURIComponent(syncAccountMatch[1])));
   }
 
-  // --- Public Sharing & Share Pool ---
   if (method === 'POST' && pathname === '/api/share/inspect') {
     const body = await readJsonBody(input, init);
     if (!Array.isArray(body.items) || body.items.length === 0) {

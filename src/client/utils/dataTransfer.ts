@@ -1,10 +1,55 @@
-import type React from 'react';
+export interface DragEventLike {
+  dataTransfer: DataTransfer | null;
+}
 
-export function isInternalItemDrag(e: React.DragEvent | DragEvent): boolean {
+interface WebkitFileSystemEntry {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+}
+
+interface WebkitFileSystemFileEntry extends WebkitFileSystemEntry {
+  file(
+    successCallback: (file: File) => void,
+    errorCallback?: (error: DOMException) => void
+  ): void;
+}
+
+interface WebkitFileSystemDirectoryReader {
+  readEntries(
+    successCallback: (entries: WebkitFileSystemEntry[]) => void,
+    errorCallback?: (error: DOMException) => void
+  ): void;
+}
+
+interface WebkitFileSystemDirectoryEntry extends WebkitFileSystemEntry {
+  createReader(): WebkitFileSystemDirectoryReader;
+}
+
+function isFileEntry(entry: WebkitFileSystemEntry): entry is WebkitFileSystemFileEntry {
+  return entry.isFile && typeof (entry as Partial<WebkitFileSystemFileEntry>).file === 'function';
+}
+
+function isDirectoryEntry(entry: WebkitFileSystemEntry): entry is WebkitFileSystemDirectoryEntry {
+  return (
+    entry.isDirectory &&
+    typeof (entry as Partial<WebkitFileSystemDirectoryEntry>).createReader === 'function'
+  );
+}
+
+type WebkitDataTransferItem = DataTransferItem & {
+  webkitGetAsEntry?: () => WebkitFileSystemEntry | null;
+};
+
+type WebkitFile = File & {
+  readonly webkitRelativePath?: string;
+};
+
+export function isInternalItemDrag(e: DragEventLike): boolean {
   return Boolean(e.dataTransfer?.types?.includes('application/x-tsubasa-items'));
 }
 
-export function isExternalFileDrag(e: React.DragEvent | DragEvent): boolean {
+export function isExternalFileDrag(e: DragEventLike): boolean {
   const types = e.dataTransfer?.types;
   if (!types) return false;
   return types.includes('Files') && !types.includes('application/x-tsubasa-items');
@@ -23,10 +68,11 @@ export async function extractDataTransferEntries(
   const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
 
   let hasDirectories = false;
-  const entries: any[] = [];
+  const entries: WebkitFileSystemEntry[] = [];
   for (const it of items) {
-    if (typeof (it as any).webkitGetAsEntry === 'function') {
-      const entry = (it as any).webkitGetAsEntry();
+    const webkitItem = it as WebkitDataTransferItem;
+    if (typeof webkitItem.webkitGetAsEntry === 'function') {
+      const entry = webkitItem.webkitGetAsEntry();
       if (entry) {
         entries.push(entry);
         if (entry.isDirectory) {
@@ -39,7 +85,7 @@ export async function extractDataTransferEntries(
   // Use rawFiles directly when no directories were dropped to avoid async entry traversal.
   if (!hasDirectories && rawFiles.length > 0) {
     for (const f of rawFiles) {
-      const rel = (f as any).webkitRelativePath || f.name;
+      const rel = (f as WebkitFile).webkitRelativePath || f.name;
       resultFiles.push({
         file: f,
         virtualPath: `${cleanBase}/${rel}`.replace(/\/+/g, '/'),
@@ -51,7 +97,7 @@ export async function extractDataTransferEntries(
   // Fallback if entries failed to extract from items
   if (entries.length === 0 && rawFiles.length > 0) {
     for (const f of rawFiles) {
-      const rel = (f as any).webkitRelativePath || f.name;
+      const rel = (f as WebkitFile).webkitRelativePath || f.name;
       resultFiles.push({
         file: f,
         virtualPath: `${cleanBase}/${rel}`.replace(/\/+/g, '/'),
@@ -60,8 +106,8 @@ export async function extractDataTransferEntries(
     return { files: resultFiles, emptyFolders: resultEmptyFolders, basePath: normalizedBase };
   }
 
-  async function traverse(entry: any, currentFolder: string) {
-    if (entry.isFile) {
+  async function traverse(entry: WebkitFileSystemEntry, currentFolder: string) {
+    if (isFileEntry(entry)) {
       await new Promise<void>((resolve) => {
         try {
           entry.file(
@@ -75,7 +121,7 @@ export async function extractDataTransferEntries(
             () => {
               if (currentFolder === cleanBase) {
                 const match = rawFiles.find(
-                  (rf) => rf.name === entry.name && !(rf as any).webkitRelativePath?.includes('/')
+                  (rf) => rf.name === entry.name && !(rf as WebkitFile).webkitRelativePath?.includes('/')
                 );
                 if (match) {
                   resultFiles.push({
@@ -91,16 +137,16 @@ export async function extractDataTransferEntries(
           resolve();
         }
       });
-    } else if (entry.isDirectory) {
+    } else if (isDirectoryEntry(entry)) {
       const nextFolder = `${currentFolder}/${entry.name}`.replace(/\/+/g, '/');
       const dirReader = entry.createReader();
-      const childEntries: any[] = [];
+      const childEntries: WebkitFileSystemEntry[] = [];
       let readError = false;
 
       const readBatch = async (): Promise<void> => {
         return new Promise<void>((resolve) => {
           dirReader.readEntries(
-            async (results: any[]) => {
+            async (results: WebkitFileSystemEntry[]) => {
               if (results && results.length > 0) {
                 childEntries.push(...results);
                 await readBatch();

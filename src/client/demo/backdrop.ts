@@ -1,1 +1,1 @@
-export { GhostWorkspaceBackdrop as DemoWorkspaceBackdrop } from '../components/GhostWorkspaceBackdrop.js';
+export { GhostWorkspaceBackdrop as DemoWorkspaceBackdrop } from '../shell/GhostWorkspaceBackdrop.js';

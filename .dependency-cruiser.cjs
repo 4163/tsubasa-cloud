@@ -41,6 +41,30 @@ module.exports = {
       },
     },
     {
+      name: 'no-demo-index-outside-api',
+      severity: 'error',
+      comment:
+        'Keep demo code behind src/client/api.ts or demo/backdrop.ts so Vite strips it from standard builds.',
+      from: {
+        pathNot: '^(src/client/demo/|src/client/api\\.ts$)',
+      },
+      to: {
+        path: '^src/client/demo/index\\.ts$',
+      },
+    },
+    {
+      name: 'no-demo-backdrop-outside-shell',
+      severity: 'error',
+      comment:
+        'Keep demo code behind src/client/api.ts or demo/backdrop.ts so Vite strips it from standard builds.',
+      from: {
+        pathNot: '^(src/client/demo/|src/client/main\\.tsx$|src/client/shell/App\\.tsx$)',
+      },
+      to: {
+        path: '^src/client/demo/backdrop\\.ts$',
+      },
+    },
+    {
       name: 'no-googleapis-outside-drive',
       severity: 'error',
       comment:
@@ -401,6 +425,120 @@ module.exports = {
       },
       to: {
         path: '^src/server/drive/',
+        circular: true,
+      },
+    },
+    {
+      name: 'no-client-utils-forbidden-deps',
+      severity: 'error',
+      comment:
+        'src/client/utils/ holds pure and DOM helpers with zero React, api.ts, hooks, primitives, features, or shell imports.',
+      from: {
+        path: '^src/client/utils/',
+      },
+      to: {
+        path: '^(node_modules/react(/|$)|node_modules/react-dom(/|$)|src/client/(api\\.ts$|hooks/|primitives/|features/|shell/))',
+      },
+    },
+    {
+      name: 'no-client-primitives-upward',
+      severity: 'error',
+      comment:
+        'src/client/primitives/ holds reusable base components and must not import features/, shell/, or api.ts.',
+      from: {
+        path: '^src/client/primitives/',
+      },
+      to: {
+        path: '^src/client/(features/|shell/|api\\.ts$)',
+      },
+    },
+    {
+      name: 'no-client-hooks-upward',
+      severity: 'error',
+      comment:
+        'src/client/hooks/ holds shared hooks and must not import primitives/, features/, or shell/.',
+      from: {
+        path: '^src/client/hooks/',
+      },
+      to: {
+        path: '^src/client/(primitives/|features/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-table-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/table/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/table/',
+      },
+      to: {
+        path: '^src/client/(features/(upload|discrepancies|share|sidebar|items)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-upload-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/upload/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/upload/',
+      },
+      to: {
+        path: '^src/client/(features/(table|discrepancies|share|sidebar|items)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-discrepancies-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/discrepancies/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/discrepancies/',
+      },
+      to: {
+        path: '^src/client/(features/(table|upload|share|sidebar|items)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-share-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/share/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/share/',
+      },
+      to: {
+        path: '^src/client/(features/(table|upload|discrepancies|sidebar|items)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-sidebar-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/sidebar/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/sidebar/',
+      },
+      to: {
+        path: '^src/client/(features/(table|upload|discrepancies|share|items)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-feature-items-cross-imports',
+      severity: 'error',
+      comment: 'src/client/features/items/ must not import sibling features or shell/.',
+      from: {
+        path: '^src/client/features/items/',
+      },
+      to: {
+        path: '^src/client/(features/(table|upload|discrepancies|share|sidebar)/|shell/)',
+      },
+    },
+    {
+      name: 'no-client-circular',
+      severity: 'error',
+      comment: 'src/client/ must remain strictly acyclic.',
+      from: {
+        path: '^src/client/',
+      },
+      to: {
+        path: '^src/client/',
         circular: true,
       },
     },

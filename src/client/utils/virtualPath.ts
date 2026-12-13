@@ -1,24 +1,34 @@
-import type React from 'react';
-
 export interface DragMoveItem {
   kind: 'file' | 'folder';
   id: string;
   virtualPath?: string;
 }
 
+type EventOrSyntheticEvent = Event | { nativeEvent: Event };
+
+interface DragOverEventLike {
+  dataTransfer: DataTransfer | null;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+interface DropDataEventLike {
+  dataTransfer: DataTransfer | null;
+}
+
 const INTERNAL_DRAG_MIME = 'application/x-tsubasa-items';
 const handledDropEvents = new WeakSet<Event>();
 
-function unwrapNativeEvent(event: Event | React.SyntheticEvent): Event {
+function unwrapNativeEvent(event: EventOrSyntheticEvent): Event {
   return 'nativeEvent' in event ? event.nativeEvent : event;
 }
 
 /** Marks a drop event as handled so parent drop zones skip duplicate processing. */
-export function markDropHandled(event: Event | React.SyntheticEvent): void {
+export function markDropHandled(event: EventOrSyntheticEvent): void {
   handledDropEvents.add(unwrapNativeEvent(event));
 }
 
-export function isDropHandled(event: Event | React.SyntheticEvent): boolean {
+export function isDropHandled(event: EventOrSyntheticEvent): boolean {
   return handledDropEvents.has(unwrapNativeEvent(event));
 }
 
@@ -116,7 +126,7 @@ export function filterMovableItemsToPath<T extends { kind: 'file' | 'folder'; id
 }
 
 export function rejectInvalidInternalDragOver(
-  e: React.DragEvent,
+  e: DragOverEventLike,
   targetVirtualPath: string,
   onClearDragOver?: () => void,
   allowSameParent = false,
@@ -133,7 +143,7 @@ export function rejectInvalidInternalDragOver(
 }
 
 export function parseInternalDropItems(
-  e: React.DragEvent,
+  e: DropDataEventLike,
   targetVirtualPath: string,
   allowSameParent = false,
 ): DragMoveItem[] | null {

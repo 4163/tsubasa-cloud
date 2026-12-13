@@ -164,6 +164,43 @@ describe('queryCache pure logic', () => {
     assert.deepEqual(getInFlightReadKeys(), []);
   });
 
+  it('reuses in-flight fetch when a new subscriber attaches synchronously after unmount abort and aborts on final disconnect', async () => {
+    let observedSignal: AbortSignal | undefined;
+    let resolveWork!: (value: string) => void;
+    let callCount = 0;
+
+    const work = (signal: AbortSignal) => {
+      callCount += 1;
+      observedSignal = signal;
+      return new Promise<string>((resolve) => {
+        resolveWork = resolve;
+      });
+    };
+
+    const mount1 = new AbortController();
+    const mount2 = new AbortController();
+
+    const p1 = dedupeInFlight('files:1:/strict', work, mount1.signal);
+    mount1.abort();
+    const p2 = dedupeInFlight('files:1:/strict', work, mount2.signal);
+
+    await assert.rejects(p1, { name: 'AbortError' });
+    assert.equal(callCount, 1);
+    assert.equal(observedSignal?.aborted, false);
+    assert.deepEqual(getInFlightReadKeys(), ['files:1:/strict']);
+
+    resolveWork('strict-remount-ok');
+    assert.equal(await p2, 'strict-remount-ok');
+    assert.deepEqual(getInFlightReadKeys(), []);
+
+    const realMount = new AbortController();
+    const p3 = dedupeInFlight('files:1:/unmount', work, realMount.signal);
+    realMount.abort();
+    await assert.rejects(p3, { name: 'AbortError' });
+    assert.equal(observedSignal?.aborted, true);
+    assert.deepEqual(getInFlightReadKeys(), []);
+  });
+
   it('propagates errors to all subscribers and cleans up settled keys', async () => {
     const boom = new Error('network down');
     let rejectWork!: (err: Error) => void;

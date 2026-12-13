@@ -35,6 +35,7 @@ interface InFlightEntry<T = unknown> {
   promise: Promise<T>;
   controller: AbortController;
   subscribers: number;
+  cancelScheduled: boolean;
 }
 
 const poolCache = new Map<number, PoolCacheEntry>();
@@ -256,6 +257,7 @@ export function dedupeInFlight<T>(
       promise: rawPromise,
       controller,
       subscribers: 0,
+      cancelScheduled: false,
     };
     inFlightReads.set(key, created);
     entry = created;
@@ -279,9 +281,15 @@ export function dedupeInFlight<T>(
           if (settled) return;
           settled = true;
           activeEntry.subscribers -= 1;
-          if (activeEntry.subscribers <= 0 && inFlightReads.get(key) === activeEntry) {
-            inFlightReads.delete(key);
-            activeEntry.controller.abort();
+          if (activeEntry.subscribers <= 0 && !activeEntry.cancelScheduled) {
+            activeEntry.cancelScheduled = true;
+            queueMicrotask(() => {
+              activeEntry.cancelScheduled = false;
+              if (activeEntry.subscribers <= 0 && inFlightReads.get(key) === activeEntry) {
+                inFlightReads.delete(key);
+                activeEntry.controller.abort();
+              }
+            });
           }
           reject(new DOMException('The operation was aborted.', 'AbortError'));
         }
