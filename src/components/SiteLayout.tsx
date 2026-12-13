@@ -1,10 +1,10 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, darkColors } from '../tokens.stylex.js';
-import { ThemeProvider, useSiteTheme, type SiteCanvasBackdrop } from '../theme.js';
-import { SiteHeader } from './SiteHeader.js';
-import { RevealingFooter } from './RevealingFooter.js';
-import { DitherCanvas, type DitherCanvasVariant } from './DitherCanvas.js';
+import { colors, darkColors } from '../tokens.stylex';
+import { ThemeProvider, useSiteTheme, type SiteCanvasBackdrop } from '../theme';
+import { SiteHeader } from './SiteHeader';
+import { RevealingFooter } from './RevealingFooter';
+import { DitherCanvas, type DitherCanvasVariant } from './DitherCanvas';
 
 export interface SiteLayoutProps {
   activeRoute: 'home' | 'data-policy';

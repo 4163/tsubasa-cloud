@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex.js';
+import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex';
 
 const REPO_URL = 'https://github.com/4163/tsubasa-cloud';
 

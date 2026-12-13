@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
-import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex.js';
-import { useSiteTheme } from '../theme.js';
-import { siteUrl } from '../url.js';
+import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex';
+import { useSiteTheme } from '../theme';
+import { siteUrl } from '../url';
 
 export interface SiteHeaderProps {
   activeRoute: 'home' | 'data-policy';

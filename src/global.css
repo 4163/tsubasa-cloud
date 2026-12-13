@@ -63,28 +63,13 @@ html, body {
 
 /* Prevent accidental text selection when rapidly clicking interactive controls */
 button,
-select,
-summary,
-label,
-a[href],
-[role="button"],
-[role="option"],
-[role="checkbox"],
-[role="radio"],
-[role="switch"],
-[role="tab"],
-[role="menuitem"],
-[role="menuitemcheckbox"],
-[role="menuitemradio"],
-[role="treeitem"] {
+a[href] {
   -webkit-user-select: none;
   user-select: none;
 }
 
 /* Subtle grain overlay: light uses the static 128x128 pre-attenuated PNG; dark keeps the previously tuned 256px SVG tile at 0.35 */
-.grain-overlay,
-dialog:modal::after {
-  content: "";
+.grain-overlay {
   position: fixed;
   inset: 0;
   background-image: var(--surface-grain);
@@ -96,9 +81,7 @@ dialog:modal::after {
 }
 
 [data-theme='dark'] .grain-overlay,
-.dark .grain-overlay,
-[data-theme='dark'] dialog:modal::after,
-.dark dialog:modal::after {
+.dark .grain-overlay {
   opacity: var(--surface-grain-opacity, 0.35);
 }
 
@@ -226,8 +209,7 @@ dialog:modal::after {
 .theme-sync-transitioning,
 .theme-sync-transitioning *,
 .theme-sync-transitioning *::before,
-.theme-sync-transitioning *::after,
-.theme-sync-transitioning dialog::backdrop {
+.theme-sync-transitioning *::after {
   transition: none !important;
 }
 
@@ -263,13 +245,8 @@ dialog:modal::after {
   }
 
   /* Tactile active transitions (100ms) */
-  button:active,
-  [role="button"]:active {
+  button:active {
     transition: background-color 0.1s ease, transform 0.1s ease;
-  }
-
-  [role="row"]:active {
-    transition: background-color 0.1s ease;
   }
 
   img:active {

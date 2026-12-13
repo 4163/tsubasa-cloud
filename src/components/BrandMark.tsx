@@ -1,7 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { siteUrl } from '../url';
 
-// Keeps the brand circle at light-mode gold across both themes while tokens.stylex.ts stays in parity with src/client/tokens.stylex.ts.
+// Keep the brand circle light-mode gold across both themes.
 const BRAND_CIRCLE_GOLD = '#deb76c';
 
 // svg-r44.svg is 822x884 with the portrait circle at cx=411 cy=473 r=411.
