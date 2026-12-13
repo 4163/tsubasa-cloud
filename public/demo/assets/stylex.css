@@ -26,6 +26,7 @@
 .x1gbn78p{padding:var(--x1gztx16)}
 .x1s80g5u{padding:var(--x1nvj1qz)}
 .xf1fpek{padding:var(--x1ucthg9)}
+.x1td7gh0{padding:var(--x1wvhpsx)}
 .x14w93bt{padding:var(--x1ysls47)}
 .x77qnpx{padding:var(--xtmwld5)}
 @media (max-width: 768px){.x1tpn2vb.x1tpn2vb{inset:0 0 auto 0}}
@@ -41,6 +42,7 @@
 .x168zgom{border-color:var(--xnn0uvz)}
 .x1we62js{border-color:var(--xyjnecu)}
 .x2u8bby{border-radius:0}
+.x1j1xkin{border-radius:var(--x1i2z7br)}
 .x80z8y4{border-radius:var(--x1m5mq81)}
 .xn5p9v{border-radius:var(--x1p139i9)}
 .x1uqpn87{border-radius:var(--xds5y3h)}
@@ -63,8 +65,10 @@
 .xfu5n33{gap:var(--x13yin8i)}
 .x1vjmxtp{gap:var(--x1f44i6l)}
 .x1apnmdi{gap:var(--x1nvj1qz)}
+.xhc8a52{gap:var(--x1ysls47)}
 .xse43w1{gap:var(--xtmwld5)}
 .x1a2a7pz{outline:none}
+.xysyzu8{overflow:auto}
 .xb3r6kr{overflow:hidden}
 .x1rea2x4{overflow:visible}
 .x1hl2dhg{text-decoration:none}
@@ -143,6 +147,7 @@
 .xlchbhu{color:var(--x22dd4l)}
 .xnfuvij{color:var(--x71a0ns)}
 .xrwh0po{color:var(--xa2mosl)}
+.x1squ9hx{color:var(--xc3rpe7)}
 .x1xabfrb{color:var(--xefvvyc)}
 .x1sagjgu{color:var(--xh4oyst)}
 .x115abrs{color:var(--xlkmri4)}
@@ -218,6 +223,7 @@
 .x1noqb9i{line-height:var(--x1o1epv3)}
 .xtp83x5{line-height:var(--x8j9j00)}
 .xypzj1p{line-height:var(--x9teqw7)}
+.x9g1rui{line-height:var(--xzataon)}
 .xl1xv1r{object-fit:cover}
 .x3onkmb{opacity:.35}
 .xbyyjgo{opacity:.5}
@@ -260,6 +266,7 @@
 .xlshs6z{visibility:hidden}
 .xeaf4i8{white-space:normal}
 .xuxw1ft{white-space:nowrap}
+.x126k92a{white-space:pre-wrap}
 .x1thgoas{will-change:transform,width,height}
 .x1n327nk{z-index:10}
 .x18ivbjn{z-index:10000}
@@ -418,6 +425,7 @@
 .x1hyak1l{max-height:140px}
 .xctk3hg{max-height:160px}
 .xtxj1az{max-height:182px}
+.x1xiyphd{max-height:240px}
 .xs8sm83{max-height:calc(100dvh - 32px)}
 .xedcshv{max-height:inherit}
 .xgy4h5a{max-height:var(--xfgdteg)}
@@ -427,6 +435,7 @@
 .x1f0l55g{max-width:140px}
 .x1e4dklr{max-width:180px}
 .x1racy4e{max-width:220px}
+.x27kpxv{max-width:560px}
 .x1jrhgas{max-width:85vw}
 .xw7nakj{max-width:calc(100vw - 32px)}
 .x1tmrmfu{max-width:min(360px,100%)}
