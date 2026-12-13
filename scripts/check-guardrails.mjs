@@ -32,9 +32,6 @@ const RULE_ALLOWLISTS = {
   'no-zero-delay-set-timeout': new Map([
     ['src/client/utils/queryCache.ts', { count: 1, reason: 'permanent: yieldToMain' }],
   ]),
-  'no-nested-raf': new Map([
-    ['site/src/theme.ts', { count: 1, reason: 'temporary Phase 0 baseline (U2-D5)' }],
-  ]),
 };
 
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);

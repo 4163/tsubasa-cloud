@@ -98,7 +98,55 @@ module.exports = {
         path: '^src/electron/',
       },
       to: {
-        path: '^(src/client/|node_modules/googleapis(/|$)|node_modules/better-sqlite3(/|$))',
+        path: '^(src/client/|src/server/app\\.ts$|node_modules/googleapis(/|$)|node_modules/better-sqlite3(/|$))',
+      },
+    },
+    {
+      name: 'no-electron-preload-forbidden-deps',
+      severity: 'error',
+      comment:
+        'Sandboxed Electron preloads must not import src/server/ or src/client/. Share IPC types via type-only src/shared/desktop.ts.',
+      from: {
+        path: '^src/electron/(preload|trayPreload)\\.ts$',
+      },
+      to: {
+        path: '^src/(server|client)/',
+      },
+    },
+    {
+      name: 'no-electron-preload-runtime-local-imports',
+      severity: 'error',
+      comment:
+        'Sandboxed Electron preloads must not have runtime imports from src/electron/ or src/shared/. Share IPC types via type-only src/shared/desktop.ts.',
+      from: {
+        path: '^src/electron/(preload|trayPreload)\\.ts$',
+      },
+      to: {
+        path: '^src/(electron|shared)/',
+        dependencyTypesNot: ['type-only'],
+      },
+    },
+    {
+      name: 'no-electron-paths-electron-dep',
+      severity: 'error',
+      comment: 'src/electron/paths.ts is a pure Node module and must not import electron.',
+      from: {
+        path: '^src/electron/paths\\.ts$',
+      },
+      to: {
+        path: '^node_modules/electron(/|$)',
+      },
+    },
+    {
+      name: 'no-electron-circular',
+      severity: 'error',
+      comment: 'src/electron/ must remain strictly acyclic.',
+      from: {
+        path: '^src/electron/',
+      },
+      to: {
+        path: '^src/electron/',
+        circular: true,
       },
     },
     {
@@ -587,6 +635,62 @@ module.exports = {
       },
       to: {
         path: '^src/client/',
+        circular: true,
+      },
+    },
+    {
+      name: 'no-site-to-root-src',
+      severity: 'error',
+      comment: 'site/src/ is an isolated static site and must not import root src/.',
+      from: {
+        path: '^site/src/',
+      },
+      to: {
+        path: '^src/',
+      },
+    },
+    {
+      name: 'no-site-components-upward',
+      severity: 'error',
+      comment: 'site/src/components/ must not import site/src/pages/ or site/src/entries/.',
+      from: {
+        path: '^site/src/components/',
+      },
+      to: {
+        path: '^site/src/(pages|entries)/',
+      },
+    },
+    {
+      name: 'no-site-pages-to-entries',
+      severity: 'error',
+      comment: 'site/src/pages/ must not import site/src/entries/.',
+      from: {
+        path: '^site/src/pages/',
+      },
+      to: {
+        path: '^site/src/entries/',
+      },
+    },
+    {
+      name: 'no-site-leaf-upward',
+      severity: 'error',
+      comment: 'Leaf modules in site/src/*.ts must not import components/, pages/, or entries/.',
+      from: {
+        path: '^site/src/[^/]+\\.ts$',
+      },
+      to: {
+        path: '^site/src/(components|pages|entries)/',
+      },
+    },
+    {
+      name: 'no-site-circular',
+      severity: 'error',
+      comment: 'site/src/ must remain strictly acyclic.',
+      from: {
+        path: '^site/src/',
+      },
+      to: {
+        path: '^site/src/',
         circular: true,
       },
     },

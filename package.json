@@ -17,7 +17,7 @@
     "typecheck": "tsc --noEmit",
     "typecheck:all": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.cli.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.electron.preload.json && tsc --noEmit -p site/tsconfig.json && tsc --noEmit -p tsconfig.test.json",
     "lint": "oxlint -c .oxlintrc.json src scripts site/src test playwright.config.ts",
-    "check:deps": "depcruise --config .dependency-cruiser.cjs src",
+    "check:deps": "node scripts/check-deps.mjs",
     "check:guardrails": "node scripts/check-guardrails.mjs",
     "build:web": "vite build",
     "build:demo": "vite build --mode demo",
