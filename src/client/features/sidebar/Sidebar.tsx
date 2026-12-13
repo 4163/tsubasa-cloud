@@ -880,7 +880,6 @@ export function Sidebar({
               )}
               onClick={handleImportClick}
               disabled={!__DEMO_MODE__ && isImporting}
-              aria-label="Add account"
             >
               <div
                 {...stylex.props(

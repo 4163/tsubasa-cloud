@@ -1,0 +1,914 @@
+import { expect, test, type Browser, type Page } from '@playwright/test';
+import {
+  applyTheme,
+  assertGeometryParity,
+  assertNoGoldTextOnLight,
+  assertWcagContrast,
+  attachPageErrorGuards,
+  measureShellGeometry,
+  runAxeAudit,
+  startDemoPreviewServer,
+  waitForWorkspaceIdle,
+  type PageErrorGuard,
+  type StartedDemoPreviewServer,
+} from './helpers.js';
+
+let previewServer: StartedDemoPreviewServer | null = null;
+
+function requirePreviewUrl(): string {
+  if (!previewServer) {
+    throw new Error('Demo preview server was not initialized.');
+  }
+  return previewServer.url;
+}
+
+async function withGuardedDemoPage<T>(
+  page: Page,
+  fn: (guard: PageErrorGuard) => Promise<T>,
+  options: { skipGoto?: boolean } = {}
+): Promise<T> {
+  const guard = attachPageErrorGuards(page);
+  try {
+    if (!options.skipGoto) {
+      await guard.race(page.goto(requirePreviewUrl(), { waitUntil: 'domcontentloaded' }));
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+    }
+    const result = await fn(guard);
+    guard.assertNoErrors();
+    return result;
+  } finally {
+    guard.dispose();
+  }
+}
+
+async function switchDemoPool(page: Page, poolId: string, guard: PageErrorGuard): Promise<void> {
+  const poolSelect = page.locator('select[aria-label="Select active storage pool"]');
+  await poolSelect.selectOption(poolId);
+  await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+}
+
+async function createIsolatedContext(
+  browser: Browser,
+  options: {
+    viewport: { width: number; height: number };
+    hasTouch?: boolean;
+    isMobile?: boolean;
+  }
+) {
+  return browser.newContext(options);
+}
+
+test.beforeAll(async () => {
+  previewServer = await startDemoPreviewServer();
+});
+
+test.afterAll(async () => {
+  if (previewServer) {
+    const server = previewServer;
+    previewServer = null;
+    await server.close();
+  }
+});
+
+test.describe('Mode A (Demo) Playwright E2E', () => {
+  test('virtualized FileTable keeps flat DOM row count and enforces 36px/44px/64px row heights', async ({
+    browser,
+  }) => {
+    const desktopCtx = await createIsolatedContext(browser, {
+      viewport: { width: 1366, height: 768 },
+    });
+    try {
+      const page = await desktopCtx.newPage();
+      await withGuardedDemoPage(page, async (guard) => {
+        await switchDemoPool(page, '2', guard);
+
+        const searchInput = page.getByRole('textbox', {
+          name: 'Search pooled files and directories',
+        });
+        await searchInput.fill('flac');
+        await searchInput.press('Enter');
+
+        await guard.race(
+          page.waitForFunction(() => {
+            const grid = document.querySelector<HTMLElement>('[role="grid"][aria-label="Files"]');
+            if (!grid || grid.closest('[inert]')) return false;
+            const total = Number(grid.getAttribute('aria-rowcount') ?? '0');
+            return total > 100;
+          })
+        );
+
+        const initialMetrics = await page.evaluate(() => {
+          const grid = document.querySelector<HTMLElement>('[role="grid"][aria-label="Files"]');
+          const viewport = grid?.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+          const rows = Array.from(viewport?.querySelectorAll<HTMLElement>('[role="row"]') ?? []);
+          return {
+            ariaRowCount: Number(grid?.getAttribute('aria-rowcount') ?? '0'),
+            renderedRowCount: rows.length,
+            firstRowHeight: rows[0]?.getBoundingClientRect().height ?? 0,
+            firstRowIndex: Number(rows[0]?.getAttribute('aria-rowindex') ?? '0'),
+          };
+        });
+
+        expect(initialMetrics.ariaRowCount).toBeGreaterThan(100);
+        expect(initialMetrics.renderedRowCount).toBeGreaterThan(5);
+        expect(initialMetrics.renderedRowCount).toBeLessThan(60);
+        expect(Math.abs(initialMetrics.firstRowHeight - 36)).toBeLessThanOrEqual(1);
+
+        await page.evaluate(() => {
+          const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+          if (viewport) viewport.scrollTop = 3600;
+        });
+
+        await guard.race(
+          page.waitForFunction(() => {
+            const rows = Array.from(
+              document.querySelectorAll<HTMLElement>('[data-file-table-viewport="true"] [role="row"]')
+            );
+            return rows.some((r) => Number(r.getAttribute('aria-rowindex') ?? '0') > 80);
+          })
+        );
+
+        const scrolledMetrics = await page.evaluate(() => {
+          const rows = Array.from(
+            document.querySelectorAll<HTMLElement>('[data-file-table-viewport="true"] [role="row"]')
+          );
+          return {
+            renderedRowCount: rows.length,
+            maxRowIndex: Math.max(...rows.map((r) => Number(r.getAttribute('aria-rowindex') ?? '0'))),
+          };
+        });
+
+        expect(scrolledMetrics.renderedRowCount).toBeLessThan(60);
+        expect(scrolledMetrics.maxRowIndex).toBeGreaterThan(80);
+      });
+    } finally {
+      await desktopCtx.close();
+    }
+
+    const coarseCtx = await createIsolatedContext(browser, {
+      viewport: { width: 1366, height: 768 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await coarseCtx.newPage();
+      await withGuardedDemoPage(page, async () => {
+        const mediaState = await page.evaluate(() => ({
+          isCoarse: window.matchMedia('(pointer: coarse)').matches,
+          isMobileWidth: window.matchMedia('(max-width: 768px)').matches,
+          rowHeight:
+            document
+              .querySelector<HTMLElement>('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
+              ?.getBoundingClientRect().height ?? 0,
+        }));
+        expect(mediaState.isCoarse).toBe(true);
+        expect(mediaState.isMobileWidth).toBe(false);
+        expect(Math.abs(mediaState.rowHeight - 44)).toBeLessThanOrEqual(1);
+      });
+    } finally {
+      await coarseCtx.close();
+    }
+
+    const mobileCtx = await createIsolatedContext(browser, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await mobileCtx.newPage();
+      await withGuardedDemoPage(page, async () => {
+        const rowHeight = await page.evaluate(
+          () =>
+            document
+              .querySelector<HTMLElement>('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
+              ?.getBoundingClientRect().height ?? 0
+        );
+        expect(Math.abs(rowHeight - 64)).toBeLessThanOrEqual(1);
+      });
+    } finally {
+      await mobileCtx.close();
+    }
+  });
+
+  test('marquee drag-select auto-scrolls viewport and suppresses trailing click reset', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      await switchDemoPool(page, '2', guard);
+
+      const searchInput = page.getByRole('textbox', {
+        name: 'Search pooled files and directories',
+      });
+      await searchInput.fill('flac');
+      await searchInput.press('Enter');
+
+      await guard.race(
+        page.waitForFunction(() => {
+          const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+          return Boolean(viewport && viewport.scrollHeight > viewport.clientHeight * 2);
+        })
+      );
+
+      const coords = await page.evaluate(() => {
+        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+        const gutter = viewport?.querySelector<HTMLElement>('[data-marquee-gutter="true"]');
+        if (!viewport || !gutter) {
+          throw new Error('Marquee gutter or table viewport missing');
+        }
+        const vpRect = viewport.getBoundingClientRect();
+        const gutterRect = gutter.getBoundingClientRect();
+        return {
+          startX: gutterRect.left + gutterRect.width / 2,
+          startY: gutterRect.top + gutterRect.height / 2,
+          dragX: vpRect.left + 120,
+          bottomEdgeY: vpRect.bottom - 8,
+        };
+      });
+
+      await page.mouse.move(coords.startX, coords.startY);
+      await page.mouse.down();
+      await page.mouse.move(coords.dragX, coords.startY + 40, { steps: 3 });
+      await page.mouse.move(coords.dragX, coords.bottomEdgeY, { steps: 4 });
+
+      await guard.race(
+        page.waitForFunction(() => {
+          const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+          return Boolean(viewport && viewport.scrollTop > 40);
+        })
+      );
+
+      await page.mouse.up();
+
+      const afterUp = await page.evaluate(() => {
+        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+        const selectedRows = document.querySelectorAll(
+          '[data-file-table-viewport="true"] [role="row"][aria-selected="true"]'
+        );
+        return {
+          scrollTop: viewport?.scrollTop ?? 0,
+          selectedCount: selectedRows.length,
+        };
+      });
+
+      expect(afterUp.scrollTop).toBeGreaterThan(40);
+      expect(afterUp.selectedCount).toBeGreaterThan(1);
+      await expect(page.getByRole('button', { name: 'Clear selection' })).toBeVisible();
+    });
+  });
+
+  test('keyboard navigation works and silences table/workspace shortcuts while a dialog is open', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async () => {
+      const selectedRows = page.locator(
+        '[data-file-table-viewport="true"] [role="row"][aria-selected="true"]'
+      );
+
+      await page.keyboard.press('ArrowDown');
+      await expect(selectedRows).toHaveCount(1);
+      await expect(selectedRows.first()).toHaveAttribute('aria-rowindex', '2');
+
+      await page.keyboard.press('Shift+ArrowDown');
+      await page.keyboard.press('Shift+ArrowDown');
+      await expect(selectedRows).toHaveCount(3);
+
+      await page.keyboard.press('End');
+      await expect(selectedRows).toHaveCount(1);
+      await expect(selectedRows.first()).toContainText('Welcome to Tsubasa~.txt');
+
+      await page.keyboard.press('Home');
+      await expect(selectedRows).toHaveCount(1);
+      await expect(selectedRows.first()).toHaveAttribute('aria-rowindex', '2');
+
+      await page.keyboard.press('w');
+      await expect(selectedRows).toHaveCount(1);
+      await expect(selectedRows.first()).toContainText('Welcome to Tsubasa~.txt');
+
+      await page.keyboard.press('Control+a');
+      await expect(selectedRows).toHaveCount(8);
+
+      await page.keyboard.press('Escape');
+      await expect(selectedRows).toHaveCount(0);
+
+      await page.keyboard.press('ArrowDown');
+      await expect(selectedRows).toHaveCount(1);
+
+      await page.keyboard.press('Control+Shift+N');
+      const modal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(modal).toBeVisible();
+      await expect(modal).toContainText('New folder');
+
+      const folderInput = modal.getByLabel('Folder name');
+      await expect(folderInput).toBeFocused();
+      await page.keyboard.press('ArrowDown');
+      await page.keyboard.press('Delete');
+      await page.keyboard.press('Control+a');
+
+      await expect(modal).toBeVisible();
+      await expect(selectedRows).toHaveCount(1);
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        })
+      ).toHaveCount(1);
+
+      await page.keyboard.press('Escape');
+      await expect(modal).toBeHidden();
+    });
+  });
+
+  test('internal drag-drop moves files to folders/breadcrumbs and external drop opens UploadDrawer', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      const dispatchInternalDrop = async (sourceText: string, targetSelector: string) => {
+        await page.evaluate(
+          ({ srcText, targetSel }) => {
+            const rows = Array.from(
+              document.querySelectorAll<HTMLElement>('[data-file-table-viewport="true"] [data-row="true"]')
+            );
+            const sourceEl = rows.find((el) => el.textContent?.includes(srcText));
+            if (!sourceEl) {
+              throw new Error(`Drag source "${srcText}" not found`);
+            }
+
+            let targetEl: HTMLElement | null = null;
+            if (targetSel.startsWith('row:')) {
+              const targetText = targetSel.slice(4);
+              targetEl = rows.find((el) => el.textContent?.includes(targetText)) ?? null;
+            } else {
+              targetEl = document.querySelector<HTMLElement>(targetSel);
+            }
+            if (!targetEl) {
+              throw new Error(`Drag target "${targetSel}" not found`);
+            }
+
+            const dt = new DataTransfer();
+            sourceEl.dispatchEvent(
+              new DragEvent('dragstart', { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+            targetEl.dispatchEvent(
+              new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+            targetEl.dispatchEvent(
+              new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+            sourceEl.dispatchEvent(
+              new DragEvent('dragend', { bubbles: true, cancelable: true, dataTransfer: dt })
+            );
+          },
+          { srcText: sourceText, targetSel: targetSelector }
+        );
+      };
+
+      await dispatchInternalDrop('Welcome to Tsubasa~.txt', 'row:Documents');
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        })
+      ).toHaveCount(0);
+
+      await page
+        .locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'Documents' })
+        .dblclick();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        })
+      ).toHaveCount(1);
+
+      await dispatchInternalDrop(
+        'Welcome to Tsubasa~.txt',
+        'nav[aria-label="Breadcrumb"] button:first-child'
+      );
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await page.locator('nav[aria-label="Breadcrumb"] button', { hasText: 'All files' }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        })
+      ).toHaveCount(1);
+
+      await page.evaluate(() => {
+        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+        const bodyContainer = viewport?.children[1];
+        const dropZone = bodyContainer?.children[1] as HTMLElement | undefined;
+        if (!dropZone) {
+          throw new Error('FileTable external drop zone not found');
+        }
+        const dt = new DataTransfer();
+        dt.items.add(new File(['external drop bytes'], 'dropped-e2e.txt', { type: 'text/plain' }));
+        dropZone.dispatchEvent(
+          new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt })
+        );
+        dropZone.dispatchEvent(
+          new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt })
+        );
+        dropZone.dispatchEvent(
+          new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })
+        );
+      });
+
+      const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+      await expect(uploadDrawer).toBeVisible();
+      await expect(uploadDrawer).toContainText('dropped-e2e.txt');
+      await uploadDrawer.getByRole('button', { name: 'Cancel' }).click();
+      await expect(uploadDrawer).toBeHidden();
+    });
+  });
+
+  test('dialog lifecycle covers WAAPI data-closing, reduced-motion skip, isLocked reopen, and focus restore', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async () => {
+      const changesBtn = page.getByRole('button', { name: 'Changes', exact: true }).first();
+      await changesBtn.click();
+
+      const drawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+      await expect(drawer).toBeVisible();
+      await expect(drawer).toHaveAttribute('closedby', 'any');
+
+      await page.evaluate(() => {
+        const win = window as unknown as { __observedClosing?: boolean };
+        win.__observedClosing = false;
+        const el = document.querySelector('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+        if (!el) throw new Error('DrawerSheet not found for WAAPI observer');
+        const observer = new MutationObserver(() => {
+          if (el.hasAttribute('data-closing')) {
+            win.__observedClosing = true;
+          }
+        });
+        observer.observe(el, { attributes: true, attributeFilter: ['data-closing'] });
+      });
+
+      await drawer.getByRole('button', { name: 'Close drawer' }).click();
+      await expect(drawer).toBeHidden();
+
+      const observedAnimatedClose = await page.evaluate(
+        () => (window as unknown as { __observedClosing?: boolean }).__observedClosing === true
+      );
+      expect(observedAnimatedClose).toBe(true);
+
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await changesBtn.click();
+      await expect(drawer).toBeVisible();
+
+      await page.evaluate(() => {
+        const win = window as unknown as { __observedReducedClosing?: boolean };
+        win.__observedReducedClosing = false;
+        const el = document.querySelector('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+        if (!el) throw new Error('DrawerSheet not found for reduced-motion observer');
+        const observer = new MutationObserver(() => {
+          if (el.hasAttribute('data-closing')) {
+            win.__observedReducedClosing = true;
+          }
+        });
+        observer.observe(el, { attributes: true, attributeFilter: ['data-closing'] });
+      });
+
+      await drawer.getByRole('button', { name: 'Close drawer' }).click();
+      await expect(drawer).toBeHidden();
+
+      const observedReducedClose = await page.evaluate(
+        () => (window as unknown as { __observedReducedClosing?: boolean }).__observedReducedClosing === true
+      );
+      expect(observedReducedClose).toBe(false);
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+      const newFolderBtn = page.getByRole('button', { name: 'New folder' });
+      await newFolderBtn.focus();
+      await newFolderBtn.click();
+      const modal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(modal).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(modal).toBeHidden();
+      await expect(newFolderBtn).toBeFocused();
+
+      const fileInput = page.locator('input[type="file"]:not([webkitdirectory]):not([accept*=".json"])');
+      const payload = Buffer.alloc(1024 * 1024, 65);
+      await fileInput.setInputFiles([
+        { name: 'lock-check-1.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'lock-check-2.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'lock-check-3.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'lock-check-4.bin', mimeType: 'application/octet-stream', buffer: payload },
+      ]);
+
+      const uploadDrawer = page.locator('dialog[aria-label="Upload files"][open]');
+      await expect(uploadDrawer).toBeVisible();
+      const startBtn = uploadDrawer.getByRole('button', { name: 'Start upload' });
+      await expect(startBtn).toBeEnabled();
+      await startBtn.click();
+
+      await expect(uploadDrawer).toHaveAttribute('closedby', 'none');
+      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(uploadDrawer).toBeVisible();
+
+      const reopenedAfterClose = await page.evaluate(async () => {
+        const el = document.querySelector<HTMLDialogElement>('dialog[aria-label="Upload files"]');
+        if (!el) throw new Error('Upload drawer dialog missing during isLocked test');
+        const closePromise = new Promise<boolean>((resolve) => {
+          el.addEventListener(
+            'close',
+            () => {
+              queueMicrotask(() => resolve(el.open));
+            },
+            { once: true }
+          );
+        });
+        el.close();
+        return closePromise;
+      });
+      expect(reopenedAfterClose).toBe(true);
+
+      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(uploadDrawer).toHaveAttribute('closedby', 'any');
+      await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(uploadDrawer).toBeHidden();
+    });
+  });
+
+  test('UploadDrawer conflict actions, MoveConflictModal, ExternalChangesDrawer, and ShareModal work end-to-end', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      const fileInput = page.locator('input[type="file"]:not([webkitdirectory]):not([accept*=".json"])');
+      await fileInput.setInputFiles([
+        {
+          name: 'Welcome to Tsubasa~.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('updated welcome content for conflict check'),
+        },
+        {
+          name: 'fresh-upload.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('brand new file'),
+        },
+      ]);
+
+      const uploadDrawer = page.locator('dialog[aria-label="Upload files"][open]');
+      await expect(uploadDrawer).toBeVisible();
+      await expect(uploadDrawer).toContainText('1 file already exists');
+      await uploadDrawer
+        .getByRole('group', { name: 'Apply conflict action to all conflicting files' })
+        .getByRole('button', { name: 'Keep both' })
+        .click();
+      await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
+      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(uploadDrawer).toBeHidden();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'fresh-upload.txt' })
+      ).toHaveCount(1);
+
+      await page
+        .locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'Documents' })
+        .dblclick();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await fileInput.setInputFiles([
+        {
+          name: 'Welcome to Tsubasa~.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('nested copy that collides at root'),
+        },
+      ]);
+      await expect(uploadDrawer).toBeVisible();
+      await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
+      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+      await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      const nestedWelcome = page.locator('[data-file-table-viewport="true"] [role="row"]', {
+        hasText: 'Welcome to Tsubasa~.txt',
+      });
+      await nestedWelcome.getByRole('checkbox').click();
+      await page.getByRole('button', { name: 'Cut selected items' }).click();
+
+      await page.locator('nav[aria-label="Breadcrumb"] button', { hasText: 'All files' }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await page.getByRole('button', { name: /Paste/i }).click();
+
+      const conflictModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(conflictModal).toBeVisible();
+      await expect(conflictModal).toContainText('File already exists');
+      await expect(conflictModal.getByRole('button', { name: 'Skip' })).toBeVisible();
+      await expect(conflictModal.getByRole('button', { name: 'Overwrite' })).toBeVisible();
+      await conflictModal.getByRole('button', { name: 'Keep both' }).click();
+      await expect(conflictModal).toBeHidden();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await page.getByRole('button', { name: 'Changes', exact: true }).first().click();
+      const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
+      await expect(changesDrawer).toBeVisible();
+
+      const accountSelect = changesDrawer.locator('select[aria-label="Select connected account"]');
+      await accountSelect.selectOption('demo-acc-3');
+      await expect(changesDrawer).toContainText('raw-camera-dump-4k.mov');
+      await expect(changesDrawer.getByRole('button', { name: /Auto-rebalance/i })).toBeVisible();
+
+      await accountSelect.selectOption('demo-acc-4');
+      await expect(changesDrawer).toContainText('draft-presentation.pdf');
+      await changesDrawer.getByRole('button', { name: 'Review individually' }).click();
+      await expect(changesDrawer).toContainText('sketchbook-scan-04.png');
+      await expect(changesDrawer).toContainText('budget-2026.xlsx');
+      await changesDrawer.getByRole('button', { name: 'Remove from Tsubasa' }).click();
+      await expect(changesDrawer).not.toContainText('draft-presentation.pdf');
+      await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
+      await expect(changesDrawer).toBeHidden();
+
+      await switchDemoPool(page, '2', guard);
+      const firstRow = page.locator('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]');
+      await firstRow.getByRole('button', { name: /^Share / }).click();
+
+      const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(shareModal).toBeVisible();
+      await expect(shareModal).toContainText('Share via Drive');
+
+      const driveListbox = shareModal.getByRole('listbox', {
+        name: 'Select empty drives for Share Pool',
+      });
+      await expect(driveListbox).toBeVisible();
+      await expect(driveListbox).toContainText('Yotsugi Ononoki');
+
+      await shareModal.getByRole('button', { name: 'Auto-select' }).click();
+      const submitShare = shareModal.getByRole('button', { name: 'Share', exact: true });
+      await expect(submitShare).toBeEnabled();
+      await submitShare.click();
+
+      await expect(shareModal).toContainText('Share links ready', { timeout: 15_000 });
+      await expect(shareModal).toHaveAttribute('closedby', 'any', { timeout: 15_000 });
+      await shareModal.getByRole('button', { name: 'Done' }).click();
+      await expect(shareModal).toBeHidden();
+    });
+  });
+
+  test('passes axe-core, WCAG AAA 7:1 contrast, zero gold text on light, grain pointer-events, and unclipped ActionPortal', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      await applyTheme(page, 'light');
+      await assertWcagContrast(page, { minRatio: 7.0 });
+      await assertNoGoldTextOnLight(page);
+
+      const grainPointerEventsLight = await page.evaluate(() => {
+        const grain = document.querySelector<HTMLElement>('.grain-overlay');
+        if (!grain) throw new Error('.grain-overlay element missing');
+        return getComputedStyle(grain).pointerEvents;
+      });
+      expect(grainPointerEventsLight).toBe('none');
+
+      const desktopPortalCheck = await page.evaluate(() => {
+        const header = document.querySelector<HTMLElement>('header');
+        const portal = header?.nextElementSibling as HTMLElement | null;
+        if (!portal) throw new Error('ActionPortal element missing');
+        const portalRect = portal.getBoundingClientRect();
+        const buttons = Array.from(portal.querySelectorAll<HTMLButtonElement>('button')).filter(
+          (btn) => getComputedStyle(btn).display !== 'none' && btn.getBoundingClientRect().width > 0
+        );
+        const verticallyClipped = buttons.filter((btn) => {
+          const r = btn.getBoundingClientRect();
+          return r.top < portalRect.top - 1 || r.bottom > portalRect.bottom + 1;
+        });
+        return {
+          height: portalRect.height,
+          scrollWidth: portal.scrollWidth,
+          clientWidth: portal.clientWidth,
+          buttonCount: buttons.length,
+          clippedCount: verticallyClipped.length,
+        };
+      });
+      expect(Math.abs(desktopPortalCheck.height - 48)).toBeLessThanOrEqual(1);
+      expect(desktopPortalCheck.buttonCount).toBeGreaterThan(0);
+      expect(desktopPortalCheck.clippedCount).toBe(0);
+      expect(desktopPortalCheck.scrollWidth).toBeLessThanOrEqual(desktopPortalCheck.clientWidth);
+
+      await page.setViewportSize({ width: 900, height: 768 });
+      await page
+        .locator('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
+        .getByRole('checkbox')
+        .click();
+      await expect(page.getByRole('button', { name: 'Clear selection' })).toBeVisible();
+
+      const narrowPortalCheck = await page.evaluate(() => {
+        const header = document.querySelector<HTMLElement>('header');
+        const portal = header?.nextElementSibling as HTMLElement | null;
+        if (!portal) throw new Error('ActionPortal missing at narrow width');
+        const portalRect = portal.getBoundingClientRect();
+        const buttons = Array.from(portal.querySelectorAll<HTMLButtonElement>('button')).filter(
+          (btn) => getComputedStyle(btn).display !== 'none' && btn.getBoundingClientRect().width > 0
+        );
+        const verticallyClipped = buttons.filter((btn) => {
+          const r = btn.getBoundingClientRect();
+          return r.top < portalRect.top - 1 || r.bottom > portalRect.bottom + 1;
+        });
+        return {
+          height: portalRect.height,
+          overflowX: getComputedStyle(portal).overflowX,
+          scrollWidth: portal.scrollWidth,
+          clientWidth: portal.clientWidth,
+          clippedCount: verticallyClipped.length,
+        };
+      });
+      expect(Math.abs(narrowPortalCheck.height - 48)).toBeLessThanOrEqual(1);
+      expect(narrowPortalCheck.clippedCount).toBe(0);
+      expect(
+        narrowPortalCheck.scrollWidth <= narrowPortalCheck.clientWidth ||
+          narrowPortalCheck.overflowX === 'auto'
+      ).toBe(true);
+
+      await page.setViewportSize({ width: 1366, height: 768 });
+      await page.getByRole('button', { name: 'Clear selection' }).click();
+
+      await runAxeAudit(page);
+
+      await applyTheme(page, 'dark');
+      await assertWcagContrast(page, { minRatio: 7.0 });
+      await runAxeAudit(page);
+
+      await page.locator('nav[aria-label="Main Navigation"]').getByRole('button', { name: 'Trash' }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await guard.race(
+        page.waitForFunction(() => {
+          const btn = document.querySelector<HTMLButtonElement>('button[aria-label="Empty trash"]');
+          return Boolean(btn && !btn.disabled && getComputedStyle(btn).opacity === '1');
+        })
+      );
+      await runAxeAudit(page);
+
+      await page
+        .locator('nav[aria-label="Main Navigation"]')
+        .getByRole('button', { name: 'All files' })
+        .click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+      await page.getByRole('button', { name: 'New folder' }).click();
+      const modal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(modal).toBeVisible();
+      await runAxeAudit(page);
+      await modal.getByLabel('Folder name').fill('Temp Reset Check');
+      await modal.getByRole('button', { name: 'Create' }).click();
+      await expect(modal).toBeHidden();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'Temp Reset Check' })
+      ).toHaveCount(1);
+
+      await page.evaluate(async () => {
+        if (!window.__tsubasaDebug) {
+          throw new Error('window.__tsubasaDebug missing in demo build');
+        }
+        await window.__tsubasaDebug.reset();
+      });
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'Temp Reset Check' })
+      ).toHaveCount(0);
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        })
+      ).toHaveCount(1);
+    });
+  });
+
+  test('GhostWorkspaceBackdrop matches live shell computed geometry within 1px on desktop and mobile in light and dark modes', async ({
+    browser,
+  }) => {
+    const matrix: ReadonlyArray<{
+      label: string;
+      viewport: { width: number; height: number };
+      theme: 'light' | 'dark';
+      expectedRowHeightPx: number;
+      expectDesktopChrome: boolean;
+    }> = [
+      {
+        label: 'desktop-light',
+        viewport: { width: 1366, height: 768 },
+        theme: 'light',
+        expectedRowHeightPx: 36,
+        expectDesktopChrome: true,
+      },
+      {
+        label: 'desktop-dark',
+        viewport: { width: 1366, height: 768 },
+        theme: 'dark',
+        expectedRowHeightPx: 36,
+        expectDesktopChrome: true,
+      },
+      {
+        label: 'mobile-light',
+        viewport: { width: 390, height: 844 },
+        theme: 'light',
+        expectedRowHeightPx: 64,
+        expectDesktopChrome: false,
+      },
+      {
+        label: 'mobile-dark',
+        viewport: { width: 390, height: 844 },
+        theme: 'dark',
+        expectedRowHeightPx: 64,
+        expectDesktopChrome: false,
+      },
+    ];
+
+    for (const entry of matrix) {
+      const ctx = await createIsolatedContext(browser, { viewport: entry.viewport });
+      try {
+        await ctx.addInitScript((chosenTheme: 'light' | 'dark') => {
+          if (window.location.origin !== 'null') {
+            window.localStorage.setItem('tsubasa-demo-theme-choice', chosenTheme);
+          }
+        }, entry.theme);
+
+        const page = await ctx.newPage();
+        await withGuardedDemoPage(
+          page,
+          async (guard) => {
+            const gate = { release: () => {} };
+            const appChunkGate = new Promise<void>((resolve) => {
+              gate.release = resolve;
+            });
+
+            await page.route(/\/assets\/App-[^/]+\.js$/, async (route) => {
+              await appChunkGate;
+              await route.continue();
+            });
+
+            try {
+              await guard.race(page.goto(requirePreviewUrl(), { waitUntil: 'domcontentloaded' }));
+              await guard.race(
+                page
+                  .locator('[data-theme] > div[aria-hidden="true"]')
+                  .waitFor({ state: 'visible', timeout: 15_000 })
+              );
+              await guard.race(
+                page.evaluate(async () => {
+                  if (document.fonts && document.fonts.ready) {
+                    await document.fonts.ready;
+                  }
+                })
+              );
+
+              const ghost = await measureShellGeometry(page, 'ghost');
+
+              gate.release();
+              await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+              const live = await measureShellGeometry(page, 'live');
+
+              assertGeometryParity(ghost, live, {
+                tolerancePx: 1,
+                requireGhostPointerEventsNone: true,
+                expectedRowHeightPx: entry.expectedRowHeightPx,
+              });
+
+              expect(live.theme).toBe(entry.theme);
+              expect(Math.abs(live.headerHeight - 56)).toBeLessThanOrEqual(1);
+              expect(Math.abs(live.actionPortalHeight - 48)).toBeLessThanOrEqual(1);
+              if (entry.expectDesktopChrome) {
+                expect(live.sidebarVisible).toBe(true);
+                expect(Math.abs(live.sidebarWidth - 280)).toBeLessThanOrEqual(1);
+                expect(live.ditherVisible).toBe(true);
+                expect(Math.abs(live.ditherWidth - 6)).toBeLessThanOrEqual(1);
+                expect(live.tableHeaderVisible).toBe(true);
+                expect(Math.abs(live.tableHeaderHeight - 36)).toBeLessThanOrEqual(1);
+                expect(live.tableHeaderTracksPx.length).toBe(7);
+              } else {
+                expect(live.sidebarVisible).toBe(false);
+                expect(live.ditherVisible).toBe(false);
+                expect(live.tableHeaderVisible).toBe(false);
+              }
+            } finally {
+              gate.release();
+            }
+          },
+          { skipGoto: true }
+        );
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+});

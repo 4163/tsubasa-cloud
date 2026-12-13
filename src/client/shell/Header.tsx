@@ -414,7 +414,7 @@ export function Header({
             type="button"
             {...stylex.props(styles.themeBtn, theme === 'auto' && styles.themeBtnActive)}
             onClick={() => onThemeChange('auto')}
-            aria-label="Follow system theme"
+            aria-label="Auto mode"
             aria-pressed={theme === 'auto'}
           >
             <IconMonitor {...stylex.props(styles.iconSvg)} />

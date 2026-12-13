@@ -906,7 +906,7 @@ export function SelectionBatchBar({
           type="button"
           {...stylex.props(styles.clearBtn, actionButtonStyles.focusRing)}
           onClick={onClearSelection}
-          aria-label="Deselect all"
+          aria-label="Clear selection"
         >
           Clear
         </button>
