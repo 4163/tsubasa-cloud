@@ -6,6 +6,8 @@ import ts from 'typescript';
 const MESSAGES = {
   'no-process-cwd':
     'Resolve data/, .oauths/, and extensions/ via paths.ts, never process.cwd().',
+  'no-route-sqlite-prepare':
+    'Keep src/server/routes/ thin. Move raw sqlite.prepare() queries into src/server/storage/ or src/server/drive/.',
   'no-inline-style-tag':
     'Define styles with StyleX (@stylexjs/stylex) and tokens, never inline <style> tags.',
   'no-request-idle-callback':
@@ -14,6 +16,12 @@ const MESSAGES = {
     'Fix the React, DOM, or lifecycle root cause instead of patching timing with requestIdleCallback, setTimeout(..., 0), or nested requestAnimationFrame.',
   'no-nested-raf':
     'Fix the React, DOM, or lifecycle root cause instead of patching timing with requestIdleCallback, setTimeout(..., 0), or nested requestAnimationFrame.',
+  'no-comment-suppression':
+    'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
+  'no-comment-banner':
+    'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
+  'no-comment-workaround-marker':
+    'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
 };
 
 // Per-file expected hit counts keep allowlists tight without depending on brittle line numbers.
@@ -28,10 +36,19 @@ const RULE_ALLOWLISTS = {
     ['src/client/main.tsx', { count: 1, reason: 'temporary Phase 0 baseline (U2-D3)' }],
     ['site/src/theme.ts', { count: 1, reason: 'temporary Phase 0 baseline (U2-D5)' }],
   ]),
+  'no-comment-banner': new Map([
+    ['src/client/demo/handlers.ts', { count: 9, reason: 'temporary Stage 1 baseline (U2-D3)' }],
+    ['src/client/demo/transport.ts', { count: 9, reason: 'temporary Stage 1 baseline (U2-D3)' }],
+  ]),
 };
 
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
 const TIMER_GLOBALS = new Set(['window', 'globalThis', 'self']);
+const COMMENT_SUPPRESSION_RE =
+  /\b(?:eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore|prettier-ignore)\b/i;
+const COMMENT_BANNER_RE = /^(?:\/\/\s*(?:---+|===+|─{3,}|═{3,})|\/\*\*?\s*(?:---+|===+|─{3,}|═{3,}))/;
+const COMMENT_WORKAROUND_MARKER_RE =
+  /\b(?:workaround|hack|band-aid|quick fix|kludge|FIXME|XXX|must stay in sync|keep in sync|do not remove|don't remove|never import)\b/i;
 
 function toPosixPath(filePath) {
   return filePath.replace(/\\/g, '/');
@@ -123,28 +140,80 @@ function isZeroOrOmittedDelay(args) {
   return false;
 }
 
+function isSqlitePrepareCall(callExpr) {
+  const target = getCallTarget(callExpr);
+  return target !== null && target.property === 'prepare' && target.objectName === 'sqlite';
+}
+
+function extractCommentRanges(sourceFile, sourceText) {
+  const seen = new Map();
+  const addRanges = (ranges) => {
+    if (!ranges) return;
+    for (const range of ranges) {
+      if (!seen.has(range.pos)) {
+        seen.set(range.pos, range);
+      }
+    }
+  };
+  const visitNode = (node) => {
+    addRanges(ts.getLeadingCommentRanges(sourceText, node.pos));
+    addRanges(ts.getTrailingCommentRanges(sourceText, node.end));
+    for (const child of node.getChildren(sourceFile)) {
+      visitNode(child);
+    }
+  };
+  visitNode(sourceFile);
+  return [...seen.values()].sort((a, b) => a.pos - b.pos);
+}
+
 function getApplicableChecks(relPath) {
+  const isInScope =
+    (relPath.startsWith('src/') ||
+      relPath.startsWith('site/src/') ||
+      relPath.startsWith('scripts/')) &&
+    !/\.d\.[cm]?ts$/i.test(relPath);
   const checkProcessCwd =
     (relPath.startsWith('src/server/') && relPath !== 'src/server/lock.ts') ||
-    relPath.startsWith('src/electron/');
+    relPath.startsWith('src/electron/') ||
+    relPath.startsWith('scripts/');
+  const checkRouteSqlitePrepare = relPath.startsWith('src/server/routes/');
   const checkInlineStyle =
     (relPath.startsWith('src/client/') || relPath.startsWith('site/src/')) &&
     relPath.endsWith('.tsx');
   const checkUiTimers =
     (relPath.startsWith('src/client/') && !relPath.startsWith('src/client/demo/')) ||
     relPath.startsWith('site/src/');
+  const checkStage1Comments = isInScope;
 
-  return { checkProcessCwd, checkInlineStyle, checkUiTimers };
+  return {
+    checkProcessCwd,
+    checkRouteSqlitePrepare,
+    checkInlineStyle,
+    checkUiTimers,
+    checkStage1Comments,
+  };
 }
 
-function lineNumberOf(sourceFile, node) {
-  return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+function lineNumberAt(sourceFile, pos) {
+  return sourceFile.getLineAndCharacterOfPosition(pos).line + 1;
 }
 
 export function checkSourceText(relPathInput, sourceText) {
   const relPath = toPosixPath(relPathInput);
-  const { checkProcessCwd, checkInlineStyle, checkUiTimers } = getApplicableChecks(relPath);
-  if (!checkProcessCwd && !checkInlineStyle && !checkUiTimers) {
+  const {
+    checkProcessCwd,
+    checkRouteSqlitePrepare,
+    checkInlineStyle,
+    checkUiTimers,
+    checkStage1Comments,
+  } = getApplicableChecks(relPath);
+  if (
+    !checkProcessCwd &&
+    !checkRouteSqlitePrepare &&
+    !checkInlineStyle &&
+    !checkUiTimers &&
+    !checkStage1Comments
+  ) {
     return [];
   }
 
@@ -157,58 +226,80 @@ export function checkSourceText(relPathInput, sourceText) {
   );
 
   const hitsByRule = new Map();
-  const recordHit = (rule, node) => {
+  const recordHitAtPos = (rule, pos) => {
     const list = hitsByRule.get(rule) ?? [];
     list.push({
       file: relPath,
-      line: lineNumberOf(sourceFile, node),
+      line: lineNumberAt(sourceFile, pos),
       rule,
       message: MESSAGES[rule],
     });
     hitsByRule.set(rule, list);
   };
+  const recordHit = (rule, node) => recordHitAtPos(rule, node.getStart(sourceFile));
 
-  function visit(node, rafDepth) {
-    if (checkInlineStyle) {
-      if (
-        (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
-        ts.isIdentifier(node.tagName) &&
-        node.tagName.text === 'style'
-      ) {
-        recordHit('no-inline-style-tag', node);
-      }
-    }
-
-    if (ts.isCallExpression(node)) {
-      if (checkProcessCwd && isProcessCwdCall(node)) {
-        recordHit('no-process-cwd', node);
-      }
-
-      if (checkUiTimers) {
-        if (isGlobalTimerCall(node, 'requestIdleCallback')) {
-          recordHit('no-request-idle-callback', node);
-        } else if (isGlobalTimerCall(node, 'setTimeout') && isZeroOrOmittedDelay(node.arguments)) {
-          recordHit('no-zero-delay-set-timeout', node);
-        } else if (isGlobalTimerCall(node, 'requestAnimationFrame')) {
-          if (rafDepth > 0) {
-            recordHit('no-nested-raf', node);
-          }
-          visit(node.expression, rafDepth);
-          for (const typeArg of node.typeArguments ?? []) {
-            visit(typeArg, rafDepth);
-          }
-          for (const arg of node.arguments) {
-            visit(arg, rafDepth + 1);
-          }
-          return;
+  if (checkProcessCwd || checkRouteSqlitePrepare || checkInlineStyle || checkUiTimers) {
+    function visit(node, rafDepth) {
+      if (checkInlineStyle) {
+        if (
+          (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+          ts.isIdentifier(node.tagName) &&
+          node.tagName.text === 'style'
+        ) {
+          recordHit('no-inline-style-tag', node);
         }
       }
+
+      if (ts.isCallExpression(node)) {
+        if (checkProcessCwd && isProcessCwdCall(node)) {
+          recordHit('no-process-cwd', node);
+        }
+
+        if (checkRouteSqlitePrepare && isSqlitePrepareCall(node)) {
+          recordHit('no-route-sqlite-prepare', node);
+        }
+
+        if (checkUiTimers) {
+          if (isGlobalTimerCall(node, 'requestIdleCallback')) {
+            recordHit('no-request-idle-callback', node);
+          } else if (isGlobalTimerCall(node, 'setTimeout') && isZeroOrOmittedDelay(node.arguments)) {
+            recordHit('no-zero-delay-set-timeout', node);
+          } else if (isGlobalTimerCall(node, 'requestAnimationFrame')) {
+            if (rafDepth > 0) {
+              recordHit('no-nested-raf', node);
+            }
+            visit(node.expression, rafDepth);
+            for (const typeArg of node.typeArguments ?? []) {
+              visit(typeArg, rafDepth);
+            }
+            for (const arg of node.arguments) {
+              visit(arg, rafDepth + 1);
+            }
+            return;
+          }
+        }
+      }
+
+      ts.forEachChild(node, (child) => visit(child, rafDepth));
     }
 
-    ts.forEachChild(node, (child) => visit(child, rafDepth));
+    visit(sourceFile, 0);
   }
 
-  visit(sourceFile, 0);
+  if (checkStage1Comments) {
+    for (const range of extractCommentRanges(sourceFile, sourceText)) {
+      const commentText = sourceText.slice(range.pos, range.end);
+      if (COMMENT_SUPPRESSION_RE.test(commentText)) {
+        recordHitAtPos('no-comment-suppression', range.pos);
+      }
+      if (COMMENT_BANNER_RE.test(commentText.trim())) {
+        recordHitAtPos('no-comment-banner', range.pos);
+      }
+      if (COMMENT_WORKAROUND_MARKER_RE.test(commentText)) {
+        recordHitAtPos('no-comment-workaround-marker', range.pos);
+      }
+    }
+  }
 
   const violations = [];
   for (const [rule, hits] of hitsByRule) {
@@ -249,7 +340,7 @@ function collectFiles(rootDir, relDir, out) {
 }
 
 export function runGuardrails(rootDir) {
-  const scanRoots = ['src/server', 'src/electron', 'src/client', 'site/src'];
+  const scanRoots = ['src', 'site/src', 'scripts'];
   const files = [];
   for (const scanRoot of scanRoots) {
     collectFiles(rootDir, scanRoot, files);
@@ -259,8 +350,16 @@ export function runGuardrails(rootDir) {
   let checkedCount = 0;
 
   for (const relPath of files) {
-    const { checkProcessCwd, checkInlineStyle, checkUiTimers } = getApplicableChecks(relPath);
-    if (!checkProcessCwd && !checkInlineStyle && !checkUiTimers) continue;
+    const checks = getApplicableChecks(relPath);
+    if (
+      !checks.checkProcessCwd &&
+      !checks.checkRouteSqlitePrepare &&
+      !checks.checkInlineStyle &&
+      !checks.checkUiTimers &&
+      !checks.checkStage1Comments
+    ) {
+      continue;
+    }
     checkedCount += 1;
     const sourceText = fs.readFileSync(path.join(rootDir, relPath), 'utf8');
     violations.push(...checkSourceText(relPath, sourceText));

@@ -4,13 +4,15 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
-import { createAccountsRouter, type AuthCompletedEvent } from './routes/accounts.js';
+import type { AuthCompletedEvent } from '../shared/desktop.js';
+import { createAccountsRouter } from './routes/accounts.js';
 import debugRouter from './routes/debug.js';
 import discrepanciesRouter from './routes/discrepancies.js';
 import filesRouter from './routes/files.js';
 import foldersRouter from './routes/folders.js';
 import instanceRouter from './routes/instance.js';
 import itemsRouter from './routes/items.js';
+import jobsRouter from './routes/jobs.js';
 import poolsRouter from './routes/pools.js';
 import rebalanceRouter from './routes/rebalance.js';
 import shareRouter from './routes/share.js';
@@ -19,7 +21,7 @@ import syncRouter from './routes/sync.js';
 import transfersRouter from './routes/transfers.js';
 import trashRouter from './routes/trash.js';
 
-export type { AuthCompletedEvent } from './routes/accounts.js';
+export type { AuthCompletedEvent };
 
 export interface CreateAppOptions {
   enableHttpLogger?: boolean;
@@ -199,7 +201,8 @@ export function createApp(options: CreateAppOptions = {}) {
     .route('/', discrepanciesRouter)
     .route('/', rebalanceRouter)
     .route('/', shareRouter)
-    .route('/', transfersRouter);
+    .route('/', transfersRouter)
+    .route('/', jobsRouter);
 
   if (process.env.TSUBASA_DEBUG === '1') {
     routes.route('/', debugRouter);

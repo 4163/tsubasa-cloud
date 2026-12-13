@@ -1,4 +1,9 @@
 import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
+import type {
+  AccountStorageSummary,
+  AccountTransferStats,
+  PooledStorageOverview,
+} from '../../shared/domainTypes.js';
 import {
   emitSuccess,
   readFlagValue,
@@ -36,37 +41,6 @@ interface ResolvedAccount extends AccountListItem, AccountCandidate {
   id: string;
   email: string;
   accountRef: string;
-}
-
-interface StorageAccountSummary {
-  id: string;
-  email: string;
-  displayName: string;
-  poolId: number;
-  canSwitchPool: boolean;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  usableLimitBytes: number;
-  headroomBytes: number;
-  tsubasaUsedBytes: number;
-  syncState: string;
-  isDisabled: boolean;
-  transferStats?: AccountTransferStats;
-}
-
-interface PooledStorageOverview {
-  poolId: number;
-  accounts: StorageAccountSummary[];
-}
-
-interface AccountTransferStats {
-  accountId: string;
-  uploadedBytes24h: number;
-  remainingUploadBytes24h: number;
-  dailyUploadLimitBytes: number;
-  isUploadRateLimited: boolean;
-  downloadedBytes24h: number;
-  activeTransferCount24h: number;
 }
 
 interface QuotaRefreshResponse {
@@ -113,14 +87,14 @@ export async function resolveAccountArg(
 async function fetchStorageByAccount(
   ctx: CliContext,
   poolIds: readonly number[]
-): Promise<Map<string, StorageAccountSummary>> {
+): Promise<Map<string, AccountStorageSummary>> {
   const uniqueIds = Array.from(new Set(poolIds));
   const overviews = await Promise.all(
     uniqueIds.map((pid) =>
       ctx.transport.requestJson<PooledStorageOverview>(`/api/storage/overview?poolId=${pid}`)
     )
   );
-  const map = new Map<string, StorageAccountSummary>();
+  const map = new Map<string, AccountStorageSummary>();
   for (const ov of overviews) {
     for (const acc of ov.accounts ?? []) {
       map.set(acc.id, acc);

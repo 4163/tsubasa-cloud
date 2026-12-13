@@ -1,3 +1,5 @@
+import { SHARE_POOL_RESERVE_ID } from '../../shared/poolSlug.js';
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes === 0) return '0 B';
   const k = 1024;
@@ -28,7 +30,7 @@ export function maskEmail(email: string): string {
   return `${start}${dots}${end}@${domain}`;
 }
 
-export const SHARE_POOL_RESERVE_ID = 1_000_000;
+export { SHARE_POOL_RESERVE_ID };
 export const COPY_FEEDBACK_DURATION_MS = 2000;
 
 export function sortPools<T extends { isSharePool?: boolean }>(pools: T[]): T[] {

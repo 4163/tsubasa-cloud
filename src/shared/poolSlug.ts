@@ -1,4 +1,6 @@
 export const SHARE_POOL_SLUG = 'share';
+export const SHARE_POOL_RESERVE_ID = 1_000_000;
+export const SHARE_POOL_FOLDER_NAME = '_Tsubasa~ Pool share';
 export const SHARE_POOL_SORT_ORDER = 1_000_000;
 export const POOL_SLUG_MIN_LENGTH = 2;
 export const POOL_SLUG_MAX_LENGTH = 63;

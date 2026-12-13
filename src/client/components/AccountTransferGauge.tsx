@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, typography } from '../tokens.stylex.js';
 import { IconClock } from './Icons.js';
 import { DAILY_UPLOAD_LIMIT_BYTES, formatGbCompact } from '../utils/accountTransfer.js';
+import { ROLLING_WINDOW_MS } from '../../shared/storageLimits.js';
 import type { AccountTransferStats } from '../types.js';
 
 const styles = stylex.create({
@@ -76,8 +77,6 @@ export function AccountTransferGauge({ stats, onTimerExpired }: AccountTransferG
   const remaining = stats?.remainingUploadBytes24h ?? DAILY_UPLOAD_LIMIT_BYTES;
   const isRateLimited = stats?.isUploadRateLimited || remaining <= 0;
   const oldestTs = stats?.oldestTransferTimestamp ?? null;
-
-  const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
 
   useEffect(() => {
     if (!oldestTs || uploaded === 0) return;

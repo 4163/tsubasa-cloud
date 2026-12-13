@@ -1,4 +1,4 @@
-import type { EmptyShareAccount } from '../../server/storage/quota.js';
+import type { EmptyShareAccount } from '../../shared/domainTypes.js';
 import type {
   AccountMoveProgressEvent,
   DiscrepancyReport,
@@ -57,11 +57,15 @@ import {
   MAX_SINGLE_FILE_BYTES,
 } from './quota.js';
 import { MAX_SINGLE_FILE_LABEL } from '../../shared/storageLimits.js';
+import {
+  SHARE_POOL_FOLDER_NAME,
+  SHARE_POOL_RESERVE_ID,
+  SHARE_POOL_SLUG,
+  SHARE_POOL_SORT_ORDER,
+} from '../../shared/poolSlug.js';
 import { DEMO_ROSTER } from './roster.js';
 
-export const SHARE_POOL_RESERVE_ID = 1_000_000;
-export const SHARE_POOL_FOLDER_NAME = '_Tsubasa~ Pool share';
-export const SHARE_POOL_SLUG = 'share';
+export { SHARE_POOL_FOLDER_NAME, SHARE_POOL_RESERVE_ID, SHARE_POOL_SLUG };
 
 export class DemoHttpError extends Error {
   readonly status: number;
@@ -842,7 +846,7 @@ export async function handleSwitchAccountPool(accountId: string, targetPoolId: n
           id: SHARE_POOL_RESERVE_ID,
           name: 'Share Pool',
           slug: SHARE_POOL_SLUG,
-          sortOrder: SHARE_POOL_RESERVE_ID,
+          sortOrder: SHARE_POOL_SORT_ORDER,
           driveFolderName: SHARE_POOL_FOLDER_NAME,
           isSharePool: true,
           createdAt: nowIso,
@@ -4124,7 +4128,7 @@ export async function handleShareExecute(input: {
         id: SHARE_POOL_RESERVE_ID,
         name: 'Share Pool',
         slug: SHARE_POOL_SLUG,
-        sortOrder: SHARE_POOL_RESERVE_ID,
+        sortOrder: SHARE_POOL_SORT_ORDER,
         driveFolderName: SHARE_POOL_FOLDER_NAME,
         isSharePool: true,
         createdAt: nowIso,

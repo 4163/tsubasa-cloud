@@ -39,7 +39,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       import('../../src/server/drive/debugState.js'),
       import('../../src/server/routes/instance.js'),
       import('../../src/server/storage/index.js'),
-      import('../../src/server/storage/redact.js'),
+      import('../../src/shared/redact.js'),
     ]);
 
     bumpPoolRevision = dbMod.bumpPoolRevision;
@@ -326,16 +326,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
           req: {
             url: `/api/files/upload?poolId=${SHARE_POOL_ID}&virtualPath=/a.bin&sizeBytes=0`,
             method: 'POST',
-          },
-          expectedCode: 'SHARE_POOL_READ_ONLY',
-        },
-        {
-          label: 'POST /api/files/upload/session',
-          req: {
-            url: '/api/files/upload/session',
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ virtualPath: '/a.bin', sizeBytes: 10, poolId: SHARE_POOL_ID }),
           },
           expectedCode: 'SHARE_POOL_READ_ONLY',
         },

@@ -463,7 +463,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
 
   it('matches server SHARE_POOL_SLUG constant', async () => {
     const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(
-      '../../src/server/storage/poolSlug.js'
+      '../../src/shared/poolSlug.js'
     );
     assert.equal(DEMO_SHARE_POOL_SLUG, SERVER_SHARE_POOL_SLUG);
   });

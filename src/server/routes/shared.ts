@@ -1,5 +1,5 @@
 import type { Context } from 'hono';
-import { sqlite, getPoolRevision } from '../db/index.js';
+import { getPoolRevision } from '../db/index.js';
 import { files, folders } from '../db/schema.js';
 import {
   UploadConflictError,
@@ -19,10 +19,20 @@ import {
   DownloadAuthError,
   type ShareTargetInput,
 } from '../drive/index.js';
+import { EvacuationInProgressError } from '../drive/accountEvacuate.js';
+import {
+  LocalFileChangedError,
+  UploadIntegrityError,
+  UploadJobStateError,
+  UploadSessionExpiredError,
+} from '../drive/resumableUpload.js';
 import {
   FileExceedsCeilingError,
   InsufficientStorageError,
 } from '../storage/index.js';
+import { getAccountPoolId } from '../storage/catalogQuery.js';
+
+export { getAccountPoolId };
 
 export const INVALID_POOL_ID_ERROR = 'poolId must be a positive integer';
 
@@ -146,11 +156,31 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
 }
 
-export function getAccountPoolId(accountId: string): number | undefined {
-  const acc = sqlite.prepare('SELECT pool_id as poolId FROM accounts WHERE id = ? LIMIT 1').get(accountId) as
-    | { poolId: number }
-    | undefined;
-  return acc?.poolId;
+export function mapTransferError(c: Context, err: unknown) {
+  if (err instanceof UploadSessionExpiredError) {
+    return c.json(
+      {
+        error: err.message,
+        code: err.code,
+        jobId: err.jobId,
+        restartRequired: true,
+      },
+      410
+    );
+  }
+  if (err instanceof LocalFileChangedError) {
+    return c.json({ error: err.message, code: err.code }, 409);
+  }
+  if (err instanceof UploadJobStateError) {
+    return c.json({ error: err.message, code: err.code }, 409);
+  }
+  if (err instanceof EvacuationInProgressError) {
+    return c.json({ error: err.message, code: err.code, jobId: err.jobId }, 409);
+  }
+  if (err instanceof UploadIntegrityError) {
+    return c.json({ error: err.message, code: err.code }, 502);
+  }
+  return mapDomainErrorToResponse(c, err);
 }
 
 export function isAccountInSharePool(accountId: string): boolean {

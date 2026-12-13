@@ -1,7 +1,16 @@
-export const CHUNK_ALIGNMENT_BYTES = 256 * 1024;
-export const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
-export const MAX_IN_FLIGHT_RAM_BYTES = 32 * 1024 * 1024;
-export const SMALL_UPLOAD_FAST_PATH_BYTES = 5 * 1024 * 1024;
+import {
+  CHUNK_ALIGNMENT_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_IN_FLIGHT_RAM_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+} from '../../shared/storageLimits.js';
+
+export {
+  CHUNK_ALIGNMENT_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_IN_FLIGHT_RAM_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+};
 
 export function validateTransferMemoryBudget(
   chunkSizeBytes: number,

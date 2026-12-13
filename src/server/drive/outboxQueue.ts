@@ -110,6 +110,8 @@ export interface EnqueueOutboxEntry {
   payload: unknown;
 }
 
+export type OutboxStatus = 'pending' | 'processing' | 'failed' | 'dead';
+
 export interface OutboxRow {
   id: string;
   account_id: string;
@@ -117,12 +119,44 @@ export interface OutboxRow {
   op_type: DriveOutboxOpType;
   drive_file_id: string | null;
   payload_json: string;
-  status: 'pending' | 'processing' | 'failed' | 'dead';
+  status: OutboxStatus;
   attempts: number;
   next_retry_at: number;
   last_error: string | null;
   created_at: number;
   updated_at: number;
+}
+
+export interface OutboxEntryView {
+  id: string;
+  accountId: string;
+  poolId: number | null;
+  opType: DriveOutboxOpType;
+  driveFileId: string | null;
+  payloadJson: string;
+  status: OutboxStatus;
+  attempts: number;
+  nextRetryAt: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function toOutboxEntryView(row: OutboxRow): OutboxEntryView {
+  return {
+    id: row.id,
+    accountId: row.account_id,
+    poolId: row.pool_id,
+    opType: row.op_type,
+    driveFileId: row.drive_file_id,
+    payloadJson: row.payload_json,
+    status: row.status,
+    attempts: row.attempts,
+    nextRetryAt: row.next_retry_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 export interface PendingDriveSyncFailure {
@@ -1142,4 +1176,116 @@ export function retryOutboxEntries(accountId?: string): { retriedCount: number }
     scheduleDrainTrigger(0);
   }
   return { retriedCount };
+}
+
+export function listOutboxEntries(options: {
+  status?: OutboxStatus;
+  accountId?: string;
+  limit: number;
+}): OutboxEntryView[] {
+  const conditions: string[] = [];
+  const params: unknown[] = [];
+  if (options.status) {
+    conditions.push('status = ?');
+    params.push(options.status);
+  }
+  if (options.accountId) {
+    conditions.push('account_id = ?');
+    params.push(options.accountId);
+  }
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  params.push(options.limit);
+
+  const rows = sqlite
+    .prepare(
+      `SELECT
+         id,
+         account_id,
+         pool_id,
+         op_type,
+         drive_file_id,
+         payload_json,
+         status,
+         attempts,
+         next_retry_at,
+         last_error,
+         created_at,
+         updated_at
+       FROM drive_outbox
+       ${whereClause}
+       ORDER BY created_at DESC, id DESC
+       LIMIT ?`
+    )
+    .all(...params) as OutboxRow[];
+
+  return rows.map(toOutboxEntryView);
+}
+
+export type DeleteOutboxEntryResult =
+  | { outcome: 'not_found' }
+  | { outcome: 'conflict'; status: OutboxStatus }
+  | { outcome: 'deleted'; id: string; status: OutboxStatus; wasPending: boolean };
+
+export function deleteOutboxEntry(id: string, force: boolean): DeleteOutboxEntryResult {
+  const existing = sqlite
+    .prepare('SELECT id, status FROM drive_outbox WHERE id = ? LIMIT 1')
+    .get(id) as { id: string; status: OutboxStatus } | undefined;
+
+  if (!existing) {
+    return { outcome: 'not_found' };
+  }
+
+  const isPending = existing.status === 'pending' || existing.status === 'processing';
+  if (isPending && !force) {
+    return { outcome: 'conflict', status: existing.status };
+  }
+
+  getStmts().deleteById.run(id);
+  return {
+    outcome: 'deleted',
+    id: existing.id,
+    status: existing.status,
+    wasPending: isPending,
+  };
+}
+
+export function purgeOutboxEntries(options: {
+  force: boolean;
+  accountId?: string;
+}): { deletedCount: number; droppedPendingCount: number } {
+  const { force, accountId } = options;
+  return sqlite
+    .transaction(() => {
+      const statuses: OutboxStatus[] = force ? ['dead', 'failed', 'pending'] : ['dead', 'failed'];
+      const placeholders = statuses.map(() => '?').join(', ');
+      const params: unknown[] = [...statuses];
+      let accountClause = '';
+      if (accountId) {
+        accountClause = ' AND account_id = ?';
+        params.push(accountId);
+      }
+
+      let droppedPendingCount = 0;
+      if (force) {
+        const pendingParams: unknown[] = accountId ? [accountId] : [];
+        const pendingRow = sqlite
+          .prepare(
+            `SELECT COUNT(*) as cnt FROM drive_outbox WHERE status = 'pending'${
+              accountId ? ' AND account_id = ?' : ''
+            }`
+          )
+          .get(...pendingParams) as { cnt: number } | undefined;
+        droppedPendingCount = Number(pendingRow?.cnt ?? 0);
+      }
+
+      const info = sqlite
+        .prepare(`DELETE FROM drive_outbox WHERE status IN (${placeholders})${accountClause}`)
+        .run(...params);
+
+      return {
+        deletedCount: info.changes,
+        droppedPendingCount,
+      };
+    })
+    .immediate();
 }

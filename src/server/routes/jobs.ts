@@ -1,0 +1,266 @@
+import { Hono } from 'hono';
+import {
+  cancelAccountEvacuationJob,
+  resumeAccountEvacuationJob,
+} from '../drive/accountEvacuate.js';
+import { listBackgroundJobs } from '../drive/backgroundJobs.js';
+import {
+  cancelCrossPoolMoveJob,
+  readTransferJobDiagnostics,
+  resumeCrossPoolMoveJob,
+  revokeJobShares,
+} from '../drive/crossPoolMove.js';
+import {
+  cancelImportDriveJob,
+  resumeImportDriveJob,
+} from '../drive/importDrive.js';
+import {
+  cancelUploadJob,
+  probeOrResumeUploadJob,
+} from '../drive/resumableUpload.js';
+import {
+  cancelGenericTransferJob,
+  getPersistedTransferJobBasic,
+  getPersistedTransferJobDetails,
+  listPersistedTransferJobs,
+} from '../storage/transferJobs.js';
+import { mapTransferError } from './shared.js';
+
+const router = new Hono()
+  .get('/api/jobs', (c) => {
+    const kindFilter = c.req.query('kind')?.trim() || undefined;
+    const statusFilter = c.req.query('status')?.trim() || undefined;
+    const rawLimit = c.req.query('limit');
+
+    let limit = 100;
+    if (rawLimit !== undefined && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        return c.json({ error: 'limit must be an integer between 1 and 500', code: 'VALIDATION_ERROR' }, 400);
+      }
+      limit = parsed;
+    }
+
+    const persistedJobs = listPersistedTransferJobs({
+      kind: kindFilter,
+      status: statusFilter,
+      limit,
+    });
+
+    const liveColdSyncJobs = listBackgroundJobs()
+      .filter((bg) => bg.kind === 'oauth_cold_sync')
+      .filter((bg) => (!kindFilter || kindFilter === bg.kind) && (!statusFilter || statusFilter === bg.status))
+      .map((bg) => ({
+        id: bg.id,
+        kind: bg.kind,
+        status: bg.status,
+        source: 'memory' as const,
+        poolId: null,
+        sourcePoolId: null,
+        accountId: bg.targetId,
+        conflictPolicy: null,
+        mode: null,
+        totalItems: 0,
+        completedItems: 0,
+        failedItems: 0,
+        skippedItems: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+        pauseReason: null,
+        lastError: bg.error ?? null,
+        metadata: bg.result !== undefined ? { result: bg.result } : null,
+        createdAt: bg.startedAt,
+        updatedAt: bg.finishedAt ?? bg.startedAt,
+        completedAt: bg.finishedAt,
+      }));
+
+    const jobs = [...liveColdSyncJobs, ...persistedJobs]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit);
+
+    return c.json({ jobs });
+  })
+  .get('/api/jobs/:id', (c) => {
+    const jobId = c.req.param('id');
+    const itemStatusFilter = c.req.query('itemStatus')?.trim() || undefined;
+    const rawItemsLimit = c.req.query('itemsLimit');
+    const rawItemsOffset = c.req.query('itemsOffset');
+
+    let itemsLimit = 100;
+    if (rawItemsLimit !== undefined && rawItemsLimit !== '') {
+      const parsed = Number(rawItemsLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        return c.json({ error: 'itemsLimit must be an integer between 1 and 500', code: 'VALIDATION_ERROR' }, 400);
+      }
+      itemsLimit = parsed;
+    }
+
+    let itemsOffset = 0;
+    if (rawItemsOffset !== undefined && rawItemsOffset !== '') {
+      const parsed = Number(rawItemsOffset);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        return c.json({ error: 'itemsOffset must be a non-negative integer', code: 'VALIDATION_ERROR' }, 400);
+      }
+      itemsOffset = parsed;
+    }
+
+    const details = getPersistedTransferJobDetails(jobId, {
+      itemStatus: itemStatusFilter,
+      itemsLimit,
+      itemsOffset,
+    });
+
+    if (details) {
+      const diagnostics = readTransferJobDiagnostics(jobId, 50);
+
+      return c.json({
+        job: details.job,
+        itemSummary: details.itemSummary,
+        activeShareCount: details.activeShareCount,
+        itemsPagination: details.itemsPagination,
+        targetAccountSummary: diagnostics.targetAccountSummary,
+        failedItems: diagnostics.failedItems,
+        failedItemsTotal: diagnostics.failedItemsTotal,
+        items: details.items,
+      });
+    }
+
+    const liveBg = listBackgroundJobs().find((bg) => bg.id === jobId);
+    if (liveBg) {
+      return c.json({
+        job: {
+          id: liveBg.id,
+          kind: liveBg.kind,
+          status: liveBg.status,
+          source: 'memory' as const,
+          poolId: null,
+          sourcePoolId: null,
+          accountId: liveBg.targetId,
+          conflictPolicy: null,
+          mode: null,
+          totalItems: 0,
+          completedItems: 0,
+          failedItems: 0,
+          skippedItems: 0,
+          totalBytes: 0,
+          transferredBytes: 0,
+          pauseReason: null,
+          lastError: liveBg.error ?? null,
+          metadata: liveBg.result !== undefined ? { result: liveBg.result } : null,
+          createdAt: liveBg.startedAt,
+          updatedAt: liveBg.finishedAt ?? liveBg.startedAt,
+          completedAt: liveBg.finishedAt,
+        },
+        itemSummary: {},
+        activeShareCount: 0,
+        itemsPagination: {
+          limit: itemsLimit,
+          offset: itemsOffset,
+          total: 0,
+          returned: 0,
+          truncated: false,
+        },
+        targetAccountSummary: [],
+        failedItems: [],
+        failedItemsTotal: 0,
+        items: [],
+      });
+    }
+
+    return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+  })
+  .post('/api/jobs/:id/cancel', async (c) => {
+    const jobId = c.req.param('id');
+    const row = getPersistedTransferJobBasic(jobId);
+
+    if (!row) {
+      const liveBg = listBackgroundJobs().find((bg) => bg.id === jobId);
+      if (liveBg) {
+        return c.json(
+          { error: `In-memory job '${jobId}' (${liveBg.kind}) cannot be cancelled`, code: 'JOB_NOT_CANCELLABLE' },
+          409
+        );
+      }
+      return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+    }
+
+    try {
+      if (row.kind === 'upload') {
+        const result = await cancelUploadJob(jobId);
+        return c.json(result, 200);
+      }
+      if (row.kind === 'cross_pool_move') {
+        const result = await cancelCrossPoolMoveJob(jobId);
+        return c.json(result, 200);
+      }
+      if (row.kind === 'account_evacuate') {
+        const result = await cancelAccountEvacuationJob(jobId);
+        return c.json(result, 200);
+      }
+      if (row.kind === 'import_drive') {
+        const result = await cancelImportDriveJob(jobId);
+        return c.json(result, 200);
+      }
+
+      const shareRevoke = await revokeJobShares(jobId);
+      cancelGenericTransferJob(jobId);
+
+      return c.json({ jobId, status: 'cancelled', ...shareRevoke }, 200);
+    } catch (err) {
+      return mapTransferError(c, err);
+    }
+  })
+  .post('/api/jobs/:id/resume', async (c) => {
+    const jobId = c.req.param('id');
+    let body: Record<string, unknown> = {};
+    try {
+      const text = await c.req.text();
+      if (text.trim()) {
+        body = JSON.parse(text) as Record<string, unknown>;
+      }
+    } catch {
+      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const row = getPersistedTransferJobBasic(jobId);
+    if (!row) {
+      return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+    }
+
+    const wait = body.wait === true;
+
+    try {
+      if (row.kind === 'upload') {
+        const result = await probeOrResumeUploadJob(jobId, {
+          sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
+          mtimeMs: typeof body.mtimeMs === 'number' ? body.mtimeMs : undefined,
+          localMd5: typeof body.localMd5 === 'string' ? body.localMd5 : undefined,
+        });
+        return c.json(result, 200);
+      }
+      if (row.kind === 'cross_pool_move') {
+        const result = await resumeCrossPoolMoveJob(jobId, wait);
+        return c.json(result, result.queued ? 202 : 200);
+      }
+      if (row.kind === 'account_evacuate') {
+        const result = await resumeAccountEvacuationJob(jobId, wait);
+        return c.json(result, result.queued ? 202 : 200);
+      }
+      if (row.kind === 'import_drive') {
+        const result = await resumeImportDriveJob(jobId, wait);
+        return c.json(result, result.queued ? 202 : 200);
+      }
+
+      return c.json(
+        {
+          error: `Resume for job kind '${row.kind}' is not available yet`,
+          code: 'VALIDATION_ERROR',
+        },
+        400
+      );
+    } catch (err) {
+      return mapTransferError(c, err);
+    }
+  });
+
+export default router;

@@ -22,6 +22,13 @@ import { enqueueDriveOutbox } from './outbox.js';
 import { getAccountRootFolderId } from './remoteTree.js';
 import { ensureLocalParentFolders, formatFolderId } from './sync.js';
 import {
+  CHUNK_ALIGNMENT_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_CHUNK_SIZE_BYTES,
+  MAX_IN_FLIGHT_RAM_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+} from '../../shared/storageLimits.js';
+import {
   claimInFlightUploadPathForOwner,
   deleteRemoteDriveFileWithFallback,
   getTransferInFlightUploadPathsSnapshot,
@@ -36,13 +43,15 @@ import {
   UploadValidationError,
 } from './transfer.js';
 
-export { UploadIntegrityError };
+export {
+  CHUNK_ALIGNMENT_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_CHUNK_SIZE_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+  UploadIntegrityError,
+};
 
-export const SMALL_UPLOAD_FAST_PATH_BYTES = 5 * 1024 * 1024;
-export const CHUNK_ALIGNMENT_BYTES = 256 * 1024;
-export const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
-export const MAX_CHUNK_SIZE_BYTES = 32 * 1024 * 1024;
-const MAX_AGGREGATE_IN_FLIGHT_CHUNK_BYTES = 32 * 1024 * 1024;
+const MAX_AGGREGATE_IN_FLIGHT_CHUNK_BYTES = MAX_IN_FLIGHT_RAM_BYTES;
 
 export type ResumableUploadConflictMode = 'reject' | 'replace' | 'keep_both' | 'skip';
 

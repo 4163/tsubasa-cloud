@@ -1,9 +1,10 @@
-import { sqlite } from '../db/index.js';
+import { chunkArray, sqlite } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   buildPoolFolderAffinityMap,
   getEligibleAccounts,
   InsufficientStorageError,
+  pickBestFitCandidate,
   simulateBatchPlacementIndexed,
   type CandidateAccount,
 } from './placement.js';
@@ -72,10 +73,8 @@ function loadExistingFilesMap(
 ): Map<string, ExistingFileRow> {
   const result = new Map<string, ExistingFileRow>();
   const uniquePaths = Array.from(new Set(virtualPaths));
-  const chunkSize = 400;
 
-  for (let i = 0; i < uniquePaths.length; i += chunkSize) {
-    const chunk = uniquePaths.slice(i, i + chunkSize);
+  for (const chunk of chunkArray(uniquePaths, 400)) {
     const placeholders = chunk.map(() => '?').join(', ');
     const rows = sqlite
       .prepare(
@@ -91,26 +90,6 @@ function loadExistingFilesMap(
   }
 
   return result;
-}
-
-function pickBestFit(
-  candidates: readonly CandidateAccount[],
-  sizeBytes: number,
-  headroomMap: ReadonlyMap<string, number>
-): CandidateAccount {
-  let best = candidates[0];
-  let bestSlack = (headroomMap.get(best.id) ?? 0) - sizeBytes;
-
-  for (let i = 1; i < candidates.length; i += 1) {
-    const cand = candidates[i];
-    const slack = (headroomMap.get(cand.id) ?? 0) - sizeBytes;
-    if (slack < bestSlack || (slack === bestSlack && cand.id < best.id)) {
-      best = cand;
-      bestSlack = slack;
-    }
-  }
-
-  return best;
 }
 
 export async function planDryRunUpload(
@@ -338,7 +317,11 @@ export async function planDryRunUpload(
           chosen = candidateById.get(affinityAccounts[0])!;
           placementReason = 'folder_affinity';
         } else {
-          chosen = pickBestFit(fullyEligible, item.sizeBytes, headroomMap);
+          chosen = pickBestFitCandidate(
+            fullyEligible,
+            item.sizeBytes,
+            (accId) => headroomMap.get(accId) ?? 0
+          );
           placementReason = 'best_fit';
         }
 

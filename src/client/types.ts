@@ -1,29 +1,9 @@
 import type { InferResponseType } from 'hono/client';
 import type { client, FileRecord, FolderRecord } from './api.js';
 import type { FileContentVerification } from './utils/fileHash.js';
+import type { AccountTransferStats, ClusterTransferOverview } from '../shared/domainTypes.js';
 
-export interface AccountTransferStats {
-  accountId: string;
-  rollingWindowMs: number;
-  uploadedBytes24h: number;
-  remainingUploadBytes24h: number;
-  dailyUploadLimitBytes: number;
-  isUploadRateLimited: boolean;
-  downloadedBytes24h: number;
-  oldestTransferTimestamp: number | null;
-  latestTransferTimestamp: number | null;
-  nextResetMs: number | null;
-  fullResetMs: number | null;
-  nextExpiringBytes: number | null;
-  activeTransferCount24h: number;
-}
-
-export interface ClusterTransferOverview {
-  totalUploadedBytes24h: number;
-  totalRemainingUploadBytes24h: number;
-  dailyUploadLimitBytes: number;
-  rateLimitedAccountsCount: number;
-}
+export type { AccountTransferStats, ClusterTransferOverview };
 
 export interface PoolSummary {
   id: number;

@@ -3,4 +3,4 @@ export {
   maskEmail,
   scrubEmailsInString,
   redactPayload,
-} from '../../server/storage/redact.js';
+} from '../../shared/redact.js';

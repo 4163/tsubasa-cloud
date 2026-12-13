@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
 import {
   getAccountTransferStats,
@@ -25,23 +25,18 @@ import {
   parsePoolIdWithDefault,
 } from './shared.js';
 
+async function handleStorageOverview(c: Context) {
+  const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
+  if (poolId === null) {
+    return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
+  }
+  const overview = await getPooledStorageOverview(poolId);
+  return c.json(overview);
+}
+
 const router = new Hono()
-  .get('/api/storage', async (c) => {
-    const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
-    if (poolId === null) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const overview = await getPooledStorageOverview(poolId);
-    return c.json(overview);
-  })
-  .get('/api/storage/overview', async (c) => {
-    const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
-    if (poolId === null) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const overview = await getPooledStorageOverview(poolId);
-    return c.json(overview);
-  })
+  .get('/api/storage', handleStorageOverview)
+  .get('/api/storage/overview', handleStorageOverview)
   .get('/api/storage/transfer-stats/:id', async (c) => {
     const accountId = c.req.param('id');
     try {

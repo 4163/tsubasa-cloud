@@ -3,16 +3,18 @@ import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   calculateHeadroom,
   calculateUsableLimit,
+} from './quota.js';
+import {
   DAILY_UPLOAD_LIMIT_BYTES,
   ROLLING_WINDOW_MS,
-} from './quota.js';
+} from '../../shared/storageLimits.js';
 import {
   AmbiguousAccountSelectorError,
   maskEmail,
   resolveAccountSelector,
   scrubEmailsInString,
   toAccountRef,
-} from './redact.js';
+} from '../../shared/redact.js';
 
 export const EXPORT_SCHEMA_VERSION = 1;
 

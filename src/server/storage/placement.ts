@@ -299,8 +299,8 @@ export async function findFolderAffinityAccounts(normalizedPath: string, poolId 
   return findFolderAffinityAccountsSync(normalizedPath, poolId);
 }
 
-function pickBestFitCandidate(
-  eligible: CandidateAccount[],
+export function pickBestFitCandidate(
+  eligible: readonly CandidateAccount[],
   requiredBytes: number,
   getEffectiveHeadroom: (accId: string, baseHeadroom: number) => number
 ): CandidateAccount {

@@ -12,9 +12,10 @@ import {
   setShareInspectCache,
 } from '../utils/queryCache.js';
 import { readResponseError } from '../utils/workspaceHelpers.js';
+import type { EmptyShareAccount } from '../../shared/domainTypes.js';
 
 type ValidateResponse = InferResponseType<typeof client.api.share.validate.$post, 200>;
-export type EmptyShareAccount = ShareInspectResponse['emptyAccounts'][number];
+export type { EmptyShareAccount };
 
 export interface UseShareWizardOptions {
   isOpen: boolean;

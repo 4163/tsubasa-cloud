@@ -8,10 +8,19 @@ import {
   MAX_SINGLE_FILE_BYTES,
   MAX_SINGLE_FILE_GB,
   MAX_SINGLE_FILE_LABEL,
+  ROLLING_WINDOW_MS,
   SAFETY_BUFFER_BYTES,
   SAFETY_BUFFER_LABEL,
   SAFETY_BUFFER_MB,
 } from '../../shared/storageLimits.js';
+import type {
+  AccountStorageSummary,
+  AccountTransferStats,
+  ClusterTransferOverview,
+  EmptyShareAccount,
+  PooledStorageOverview,
+  SystemStorageBreakdown,
+} from '../../shared/domainTypes.js';
 
 export {
   DAILY_UPLOAD_LIMIT_BYTES,
@@ -19,69 +28,20 @@ export {
   MAX_SINGLE_FILE_BYTES,
   MAX_SINGLE_FILE_GB,
   MAX_SINGLE_FILE_LABEL,
+  ROLLING_WINDOW_MS,
   SAFETY_BUFFER_BYTES,
   SAFETY_BUFFER_LABEL,
   SAFETY_BUFFER_MB,
 };
 
-export const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-export interface AccountTransferStats {
-  accountId: string;
-  rollingWindowMs: number;
-  uploadedBytes24h: number;
-  remainingUploadBytes24h: number;
-  dailyUploadLimitBytes: number;
-  isUploadRateLimited: boolean;
-  downloadedBytes24h: number;
-  oldestTransferTimestamp: number | null;
-  latestTransferTimestamp: number | null;
-  nextResetMs: number | null;
-  fullResetMs: number | null;
-  nextExpiringBytes: number | null;
-  activeTransferCount24h: number;
-}
-
-export interface ClusterTransferOverview {
-  totalUploadedBytes24h: number;
-  totalRemainingUploadBytes24h: number;
-  dailyUploadLimitBytes: number;
-  rateLimitedAccountsCount: number;
-}
-
-export interface AccountStorageSummary {
-  id: string;
-  email: string;
-  displayName: string;
-  avatarUrl: string | null;
-  poolId: number;
-  canSwitchPool: boolean;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  usableLimitBytes: number;
-  headroomBytes: number;
-  tsubasaUsedBytes: number;
-  syncState: string;
-  isDisabled: boolean;
-  transferStats: AccountTransferStats;
-}
-
-export interface SystemStorageBreakdown {
-  systemFilesCount: number;
-  systemBytesTotal: number;
-}
-
-export interface PooledStorageOverview {
-  poolId: number;
-  totalAccounts: number;
-  totalLimitBytes: number;
-  totalUsedBytes: number;
-  totalHeadroomBytes: number;
-  totalTsubasaUsedBytes: number;
-  systemStorage: SystemStorageBreakdown;
-  clusterTransfer?: ClusterTransferOverview;
-  accounts: AccountStorageSummary[];
-}
+export type {
+  AccountStorageSummary,
+  AccountTransferStats,
+  ClusterTransferOverview,
+  EmptyShareAccount,
+  PooledStorageOverview,
+  SystemStorageBreakdown,
+};
 
 export function calculateUsableLimit(quotaLimitBytes: number): number {
   return Math.max(0, quotaLimitBytes - SAFETY_BUFFER_BYTES);
@@ -669,24 +629,6 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
 
 export async function getPooledStorageOverview(poolId = 1, nowMs = Date.now()): Promise<PooledStorageOverview> {
   return getPooledStorageOverviewSync(poolId, nowMs);
-}
-
-export interface EmptyShareAccount {
-  id: string;
-  email: string;
-  displayName: string;
-  avatarUrl: string | null;
-  currentPoolId: number;
-  currentPoolName: string;
-  currentPoolIsShare: boolean;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  usableLimitBytes: number;
-  headroomBytes: number;
-  syncState: string;
-  isDisabled: boolean;
-  authorized: boolean;
-  transferStats: AccountTransferStats;
 }
 
 export async function getEmptyAccountsAcrossAllPools(

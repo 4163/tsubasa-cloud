@@ -1,24 +1,17 @@
 /// <reference types="vite/client" />
 
 import 'react';
+import type {
+  DesktopAuthCompletedPayload,
+  DesktopThemeChoice,
+  TsubasaDesktopBridge,
+} from '../shared/desktop.js';
 
-export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
-
-export interface DesktopAuthCompletedPayload {
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
-  seq?: number;
-}
-
-export interface TsubasaDesktopBridge {
-  readonly isElectron: true;
-  setTitle(title: string): void;
-  getThemeChoice(): DesktopThemeChoice;
-  setThemeChoice(choice: DesktopThemeChoice): void;
-  isElevated?(): Promise<boolean>;
-  onAuthCompleted(callback: (payload: DesktopAuthCompletedPayload) => void): () => void;
-}
+export type {
+  DesktopAuthCompletedPayload,
+  DesktopThemeChoice,
+  TsubasaDesktopBridge,
+};
 
 export interface TsubasaDebugMoveJobSnapshot {
   jobId: string;

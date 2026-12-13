@@ -18,7 +18,6 @@ function isValidAccountRef(value: unknown): value is string {
 }
 
 function canDeriveAccountRef(raw: string): boolean {
-  // Never hash an already-masked email string into a bogus accountRef.
   return raw.length > 0 && !raw.includes('*');
 }
 

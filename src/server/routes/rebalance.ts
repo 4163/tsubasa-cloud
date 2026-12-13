@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
-import { sqlite, bumpPoolRevision, chunkArray } from '../db/index.js';
+import { bumpPoolRevision } from '../db/index.js';
 import {
   rebalanceFile,
   rebalanceFilesBatch,
@@ -12,6 +12,7 @@ import {
   type PreparedRebalanceBatch,
   type RebalanceProgressEvent,
 } from '../drive/index.js';
+import { getFilePoolId, hasSharePoolFile } from '../storage/catalogQuery.js';
 import {
   getAccountPoolId,
   isAccountInSharePool,
@@ -24,21 +25,6 @@ function mapRebalanceError(c: Context, err: unknown) {
     return c.json({ error: err.message, code: 'ACCOUNT_BUSY' }, 409);
   }
   return mapDomainErrorToResponse(c, err);
-}
-
-function hasSharePoolFile(fileIds: string[]): boolean {
-  for (const idChunk of chunkArray(fileIds, 400)) {
-    const placeholders = idChunk.map(() => '?').join(',');
-    const shareRows = sqlite
-      .prepare(
-        `SELECT 1 FROM files f INNER JOIN pools p ON p.id = f.pool_id WHERE f.id IN (${placeholders}) AND p.is_share_pool = 1 LIMIT 1`
-      )
-      .get(...idChunk);
-    if (shareRows) {
-      return true;
-    }
-  }
-  return false;
 }
 
 const batchRebalanceBodyValidator = validator('json', (value, c) => {
@@ -67,10 +53,8 @@ const router = new Hono()
     }),
     async (c) => {
       const { fileId, targetAccountId } = c.req.valid('json');
-      const fileRow = sqlite.prepare('SELECT pool_id as poolId FROM files WHERE id = ? LIMIT 1').get(fileId) as
-        | { poolId: number }
-        | undefined;
-      if (fileRow && isSharePoolId(fileRow.poolId)) {
+      const filePoolId = getFilePoolId(fileId);
+      if (filePoolId !== undefined && isSharePoolId(filePoolId)) {
         return c.json(sharePoolReadOnlyError('Moving Share Pool files between accounts is disabled'), 403);
       }
       try {

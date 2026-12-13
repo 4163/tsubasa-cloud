@@ -1,14 +1,14 @@
 import { sqlite } from '../db/index.js';
 import {
+  SHARE_POOL_FOLDER_NAME,
+  SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
   SHARE_POOL_SORT_ORDER,
   deriveUniquePoolSlug,
-} from '../storage/poolSlug.js';
+} from '../../shared/poolSlug.js';
 
 export const POOL_FOLDER_PREFIX = '_Tsubasa~ Pool ';
-export const SHARE_POOL_FOLDER_NAME = '_Tsubasa~ Pool share';
-// Reserve a high positive ID range so Share Pool never shifts sequential standard Pool IDs (Pool 2, Pool 3, ...).
-export const SHARE_POOL_RESERVE_ID = 1_000_000;
+export { SHARE_POOL_FOLDER_NAME, SHARE_POOL_RESERVE_ID };
 
 export interface PoolFolderDescriptor {
   kind: 'share' | 'standard';

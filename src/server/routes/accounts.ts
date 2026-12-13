@@ -1,6 +1,6 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
-import { sqlite } from '../db/index.js';
+import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import {
   authPool,
   hydrateAccount,
@@ -22,6 +22,7 @@ import {
   calculateHeadroom,
   invalidatePooledStorageOverview,
 } from '../storage/index.js';
+import { accountExists, getAccountQuotaRow } from '../storage/catalogQuery.js';
 import { refreshAccountLiveQuota } from '../drive/client.js';
 import { DEFAULT_SERVER_PORT, getDefaultWebDevUrl } from '../ports.js';
 import {
@@ -32,36 +33,26 @@ import {
 } from './shared.js';
 import { recordAuthCompleted } from './instance.js';
 
-export interface AuthCompletedEvent {
-  seq?: number;
-  account: string;
-  poolId: number;
-  conflicts: number;
-}
+export type { AuthCompletedEvent };
 
 export interface AccountsRouterOptions {
   serveStatic?: boolean;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
 }
 
+async function handleListAccounts(c: Context) {
+  const parsedPool = parseOptionalPoolId(c.req.query('poolId'));
+  if (!parsedPool.ok) {
+    return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
+  }
+  const list = await getAccountsList(parsedPool.poolId);
+  return c.json({ accounts: list });
+}
+
 export function createAccountsRouter(options: AccountsRouterOptions = {}) {
   return new Hono()
-  .get('/api/accounts', async (c) => {
-    const parsedPool = parseOptionalPoolId(c.req.query('poolId'));
-    if (!parsedPool.ok) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const list = await getAccountsList(parsedPool.poolId);
-    return c.json({ accounts: list });
-  })
-  .get('/api/accounts/pool', async (c) => {
-    const parsedPool = parseOptionalPoolId(c.req.query('poolId'));
-    if (!parsedPool.ok) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const list = await getAccountsList(parsedPool.poolId);
-    return c.json({ accounts: list });
-  })
+  .get('/api/accounts', handleListAccounts)
+  .get('/api/accounts/pool', handleListAccounts)
   .post(
     '/api/accounts/oauth/import',
     validator('json', (value, c): { filename: string; content: string; poolId?: number } | Response => {
@@ -166,21 +157,7 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
   })
   .post('/api/accounts/:id/quota/refresh', async (c) => {
     const accountId = c.req.param('id');
-    const existing = sqlite
-      .prepare(
-        `SELECT id, email, pool_id as poolId, quota_limit_bytes as quotaLimitBytes, quota_used_bytes as quotaUsedBytes, sync_state as syncState
-         FROM accounts WHERE id = ? LIMIT 1`
-      )
-      .get(accountId) as
-      | {
-          id: string;
-          email: string;
-          poolId: number;
-          quotaLimitBytes: number;
-          quotaUsedBytes: number;
-          syncState: string;
-        }
-      | undefined;
+    const existing = getAccountQuotaRow(accountId);
 
     if (!existing) {
       return c.json({ error: `Account '${accountId}' not found`, code: 'NOT_FOUND' }, 404);
@@ -196,10 +173,7 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
     try {
       const updatedUsage = await refreshAccountLiveQuota(accountId);
       if (updatedUsage === null) {
-        const stillExists = sqlite
-          .prepare('SELECT 1 FROM accounts WHERE id = ? LIMIT 1')
-          .get(accountId);
-        if (!stillExists) {
+        if (!accountExists(accountId)) {
           return c.json({ error: `Account '${accountId}' not found`, code: 'NOT_FOUND' }, 404);
         }
         return c.json(
@@ -209,22 +183,7 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       }
       invalidatePooledStorageOverview(existing.poolId);
 
-      const refreshed = sqlite
-        .prepare(
-          `SELECT id, email, pool_id as poolId, quota_limit_bytes as quotaLimitBytes, quota_used_bytes as quotaUsedBytes, sync_state as syncState
-           FROM accounts WHERE id = ? LIMIT 1`
-        )
-        .get(accountId) as
-        | {
-            id: string;
-            email: string;
-            poolId: number;
-            quotaLimitBytes: number;
-            quotaUsedBytes: number;
-            syncState: string;
-          }
-        | undefined;
-
+      const refreshed = getAccountQuotaRow(accountId);
       if (!refreshed) {
         return c.json({ error: `Account '${accountId}' not found`, code: 'NOT_FOUND' }, 404);
       }

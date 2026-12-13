@@ -8,7 +8,7 @@ module.exports = {
         'Call the backend through src/client/api.ts (hc<AppType>). Put shared DTOs in src/shared/domainTypes.ts.',
       from: {
         path: '^src/client/',
-        pathNot: ['^src/client/api\\.ts$', '^src/client/demo/'],
+        pathNot: '^src/client/api\\.ts$',
       },
       to: {
         path: '^src/server/',
@@ -20,7 +20,7 @@ module.exports = {
       comment:
         'Call the backend through src/client/api.ts (hc<AppType>). Put shared DTOs in src/shared/domainTypes.ts.',
       from: {
-        path: ['^src/client/api\\.ts$', '^src/client/demo/'],
+        path: '^src/client/api\\.ts$',
       },
       to: {
         path: '^src/server/',
@@ -128,6 +128,54 @@ module.exports = {
       },
       to: {
         path: '^src/electron/',
+      },
+    },
+    {
+      name: 'no-shared-imports-from-layers',
+      severity: 'error',
+      comment:
+        'src/shared/ is the leaf contract layer and must not import from server, client, cli, or electron.',
+      from: {
+        path: '^src/shared/',
+      },
+      to: {
+        path: '^src/(server|client|cli|electron)/',
+      },
+    },
+    {
+      name: 'no-server-db-upward-imports',
+      severity: 'error',
+      comment:
+        'Keep the server DAG acyclic (shared -> db -> storage -> drive -> routes -> app). Move shared helpers to src/shared/.',
+      from: {
+        path: '^src/server/db/',
+      },
+      to: {
+        path: '^src/server/(storage|drive|routes)/',
+      },
+    },
+    {
+      name: 'no-server-storage-upward-imports',
+      severity: 'error',
+      comment:
+        'src/server/storage/ owns domain math and SQLite queries free of Drive or HTTP. Inject callbacks or move orchestration to routes/ or drive/.',
+      from: {
+        path: '^src/server/storage/',
+      },
+      to: {
+        path: '^src/server/(drive|routes)/',
+      },
+    },
+    {
+      name: 'no-cli-lib-to-server',
+      severity: 'error',
+      comment:
+        'src/cli/lib/ must not import src/server/. Move shared pure helpers to src/shared/ or route server access through src/cli/transport.ts.',
+      from: {
+        path: '^src/cli/lib/',
+      },
+      to: {
+        path: '^src/server/',
       },
     },
   ],

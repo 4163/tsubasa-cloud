@@ -3,16 +3,16 @@ import {
   deriveUniquePoolSlug,
   slugifyPoolName as serverSlugifyPoolName,
   validatePoolSlug as serverValidatePoolSlug,
-} from '../../server/storage/poolSlug.js';
+} from '../../shared/poolSlug.js';
 export {
   RESERVED_POOL_SLUGS,
   deriveUniquePoolSlug,
-} from '../../server/storage/poolSlug.js';
+} from '../../shared/poolSlug.js';
 export {
   type AccountCandidate,
   AmbiguousAccountSelectorError,
   resolveAccountSelector,
-} from '../../server/storage/redact.js';
+} from '../../shared/redact.js';
 
 const REMOTE_PREFIX_PATTERN = /^([a-zA-Z0-9][a-zA-Z0-9-]{1,62}):\/(.*)$/;
 

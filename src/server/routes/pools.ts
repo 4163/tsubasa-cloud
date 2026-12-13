@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { bumpPoolRevision, sqlite } from '../db/index.js';
+import { validatePoolSlug } from '../../shared/poolSlug.js';
+import { bumpPoolRevision } from '../db/index.js';
 import { getPoolDriveFolderName } from '../drive/index.js';
 import {
   executeAutoRebalance,
@@ -8,7 +9,15 @@ import {
   type RebalanceOperationResult,
 } from '../drive/rebalance.js';
 import { invalidatePooledStorageOverview } from '../storage/quota.js';
-import { deriveUniquePoolSlug, validatePoolSlug } from '../storage/poolSlug.js';
+import {
+  createPool,
+  deletePool,
+  getPoolSummaryById,
+  listPoolAccountIds,
+  listPools,
+  reorderPools,
+  updatePool,
+} from '../storage/pools.js';
 import {
   INVALID_POOL_ID_ERROR,
   mapDomainErrorToResponse,
@@ -18,40 +27,7 @@ import {
 
 const router = new Hono()
   .get('/api/pools', async (c) => {
-    const allPools = sqlite
-      .prepare(
-        `SELECT
-           p.id,
-           p.name,
-           p.slug,
-           p.sort_order as sortOrder,
-           p.drive_folder_name as driveFolderName,
-           p.is_share_pool as isSharePool,
-           COALESCE(acc.cnt, 0) as accountCount,
-           COALESCE(fil.cnt, 0) as fileCount,
-           COALESCE(fil.total_bytes, 0) as totalBytes
-         FROM pools p
-         LEFT JOIN (SELECT pool_id, COUNT(*) as cnt FROM accounts GROUP BY pool_id) acc ON acc.pool_id = p.id
-         LEFT JOIN (SELECT pool_id, COUNT(*) as cnt, SUM(size_bytes) as total_bytes FROM files WHERE is_trashed = 0 GROUP BY pool_id) fil ON fil.pool_id = p.id
-         ORDER BY p.is_share_pool ASC, p.sort_order ASC, p.id ASC`
-      )
-      .all() as Array<{
-      id: number;
-      name: string;
-      slug: string;
-      sortOrder: number;
-      driveFolderName: string;
-      isSharePool: number;
-      accountCount: number;
-      fileCount: number;
-      totalBytes: number;
-    }>;
-    return c.json({
-      pools: allPools.map((r) => ({
-        ...r,
-        isSharePool: Boolean(r.isSharePool),
-      })),
-    });
+    return c.json({ pools: listPools() });
   })
   .post(
     '/api/pools',
@@ -70,60 +46,7 @@ const router = new Hono()
     }),
     async (c) => {
       const { name, slug } = c.req.valid('json');
-      const created = sqlite
-        .transaction(() => {
-          if (slug !== undefined) {
-            const existingSlug = sqlite
-              .prepare('SELECT id FROM pools WHERE slug = ? LIMIT 1')
-              .get(slug) as { id: number } | undefined;
-            if (existingSlug) {
-              return { conflict: true as const };
-            }
-          }
-
-          const maxRow = sqlite
-            .prepare('SELECT MAX(id) as maxId FROM pools WHERE is_share_pool = 0')
-            .get() as { maxId: number | null } | undefined;
-          let nextId = (maxRow?.maxId ?? 0) + 1;
-          while (sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(nextId)) {
-            nextId += 1;
-          }
-          const poolName = name || `Pool ${nextId}`;
-          const driveFolderName = getPoolDriveFolderName(nextId);
-
-          const resolvedSlug =
-            slug ??
-            deriveUniquePoolSlug(
-              poolName,
-              (
-                sqlite
-                  .prepare('SELECT slug FROM pools WHERE slug IS NOT NULL')
-                  .all() as Array<{ slug: string }>
-              ).map((row) => row.slug),
-              nextId
-            );
-
-          const maxSortRow = sqlite
-            .prepare('SELECT MAX(sort_order) as maxSort FROM pools WHERE is_share_pool = 0')
-            .get() as { maxSort: number | null } | undefined;
-          const sortOrder = (maxSortRow?.maxSort ?? 0) + 1;
-
-          sqlite
-            .prepare(
-              'INSERT INTO pools (id, name, slug, sort_order, drive_folder_name) VALUES (?, ?, ?, ?, ?)'
-            )
-            .run(nextId, poolName, resolvedSlug, sortOrder, driveFolderName);
-
-          return {
-            conflict: false as const,
-            id: nextId,
-            name: poolName,
-            slug: resolvedSlug,
-            sortOrder,
-            driveFolderName,
-          };
-        })
-        .immediate();
+      const created = createPool({ name, slug, formatDriveFolderName: getPoolDriveFolderName });
 
       if (created.conflict) {
         return c.json({ error: `Pool slug '${slug}' is already in use`, code: 'ITEM_EXISTS' }, 409);
@@ -168,59 +91,7 @@ const router = new Hono()
         return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
       }
       const { name, slug } = c.req.valid('json');
-
-      const result = sqlite
-        .transaction(() => {
-          const existing = sqlite
-            .prepare(
-              'SELECT id, name, slug, sort_order as sortOrder, drive_folder_name as driveFolderName, is_share_pool as isSharePool FROM pools WHERE id = ?'
-            )
-            .get(poolId) as
-            | {
-                id: number;
-                name: string;
-                slug: string;
-                sortOrder: number;
-                driveFolderName: string;
-                isSharePool: number;
-              }
-            | undefined;
-
-          if (!existing) {
-            return { status: 'not_found' as const };
-          }
-          if (Boolean(existing.isSharePool)) {
-            return { status: 'share_protected' as const };
-          }
-
-          const nextSlug = slug ?? existing.slug;
-          if (slug !== undefined && slug !== existing.slug) {
-            const conflict = sqlite
-              .prepare('SELECT id FROM pools WHERE slug = ? AND id != ? LIMIT 1')
-              .get(slug, poolId) as { id: number } | undefined;
-            if (conflict) {
-              return { status: 'slug_conflict' as const };
-            }
-            sqlite
-              .prepare('UPDATE pools SET name = ?, slug = ?, updated_at = unixepoch() WHERE id = ?')
-              .run(name, nextSlug, poolId);
-          } else {
-            sqlite
-              .prepare('UPDATE pools SET name = ?, updated_at = unixepoch() WHERE id = ?')
-              .run(name, poolId);
-          }
-
-          return {
-            status: 'ok' as const,
-            id: poolId,
-            name,
-            slug: nextSlug,
-            sortOrder: existing.sortOrder,
-            driveFolderName: existing.driveFolderName,
-            isSharePool: Boolean(existing.isSharePool),
-          };
-        })
-        .immediate();
+      const result = updatePool(poolId, { name, slug });
 
       if (result.status === 'not_found') {
         return c.json({ error: `Pool ${poolId} not found` }, 404);
@@ -251,46 +122,7 @@ const router = new Hono()
       return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
     }
 
-    const result = sqlite
-      .transaction(() => {
-        const existing = sqlite
-          .prepare('SELECT id, name, drive_folder_name as driveFolderName, is_share_pool as isSharePool FROM pools WHERE id = ?')
-          .get(poolId) as { id: number; name: string; driveFolderName: string; isSharePool: number } | undefined;
-        if (!existing) {
-          return { status: 'not_found' as const };
-        }
-
-        if (Boolean(existing.isSharePool)) {
-          return { status: 'share_protected' as const };
-        }
-
-        const totalPoolsRow = sqlite.prepare('SELECT count(*) as count FROM pools WHERE is_share_pool = 0').get() as
-          | { count: number }
-          | undefined;
-        if ((totalPoolsRow?.count ?? 0) <= 1) {
-          return { status: 'last_pool' as const };
-        }
-
-        const accCountRow = sqlite
-          .prepare('SELECT count(*) as count FROM accounts WHERE pool_id = ?')
-          .get(poolId) as { count: number } | undefined;
-        if ((accCountRow?.count ?? 0) > 0) {
-          return { status: 'has_accounts' as const };
-        }
-
-        const fileCountRow = sqlite
-          .prepare('SELECT count(*) as count FROM files WHERE pool_id = ?')
-          .get(poolId) as { count: number } | undefined;
-        if ((fileCountRow?.count ?? 0) > 0) {
-          return { status: 'has_files' as const };
-        }
-
-        sqlite.prepare('DELETE FROM folders WHERE pool_id = ?').run(poolId);
-        sqlite.prepare('DELETE FROM pools WHERE id = ?').run(poolId);
-
-        return { status: 'deleted' as const, name: existing.name };
-      })
-      .immediate();
+    const result = deletePool(poolId);
 
     if (result.status === 'not_found') {
       return c.json({ error: `Pool ${poolId} not found` }, 404);
@@ -362,112 +194,7 @@ const router = new Hono()
     ),
     async (c) => {
       const { order } = c.req.valid('json');
-
-      const result = sqlite
-        .transaction(() => {
-          const allRows = sqlite
-            .prepare('SELECT id, slug, is_share_pool as isSharePool FROM pools')
-            .all() as Array<{ id: number; slug: string; isSharePool: number }>;
-
-          const standardPools = allRows.filter((row) => !Boolean(row.isSharePool));
-          const byId = new Map<number, { id: number; slug: string; isSharePool: number }>();
-          const bySlug = new Map<string, { id: number; slug: string; isSharePool: number }>();
-          for (const row of allRows) {
-            byId.set(row.id, row);
-            bySlug.set(row.slug.toLowerCase(), row);
-          }
-
-          const resolvedIds: number[] = [];
-          const seenIds = new Set<number>();
-
-          for (const selector of order) {
-            let matched: { id: number; slug: string; isSharePool: number } | undefined;
-            if (typeof selector === 'number') {
-              matched = byId.get(selector);
-            } else if (/^\d+$/.test(selector)) {
-              matched = byId.get(Number(selector));
-            } else {
-              matched = bySlug.get(selector.toLowerCase());
-            }
-
-            if (!matched) {
-              return {
-                status: 'not_found' as const,
-                error: `Pool '${selector}' not found`,
-              };
-            }
-            if (Boolean(matched.isSharePool)) {
-              return {
-                status: 'share_protected' as const,
-                error: 'Share Pool cannot be reordered',
-              };
-            }
-            if (seenIds.has(matched.id)) {
-              return {
-                status: 'validation' as const,
-                error: `Duplicate pool '${selector}' in reorder list`,
-              };
-            }
-
-            seenIds.add(matched.id);
-            resolvedIds.push(matched.id);
-          }
-
-          if (resolvedIds.length !== standardPools.length) {
-            const missing = standardPools
-              .filter((p) => !seenIds.has(p.id))
-              .map((p) => p.slug);
-            return {
-              status: 'validation' as const,
-              error: `Reorder list must include every standard pool. Missing: ${missing.join(', ')}`,
-            };
-          }
-
-          const updateStmt = sqlite.prepare(
-            'UPDATE pools SET sort_order = ?, updated_at = unixepoch() WHERE id = ?'
-          );
-          for (let idx = 0; idx < resolvedIds.length; idx += 1) {
-            updateStmt.run(idx + 1, resolvedIds[idx]);
-          }
-
-          const updatedPools = sqlite
-            .prepare(
-              `SELECT
-                 p.id,
-                 p.name,
-                 p.slug,
-                 p.sort_order as sortOrder,
-                 p.drive_folder_name as driveFolderName,
-                 p.is_share_pool as isSharePool,
-                 COALESCE(acc.cnt, 0) as accountCount,
-                 COALESCE(fil.cnt, 0) as fileCount,
-                 COALESCE(fil.total_bytes, 0) as totalBytes
-               FROM pools p
-               LEFT JOIN (SELECT pool_id, COUNT(*) as cnt FROM accounts GROUP BY pool_id) acc ON acc.pool_id = p.id
-               LEFT JOIN (SELECT pool_id, COUNT(*) as cnt, SUM(size_bytes) as total_bytes FROM files WHERE is_trashed = 0 GROUP BY pool_id) fil ON fil.pool_id = p.id
-               ORDER BY p.is_share_pool ASC, p.sort_order ASC, p.id ASC`
-            )
-            .all() as Array<{
-            id: number;
-            name: string;
-            slug: string;
-            sortOrder: number;
-            driveFolderName: string;
-            isSharePool: number;
-            accountCount: number;
-            fileCount: number;
-            totalBytes: number;
-          }>;
-
-          return {
-            status: 'ok' as const,
-            pools: updatedPools.map((r) => ({
-              ...r,
-              isSharePool: Boolean(r.isSharePool),
-            })),
-          };
-        })
-        .immediate();
+      const result = reorderPools(order);
 
       if (result.status === 'not_found') {
         return c.json({ error: result.error, code: 'NOT_FOUND' }, 404);
@@ -488,13 +215,11 @@ const router = new Hono()
       return c.json({ error: INVALID_POOL_ID_ERROR, code: 'VALIDATION_ERROR' }, 400);
     }
 
-    const pool = sqlite
-      .prepare('SELECT id, is_share_pool as isSharePool FROM pools WHERE id = ? LIMIT 1')
-      .get(poolId) as { id: number; isSharePool: number } | undefined;
+    const pool = getPoolSummaryById(poolId);
     if (!pool) {
       return c.json({ error: `Pool ${poolId} not found`, code: 'POOL_NOT_FOUND' }, 404);
     }
-    if (Boolean(pool.isSharePool)) {
+    if (pool.isSharePool) {
       return c.json(sharePoolReadOnlyError('Rebalancing is disabled on Share Pool'), 403);
     }
 
@@ -521,16 +246,7 @@ const router = new Hono()
       return c.json({ error: 'Invalid JSON payload', code: 'VALIDATION_ERROR' }, 400);
     }
 
-    const poolAccounts = (
-      accountId
-        ? sqlite
-            .prepare('SELECT id FROM accounts WHERE pool_id = ? AND id = ? LIMIT 1')
-            .all(poolId, accountId)
-        : sqlite
-            .prepare('SELECT id FROM accounts WHERE pool_id = ? ORDER BY id ASC')
-            .all(poolId)
-    ) as Array<{ id: string }>;
-
+    const poolAccounts = listPoolAccountIds(poolId, accountId);
     if (accountId && poolAccounts.length === 0) {
       return c.json(
         { error: `Account '${accountId}' not found in pool ${poolId}`, code: 'ACCOUNT_NOT_FOUND' },

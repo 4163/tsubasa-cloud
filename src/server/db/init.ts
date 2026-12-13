@@ -2,13 +2,13 @@ import { sqlite } from './index.js';
 import {
   deriveUniquePoolSlug,
   isValidPoolSlug,
+  SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
   SHARE_POOL_SORT_ORDER,
-} from '../storage/poolSlug.js';
+} from '../../shared/poolSlug.js';
 
 // init.ts owns runtime DDL and migrations; keep all table, column, and index definitions synchronized with src/server/db/schema.ts.
 export const CURRENT_SCHEMA_VERSION = 6;
-const SHARE_POOL_RESERVE_ID = 1_000_000;
 
 export function initializeDatabase(): void {
   const currentVersion = sqlite.pragma('user_version', { simple: true }) as number;

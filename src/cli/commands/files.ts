@@ -1,4 +1,8 @@
 import path from 'node:path';
+import type {
+  AccountStorageSummary,
+  PooledStorageOverview,
+} from '../../shared/domainTypes.js';
 import {
   emitJsonl,
   emitSuccess,
@@ -36,31 +40,6 @@ interface AccountListItem {
   mtimeMs: number;
   poolId: number;
   canSwitchPool: boolean;
-}
-
-interface StorageAccountSummary {
-  id: string;
-  email: string;
-  displayName: string;
-  poolId: number;
-  canSwitchPool: boolean;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  usableLimitBytes: number;
-  headroomBytes: number;
-  tsubasaUsedBytes: number;
-  syncState: string;
-  isDisabled: boolean;
-}
-
-interface PooledStorageOverview {
-  poolId: number;
-  totalAccounts: number;
-  totalLimitBytes: number;
-  totalUsedBytes: number;
-  totalHeadroomBytes: number;
-  totalTsubasaUsedBytes: number;
-  accounts: StorageAccountSummary[];
 }
 
 interface OutboxStatusSummary {
@@ -195,7 +174,7 @@ export async function handleStatus(ctx: CliContext, args: string[]): Promise<voi
   );
   const overviewByPoolId = new Map(overviews.map((ov) => [ov.poolId, ov]));
 
-  const storageAccById = new Map<string, StorageAccountSummary>();
+  const storageAccById = new Map<string, AccountStorageSummary>();
   for (const ov of overviews) {
     for (const acc of ov.accounts) {
       storageAccById.set(acc.id, acc);
