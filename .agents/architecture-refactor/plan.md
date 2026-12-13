@@ -25,7 +25,7 @@ Static guardrails and baseline test suites land **first** (Phases 0 and 1) so ev
 
 ```mermaid
 flowchart LR
-    U0S["U0-S: Static Guardrails (oxlint, depcruise, check-guardrails.mjs, 6 tsconfigs)"]
+    U0S["U0-S: Static Guardrails (oxlint, depcruise, check-guardrails.mjs, 7 tsconfigs)"]
     U0A["U0-A: Server Core Seams and Debug Endpoint (S1-1, S1-7)"]
     U0B["U0-B: Drive Seams, Debug State, and Fake Drive (S2-1, S2-8)"]
 
