@@ -5,26 +5,19 @@ import {
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
-import { formatBytes, renderTable } from '../lib/format.js';
+import { formatAccountCell, formatBytes, renderTable } from '../lib/format.js';
 import {
-  assertJobSucceeded,
-  emitLocalRunNotice,
   pollJobUntilTerminal,
   redactFailedItems,
   redactTargetAccountSummary,
   renderFailedItemsTable,
   renderTargetAccountSummaryTable,
+  runAndWaitJob,
   type JobDetailResponse,
   type JobRecord,
 } from '../lib/jobWaiter.js';
 import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
-import { resumeLocalUploadJob } from './upload.js';
-
-function formatAccount(accountId: string | null | undefined, showEmails: boolean): string {
-  if (!accountId) return '-';
-  const ref = toAccountRef(accountId);
-  return showEmails ? `${ref} (${accountId})` : `${ref} (${maskEmail(accountId)})`;
-}
+import { resumeLocalUploadJob } from '../lib/uploadEngine.js';
 
 export async function handleJobList(ctx: CliContext, args: string[]): Promise<void> {
   let kind: string | undefined;
@@ -112,7 +105,7 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
       {
         key: 'accountRef',
         header: 'ACCOUNT',
-        format: (r) => formatAccount(r.accountId, ctx.flags.showEmails),
+        format: (r) => formatAccountCell(r.accountId, ctx.flags.showEmails),
       },
       { key: 'updatedAt', header: 'UPDATED', format: (r) => formatTimestamp(r.updatedAt) },
     ],
@@ -245,7 +238,7 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     `Status:      ${j.status}`,
     `Pool:        ${j.poolId ?? '-'}`,
     `Source Pool: ${j.sourcePoolId ?? '-'}`,
-    `Account:     ${formatAccount(j.accountId, ctx.flags.showEmails)}`,
+    `Account:     ${formatAccountCell(j.accountId, ctx.flags.showEmails)}`,
     `Items:       ${j.completedItems}/${j.totalItems} completed, ${j.skippedItems} skipped, ${j.failedItems} failed`,
     `Bytes:       ${formatBytes(j.transferredBytes)} / ${formatBytes(j.totalBytes)}`,
     `Shares Open: ${detail.activeShareCount}`,
@@ -262,7 +255,7 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     );
   }
   if (redactedTargets.length > 0) {
-    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets));
   }
   if (redactedFailed.length > 0) {
     lines.push('', `Failed Items (${failedTotal}):`, renderFailedItemsTable(redactedFailed, failedTotal));
@@ -407,21 +400,26 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
     return;
   }
 
-  const waitInPlace = ctx.transport.mode === 'local';
-  if (waitInPlace) {
-    emitLocalRunNotice(ctx, `${detail.job.kind} job resume`);
-  }
+  const result = await runAndWaitJob<Record<string, unknown>>(ctx, {
+    localNoticeLabel: `${detail.job.kind} job resume`,
+    wait,
+    start: (waitInPlace) =>
+      ctx.transport.requestJson<Record<string, unknown>>(
+        `/api/jobs/${encodeURIComponent(jobId)}/resume`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ wait: waitInPlace }),
+        }
+      ),
+    getJobId: () => jobId,
+    kind: (_startResult, finalDetail) => finalDetail?.job.kind ?? detail.job.kind,
+    eventName: 'job_resume_progress',
+    labelPrefix: `resume:${detail.job.kind}`,
+  });
 
-  const res = await ctx.transport.requestJson<Record<string, unknown>>(
-    `/api/jobs/${encodeURIComponent(jobId)}/resume`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wait: waitInPlace }),
-    }
-  );
-
-  if (!wait) {
+  if (result.detached) {
+    const res = result.startResult;
     const sanitizedRes: Record<string, unknown> = {
       ...res,
       ...(typeof res.sourceAccountId === 'string'
@@ -439,58 +437,29 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
     return;
   }
 
-  const finalDetail = !waitInPlace
-    ? await pollJobUntilTerminal(ctx, jobId, {
-        eventName: 'job_resume_progress',
-        labelPrefix: `resume:${detail.job.kind}`,
-      })
-    : await ctx.transport.requestJson<JobDetailResponse>(
-        `/api/jobs/${encodeURIComponent(jobId)}`
-      );
-
-  const fj = finalDetail.job;
-  assertJobSucceeded(ctx, {
-    jobId: fj.id,
-    kind: fj.kind,
-    status: fj.status,
-    totalItems: fj.totalItems,
-    completedItems: fj.completedItems,
-    failedItemsCount: fj.failedItems,
-    skippedItems: fj.skippedItems,
-    totalBytes: fj.totalBytes,
-    transferredBytes: fj.transferredBytes,
-    pauseReason: fj.pauseReason,
-    lastError: fj.lastError,
-    targetAccountSummary: finalDetail.targetAccountSummary,
-    failedItems: finalDetail.failedItems,
-    failedItemsTotal: finalDetail.failedItemsTotal ?? fj.failedItems,
-  });
-
-  const redactedTargets = redactTargetAccountSummary(
-    finalDetail.targetAccountSummary,
-    ctx.flags.showEmails
-  );
+  const { outcome } = result;
+  const resolvedJobId = outcome.jobId ?? jobId;
   const lines = [
-    `Job ${fj.id} (${fj.kind}) resumed and finished: status=${fj.status}, ${fj.completedItems}/${fj.totalItems} completed, ${formatBytes(fj.transferredBytes)}.`,
+    `Job ${resolvedJobId} (${outcome.kind}) resumed and finished: status=${outcome.status}, ${outcome.completedItems}/${outcome.totalItems} completed, ${formatBytes(outcome.transferredBytes)}.`,
   ];
-  if (redactedTargets.length > 0) {
-    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  if (outcome.targetAccountSummary.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(outcome.targetAccountSummary));
   }
 
   emitSuccess(
     ctx,
     {
-      jobId: fj.id,
-      kind: fj.kind,
-      status: fj.status,
-      totalItems: fj.totalItems,
-      completedItems: fj.completedItems,
-      failedItems: fj.failedItems,
-      skippedItems: fj.skippedItems,
-      totalBytes: fj.totalBytes,
-      transferredBytes: fj.transferredBytes,
+      jobId: resolvedJobId,
+      kind: outcome.kind,
+      status: outcome.status,
+      totalItems: outcome.totalItems,
+      completedItems: outcome.completedItems,
+      failedItems: outcome.failedItems,
+      skippedItems: outcome.skippedItems,
+      totalBytes: outcome.totalBytes,
+      transferredBytes: outcome.transferredBytes,
       queued: false,
-      targetAccountSummary: redactedTargets,
+      targetAccountSummary: outcome.targetAccountSummary,
     },
     lines.join('\n')
   );

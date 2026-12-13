@@ -1,6 +1,7 @@
 import { readFlagValue, throwHttpError, type CliContext } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatCsv } from '../lib/format.js';
+import { writeChunkToStream } from '../lib/streamWrite.js';
 
 const EXPORT_ENTITIES = new Set([
   'pools',
@@ -30,15 +31,6 @@ function projectRowFields(
     }
   }
   return out;
-}
-
-async function writeChunk(stream: NodeJS.WriteStream, chunk: Uint8Array | string): Promise<void> {
-  if (stream.write(chunk)) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    stream.once('drain', resolve);
-  });
 }
 
 export async function handleExport(ctx: CliContext, args: string[]): Promise<void> {
@@ -266,7 +258,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            await writeChunk(ctx.stdout, value);
+            await writeChunkToStream(ctx.stdout, value);
           }
         }
       } finally {
@@ -293,7 +285,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
               parsed._type === 'meta'
                 ? parsed
                 : projectRowFields(parsed, fields, true);
-            await writeChunk(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
+            await writeChunkToStream(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
           }
           newlineIdx = buffer.indexOf('\n');
         }
@@ -305,7 +297,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
           parsed._type === 'meta'
             ? parsed
             : projectRowFields(parsed, fields, true);
-        await writeChunk(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
+        await writeChunkToStream(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
       }
     } finally {
       reader.releaseLock();

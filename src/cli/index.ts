@@ -13,27 +13,18 @@ import {
   type HelpCommandSchema,
   type HelpFlagSchema,
 } from './lib/helpSchema.js';
-import {
-  handleStatus,
-  handleLs,
-  handleStat,
-  handleFind,
-  handleMkdir,
-  handleMv,
-  handleCp,
-  handleRm,
-} from './commands/files.js';
+import { handleStatus } from './commands/files/status.js';
+import { handleLs, handleStat, handleFind } from './commands/files/browse.js';
+import { handleMkdir, handleCp, handleRm } from './commands/files/mutate.js';
+import { handleMv } from './commands/files/move.js';
 import { handlePool } from './commands/pools.js';
-import { handleAccount } from './commands/accounts.js';
-import {
-  handleTrash,
-  handleSync,
-  handleOutbox,
-  handleShare,
-  handleAudit,
-  handleDupes,
-  handleDb,
-} from './commands/ops.js';
+import { handleAccount } from './commands/accounts/index.js';
+import { handleTrash } from './commands/trash.js';
+import { handleSync } from './commands/sync.js';
+import { handleOutbox } from './commands/outbox.js';
+import { handleShare } from './commands/share.js';
+import { handleAudit, handleDupes } from './commands/audit.js';
+import { handleDb } from './commands/db.js';
 import { runAuthCommand } from './commands/auth.js';
 import { handleExport } from './commands/export.js';
 import { handleExt } from './commands/ext.js';

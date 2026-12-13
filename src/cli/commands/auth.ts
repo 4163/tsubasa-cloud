@@ -3,7 +3,6 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { resolveOAuthsDir } from '../../server/paths.js';
 import {
   emitSuccess,
   readFlagValue,
@@ -116,7 +115,7 @@ async function handleAuthCheck(ctx: CliContext, args: string[]): Promise<void> {
     targetAccounts = [matched];
   }
 
-  const oauthDir = resolveOAuthsDir(ctx.transport.homeDir);
+  const oauthDir = ctx.transport.oauthsDir;
   const { credentialBaseNames, tokenBaseNames } = scanOauthDirReadOnly(oauthDir);
 
   const rows: AuthCheckRow[] = targetAccounts.map((acc) => {
@@ -457,8 +456,7 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
       code = result.code;
     }
 
-    const { authPool } = await import('../../server/drive/core/auth.js');
-    const callbackRes = await authPool.handleCallback(
+    const callbackRes = await ctx.transport.handleOAuthCallback(
       imported.accountId,
       code,
       loopback.redirectUri

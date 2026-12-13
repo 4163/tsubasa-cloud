@@ -1,0 +1,428 @@
+import {
+  emitJsonl,
+  emitSuccess,
+  formatTimestamp,
+  readFlagValue,
+  resolveAccountArg,
+  resolveRemoteTarget,
+  type CliContext,
+} from '../../context.js';
+import { CliError, EXIT_CODES } from '../../lib/errors.js';
+import { formatAccountCell, formatBytes, renderTable } from '../../lib/format.js';
+import {
+  statOptional,
+  statRequired,
+  type FindResponse,
+} from '../../lib/remoteFiles.js';
+import { parseRemoteSelector } from '../../lib/selectors.js';
+
+function parsePositiveInt(raw: string, flag: string, max = 1000): number {
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > max) {
+    throw new CliError('VALIDATION_ERROR', `Flag ${flag} must be an integer between 1 and ${max}.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return parsed;
+}
+
+export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
+  let recursive = false;
+  let limit = 100;
+  let cursor: string | undefined;
+  let format: 'table' | 'json' | 'jsonl' = 'table';
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '-r' || token === '--recursive') {
+      recursive = true;
+      continue;
+    }
+    if (token === '--limit') {
+      limit = parsePositiveInt(readFlagValue(args, i, '--limit'), '--limit');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--limit=')) {
+      limit = parsePositiveInt(token.slice('--limit='.length), '--limit');
+      continue;
+    }
+    if (token === '--cursor') {
+      cursor = readFlagValue(args, i, '--cursor');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--cursor=')) {
+      cursor = token.slice('--cursor='.length);
+      continue;
+    }
+    if (token === '--format') {
+      const val = readFlagValue(args, i, '--format').toLowerCase();
+      if (val !== 'table' && val !== 'json' && val !== 'jsonl') {
+        throw new CliError('USAGE_ERROR', "Flag --format must be 'table', 'json', or 'jsonl'.", {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      format = val;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--format=')) {
+      const val = token.slice('--format='.length).toLowerCase();
+      if (val !== 'table' && val !== 'json' && val !== 'jsonl') {
+        throw new CliError('USAGE_ERROR', "Flag --format must be 'table', 'json', or 'jsonl'.", {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      format = val;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for ls.`, {
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    positionals.push(token);
+  }
+
+  if (positionals.length > 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa ls [path]', { exitCode: EXIT_CODES.USAGE });
+  }
+
+  const rawPath = positionals[0] ?? '/';
+  const { pool, path: virtualPath } = await resolveRemoteTarget(ctx, rawPath);
+
+  const params = new URLSearchParams({
+    poolId: String(pool.id),
+    path: virtualPath,
+    recursive: recursive ? 'true' : 'false',
+    limit: String(limit),
+  });
+  if (cursor) {
+    params.set('afterPath', cursor);
+  }
+
+  const res = await ctx.transport.requestJson<FindResponse>(`/api/items/find?${params.toString()}`);
+  let items = res.items ?? [];
+
+  if (items.length === 0 && virtualPath !== '/' && !cursor) {
+    const itemStat = await statOptional(ctx, pool.id, virtualPath);
+    if (!itemStat) {
+      throw new CliError('NOT_FOUND', `Path '${virtualPath}' not found in pool '${pool.slug}'.`, {
+        exitCode: EXIT_CODES.NOT_FOUND,
+      });
+    }
+    if (itemStat.kind === 'file') {
+      items = [
+        {
+          kind: 'file',
+          id: itemStat.item.id,
+          poolId: itemStat.item.poolId,
+          virtualPath: itemStat.item.virtualPath,
+          name: itemStat.item.name,
+          sizeBytes: itemStat.item.sizeBytes,
+          mimeType: itemStat.item.mimeType,
+          accountId: itemStat.item.accountId,
+          updatedAt: itemStat.item.updatedAt,
+        },
+      ];
+    }
+  }
+
+  if (format === 'jsonl') {
+    emitJsonl(ctx, items);
+    return;
+  }
+
+  const payload = {
+    poolId: pool.id,
+    poolSlug: pool.slug,
+    path: virtualPath,
+    recursive,
+    items,
+    nextCursor: res.nextCursor,
+    hasMore: res.hasMore,
+  };
+
+  if (ctx.flags.json || format === 'json') {
+    emitSuccess(ctx, payload);
+    return;
+  }
+
+  const table = renderTable(
+    items.map((item) => ({ ...item })),
+    [
+      { key: 'kind', header: 'TYPE', format: (r) => (r.kind === 'folder' ? 'dir' : 'file') },
+      {
+        key: 'name',
+        header: recursive ? 'PATH' : 'NAME',
+        format: (r) => (recursive ? r.virtualPath : r.name),
+      },
+      {
+        key: 'sizeBytes',
+        header: 'SIZE',
+        align: 'right',
+        format: (r) => (r.kind === 'file' && r.sizeBytes !== null ? formatBytes(r.sizeBytes) : '-'),
+      },
+      {
+        key: 'accountId',
+        header: 'ACCOUNT',
+        format: (r) => formatAccountCell(r.accountId, ctx.flags.showEmails),
+      },
+      {
+        key: 'updatedAt',
+        header: 'UPDATED',
+        format: (r) => formatTimestamp(r.updatedAt),
+      },
+    ],
+    { emptyMessage: `(${pool.slug}:${virtualPath} is empty)` }
+  );
+
+  const footer = res.hasMore && res.nextCursor ? `\nMore items available. Next cursor: ${res.nextCursor}` : '';
+  emitSuccess(ctx, payload, `${table}${footer}`);
+}
+
+export async function handleStat(ctx: CliContext, args: string[]): Promise<void> {
+  const positionals: string[] = [];
+  for (const token of args) {
+    if (token.startsWith('-')) {
+      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for stat.`, {
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    positionals.push(token);
+  }
+  if (positionals.length !== 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa stat <path>', { exitCode: EXIT_CODES.USAGE });
+  }
+
+  const { pool, path: virtualPath } = await resolveRemoteTarget(ctx, positionals[0]);
+  const statRes = await statRequired(ctx, pool.id, virtualPath);
+  const payload = {
+    kind: statRes.kind,
+    poolId: pool.id,
+    poolSlug: pool.slug,
+    item: statRes.item,
+  };
+
+  let lines: string[];
+  if (statRes.kind === 'file') {
+    const f = statRes.item;
+    lines = [
+      `Kind:        file`,
+      `Pool:        ${pool.slug} (id=${pool.id})`,
+      `Path:        ${f.virtualPath}`,
+      `Name:        ${f.name}`,
+      `ID:          ${f.id}`,
+      `Size:        ${formatBytes(f.sizeBytes)} (${f.sizeBytes} bytes)`,
+      `MIME Type:   ${f.mimeType}`,
+      `Hash:        ${f.hash ?? '-'}`,
+      `Account:     ${formatAccountCell(f.accountId, ctx.flags.showEmails)}`,
+      `Drive ID:    ${f.driveFileId}`,
+      `Created:     ${formatTimestamp(f.createdAt)}`,
+      `Updated:     ${formatTimestamp(f.updatedAt)}`,
+    ];
+  } else {
+    const d = statRes.item;
+    lines = [
+      `Kind:        folder`,
+      `Pool:        ${pool.slug} (id=${pool.id})`,
+      `Path:        ${d.virtualPath}`,
+      `Name:        ${d.name}`,
+      `ID:          ${d.id ?? '-'}`,
+      `Parent ID:   ${d.parentFolderId ?? '-'}`,
+      `Created:     ${formatTimestamp(d.createdAt)}`,
+      `Updated:     ${formatTimestamp(d.updatedAt)}`,
+    ];
+  }
+
+  emitSuccess(ctx, payload, lines.join('\n'));
+}
+
+export async function handleFind(ctx: CliContext, args: string[]): Promise<void> {
+  let glob: string | undefined;
+  let scopePath = '/';
+  let accountSelector: string | undefined;
+  let limit = 100;
+  let cursor: string | undefined;
+  let recursive = true;
+  let format: 'table' | 'json' | 'jsonl' = 'table';
+  const positionals: string[] = [];
+
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === '--account') {
+      const value = readFlagValue(args, i, '--account').trim();
+      if (!value) {
+        throw new CliError('USAGE_ERROR', 'Flag --account requires a non-empty value.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      accountSelector = value;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--account=')) {
+      const value = token.slice('--account='.length).trim();
+      if (!value) {
+        throw new CliError('USAGE_ERROR', 'Flag --account requires a non-empty value.', {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      accountSelector = value;
+      continue;
+    }
+    if (token === '--glob') {
+      glob = readFlagValue(args, i, '--glob');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--glob=')) {
+      glob = token.slice('--glob='.length);
+      continue;
+    }
+    if (token === '--path') {
+      scopePath = readFlagValue(args, i, '--path');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--path=')) {
+      scopePath = token.slice('--path='.length);
+      continue;
+    }
+    if (token === '--limit') {
+      limit = parsePositiveInt(readFlagValue(args, i, '--limit'), '--limit');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--limit=')) {
+      limit = parsePositiveInt(token.slice('--limit='.length), '--limit');
+      continue;
+    }
+    if (token === '--cursor') {
+      cursor = readFlagValue(args, i, '--cursor');
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--cursor=')) {
+      cursor = token.slice('--cursor='.length);
+      continue;
+    }
+    if (token === '--no-recursive') {
+      recursive = false;
+      continue;
+    }
+    if (token === '--format') {
+      const val = readFlagValue(args, i, '--format').toLowerCase();
+      if (val !== 'table' && val !== 'json' && val !== 'jsonl') {
+        throw new CliError('USAGE_ERROR', "Flag --format must be 'table', 'json', or 'jsonl'.", {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      format = val;
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--format=')) {
+      const val = token.slice('--format='.length).toLowerCase();
+      if (val !== 'table' && val !== 'json' && val !== 'jsonl') {
+        throw new CliError('USAGE_ERROR', "Flag --format must be 'table', 'json', or 'jsonl'.", {
+          exitCode: EXIT_CODES.USAGE,
+        });
+      }
+      format = val;
+      continue;
+    }
+    if (token.startsWith('-')) {
+      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for find.`, {
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+    positionals.push(token);
+  }
+
+  if (positionals.length > 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa find [query] [--glob <pattern>]', {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+
+  const query = positionals[0] ?? '';
+  const resolvedAccount = accountSelector ? await resolveAccountArg(ctx, accountSelector) : null;
+  const parsedScope = parseRemoteSelector(scopePath);
+  const hasExplicitPool = Boolean(parsedScope.isRemote && parsedScope.pool) || Boolean(ctx.flags.pool?.trim());
+  const { pool, path: virtualPath } =
+    resolvedAccount && !hasExplicitPool
+      ? await resolveRemoteTarget(ctx, scopePath, { explicitPool: String(resolvedAccount.poolId) })
+      : await resolveRemoteTarget(ctx, scopePath);
+
+  if (resolvedAccount && resolvedAccount.poolId !== pool.id) {
+    throw new CliError(
+      'VALIDATION_ERROR',
+      `Account ${resolvedAccount.accountRef} belongs to pool ${resolvedAccount.poolId}, not pool '${pool.slug}' (${pool.id}).`,
+      { exitCode: EXIT_CODES.USAGE }
+    );
+  }
+
+  const params = new URLSearchParams({
+    poolId: String(pool.id),
+    path: virtualPath,
+    recursive: recursive ? 'true' : 'false',
+    limit: String(limit),
+  });
+  if (query) params.set('q', query);
+  if (glob) params.set('glob', glob);
+  if (resolvedAccount) params.set('accountId', resolvedAccount.accountId);
+  if (cursor) params.set('afterPath', cursor);
+
+  const res = await ctx.transport.requestJson<FindResponse>(`/api/items/find?${params.toString()}`);
+  const items = res.items ?? [];
+
+  if (format === 'jsonl') {
+    emitJsonl(ctx, items);
+    return;
+  }
+
+  const payload = {
+    poolId: pool.id,
+    poolSlug: pool.slug,
+    ...(resolvedAccount
+      ? { accountId: resolvedAccount.accountId, accountRef: resolvedAccount.accountRef }
+      : {}),
+    query: query || null,
+    glob: glob ?? null,
+    path: virtualPath,
+    items,
+    nextCursor: res.nextCursor,
+    hasMore: res.hasMore,
+  };
+
+  if (ctx.flags.json || format === 'json') {
+    emitSuccess(ctx, payload);
+    return;
+  }
+
+  const table = renderTable(
+    items.map((item) => ({ ...item })),
+    [
+      { key: 'kind', header: 'TYPE', format: (r) => (r.kind === 'folder' ? 'dir' : 'file') },
+      { key: 'virtualPath', header: 'PATH' },
+      {
+        key: 'sizeBytes',
+        header: 'SIZE',
+        align: 'right',
+        format: (r) => (r.kind === 'file' && r.sizeBytes !== null ? formatBytes(r.sizeBytes) : '-'),
+      },
+      {
+        key: 'accountId',
+        header: 'ACCOUNT',
+        format: (r) => formatAccountCell(r.accountId, ctx.flags.showEmails),
+      },
+    ],
+    { emptyMessage: 'No matching items found.' }
+  );
+
+  const footer = res.hasMore && res.nextCursor ? `\nMore items available. Next cursor: ${res.nextCursor}` : '';
+  emitSuccess(ctx, payload, `${table}${footer}`);
+}

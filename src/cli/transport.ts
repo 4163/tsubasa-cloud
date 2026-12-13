@@ -2,6 +2,7 @@ import {
   computeDbFingerprint,
   resolveTsubasaPaths,
   setTsubasaHomeOverride,
+  type TsubasaPaths,
 } from '../server/paths.js';
 import {
   acquireWriterLock,
@@ -16,27 +17,20 @@ import {
   EXIT_CODES,
 } from './lib/errors.js';
 import { formatStderrEvent } from './lib/format.js';
+import type {
+  CliTransport,
+  OAuthCallbackResult,
+  TransportOptions,
+} from './lib/transportTypes.js';
 
-export interface TransportOptions {
-  homeDir?: string;
-  server?: string;
-  local?: boolean;
-  write?: boolean;
-  noWaitOutbox?: boolean;
-  outboxTimeoutMs?: number;
-  json?: boolean;
-  quiet?: boolean;
-}
+export type { CliTransport, OAuthCallbackResult, TransportOptions };
 
-export interface CliTransport {
-  readonly mode: 'http' | 'local';
-  readonly serverUrl: string | null;
-  readonly homeDir: string;
-  readonly dbPath: string;
-  readonly dbFingerprint: string;
-  request(path: string, init?: RequestInit): Promise<Response>;
-  requestJson<T = unknown>(path: string, init?: RequestInit): Promise<T>;
-  close(): Promise<void>;
+interface ResolvedTransportTarget {
+  paths: TsubasaPaths;
+  dbFingerprint: string;
+  mode: 'http' | 'local';
+  serverUrl: string | null;
+  isExplicitServer: boolean;
 }
 
 interface HealthResponse {
@@ -214,9 +208,9 @@ function bindWriterLockCleanup(
 
 function createHttpTransport(
   serverUrl: string,
-  homeDir: string,
-  dbPath: string,
-  dbFingerprint: string
+  paths: TsubasaPaths,
+  dbFingerprint: string,
+  isExplicitServer: boolean
 ): CliTransport {
   const request = async (requestPath: string, init?: RequestInit): Promise<Response> => {
     const normalizedPath = requestPath.startsWith('/') ? requestPath : `/${requestPath}`;
@@ -237,23 +231,44 @@ function createHttpTransport(
   return {
     mode: 'http',
     serverUrl,
-    homeDir,
-    dbPath,
+    homeDir: paths.homeDir,
+    dbPath: paths.dbPath,
+    oauthsDir: paths.oauthsDir,
     dbFingerprint,
     request,
     async requestJson<T = unknown>(requestPath: string, init?: RequestInit): Promise<T> {
       const response = await request(requestPath, init);
       return parseResponseJsonOrThrow<T>(response);
     },
-    async close(): Promise<void> {
-      // HTTP transport holds no local SQLite or lock resources.
+    async handleOAuthCallback(): Promise<OAuthCallbackResult> {
+      throw new CliError(
+        'USAGE_ERROR',
+        'Local OAuth callback exchange is only available in standalone --local mode.',
+        { exitCode: EXIT_CODES.USAGE }
+      );
     },
+    async backupDatabase(destPath: string): Promise<void> {
+      if (isExplicitServer) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'db backup cannot run against a remote --server target; run it locally on the database host.',
+          { exitCode: EXIT_CODES.USAGE }
+        );
+      }
+      const { sqlite } = await import('../server/db/index.js');
+      try {
+        await sqlite.backup(destPath);
+      } finally {
+        sqlite.close();
+      }
+    },
+    async close(): Promise<void> {},
   };
 }
 
-export async function createProbeOnlyTransport(
-  options: Pick<TransportOptions, 'homeDir' | 'server' | 'local'> = {}
-): Promise<CliTransport> {
+async function resolveTransportTarget(
+  options: Pick<TransportOptions, 'homeDir' | 'server' | 'local'>
+): Promise<ResolvedTransportTarget> {
   if (options.homeDir) {
     setTsubasaHomeOverride(options.homeDir);
   }
@@ -270,9 +285,6 @@ export async function createProbeOnlyTransport(
     );
   }
 
-  let mode: 'http' | 'local' = 'local';
-  let serverUrl: string | null = null;
-
   if (rawExplicitServer) {
     const explicitUrl = normalizeBaseUrl(rawExplicitServer);
     const probe = await probeHealth(explicitUrl, EXPLICIT_SERVER_TIMEOUT_MS);
@@ -286,15 +298,41 @@ export async function createProbeOnlyTransport(
         }
       );
     }
-    mode = 'http';
-    serverUrl = explicitUrl;
-  } else if (!options.local) {
+    return {
+      paths,
+      dbFingerprint,
+      mode: 'http',
+      serverUrl: explicitUrl,
+      isExplicitServer: true,
+    };
+  }
+
+  if (!options.local) {
     const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
     if (discoveredUrl) {
-      mode = 'http';
-      serverUrl = discoveredUrl;
+      return {
+        paths,
+        dbFingerprint,
+        mode: 'http',
+        serverUrl: discoveredUrl,
+        isExplicitServer: false,
+      };
     }
   }
+
+  return {
+    paths,
+    dbFingerprint,
+    mode: 'local',
+    serverUrl: null,
+    isExplicitServer: false,
+  };
+}
+
+export async function createProbeOnlyTransport(
+  options: Pick<TransportOptions, 'homeDir' | 'server' | 'local'> = {}
+): Promise<CliTransport> {
+  const target = await resolveTransportTarget(options);
 
   const unsupported = async (): Promise<never> => {
     throw new CliError('RUNTIME_ERROR', 'Probe-only transport does not execute API requests.', {
@@ -303,55 +341,26 @@ export async function createProbeOnlyTransport(
   };
 
   return {
-    mode,
-    serverUrl,
-    homeDir: paths.homeDir,
-    dbPath: paths.dbPath,
-    dbFingerprint,
+    mode: target.mode,
+    serverUrl: target.serverUrl,
+    homeDir: target.paths.homeDir,
+    dbPath: target.paths.dbPath,
+    oauthsDir: target.paths.oauthsDir,
+    dbFingerprint: target.dbFingerprint,
     request: unsupported,
     requestJson: unsupported,
+    handleOAuthCallback: unsupported,
+    backupDatabase: unsupported,
     async close(): Promise<void> {},
   };
 }
 
 export async function createCliTransport(options: TransportOptions = {}): Promise<CliTransport> {
-  if (options.homeDir) {
-    setTsubasaHomeOverride(options.homeDir);
-  }
+  const target = await resolveTransportTarget(options);
+  const { paths, dbFingerprint } = target;
 
-  const paths = resolveTsubasaPaths(options.homeDir);
-  const dbFingerprint = computeDbFingerprint(paths.dbPath);
-
-  const rawExplicitServer = options.server?.trim() || process.env.TSUBASA_API_URL?.trim() || '';
-  if (rawExplicitServer && options.local) {
-    throw new CliError(
-      'USAGE_ERROR',
-      'Cannot combine --server / TSUBASA_API_URL with --local.',
-      { exitCode: EXIT_CODES.USAGE }
-    );
-  }
-
-  if (rawExplicitServer) {
-    const explicitUrl = normalizeBaseUrl(rawExplicitServer);
-    const probe = await probeHealth(explicitUrl, EXPLICIT_SERVER_TIMEOUT_MS);
-    if (!probe.ok) {
-      throw new CliError(
-        'SERVER_UNREACHABLE',
-        `Tsubasa server at ${explicitUrl} is unreachable (${probe.reason}).`,
-        {
-          exitCode: EXIT_CODES.AUTH_UPSTREAM,
-          hint: 'Start the server or remove --server / TSUBASA_API_URL to allow local execution.',
-        }
-      );
-    }
-    return createHttpTransport(explicitUrl, paths.homeDir, paths.dbPath, dbFingerprint);
-  }
-
-  if (!options.local) {
-    const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
-    if (discoveredUrl) {
-      return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
-    }
+  if (target.mode === 'http' && target.serverUrl) {
+    return createHttpTransport(target.serverUrl, paths, dbFingerprint, target.isExplicitServer);
   }
 
   let openedSqlite: { close(): unknown } | null = null;
@@ -361,6 +370,18 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     writerLock = null;
   };
   let restoreConsole: (() => void) | null = null;
+
+  const switchToHttpFallback = (discoveredUrl: string): CliTransport => {
+    try {
+      openedSqlite?.close();
+    } catch {
+      // Best-effort close before switching to HTTP transport.
+    }
+    openedSqlite = null;
+    restoreConsole?.();
+    restoreConsole = null;
+    return createHttpTransport(discoveredUrl, paths, dbFingerprint, false);
+  };
 
   if (options.write) {
     try {
@@ -375,7 +396,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
         if (!options.local) {
           const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
           if (discoveredUrl) {
-            return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+            return createHttpTransport(discoveredUrl, paths, dbFingerprint, false);
           }
         }
         throw new CliError('WRITER_LOCK_HELD', err.message, {
@@ -391,7 +412,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
       if (discoveredUrl) {
         releaseWriterLock();
-        return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+        return createHttpTransport(discoveredUrl, paths, dbFingerprint, false);
       }
     }
   }
@@ -424,15 +445,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
             if (!options.local) {
               const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
               if (discoveredUrl) {
-                try {
-                  openedSqlite.close();
-                } catch {
-                  // Best-effort close before switching to HTTP transport.
-                }
-                openedSqlite = null;
-                restoreConsole?.();
-                restoreConsole = null;
-                return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+                return switchToHttpFallback(discoveredUrl);
               }
             }
             throw new CliError('WRITER_LOCK_HELD', err.message, {
@@ -449,15 +462,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
             if (discoveredUrl) {
               migrationLock.release();
               migrationLock = null;
-              try {
-                openedSqlite.close();
-              } catch {
-                // Best-effort close before switching to HTTP transport.
-              }
-              openedSqlite = null;
-              restoreConsole?.();
-              restoreConsole = null;
-              return createHttpTransport(discoveredUrl, paths.homeDir, paths.dbPath, dbFingerprint);
+              return switchToHttpFallback(discoveredUrl);
             }
           }
           initMod.initializeDatabase();
@@ -497,11 +502,23 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       serverUrl: null,
       homeDir: paths.homeDir,
       dbPath: paths.dbPath,
+      oauthsDir: paths.oauthsDir,
       dbFingerprint,
       request,
       async requestJson<T = unknown>(requestPath: string, init?: RequestInit): Promise<T> {
         const response = await request(requestPath, init);
         return parseResponseJsonOrThrow<T>(response);
+      },
+      async handleOAuthCallback(
+        accountId: string,
+        code: string,
+        redirectUri?: string
+      ): Promise<OAuthCallbackResult> {
+        const callbackRes = await authMod.authPool.handleCallback(accountId, code, redirectUri);
+        return { accountId: callbackRes.accountId };
+      },
+      async backupDatabase(destPath: string): Promise<void> {
+        await dbMod.sqlite.backup(destPath);
       },
       async close(): Promise<void> {
         if (closed) {

@@ -77,9 +77,7 @@ module.exports = {
       },
     },
     {
-      // ext.ts currently imports context.ts, which has a type-only edge to transport.ts,
-      // so ext.ts uses a direct ban here until context.ts drops that edge in Phase 2.
-      name: 'no-cli-ext-sqlite-or-lock',
+      name: 'no-cli-ext-to-server-or-transport',
       severity: 'error',
       comment:
         'tsubasa ext must never open SQLite, hold the writer lock, or import src/server/. Use src/shared/ or CLI subprocesses.',
@@ -87,19 +85,7 @@ module.exports = {
         path: '^src/cli/(commands/ext|lib/extensions)\\.ts$',
       },
       to: {
-        path: '^(src/server/db/|src/server/lock(\\.ts|/)?|node_modules/better-sqlite3(/|$)|src/cli/transport\\.ts$)',
-      },
-    },
-    {
-      name: 'no-cli-extensions-reachable-sqlite-or-lock',
-      severity: 'error',
-      comment:
-        'tsubasa ext must never open SQLite, hold the writer lock, or import src/server/. Use src/shared/ or CLI subprocesses.',
-      from: {
-        path: '^src/cli/lib/extensions\\.ts$',
-      },
-      to: {
-        path: '^(src/server/db/|src/server/lock(\\.ts|/)?|node_modules/better-sqlite3(/|$))',
+        path: '^(src/server/|node_modules/better-sqlite3(/|$)|src/cli/transport\\.ts$)',
         reachable: true,
       },
     },
@@ -191,15 +177,77 @@ module.exports = {
       },
     },
     {
-      name: 'no-cli-lib-to-server',
+      name: 'no-cli-to-server-outside-transport',
       severity: 'error',
       comment:
-        'src/cli/lib/ must not import src/server/. Move shared pure helpers to src/shared/ or route server access through src/cli/transport.ts.',
+        'Only src/cli/transport.ts may bridge to src/server/. Use src/cli/transport.ts or src/shared/ instead.',
+      from: {
+        path: '^src/cli/',
+        pathNot: '^src/cli/transport\\.ts$',
+      },
+      to: {
+        path: '^src/server/',
+      },
+    },
+    {
+      name: 'no-cli-commands-cross-imports',
+      severity: 'error',
+      comment:
+        'CLI command modules must not cross-import sibling commands. Extract shared logic into src/cli/context.ts or src/cli/lib/.',
+      from: {
+        path: '^src/cli/commands/',
+        pathNot: '^src/cli/commands/accounts/index\\.ts$',
+      },
+      to: {
+        path: '^src/cli/commands/',
+      },
+    },
+    {
+      name: 'no-cli-accounts-index-non-evacuate-commands',
+      severity: 'error',
+      comment:
+        'src/cli/commands/accounts/index.ts may import only src/cli/commands/accounts/evacuate.ts within src/cli/commands/.',
+      from: {
+        path: '^src/cli/commands/accounts/index\\.ts$',
+      },
+      to: {
+        path: '^src/cli/commands/',
+        pathNot: '^src/cli/commands/accounts/evacuate\\.ts$',
+      },
+    },
+    {
+      name: 'no-cli-lib-upward',
+      severity: 'error',
+      comment:
+        'src/cli/lib/ must not import src/cli/commands/, src/cli/index.ts, or src/cli/transport.ts.',
       from: {
         path: '^src/cli/lib/',
       },
       to: {
-        path: '^src/server/',
+        path: '^(src/cli/commands/|src/cli/index\\.ts$|src/cli/transport\\.ts$)',
+      },
+    },
+    {
+      name: 'no-cli-to-client-or-electron',
+      severity: 'error',
+      comment: 'src/cli/ must not import src/client/ or src/electron/.',
+      from: {
+        path: '^src/cli/',
+      },
+      to: {
+        path: '^src/(client|electron)/',
+      },
+    },
+    {
+      name: 'no-cli-circular',
+      severity: 'error',
+      comment: 'src/cli/ must remain strictly acyclic.',
+      from: {
+        path: '^src/cli/',
+      },
+      to: {
+        path: '^src/cli/',
+        circular: true,
       },
     },
     {
@@ -397,7 +445,7 @@ module.exports = {
       comment: 'Import Drive capabilities through src/server/drive/index.ts rather than domain subfolders.',
       from: {
         path: '^src/',
-        pathNot: '^(src/server/drive/|src/cli/transport\\.ts$|src/cli/commands/auth\\.ts$)',
+        pathNot: '^(src/server/drive/|src/cli/transport\\.ts$)',
       },
       to: {
         path: '^src/server/drive/',

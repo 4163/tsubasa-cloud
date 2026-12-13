@@ -139,8 +139,7 @@ export function redactFailedItems(
 }
 
 export function renderTargetAccountSummaryTable(
-  entries: readonly RedactedTargetAccountSummaryEntry[],
-  showEmails: boolean
+  entries: readonly RedactedTargetAccountSummaryEntry[]
 ): string {
   if (entries.length === 0) return '';
   return renderTable(
@@ -150,7 +149,7 @@ export function renderTargetAccountSummaryTable(
       {
         key: 'accountId',
         header: 'TARGET ACCOUNT',
-        format: (r) => (r.accountId ? (showEmails ? r.accountId : r.accountId) : '-'),
+        format: (r) => r.accountId ?? '-',
       },
       {
         key: 'completedItems',
@@ -428,7 +427,7 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
   if (!ctx.flags.json && !ctx.flags.quiet) {
     if (redactedTargets.length > 0) {
       ctx.stderr.write(
-        `\nTarget Accounts:\n${renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails)}\n`
+        `\nTarget Accounts:\n${renderTargetAccountSummaryTable(redactedTargets)}\n`
       );
     }
     if (redactedFailures.length > 0) {
@@ -482,4 +481,209 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
     },
     hint,
   });
+}
+
+export interface InlineJobFallback {
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItemsCount: number;
+  skippedItems?: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason?: string | null;
+  lastError?: string | null;
+  errorCode?: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItems?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
+}
+
+export interface ResolvedJobOutcome {
+  jobId: string | null;
+  kind: string;
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason: string | null;
+  lastError: string | null;
+  detail: JobDetailResponse | null;
+  targetAccountSummary: RedactedTargetAccountSummaryEntry[];
+}
+
+export interface RunAndWaitJobOptions<TStart> {
+  localNoticeLabel?: string;
+  wait: boolean;
+  start: (waitInPlace: boolean) => Promise<TStart>;
+  getJobId: (startResult: TStart) => string | null;
+  kind: string | ((startResult: TStart, detail: JobDetailResponse | null) => string);
+  eventName: string;
+  labelPrefix: string | ((startResult: TStart) => string);
+  pollIntervalMs?: number;
+  queryString?: string;
+  getInlineFallback?: (startResult: TStart) => InlineJobFallback;
+  isDetached?: (startResult: TStart) => boolean;
+  extraDetails?:
+    | Record<string, unknown>
+    | ((startResult: TStart, detail: JobDetailResponse | null) => Record<string, unknown>);
+}
+
+export type RunAndWaitJobResult<TStart> =
+  | { detached: true; startResult: TStart }
+  | { detached: false; startResult: TStart; outcome: ResolvedJobOutcome };
+
+export async function runAndWaitJob<TStart>(
+  ctx: CliContext,
+  options: RunAndWaitJobOptions<TStart>
+): Promise<RunAndWaitJobResult<TStart>> {
+  const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace && options.localNoticeLabel) {
+    emitLocalRunNotice(ctx, options.localNoticeLabel);
+  }
+
+  const startResult = await options.start(waitInPlace);
+  const detached = options.isDetached ? options.isDetached(startResult) : !options.wait;
+  if (detached) {
+    return { detached: true, startResult };
+  }
+
+  const jobId = options.getJobId(startResult);
+  let detail: JobDetailResponse | null = null;
+  let status = 'failed';
+  let totalItems = 0;
+  let completedItems = 0;
+  let failedItemsCount = 0;
+  let skippedItems = 0;
+  let totalBytes = 0;
+  let transferredBytes = 0;
+  let pauseReason: string | null = null;
+  let lastError: string | null = null;
+  let errorCode: string | null | undefined;
+  let targetAccountSummary: TargetAccountSummaryEntry[] | undefined;
+  let failedItems: FailedJobItemEntry[] | undefined;
+  let failedItemsTotal = 0;
+
+  if (!waitInPlace && jobId) {
+    const labelPrefix =
+      typeof options.labelPrefix === 'function'
+        ? options.labelPrefix(startResult)
+        : options.labelPrefix;
+    detail = await pollJobUntilTerminal(ctx, jobId, {
+      eventName: options.eventName,
+      labelPrefix,
+      pollIntervalMs: options.pollIntervalMs,
+      queryString: options.queryString,
+    });
+    status = detail.job.status;
+    totalItems = detail.job.totalItems;
+    completedItems = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    skippedItems = detail.job.skippedItems;
+    totalBytes = detail.job.totalBytes;
+    transferredBytes = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItems = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  } else if (options.getInlineFallback) {
+    const fallback = options.getInlineFallback(startResult);
+    status = fallback.status;
+    totalItems = fallback.totalItems;
+    completedItems = fallback.completedItems;
+    failedItemsCount = fallback.failedItemsCount;
+    skippedItems = fallback.skippedItems ?? 0;
+    totalBytes = fallback.totalBytes;
+    transferredBytes = fallback.transferredBytes;
+    pauseReason = fallback.pauseReason ?? null;
+    lastError = fallback.lastError ?? null;
+    errorCode = fallback.errorCode;
+    targetAccountSummary = fallback.targetAccountSummary;
+    failedItems = fallback.failedItems;
+    failedItemsTotal = fallback.failedItemsTotal ?? failedItemsCount;
+
+    if (
+      jobId &&
+      (status !== 'completed' || failedItemsCount > 0) &&
+      (!failedItems || failedItems.length === 0)
+    ) {
+      const qs = options.queryString ? `?${options.queryString}` : '';
+      detail = await ctx.transport.requestJson<JobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}${qs}`
+      );
+      targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
+      failedItems = detail.failedItems;
+      failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
+    }
+  } else if (jobId) {
+    const qs = options.queryString ? `?${options.queryString}` : '';
+    detail = await ctx.transport.requestJson<JobDetailResponse>(
+      `/api/jobs/${encodeURIComponent(jobId)}${qs}`
+    );
+    status = detail.job.status;
+    totalItems = detail.job.totalItems;
+    completedItems = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    skippedItems = detail.job.skippedItems;
+    totalBytes = detail.job.totalBytes;
+    transferredBytes = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItems = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  }
+
+  const kind =
+    typeof options.kind === 'function' ? options.kind(startResult, detail) : options.kind;
+  const extraDetails =
+    typeof options.extraDetails === 'function'
+      ? options.extraDetails(startResult, detail)
+      : options.extraDetails;
+
+  assertJobSucceeded(ctx, {
+    jobId,
+    kind,
+    status,
+    totalItems,
+    completedItems,
+    failedItemsCount,
+    skippedItems,
+    totalBytes,
+    transferredBytes,
+    pauseReason,
+    lastError,
+    errorCode,
+    targetAccountSummary,
+    failedItems,
+    failedItemsTotal,
+    extraDetails,
+  });
+
+  const safeLastError =
+    lastError && !ctx.flags.showEmails ? scrubEmailsInString(lastError) : lastError;
+
+  return {
+    detached: false,
+    startResult,
+    outcome: {
+      jobId,
+      kind,
+      status,
+      totalItems,
+      completedItems,
+      failedItems: failedItemsCount,
+      skippedItems,
+      totalBytes,
+      transferredBytes,
+      pauseReason,
+      lastError: safeLastError,
+      detail,
+      targetAccountSummary: redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails),
+    },
+  };
 }

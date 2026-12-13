@@ -1,4 +1,5 @@
 import { CliError, EXIT_CODES } from './errors.js';
+import { maskEmail, toAccountRef } from './redact.js';
 
 export const DEFAULT_JSON_PROGRESS_INTERVAL_MS = 1000;
 export const DEFAULT_TTY_PROGRESS_INTERVAL_MS = 150;
@@ -233,4 +234,16 @@ export function resolveProgressIntervalMs(
     return overrideMs;
   }
   return opts.json ? DEFAULT_JSON_PROGRESS_INTERVAL_MS : DEFAULT_TTY_PROGRESS_INTERVAL_MS;
+}
+
+export function formatAccountCell(
+  accountId: string | null | undefined,
+  showEmails: boolean
+): string {
+  if (!accountId) {
+    return '-';
+  }
+  const ref = toAccountRef(accountId);
+  const label = showEmails ? accountId : maskEmail(accountId);
+  return `${ref} (${label})`;
 }

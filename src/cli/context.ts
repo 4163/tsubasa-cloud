@@ -1,14 +1,20 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import {
-  buildCliErrorFromHttpResponse,
   CliError,
   EXIT_CODES,
+  throwHttpError,
 } from './lib/errors.js';
 import { formatJsonlLine } from './lib/format.js';
-import { redactPayload, scrubEmailsInString } from './lib/redact.js';
-import { parseRemoteSelector } from './lib/selectors.js';
-import type { CliTransport } from './transport.js';
+import { redactPayload, scrubEmailsInString, toAccountRef } from './lib/redact.js';
+import {
+  parseRemoteSelector,
+  resolveAccountSelector,
+  type AccountCandidate,
+} from './lib/selectors.js';
+import type { CliTransport } from './lib/transportTypes.js';
+
+export { throwHttpError };
 
 export interface GlobalFlags {
   json: boolean;
@@ -39,6 +45,23 @@ export interface PoolInfo {
   accountCount: number;
   fileCount: number;
   totalBytes: number;
+}
+
+export interface AccountListItem {
+  accountId: string;
+  clientId: string;
+  authorized: boolean;
+  sourceFile: string;
+  isDisabled: boolean;
+  mtimeMs: number;
+  poolId: number;
+  canSwitchPool: boolean;
+}
+
+export interface ResolvedAccount extends AccountListItem, AccountCandidate {
+  id: string;
+  email: string;
+  accountRef: string;
 }
 
 export interface CliContext {
@@ -129,6 +152,24 @@ export async function resolveRemoteTarget(
   };
 }
 
+export async function resolveBatchTargets(
+  ctx: CliContext,
+  rawInputs: readonly string[]
+): Promise<{ pool: PoolInfo; paths: string[] }> {
+  const resolved = await Promise.all(rawInputs.map((raw) => resolveRemoteTarget(ctx, raw)));
+  const firstPool = resolved[0].pool;
+  for (const item of resolved) {
+    if (item.pool.id !== firstPool.id) {
+      throw new CliError(
+        'USAGE_ERROR',
+        `Cross-pool paths are not supported in this command ('${firstPool.slug}' vs '${item.pool.slug}').`,
+        { exitCode: EXIT_CODES.USAGE }
+      );
+    }
+  }
+  return { pool: firstPool, paths: resolved.map((r) => r.path) };
+}
+
 export function formatTimestamp(value: number | string | Date | null | undefined): string {
   if (value === null || value === undefined || value === '') {
     return '-';
@@ -150,14 +191,6 @@ export function formatTimestamp(value: number | string | Date | null | undefined
   }
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
-}
-
-export async function throwHttpError(
-  response: Response,
-  fallbackMessage?: string
-): Promise<never> {
-  const text = await response.text();
-  throw buildCliErrorFromHttpResponse(response.status, text, fallbackMessage);
 }
 
 export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
@@ -386,6 +419,36 @@ export async function resolvePoolArg(
     exitCode: EXIT_CODES.NOT_FOUND,
     hint: 'Run `tsubasa pool list` to see available pool IDs and slugs.',
   });
+}
+
+export async function fetchAccountCandidates(
+  ctx: CliContext,
+  poolId?: number
+): Promise<ResolvedAccount[]> {
+  const url = poolId !== undefined ? `/api/accounts?poolId=${poolId}` : '/api/accounts';
+  const res = await ctx.transport.requestJson<{ accounts: AccountListItem[] }>(url);
+  return (res.accounts ?? []).map((acc) => ({
+    ...acc,
+    id: acc.accountId,
+    email: acc.accountId,
+    accountRef: toAccountRef(acc.accountId),
+  }));
+}
+
+export async function resolveAccountArg(
+  ctx: CliContext,
+  selector: string,
+  poolId?: number
+): Promise<ResolvedAccount> {
+  const candidates = await fetchAccountCandidates(ctx, poolId);
+  const matched = resolveAccountSelector(selector, candidates);
+  if (!matched) {
+    throw new CliError('ACCOUNT_NOT_FOUND', `Account '${selector}' not found.`, {
+      exitCode: EXIT_CODES.NOT_FOUND,
+      hint: 'Run `tsubasa account list` to see available accountRef values and accounts.',
+    });
+  }
+  return matched;
 }
 
 export function emitSuccess<T>(ctx: CliContext, data: T, humanText?: string): void {

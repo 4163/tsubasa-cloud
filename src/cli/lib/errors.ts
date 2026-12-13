@@ -178,6 +178,14 @@ export function buildCliErrorFromHttpResponse(
   });
 }
 
+export async function throwHttpError(
+  response: Response,
+  fallbackMessage?: string,
+): Promise<never> {
+  const text = await response.text();
+  throw buildCliErrorFromHttpResponse(response.status, text, fallbackMessage);
+}
+
 export function toCliErrorEnvelope(
   err: unknown,
   options?: { showEmails?: boolean },

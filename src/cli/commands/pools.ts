@@ -2,6 +2,7 @@ import {
   emitSuccess,
   readFlagValue,
   requireConfirmation,
+  resolveAccountArg,
   resolvePoolArg,
   type CliContext,
   type PoolInfo,
@@ -10,7 +11,6 @@ import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 import { slugifyPoolName, validatePoolSlug } from '../lib/selectors.js';
-import { resolveAccountArg } from './accounts.js';
 
 interface PoolOverviewAccount {
   id: string;
