@@ -209,6 +209,20 @@ export function invalidateShareInspectCache(): void {
   shareInspectCache.clear();
 }
 
+export function getInFlightReadKeys(): string[] {
+  return Array.from(inFlightReads.keys());
+}
+
+export function resetQueryCachesForTests(): void {
+  poolCache.clear();
+  discrepancyCache.clear();
+  shareInspectCache.clear();
+  for (const entry of inFlightReads.values()) {
+    entry.controller.abort();
+  }
+  inFlightReads.clear();
+}
+
 /**
  * Deduplicate concurrent identical reads by sharing a single in-flight promise.
  * Each subscriber gets an independent abort wrapper; the underlying request only

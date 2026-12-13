@@ -17,7 +17,7 @@ export interface MoveConflictPayload {
 }
 
 export function reportDevError(context: string, err: unknown): void {
-  if (import.meta.env.DEV) {
+  if (import.meta.env?.DEV) {
     console.error(`[tsubasa] ${context}:`, err);
   }
 }

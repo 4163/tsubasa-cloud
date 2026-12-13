@@ -5,7 +5,10 @@ import { colors, darkColors } from './tokens.stylex.js';
 import { useResolvedTheme } from './hooks/useResolvedTheme.js';
 import { readThemeChoice } from './utils/theme.js';
 import { DemoWorkspaceBackdrop } from './demo/backdrop.js';
-import { useTabLock } from './utils/useTabLock.js';
+import { ErrorBoundary } from './components/ErrorBoundary.js';
+import { installTsubasaDebugHook } from './utils/debugHook.js';
+import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
+import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './utils/useTabLock.js';
 import { applyWindowTitle, BASE_WINDOW_TITLE } from './utils/windowTitle.js';
 import './global.css';
 
@@ -83,19 +86,30 @@ function DemoReadyGate({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }
 
+if (__TSUBASA_DEBUG__ && typeof window !== 'undefined') {
+  installTsubasaDebugHook(window, {
+    getInFlightReads: getInFlightReadKeys,
+    resetQueryCaches: resetQueryCachesForTests,
+    getTabLock: getTabLockDebugState,
+    resetTabLock: resetTabLockForTests,
+  });
+}
+
 const rootEl = document.getElementById('root');
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
-      {__DEMO_MODE__ ? (
-        <React.Suspense fallback={<CheckingShell />}>
-          <DemoReadyGate>
-            <App />
-          </DemoReadyGate>
-        </React.Suspense>
-      ) : (
-        <TabLockGate />
-      )}
+      <ErrorBoundary>
+        {__DEMO_MODE__ ? (
+          <React.Suspense fallback={<CheckingShell />}>
+            <DemoReadyGate>
+              <App />
+            </DemoReadyGate>
+          </React.Suspense>
+        ) : (
+          <TabLockGate />
+        )}
+      </ErrorBoundary>
     </React.StrictMode>
   );
 }

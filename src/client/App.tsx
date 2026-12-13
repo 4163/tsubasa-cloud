@@ -57,6 +57,7 @@ import {
 import { useBeforeUnload, useMediaQuery } from './utils/useBeforeUnload.js';
 import { getParentDir, normalizeVirtualPath } from './utils/virtualPath.js';
 import { applyWindowTitle, formatWorkspaceTitle } from './utils/windowTitle.js';
+import { registerDebugDemoReset, updateDebugWorkspaceState } from './utils/debugHook.js';
 
 const styles = stylex.create({
   shell: {
@@ -1445,6 +1446,19 @@ export function App() {
       handleNavigate('/', { preserveSearch: true, replace: true });
     }
   }, [activePoolId, currentPath, failedFilesLoadPoolRef, folders.length, handleNavigate, loadedFilesPoolId]);
+
+  useEffect(() => {
+    if (!__TSUBASA_DEBUG__) return;
+    updateDebugWorkspaceState(pendingOpsCount, accountMoveJobs);
+  }, [pendingOpsCount, accountMoveJobs]);
+
+  useEffect(() => {
+    if (!__TSUBASA_DEBUG__ || !__DEMO_MODE__) return;
+    registerDebugDemoReset(handleResetDemo);
+    return () => {
+      registerDebugDemoReset(null);
+    };
+  }, [handleResetDemo]);
 
   return (
     <div

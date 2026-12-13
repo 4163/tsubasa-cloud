@@ -61,7 +61,7 @@ import { DEMO_ROSTER } from './roster.js';
 
 export const SHARE_POOL_RESERVE_ID = 1_000_000;
 export const SHARE_POOL_FOLDER_NAME = '_Tsubasa~ Pool share';
-export const SHARE_POOL_SLUG = 'share-pool';
+export const SHARE_POOL_SLUG = 'share';
 
 export class DemoHttpError extends Error {
   readonly status: number;

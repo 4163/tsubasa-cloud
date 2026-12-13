@@ -15,6 +15,19 @@ export interface AuthCompletedPayload {
   account?: string;
   poolId?: number;
   conflicts?: number;
+  seq?: number;
+}
+
+export interface TabLockDebugState {
+  status: TabLockStatus;
+  ownerKind: TabOwnerKind;
+  authCompleted: AuthCompletedPayload | null;
+  started: boolean;
+  lastSeenAuthSeq: number;
+}
+
+export interface AuthSeqTracker {
+  lastSeenAuthSeq: number;
 }
 
 const LOCK_NAME = 'tsubasa-active-tab-lock';
@@ -33,6 +46,7 @@ interface InstanceMessage {
   account?: string;
   poolId?: number;
   conflicts?: number;
+  seq?: number;
 }
 
 interface StoredLease {
@@ -44,8 +58,125 @@ interface StoredLease {
 interface TabLockSingleton {
   state: TabLockState;
   started: boolean;
+  authSeq: AuthSeqTracker;
+  teardown: (() => void) | null;
   listeners: Set<(next: TabLockState) => void>;
   authListeners: Set<(payload: AuthCompletedPayload) => void>;
+}
+
+function normalizeAuthSeq(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined;
+}
+
+export function createAuthSeqTracker(initialSeq = 0): AuthSeqTracker {
+  return { lastSeenAuthSeq: normalizeAuthSeq(initialSeq) ?? 0 };
+}
+
+export function parseLastAuthCompleted(raw: unknown): AuthCompletedPayload | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  const seq = normalizeAuthSeq(candidate.seq);
+  if (seq === undefined) return null;
+
+  const account =
+    typeof candidate.account === 'string' && candidate.account.length > 0
+      ? candidate.account
+      : undefined;
+  const poolId =
+    typeof candidate.poolId === 'number' && Number.isFinite(candidate.poolId) && candidate.poolId > 0
+      ? candidate.poolId
+      : undefined;
+  const conflicts =
+    typeof candidate.conflicts === 'number' &&
+    Number.isFinite(candidate.conflicts) &&
+    candidate.conflicts >= 0
+      ? candidate.conflicts
+      : 0;
+
+  return { seq, account, poolId, conflicts };
+}
+
+export function snapshotAuthSeq(
+  tracker: AuthSeqTracker,
+  lastAuthCompleted: AuthCompletedPayload | null
+): number {
+  const seq = normalizeAuthSeq(lastAuthCompleted?.seq);
+  if (seq !== undefined && seq > tracker.lastSeenAuthSeq) {
+    tracker.lastSeenAuthSeq = seq;
+  }
+  return tracker.lastSeenAuthSeq;
+}
+
+export function acceptAuthCompleted(
+  tracker: AuthSeqTracker,
+  payload: AuthCompletedPayload
+): AuthCompletedPayload | null {
+  const seq = normalizeAuthSeq(payload.seq);
+  if (seq !== undefined) {
+    if (seq <= tracker.lastSeenAuthSeq) {
+      return null;
+    }
+    tracker.lastSeenAuthSeq = seq;
+    return {
+      account: payload.account,
+      poolId: payload.poolId,
+      conflicts: payload.conflicts,
+      seq,
+    };
+  }
+  return {
+    account: payload.account,
+    poolId: payload.poolId,
+    conflicts: payload.conflicts,
+  };
+}
+
+export function shouldTriggerVisibilityHeartbeat(params: {
+  visibilityState: string;
+  isUnloading: boolean;
+  status: TabLockStatus;
+}): boolean {
+  return params.visibilityState === 'visible' && !params.isUnloading && params.status === 'active';
+}
+
+export interface AuthCompletedCoordinator {
+  getLastSeenAuthSeq(): number;
+  handleClaimResponse(rawLastAuthCompleted: unknown): number;
+  handleHeartbeatResponse(rawLastAuthCompleted: unknown): AuthCompletedPayload | null;
+  handleIncomingAuthEvent(payload: AuthCompletedPayload): AuthCompletedPayload | null;
+  handleVisibilityChange(
+    params: { visibilityState: string; isUnloading: boolean; status: TabLockStatus },
+    triggerHeartbeat: () => void
+  ): boolean;
+}
+
+export function createAuthCompletedCoordinator(
+  onEmit: (payload: AuthCompletedPayload) => void,
+  tracker: AuthSeqTracker = createAuthSeqTracker()
+): AuthCompletedCoordinator {
+  const emitIfFresh = (payload: AuthCompletedPayload | null): AuthCompletedPayload | null => {
+    if (!payload) return null;
+    const accepted = acceptAuthCompleted(tracker, payload);
+    if (!accepted) return null;
+    onEmit(accepted);
+    return accepted;
+  };
+
+  return {
+    getLastSeenAuthSeq: () => tracker.lastSeenAuthSeq,
+    handleClaimResponse: (rawLastAuthCompleted: unknown) =>
+      snapshotAuthSeq(tracker, parseLastAuthCompleted(rawLastAuthCompleted)),
+    handleHeartbeatResponse: (rawLastAuthCompleted: unknown) =>
+      emitIfFresh(parseLastAuthCompleted(rawLastAuthCompleted)),
+    handleIncomingAuthEvent: (payload: AuthCompletedPayload) => emitIfFresh(payload),
+    handleVisibilityChange: (params, triggerHeartbeat) => {
+      if (!shouldTriggerVisibilityHeartbeat(params)) {
+        return false;
+      }
+      triggerHeartbeat();
+      return true;
+    },
+  };
 }
 
 function getCurrentOwnerKind(): TabOwnerKind {
@@ -145,6 +276,8 @@ function getSingleton(): TabLockSingleton {
     singleton = {
       state: { status: 'checking', ownerKind: getCurrentOwnerKind(), authCompleted: null },
       started: false,
+      authSeq: createAuthSeqTracker(),
+      teardown: null,
       listeners: new Set(),
       authListeners: new Set(),
     };
@@ -235,17 +368,21 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   let heartbeatInFlight = false;
   let isUnloading = false;
 
+  const authCoordinator = createAuthCompletedCoordinator((payload) => {
+    for (const listener of singleton.authListeners) {
+      listener(payload);
+    }
+  }, singleton.authSeq);
+
   const subscribeDesktopAuth = () => {
     if (unsubscribeDesktopAuth || !window.tsubasaDesktop?.onAuthCompleted) return;
     unsubscribeDesktopAuth = window.tsubasaDesktop.onAuthCompleted((payload) => {
-      const normalized: AuthCompletedPayload = {
+      authCoordinator.handleIncomingAuthEvent({
         account: payload.account,
         poolId: payload.poolId,
         conflicts: payload.conflicts,
-      };
-      for (const listener of singleton.authListeners) {
-        listener(normalized);
-      }
+        seq: payload.seq,
+      });
     });
   };
 
@@ -312,14 +449,12 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
           return;
         }
         if (msg.type === 'AUTH_COMPLETED') {
-          const payload: AuthCompletedPayload = {
+          authCoordinator.handleIncomingAuthEvent({
             account: msg.account,
             poolId: msg.poolId,
             conflicts: msg.conflicts,
-          };
-          for (const listener of singleton.authListeners) {
-            listener(payload);
-          }
+            seq: msg.seq,
+          });
         }
       };
       activeChannel = channel;
@@ -342,6 +477,11 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
         const data = (await res.json().catch(() => null)) as { ownerKind?: unknown } | null;
         clearSessionInstanceId(instanceId);
         transitionToBlocked(parseOwnerKind(data?.ownerKind));
+      } else if (res.ok) {
+        const data = (await res.json().catch(() => null)) as { lastAuthCompleted?: unknown } | null;
+        if (!isUnloading && singleton.state.status === 'active') {
+          authCoordinator.handleHeartbeatResponse(data?.lastAuthCompleted);
+        }
       }
     } catch {
       // Keep the active UI mounted on transient server restarts; next heartbeat retries.
@@ -386,7 +526,10 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
         return;
       }
 
-      if (!res.ok) {
+      if (res.ok) {
+        const data = (await res.json().catch(() => null)) as { lastAuthCompleted?: unknown } | null;
+        authCoordinator.handleClaimResponse(data?.lastAuthCompleted);
+      } else {
         const status = (res as Response).status;
         console.warn(`Instance claim returned HTTP ${status}; falling back to local lock.`);
         serverClaimAttempted = false;
@@ -499,9 +642,16 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   };
 
   const handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible' && !isUnloading && singleton.state.status === 'active') {
-      void sendServerHeartbeat();
-    }
+    authCoordinator.handleVisibilityChange(
+      {
+        visibilityState: document.visibilityState,
+        isUnloading,
+        status: singleton.state.status,
+      },
+      () => {
+        void sendServerHeartbeat();
+      }
+    );
   };
 
   const handlePageShow = (event: PageTransitionEvent) => {
@@ -520,8 +670,47 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('pageshow', handlePageShow);
 
+  singleton.teardown = () => {
+    isUnloading = true;
+    clearTimers();
+    teardownDesktopAuth();
+    releaseSameBrowserLock();
+    window.removeEventListener('pagehide', handlePageHide);
+    document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.removeEventListener('pageshow', handlePageShow);
+  };
+
   subscribeDesktopAuth();
   acquireLockAndLease();
+}
+
+export function getTabLockDebugState(): TabLockDebugState {
+  const singleton = getSingleton();
+  return {
+    status: singleton.state.status,
+    ownerKind: singleton.state.ownerKind,
+    authCompleted: singleton.state.authCompleted ? { ...singleton.state.authCompleted } : null,
+    started: singleton.started,
+    lastSeenAuthSeq: singleton.authSeq.lastSeenAuthSeq,
+  };
+}
+
+export function resetTabLockForTests(): void {
+  const host = globalThis as Record<symbol, TabLockSingleton | undefined>;
+  const singleton = host[SINGLETON_KEY];
+  if (!singleton) return;
+  singleton.teardown?.();
+  singleton.teardown = null;
+  singleton.listeners.clear();
+  singleton.authListeners.clear();
+  singleton.started = false;
+  singleton.authSeq.lastSeenAuthSeq = 0;
+  singleton.state = {
+    status: 'checking',
+    ownerKind: getCurrentOwnerKind(),
+    authCompleted: null,
+  };
+  delete host[SINGLETON_KEY];
 }
 
 export function subscribeAuthCompleted(
