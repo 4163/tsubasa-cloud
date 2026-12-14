@@ -1,12 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import { siteUrl } from '../url';
 
-// Keep the brand circle light-mode gold across both themes.
 const BRAND_CIRCLE_GOLD = '#deb76c';
 
-// svg-r44.svg is 822x884 with the portrait circle at cx=411 cy=473 r=411.
-// The circle sits behind the artwork as its own element so the ahoge and ears
-// can rise above it without being clipped.
 const styles = stylex.create({
   root: {
     position: 'relative',
@@ -17,9 +13,9 @@ const styles = stylex.create({
   circle: {
     position: 'absolute',
     left: 0,
-    top: '7.0136%', // 62 / 884
+    top: '7.0136%',
     width: '100%',
-    height: '92.9864%', // 822 / 884
+    height: '92.9864%',
     borderRadius: '50%',
     backgroundColor: BRAND_CIRCLE_GOLD,
   },

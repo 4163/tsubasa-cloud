@@ -13,7 +13,6 @@ function resolveInitialDemoTheme(): SiteTheme {
     const stored = localStorage.getItem(DEMO_THEME_STORAGE_KEY);
     if (stored === 'light' || stored === 'dark') return stored;
   } catch {
-    // Ignore storage access errors in restricted contexts.
   }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
