@@ -39,6 +39,10 @@ app.setName(APP_NAME);
 if (process.platform === 'win32') {
   app.setAppUserModelId(APP_USER_MODEL_ID);
 }
+const customUserDataDir = process.env.TSUBASA_ELECTRON_USER_DATA?.trim();
+if (customUserDataDir) {
+  app.setPath('userData', path.resolve(customUserDataDir));
+}
 
 let mainWindow: RimmedWindowHandle | null = null;
 let tray: Tray | null = null;
@@ -49,6 +53,7 @@ let currentThemeChoice: DesktopThemeChoice = 'auto';
 let isQuitting = false;
 let teardownComplete = false;
 let teardownPromise: Promise<void> | null = null;
+let exitCode = 0;
 let isElevatedPromise: Promise<boolean> = Promise.resolve(false);
 
 function isMainWindowSender(sender: WebContents): boolean {
@@ -227,7 +232,10 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
   return rim;
 }
 
-function runTeardown(): Promise<void> {
+function runTeardown(requestedExitCode = 0): Promise<void> {
+  if (requestedExitCode !== 0) {
+    exitCode = requestedExitCode;
+  }
   if (!teardownPromise) {
     teardownPromise = (async () => {
       try {
@@ -247,7 +255,15 @@ function runTeardown(): Promise<void> {
         console.error('Error during Electron shutdown:', err);
       } finally {
         teardownComplete = true;
-        app.quit();
+        if (exitCode !== 0) {
+          if (mainWindow && !mainWindow.win.isDestroyed()) {
+            mainWindow.win.destroy();
+            mainWindow = null;
+          }
+          app.exit(exitCode);
+        } else {
+          app.quit();
+        }
       }
     })();
   }
@@ -280,6 +296,8 @@ if (!gotSingleInstanceLock) {
   void app
     .whenReady()
     .then(async () => {
+      if (isQuitting) return;
+
       homeDir = resolveElectronHomeDir({
         isPackaged: app.isPackaged,
         execPath: process.execPath,
@@ -295,7 +313,7 @@ if (!gotSingleInstanceLock) {
       registerIpcHandlers();
       isElevatedPromise = checkIsElevatedOnWindows();
 
-      serverHost = await startServerHost({
+      const startedHost = await startServerHost({
         isPackaged: app.isPackaged,
         homeDir,
         packageRoot: PACKAGE_ROOT,
@@ -305,6 +323,11 @@ if (!gotSingleInstanceLock) {
           }
         },
       });
+      if (isQuitting) {
+        await startedHost.close();
+        return;
+      }
+      serverHost = startedHost;
 
       const icoFrames = readIcoPngFrames(APP_ICON_PATH);
       createTray(icoFrames);
@@ -318,8 +341,10 @@ if (!gotSingleInstanceLock) {
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       console.error('Fatal Electron startup error:', err);
-      dialog.showErrorBox(APP_NAME, `Failed to start Tsubasa~ Cloud:\n\n${message}`);
       isQuitting = true;
-      app.quit();
+      if (process.env.TSUBASA_NO_ERROR_DIALOG !== '1') {
+        dialog.showErrorBox(APP_NAME, `Failed to start Tsubasa~ Cloud:\n\n${message}`);
+      }
+      void runTeardown(1);
     });
 }

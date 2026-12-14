@@ -201,8 +201,9 @@ export async function startSpawnedDevServer(options: {
       if (settled) return;
       settled = true;
       cleanupStartupListeners();
-      void close();
-      reject(new Error('Timed out waiting for Tsubasa server startup'));
+      void close().finally(() => {
+        reject(new Error('Timed out waiting for Tsubasa server startup'));
+      });
     }, SPAWN_READY_TIMEOUT_MS);
 
     onMessage = (msg: unknown) => {
