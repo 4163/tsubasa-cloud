@@ -93,7 +93,7 @@ export async function hydrateAccount(
     );
     authPool.setPreferredPool(canonicalAccountId, poolId);
 
-    const quotaLimit = storage?.limit ? Number(storage.limit) : 16106127360; // 15 GB fallback
+    const quotaLimit = storage?.limit ? Number(storage.limit) : 16106127360;
     const quotaUsed = storage?.usage ? Number(storage.usage) : 0;
 
     await db

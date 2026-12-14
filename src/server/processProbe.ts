@@ -199,8 +199,6 @@ export const DEFAULT_PROCESS_PROBE: WriterLockProcessProbe = {
   },
 };
 
-// Fail-closed: returns true unless the OS proves the PID is dead, belongs to a different
-// executable (PID reuse), or started after the lockfile was written.
 export function isLockHolderAlive(
   holder: LockHolderIdentity,
   probe: WriterLockProcessProbe,

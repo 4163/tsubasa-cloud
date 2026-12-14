@@ -29,7 +29,6 @@ export function parseContentHash(raw?: string | null): ParsedContentHash | null 
   return null;
 }
 
-// Per-round shift amounts and sine constants for RFC 1321 MD5.
 const MD5_SHIFTS = new Uint8Array([
   7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
   5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,

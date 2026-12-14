@@ -1015,9 +1015,6 @@ export interface GhostWorkspaceBackdropProps {
   isDemoMode?: boolean;
 }
 
-/**
- * Blurred, non-interactive workspace shell rendered behind the tab-blocked modal and demo hydration.
- */
 export function GhostWorkspaceBackdrop({
   effectiveTheme,
   themeChoice,

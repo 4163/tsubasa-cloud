@@ -150,7 +150,6 @@ export async function authorizeDemoAccount(accountId: string): Promise<DemoAutho
     let nextUsedEmails = [...state.meta.usedPersonaEmails];
     let unusedPersonas = DEMO_ROSTER.filter((p) => !usedLower.has(p.email.toLowerCase()));
 
-    // Refill the 14-persona pool once every persona has been drawn.
     if (unusedPersonas.length === 0) {
       nextUsedEmails = [];
       unusedPersonas = [...DEMO_ROSTER];

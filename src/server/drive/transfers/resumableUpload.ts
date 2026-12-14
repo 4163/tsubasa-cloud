@@ -198,10 +198,6 @@ function recordUnloggedUploadBytes(
   }
 }
 
-/**
- * Single-shot multipart fast path for files <= 5 MiB with streaming MD5 calculation
- * and Drive md5Checksum verification before any SQLite commit.
- */
 export async function executeVerifiedSmallUpload(
   options: VerifiedSmallUploadOptions,
   bodyStream: ReadableStream<Uint8Array> | null,
@@ -345,7 +341,6 @@ export async function executeVerifiedSmallUpload(
         try {
           recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
         } catch {
-          // Best-effort accounting for discarded upload bytes.
         }
       }
       await deleteRemoteDriveFileWithFallback(accountId, poolId, fileId, driveData.id);
@@ -374,7 +369,6 @@ export async function executeVerifiedSmallUpload(
         try {
           recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
         } catch {
-          // Best-effort accounting for uploaded bytes before commit rollback.
         }
       }
       await deleteRemoteDriveFileWithFallback(accountId, poolId, fileId, driveData.id);
@@ -840,7 +834,6 @@ async function uploadResumableChunkInternal(params: {
   const releaseChunkBudget = await acquireChunkMemoryBudget(chunkLength, params.signal);
 
   try {
-    // Hash into a per-attempt clone so mid-chunk retries never poison the confirmed tracker state.
     let workingHash: crypto.Hash | null = null;
     if (start === 0) {
       setActiveUploadHash(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
@@ -1418,7 +1411,6 @@ async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; 
         },
       });
     } catch {
-      // Best-effort abort of Google Drive resumable upload session.
     }
   }
 

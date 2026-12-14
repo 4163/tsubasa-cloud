@@ -189,7 +189,6 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       throw new Error(`Account ${accountId} does not have a registered root folder`);
     }
 
-    // Capture the change token before crawling so edits made during the crawl are replayed on the next delta sync.
     const tokenRes = await withDriveRetry(() =>
       drive.changes.getStartPageToken({
         supportsAllDrives: false,
@@ -253,7 +252,6 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
 
           for (const item of res.data.files || []) {
             if (!item.id || !item.name) continue;
-            // Match delta sync: leave unstamped external files for the discrepancy scanner.
             if (item.appProperties?.tsubasa_managed !== 'true') {
               continue;
             }
@@ -425,7 +423,6 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         }
       }
 
-      // Only pre-insert Tsubasa-managed folders; unmanaged folders are created below only when a file inside them is indexed.
       for (const folder of folderTree.folders) {
         if (!folder.isManaged) {
           continue;

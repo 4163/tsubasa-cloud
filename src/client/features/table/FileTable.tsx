@@ -381,7 +381,6 @@ export function FileTable({
       window.sessionStorage.setItem(colKey, currentSortColumn);
       window.sessionStorage.setItem(dirKey, currentSortDirection);
     } catch {
-      // ignore storage errors
     }
   }, [isTrashView, currentSortColumn, currentSortDirection]);
 

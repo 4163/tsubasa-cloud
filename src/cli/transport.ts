@@ -136,8 +136,6 @@ function guardLocalServerConsole(options: { json?: boolean; quiet?: boolean }): 
   const origError = console.error;
   const noop = () => {};
 
-  // Local transport runs server modules in-process; keep their console logs off CLI stdout
-  // and off stderr in --json/--quiet modes where stderr is strictly NDJSON or silent.
   if (options.json || options.quiet) {
     console.log = noop;
     console.info = noop;
@@ -183,7 +181,6 @@ function bindWriterLockCleanup(
     try {
       getSqlite?.()?.close();
     } catch {
-      // Best-effort SQLite close before releasing writer lock on signal.
     }
     release();
     process.exit(exitCode);
@@ -375,7 +372,6 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     try {
       openedSqlite?.close();
     } catch {
-      // Best-effort close before switching to HTTP transport.
     }
     openedSqlite = null;
     restoreConsole?.();
@@ -574,7 +570,6 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     try {
       openedSqlite?.close();
     } catch {
-      // Best-effort SQLite close before releasing writer lock.
     }
     restoreConsole?.();
     restoreConsole = null;

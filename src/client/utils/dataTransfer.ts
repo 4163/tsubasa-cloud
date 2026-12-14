@@ -82,7 +82,6 @@ export async function extractDataTransferEntries(
     }
   }
 
-  // Use rawFiles directly when no directories were dropped to avoid async entry traversal.
   if (!hasDirectories && rawFiles.length > 0) {
     for (const f of rawFiles) {
       const rel = (f as WebkitFile).webkitRelativePath || f.name;
@@ -94,7 +93,6 @@ export async function extractDataTransferEntries(
     return { files: resultFiles, emptyFolders: resultEmptyFolders, basePath: normalizedBase };
   }
 
-  // Fallback if entries failed to extract from items
   if (entries.length === 0 && rawFiles.length > 0) {
     for (const f of rawFiles) {
       const rel = (f as WebkitFile).webkitRelativePath || f.name;

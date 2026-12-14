@@ -23,7 +23,6 @@ function unwrapNativeEvent(event: EventOrSyntheticEvent): Event {
   return 'nativeEvent' in event ? event.nativeEvent : event;
 }
 
-/** Marks a drop event as handled so parent drop zones skip duplicate processing. */
 export function markDropHandled(event: EventOrSyntheticEvent): void {
   handledDropEvents.add(unwrapNativeEvent(event));
 }
@@ -34,7 +33,6 @@ export function isDropHandled(event: EventOrSyntheticEvent): boolean {
 
 let activeInternalDragPayload: DragMoveItem[] | null = null;
 
-/** Stores the active internal drag payload for synchronous dragover validation. */
 export function setActiveInternalDragPayload(payload: DragMoveItem[] | null): void {
   activeInternalDragPayload = payload;
 }

@@ -225,7 +225,6 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
   );
 
   if (markPendingDriveSync) {
-    // Grace window avoids racing the immediate background stampAcceptedAppProperties call.
     getUpsertPendingDriveSyncStmt().run(
       accountId,
       driveFileId,
@@ -312,7 +311,6 @@ export async function performEjectFileToDriveRoot(accountId: string, driveFileId
   const drive = getDriveClient(accountId);
   driveFileParentsCache.delete(`${accountId}:${driveFileId}`);
 
-  // Always read live parents so an external folder move after the last scan cannot leave the file in the pool.
   const fileRes = await withDriveRetry(() =>
     drive.files.get({
       fileId: driveFileId,

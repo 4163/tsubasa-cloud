@@ -29,7 +29,6 @@ export interface AccountTransferEvaluationResult {
   optionLabel: string;
 }
 
-/** Formats a byte count in gibibytes with one decimal place. */
 export function formatGbCompact(bytes: number): string {
   return (bytes / (1024 * 1024 * 1024)).toFixed(1);
 }
@@ -64,7 +63,6 @@ function getCandidateLabelSuffix(
   return ` (${formatGbCompact(acc.headroomBytes)} GB free)`;
 }
 
-/** Evaluates whether an account can accept a transfer and formats its selector labels. */
 export function evaluateAccountTransferCandidate(
   acc: AccountTransferCandidateInput,
   requiredBytes: number,

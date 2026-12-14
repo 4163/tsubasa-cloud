@@ -193,7 +193,6 @@ export function getSessionSortColumn(
       return val;
     }
   } catch {
-    // sessionStorage not accessible
   }
   return fallback;
 }
@@ -210,7 +209,6 @@ export function getSessionSortDirection(
       return val;
     }
   } catch {
-    // sessionStorage not accessible
   }
   return fallback;
 }

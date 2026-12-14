@@ -214,7 +214,6 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
 
-    // Preserve everything verbatim after `ext <name>` (except `ext list`).
     if (extSeen && !token.startsWith('-')) {
       args.push(token);
       if (token !== 'list') {
@@ -249,7 +248,6 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token === '--local') {
-      // `audit --local` selects local SQLite audit mode rather than standalone transport.
       if (args[0] === 'audit') {
         args.push(token);
       } else {

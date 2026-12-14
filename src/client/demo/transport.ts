@@ -552,7 +552,6 @@ async function dispatchDemoRequest(
             try {
               controller.close();
             } catch {
-              // Stream may already be closed or cancelled.
             }
           };
 

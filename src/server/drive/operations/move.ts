@@ -73,7 +73,6 @@ export async function moveItems(
 
       const outboxEntries: EnqueueOutboxEntry[] = [];
 
-      // Permanently delete overwritten destination files first so Drive deletes precede incoming moves.
       for (const target of plan.overwriteTargets.values()) {
         const liveTarget = selectLiveFileById.get(target.id, poolId) as
           | { id: string; account_id: string; drive_file_id: string; size_bytes: number }
@@ -181,7 +180,6 @@ export async function moveItems(
               parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
             updateResultPath(op.fileId, keepBothPath);
           } else {
-            // overwrite concurrently created file
             stmts.deleteFileById.run(liveDest.id);
             stmts.decrementAccountQuotaUsed.run(liveDest.size_bytes, liveDest.account_id);
             accountsWithOverwrites.add(liveDest.account_id);
@@ -247,7 +245,6 @@ export async function moveItems(
             );
           }
 
-          // Re-read descendants inside the immediate transaction so concurrently added items move atomically.
           const oldBounds = buildDirectoryPrefixBounds(op.oldFolderPath);
           const liveDescendantFolders = stmts.selectDescendantFolders.all(
             poolId,
@@ -388,7 +385,6 @@ export async function moveItems(
             });
           }
 
-          // Delete source folders bottom-up only if zero active or trashed files remain under them.
           const sortedSourceFolders = [...op.sourceFolderIdsAndPaths].sort(
             (a, b) => b.oldPath.length - a.oldPath.length
           );

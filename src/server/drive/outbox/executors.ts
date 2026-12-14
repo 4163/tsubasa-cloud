@@ -176,7 +176,6 @@ async function pruneEmptyRemoteFolders(
     }
   }
 
-  // Prune deepest subfolders first so emptied parents can also be trashed cleanly.
   const sortedDesc = Array.from(candidatePaths).sort((a, b) => b.length - a.length);
   try {
     for (const sourcePath of sortedDesc) {
@@ -185,7 +184,6 @@ async function pruneEmptyRemoteFolders(
         if (await hasActiveRemoteChildren(drive, remoteFolderId)) {
           continue;
         }
-        // Trash rather than permanently delete so trashed child files remain restorable via restoreFile.
         await trashDriveFileIgnoreNotFound(drive, remoteFolderId);
       }
     }

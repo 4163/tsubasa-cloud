@@ -72,7 +72,6 @@ function shutdownSpawnedServer(child: ChildProcess): Promise<void> {
       try {
         child.send({ type: 'tsubasa-server-shutdown' });
       } catch {
-        // IPC channel may already be closed; signal fallback below handles teardown.
       }
     }
 

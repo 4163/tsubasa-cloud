@@ -241,7 +241,6 @@ export async function handleMoveItems(input: {
       }
     }
 
-    // Prune items already covered by a selected ancestor folder.
     const pruned = resolved.filter((entry) => {
       if (entry.kind === 'missing') return true;
       const itemPath = entry.kind === 'file' ? entry.file.virtualPath : entry.folder.virtualPath;
@@ -611,7 +610,6 @@ export async function handleMoveItems(input: {
         }
       }
 
-      // Overwritten destination files are permanently deleted and their quota is reclaimed.
       const quotaReclaimByAccount = new Map<string, number>();
       for (const target of overwriteTargets.values()) {
         quotaReclaimByAccount.set(

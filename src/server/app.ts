@@ -86,8 +86,6 @@ function createStaticResponse(
   return new Response(body, { status: 200, headers });
 }
 
-// Attach the static fallback route as a statement on the already-chained router
-// so createApp's inferred Hono route generic (AppType) stays unchanged for Hono RPC.
 function attachStaticFrontend(
   router: { on: Hono['on'] },
   staticDir: string

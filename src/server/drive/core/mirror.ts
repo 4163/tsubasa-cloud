@@ -2,7 +2,6 @@ import type { drive_v3 } from 'googleapis';
 import { isDriveNotFoundError, withDriveRetry } from './errors.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 
-// In-memory cache mapping `${rootFolderId}:${normalizedVirtualPath}` to Google Drive folder ID
 const remoteFolderCache = new Map<string, string>();
 const driveIdToPathCache = new Map<string, { rootFolderId: string; virtualPath: string }>();
 const inFlightFolderPromises = new Map<string, { generation: number; promise: Promise<string> }>();
@@ -155,10 +154,6 @@ export function evictRemoteFolderByDriveId(rootFolderId: string, driveFolderId: 
   bumpCacheGeneration(rootFolderId);
 }
 
-/**
- * Recursively creates and mirrors a directory structure under the account's _Tsubasa~ Pool <N> root folder.
- * Returns the Google Drive folder ID for the leaf directory.
- */
 export async function ensureRemoteFolderHierarchy(
   drive: drive_v3.Drive,
   rootFolderId: string,
@@ -206,8 +201,6 @@ export async function ensureRemoteFolderHierarchy(
         const priorPromise = existingInFlight?.promise ?? null;
 
         const newPromise = (async () => {
-          // Wait for an older-generation lookup on the same path so a cache-generation
-          // bump never starts a concurrent files.list + files.create duplicate race.
           if (priorPromise) {
             await priorPromise.catch(() => undefined);
           }

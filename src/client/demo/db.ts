@@ -118,7 +118,6 @@ function notifyDemoSync(type: DemoSyncEventType): void {
     };
     syncSenderChannel.postMessage(payload);
   } catch {
-    // Ignore BroadcastChannel errors in restricted iframe or privacy contexts.
   }
 }
 
@@ -150,7 +149,6 @@ export function subscribeDemoSync(listener: (event: DemoSyncEvent) => void): () 
       channel.onmessage = null;
       channel.close();
     } catch {
-      // Ignore close errors if channel was already closed.
     }
   };
 }
@@ -354,7 +352,6 @@ export async function resetDemoDatabase(): Promise<void> {
         const currentDb = await openDbPromise;
         currentDb.close();
       } catch {
-        // Ignore close errors if previous open failed
       }
       openDbPromise = null;
     }
@@ -372,7 +369,7 @@ export async function resetDemoDatabase(): Promise<void> {
       return;
     }
 
-    // Fallback when another handle momentarily blocks deleteDatabase: clear and re-seed in place.
+    // IndexedDB deleteDatabase can block while another handle is open; clear and re-seed in place.
     const db = await getDemoDb();
     const dataset = buildInitialDemoDataset(Date.now());
     await writeDatasetToDb(db, dataset);

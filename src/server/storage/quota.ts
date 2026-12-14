@@ -108,9 +108,7 @@ function buildAccountTransferStatsFromAggregates(
   let fullResetMs: number | null = null;
 
   if (activeTransferCount24h > 0 && oldestTransferTimestamp !== null && latestTransferTimestamp !== null) {
-    // Time remaining until the earliest transfer falls outside the 24h sliding window
     nextResetMs = Math.max(0, oldestTransferTimestamp + ROLLING_WINDOW_MS - nowMs);
-    // Time remaining until all currently recorded transfers fall outside the sliding window
     fullResetMs = Math.max(0, latestTransferTimestamp + ROLLING_WINDOW_MS - nowMs);
   }
 
@@ -362,7 +360,6 @@ export function recordTransferSync(
   ) {
     lastPruneAtMs = timestamp;
     insertsSincePrune = 0;
-    // Prune entries older than 7 days in the background
     pruneOldTransferLogs(timestamp).catch((err) => {
       console.warn('Transfer logs pruning warning:', err instanceof Error ? err.message : String(err));
     });
@@ -380,7 +377,6 @@ export async function recordTransfer(
 }
 
 function getSystemStorageBreakdownSync(poolId = 1): SystemStorageBreakdown {
-  // Snapshots, database mirrors, and manifests stored under /.tsubasa count as system storage.
   const { lower, upper } = buildDirectoryPrefixBounds('/.tsubasa');
   const systemFileRecords = db
     .select({

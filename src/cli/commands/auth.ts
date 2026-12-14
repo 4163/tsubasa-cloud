@@ -57,7 +57,6 @@ function tryOpenBrowser(url: string): void {
     });
     child.unref();
   } catch {
-    // Browser launch is best-effort; URL is always printed to stderr.
   }
 }
 
@@ -276,7 +275,6 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
           try {
             server.close();
           } catch {
-            // Ignore close errors.
           }
         },
       });
@@ -415,7 +413,6 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     return;
   }
 
-  // Standalone local mode: run ephemeral loopback OAuth server on 127.0.0.1:0.
   const loopback = await startLoopbackCallbackServer(imported.accountId);
   try {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(

@@ -47,9 +47,6 @@ function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
-/**
- * Yield control back to the browser event loop so urgent input and paint work can run.
- */
 export function yieldToMain(): Promise<void> {
   const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
   if (scheduler && typeof scheduler.yield === 'function') {
@@ -60,10 +57,6 @@ export function yieldToMain(): Promise<void> {
   });
 }
 
-/**
- * Execute an array of async tasks with bounded concurrency, yielding to the main thread
- * whenever cumulative work exceeds the 50ms frame budget.
- */
 export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -113,7 +106,6 @@ export function getPoolCache(poolId: number): PoolCacheEntry | undefined {
   const existing = poolCache.get(poolId);
   if (!existing) return undefined;
 
-  // Refresh insertion order for LRU eviction.
   poolCache.delete(poolId);
   poolCache.set(poolId, existing);
   return existing;
@@ -224,11 +216,6 @@ export function resetQueryCachesForTests(): void {
   inFlightReads.clear();
 }
 
-/**
- * Deduplicate concurrent identical reads by sharing a single in-flight promise.
- * Each subscriber gets an independent abort wrapper; the underlying request only
- * aborts when every active subscriber has aborted.
- */
 export function dedupeInFlight<T>(
   key: string,
   fn: (signal: AbortSignal) => Promise<T>,

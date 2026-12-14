@@ -45,7 +45,6 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
     return { ok: false, error: 'Invalid virtualPath: cannot upload to root directory' };
   }
 
-  // Pre-flight check before simulating progress so errors surface immediately.
   try {
     const state = await loadDemoState();
     assertNotSharePool(state, params.poolId, 'Uploading directly to Share Pool is disabled');
@@ -80,7 +79,6 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 
-  // Simulate smooth progress steps without reading any file bytes.
   const totalBytes = Math.max(0, params.sizeBytes);
   const steps = totalBytes === 0 ? 1 : Math.min(8, Math.max(3, Math.ceil(Math.log10(totalBytes + 10) - 2)));
   const stepDelayMs = totalBytes === 0 ? 40 : 75;
@@ -147,7 +145,6 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
         }
       }
 
-      // Compute post-replace accounts view so replacing a file frees its quota before validation.
       const effectiveAccounts = state.accounts.map((acc) =>
         replacedFile && acc.id === replacedFile.accountId
           ? { ...acc, quotaUsedBytes: Math.max(0, acc.quotaUsedBytes - replacedFile.sizeBytes) }

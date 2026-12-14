@@ -191,7 +191,6 @@ export function useAccountLifecycle({
               return;
             }
           } catch {
-            // If JSON parse fails here, server will handle it with validation error
           }
         }
 

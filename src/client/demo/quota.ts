@@ -16,7 +16,7 @@ import {
 
 export { SAFETY_BUFFER_BYTES, MAX_SINGLE_FILE_BYTES, DAILY_UPLOAD_LIMIT_BYTES, ROLLING_WINDOW_MS };
 
-export const DEFAULT_ACCOUNT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024; // 15 GB
+export const DEFAULT_ACCOUNT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024;
 
 export function calculateUsableLimit(quotaLimitBytes: number): number {
   return Math.max(0, quotaLimitBytes - SAFETY_BUFFER_BYTES);

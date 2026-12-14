@@ -209,7 +209,6 @@ function readStoredLease(): StoredLease | null {
       };
     }
   } catch {
-    // Ignore malformed or inaccessible storage entries.
   }
   return null;
 }
@@ -223,7 +222,6 @@ function writeStoredLease(instanceId: string): void {
     };
     window.localStorage.setItem(STORAGE_LEASE_KEY, JSON.stringify(lease));
   } catch {
-    // Ignore storage quota or privacy-mode errors.
   }
 }
 
@@ -234,7 +232,6 @@ function releaseStoredLease(instanceId: string): void {
       window.localStorage.removeItem(STORAGE_LEASE_KEY);
     }
   } catch {
-    // Ignore storage errors during teardown.
   }
 }
 
@@ -261,7 +258,6 @@ function notifyAuthCompletedIfNeeded(): AuthCompletedPayload | null {
       channel.postMessage(payload);
       channel.close();
     } catch {
-      // Ignore BroadcastChannel errors in restricted contexts.
     }
   }
 
@@ -313,7 +309,6 @@ function writeSessionInstanceId(instanceId: string): void {
   try {
     window.sessionStorage.setItem(SESSION_INSTANCE_KEY, instanceId);
   } catch {
-    // Ignore storage quota or privacy-mode errors.
   }
 }
 
@@ -323,12 +318,11 @@ function clearSessionInstanceId(instanceId: string): void {
       window.sessionStorage.removeItem(SESSION_INSTANCE_KEY);
     }
   } catch {
-    // Ignore storage errors during teardown.
   }
 }
 
 function sendServerRelease(instanceId: string): void {
-  // Use sendBeacon or keepalive fetch because standard RPC requests can be cancelled during pagehide teardown.
+  // Browsers cancel standard fetches during pagehide, so release uses sendBeacon or keepalive fetch.
   const releaseUrl = client.api.instance.release.$path();
   const payload = JSON.stringify({ instanceId });
   if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -344,7 +338,6 @@ function sendServerRelease(instanceId: string): void {
     body: payload,
     keepalive: true,
   }).catch(() => {
-    // Ignore teardown network errors.
   });
 }
 
@@ -459,7 +452,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       };
       activeChannel = channel;
     } catch {
-      // BroadcastChannel unavailable; lock still holds.
     }
   };
 
@@ -484,7 +476,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
         }
       }
     } catch {
-      // Keep the active UI mounted on transient server restarts; next heartbeat retries.
     } finally {
       heartbeatInFlight = false;
     }
@@ -535,7 +526,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
         serverClaimAttempted = false;
       }
     } catch {
-      // Server temporarily unreachable; fall back to local lock and let heartbeat sync when back.
     }
 
     if (isUnloading) {
@@ -629,7 +619,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
     }
   };
 
-  // Release the tab and server leases only when the page actually unloads, never on StrictMode cleanup.
   const handlePageHide = () => {
     isUnloading = true;
     clearTimers();
@@ -723,10 +712,6 @@ export function subscribeAuthCompleted(
   };
 }
 
-/**
- * Enforces a single active Tsubasa~ Cloud instance across tabs and browsers sharing the server.
- * Lock acquisition runs once per page lifetime so React StrictMode and HMR do not self-block.
- */
 export function useTabLock(): TabLockState {
   const singleton = getSingleton();
   const [state, setState] = useState<TabLockState>(singleton.state);

@@ -31,9 +31,7 @@ import {
 
 export interface DrainOutboxOptions {
   timeoutMs?: number;
-  /** Only wait for outbox rows inserted after this SQLite rowid (from getMaxOutboxId()). */
   minId?: number;
-  /** Alias for minId. */
   sinceRowId?: number;
 }
 
@@ -595,7 +593,6 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
     return buildResult(false);
   }
 
-  // Recover orphaned 'processing' rows left by a previous crashed writer when no drain is active in-process.
   if (!activeDrainPromise && activeAccountDrains.size === 0) {
     getStmts().resetProcessing.run();
   }
@@ -642,8 +639,6 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
       return buildResult(true);
     }
 
-    // If a scoped row is head-of-line blocked behind an older failed row waiting on backoff,
-    // wait until that blocker's retry window (or a brief cap) instead of spinning.
     const afterCounts = readOutboxScopeCounts(minRowId, baselineExhaustedPendingSync);
     const afterRemaining = afterCounts.pending + afterCounts.processing + afterCounts.failed;
     if (afterRemaining > 0 && afterRemaining === remaining && !activeDrainPromise && activeAccountDrains.size === 0) {

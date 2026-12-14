@@ -679,7 +679,6 @@ export async function handleResolveConflict(input: {
       return { success: true, resolution: input.resolution, virtualPath: uniquePath };
     }
 
-    // replace_existing
     const targetPath = normalizeVirtualPath(input.targetVirtualPath ?? conflict.virtualPath);
     const parentDir = getParentDir(targetPath);
     const createdFolders =
@@ -986,7 +985,6 @@ export async function prepareDemoRebalanceBatch(
     'Moving Share Pool files in batches is disabled'
   );
 
-  // Claim atomically right after synchronous validation (no await since loadDemoState).
   activeDemoRebalanceAccounts.add(validated.sourceAccountId);
   activeDemoRebalanceAccounts.add(targetAccountId);
 

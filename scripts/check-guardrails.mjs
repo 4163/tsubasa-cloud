@@ -24,13 +24,107 @@ const MESSAGES = {
     'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
   'no-comment-workaround-marker':
     'Fix the root cause, split the module, or encode internal invariants in types, lints, or tests instead of writing suppressions, banners, or workaround/constraint comments.',
+  'no-unallowlisted-comment':
+    'Fix the root cause or encode internal invariants in types, lints, or tests instead of adding comments. Register verified external-boundary or async-to-sync race invariants in scripts/check-guardrails.mjs RULE_ALLOWLISTS.',
 };
 
-// Per-file expected hit counts keep allowlists tight without depending on brittle line numbers.
-// Adding another violation to an allowlisted file still fails the check.
 const RULE_ALLOWLISTS = {
   'no-zero-delay-set-timeout': new Map([
     ['src/client/utils/queryCache.ts', { count: 1, reason: 'permanent: yieldToMain' }],
+  ]),
+  'no-unallowlisted-comment': new Map([
+    [
+      'src/server/db/init.ts',
+      { count: 1, reason: 'SQLite PRAGMA foreign_keys transaction boundary' },
+    ],
+    [
+      'src/server/drive/core/appProperties.ts',
+      { count: 1, reason: 'Google Drive API appProperties null-clear vs googleapis types' },
+    ],
+    [
+      'src/server/drive/core/client.ts',
+      { count: 1, reason: 'Google Drive quota eventual consistency' },
+    ],
+    [
+      'src/server/drive/discrepancies/scan.ts',
+      { count: 1, reason: 'better-sqlite3 async-to-sync race guard' },
+    ],
+    [
+      'src/server/drive/jobs/rebalance.ts',
+      { count: 1, reason: 'better-sqlite3 async-to-sync race guard' },
+    ],
+    [
+      'src/server/drive/sync/cold.ts',
+      { count: 1, reason: 'better-sqlite3 async-to-sync race guard' },
+    ],
+    [
+      'src/server/drive/transfers/downloadArchive.ts',
+      { count: 1, reason: 'Windows and macOS case-insensitive archive extractors' },
+    ],
+    [
+      'src/server/drive/transfers/resumableUpload.ts',
+      { count: 1, reason: 'Google Drive Resumable Upload HTTP 308 contract' },
+    ],
+    [
+      'src/server/drive/transfers/streaming.ts',
+      { count: 1, reason: 'HTTP RFC 9110 multi-range fallback' },
+    ],
+    [
+      'src/server/drive/transfers/zipStream.ts',
+      { count: 1, reason: 'PKWARE ZIP64 APPNOTE.TXT 4.5.3 field order' },
+    ],
+    [
+      'src/server/index.ts',
+      { count: 1, reason: 'Windows socket bind EACCES behavior' },
+    ],
+    [
+      'src/server/routes/files.ts',
+      { count: 1, reason: 'Google Drive 0-byte Range HTTP 416 boundary' },
+    ],
+    [
+      'src/server/storage/catalogQuery.ts',
+      { count: 1, reason: 'SQLite query planner unary-plus index hint' },
+    ],
+    [
+      'src/server/storage/export.ts',
+      { count: 1, reason: 'SQLite WAL BEGIN DEFERRED snapshot pinning' },
+    ],
+    [
+      'src/cli/lib/downloadEngine.ts',
+      { count: 1, reason: 'Google Drive 0-byte Range HTTP 416 boundary' },
+    ],
+    [
+      'src/electron/windowRim.ts',
+      { count: 1, reason: 'Windows 10 vs Windows 11 DWM title bar color' },
+    ],
+    [
+      'scripts/dev.mjs',
+      { count: 1, reason: 'Windows cmd.exe batch termination prompt' },
+    ],
+    [
+      'src/client/demo/db.ts',
+      { count: 1, reason: 'Browser IndexedDB deleteDatabase blocked event' },
+    ],
+    [
+      'src/client/hooks/useTabLock.ts',
+      { count: 1, reason: 'Browser pagehide fetch cancellation' },
+    ],
+    [
+      'src/client/utils/demoLink.ts',
+      { count: 1, reason: 'Browser Same-Origin Policy on window.top.location' },
+    ],
+    [
+      'site/src/components/DemoWindow.tsx',
+      { count: 1, reason: 'CSS color-scheme inheritance into iframe' },
+    ],
+    [
+      'site/src/pages/DataPolicyPage.tsx',
+      { count: 2, reason: 'Browser background-clip: text underline painting quirks' },
+    ],
+    [
+      'site/src/url.ts',
+      { count: 1, reason: 'TypeScript triple-slash directive for vite/client' },
+    ],
   ]),
 };
 
@@ -158,6 +252,36 @@ function extractCommentRanges(sourceFile, sourceText) {
   return [...seen.values()].sort((a, b) => a.pos - b.pos);
 }
 
+function extractCommentBlocks(sourceFile, sourceText, ranges) {
+  const blocks = [];
+  for (const range of ranges) {
+    const startLc = sourceFile.getLineAndCharacterOfPosition(range.pos);
+    const endLc = sourceFile.getLineAndCharacterOfPosition(range.end);
+    const lineStart = sourceFile.getPositionOfLineAndCharacter(startLc.line, 0);
+    const before = sourceText.slice(lineStart, range.pos);
+    const isStandaloneSingle =
+      range.kind === ts.SyntaxKind.SingleLineCommentTrivia && /^\s*$/.test(before);
+    const prev = blocks[blocks.length - 1];
+    if (
+      prev &&
+      prev.isStandaloneSingle &&
+      isStandaloneSingle &&
+      startLc.line === prev.endLine + 1
+    ) {
+      prev.end = range.end;
+      prev.endLine = endLc.line;
+    } else {
+      blocks.push({
+        pos: range.pos,
+        end: range.end,
+        endLine: endLc.line,
+        isStandaloneSingle,
+      });
+    }
+  }
+  return blocks;
+}
+
 function getApplicableChecks(relPath) {
   const isInScope =
     (relPath.startsWith('src/') ||
@@ -176,7 +300,7 @@ function getApplicableChecks(relPath) {
     (relPath.startsWith('src/client/') && !relPath.startsWith('src/client/demo/')) ||
     relPath.startsWith('site/src/');
   const checkTsxRawTimers = relPath.startsWith('src/client/') && relPath.endsWith('.tsx');
-  const checkStage1Comments = isInScope;
+  const checkComments = isInScope;
 
   return {
     checkProcessCwd,
@@ -184,8 +308,31 @@ function getApplicableChecks(relPath) {
     checkInlineStyle,
     checkUiTimers,
     checkTsxRawTimers,
-    checkStage1Comments,
+    checkComments,
   };
+}
+
+function isRuleApplicableToChecks(rule, checks) {
+  if (rule === 'no-process-cwd') return checks.checkProcessCwd;
+  if (rule === 'no-route-sqlite-prepare') return checks.checkRouteSqlitePrepare;
+  if (rule === 'no-inline-style-tag') return checks.checkInlineStyle;
+  if (
+    rule === 'no-request-idle-callback' ||
+    rule === 'no-zero-delay-set-timeout' ||
+    rule === 'no-nested-raf'
+  ) {
+    return checks.checkUiTimers;
+  }
+  if (rule === 'no-tsx-raw-timer') return checks.checkTsxRawTimers;
+  if (
+    rule === 'no-comment-suppression' ||
+    rule === 'no-comment-banner' ||
+    rule === 'no-comment-workaround-marker' ||
+    rule === 'no-unallowlisted-comment'
+  ) {
+    return checks.checkComments;
+  }
+  return false;
 }
 
 function lineNumberAt(sourceFile, pos) {
@@ -194,21 +341,22 @@ function lineNumberAt(sourceFile, pos) {
 
 export function checkSourceText(relPathInput, sourceText) {
   const relPath = toPosixPath(relPathInput);
+  const checks = getApplicableChecks(relPath);
   const {
     checkProcessCwd,
     checkRouteSqlitePrepare,
     checkInlineStyle,
     checkUiTimers,
     checkTsxRawTimers,
-    checkStage1Comments,
-  } = getApplicableChecks(relPath);
+    checkComments,
+  } = checks;
   if (
     !checkProcessCwd &&
     !checkRouteSqlitePrepare &&
     !checkInlineStyle &&
     !checkUiTimers &&
     !checkTsxRawTimers &&
-    !checkStage1Comments
+    !checkComments
   ) {
     return [];
   }
@@ -291,8 +439,9 @@ export function checkSourceText(relPathInput, sourceText) {
     visit(sourceFile, 0);
   }
 
-  if (checkStage1Comments) {
-    for (const range of extractCommentRanges(sourceFile, sourceText)) {
+  if (checkComments) {
+    const commentRanges = extractCommentRanges(sourceFile, sourceText);
+    for (const range of commentRanges) {
       const commentText = sourceText.slice(range.pos, range.end);
       if (COMMENT_SUPPRESSION_RE.test(commentText)) {
         recordHitAtPos('no-comment-suppression', range.pos);
@@ -304,12 +453,33 @@ export function checkSourceText(relPathInput, sourceText) {
         recordHitAtPos('no-comment-workaround-marker', range.pos);
       }
     }
+    for (const block of extractCommentBlocks(sourceFile, sourceText, commentRanges)) {
+      recordHitAtPos('no-unallowlisted-comment', block.pos);
+    }
   }
 
   const violations = [];
-  for (const [rule, hits] of hitsByRule) {
+  const rulesToEvaluate = new Set(hitsByRule.keys());
+  for (const [rule, allowlist] of Object.entries(RULE_ALLOWLISTS)) {
+    if (allowlist.has(relPath) && isRuleApplicableToChecks(rule, checks)) {
+      rulesToEvaluate.add(rule);
+    }
+  }
+
+  for (const rule of rulesToEvaluate) {
+    const hits = hitsByRule.get(rule) ?? [];
     const allowed = RULE_ALLOWLISTS[rule]?.get(relPath)?.count ?? 0;
-    if (hits.length <= allowed) continue;
+    if (hits.length === allowed) continue;
+    if (hits.length < allowed) {
+      violations.push({
+        file: relPath,
+        line: 1,
+        rule,
+        message: MESSAGES[rule],
+        detail: `stale allowlist expects ${allowed}, found ${hits.length}`,
+      });
+      continue;
+    }
     for (const hit of hits) {
       violations.push(
         allowed > 0
@@ -354,6 +524,9 @@ export function runGuardrails(rootDir) {
   const violations = [];
   let checkedCount = 0;
 
+  const checkedSet = new Set();
+  const hasSiteSrc = fs.existsSync(path.join(rootDir, 'site/src'));
+
   for (const relPath of files) {
     const checks = getApplicableChecks(relPath);
     if (
@@ -362,13 +535,31 @@ export function runGuardrails(rootDir) {
       !checks.checkInlineStyle &&
       !checks.checkUiTimers &&
       !checks.checkTsxRawTimers &&
-      !checks.checkStage1Comments
+      !checks.checkComments
     ) {
       continue;
     }
     checkedCount += 1;
+    checkedSet.add(relPath);
     const sourceText = fs.readFileSync(path.join(rootDir, relPath), 'utf8');
     violations.push(...checkSourceText(relPath, sourceText));
+  }
+
+  for (const [rule, allowlist] of Object.entries(RULE_ALLOWLISTS)) {
+    for (const [relPath, entry] of allowlist) {
+      if (!hasSiteSrc && relPath.startsWith('site/src/')) {
+        continue;
+      }
+      if (!checkedSet.has(relPath)) {
+        violations.push({
+          file: relPath,
+          line: 1,
+          rule,
+          message: MESSAGES[rule],
+          detail: `stale allowlist expects ${entry.count}, but file is missing or out of scope`,
+        });
+      }
+    }
   }
 
   return { checkedCount, violations };

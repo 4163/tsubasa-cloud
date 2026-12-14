@@ -161,10 +161,6 @@ export async function acceptExternalFile(
   return inserted;
 }
 
-/**
- * Ejects every unindexed and modified file under the account's pool folder to the Drive root.
- * Awaits the Drive moves so a follow-up scan no longer sees the files inside the pool folder.
- */
 export async function ejectAllExternalFiles(
   accountId: string
 ): Promise<{ ejectedCount: number; failedCount: number }> {
@@ -195,11 +191,6 @@ export interface AcceptAllExternalFilesResult {
   skippedConflicts: SkippedAcceptConflict[];
 }
 
-/**
- * Accepts every non-conflicting unindexed and modified file under the account's pool folder in one pass.
- * Colliding items are skipped and returned instead of aborting the batch; Drive appProperties are stamped
- * afterwards in the background for committed items only.
- */
 export async function acceptAllExternalFiles(
   accountId: string,
   preScannedItems?: PreScannedBatchItem[]
@@ -328,9 +319,7 @@ export async function removeMissingFile(accountId: string, driveFileId: string):
         supportsAllDrives: false,
       })
     ).catch(() => {
-      // Non-fatal if the file was deleted from Drive entirely
     });
   } catch {
-    // Non-fatal if the account is unavailable
   }
 }

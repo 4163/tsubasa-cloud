@@ -218,7 +218,6 @@ export function useWorkspaceData({
               });
             } catch (err) {
               if (isAbortError(err)) return;
-              // Background discrepancy polling skips transient network or scan failures.
             }
           })
         );
@@ -538,7 +537,6 @@ export function useWorkspaceData({
     [surfaceWorkspaceError]
   );
 
-  // /api/files returns the whole pool, so path changes within a pool need no refetch.
   useEffect(() => {
     if (skipNextPoolEffectRef.current === activePoolId) {
       skipNextPoolEffectRef.current = null;

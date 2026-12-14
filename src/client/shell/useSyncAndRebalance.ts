@@ -305,7 +305,6 @@ export function useSyncAndRebalance({
     ]
   );
 
-  // Count active files per account to show the filter toggle only on accounts with files in the pool
   const accountFileCountMap = useMemo(() => {
     const map = new Map<string, number>();
     for (const f of files) {
@@ -363,8 +362,6 @@ export function useSyncAndRebalance({
         return a.id.localeCompare(b.id, undefined, { sensitivity: 'base' });
       }
 
-      // Pin active accounts with changes, and disabled accounts with external discrepancies.
-      // Disabled accounts with only auto-rebalance breaches stay in normal sort order.
       const aIsPinned = Boolean(a.hasPendingChanges) && (!a.isDisabled || Boolean(a.hasDiscrepancy));
       const bIsPinned = Boolean(b.hasPendingChanges) && (!b.isDisabled || Boolean(b.hasDiscrepancy));
       if (aIsPinned && !bIsPinned) return -1;

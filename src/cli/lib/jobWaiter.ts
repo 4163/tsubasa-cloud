@@ -282,8 +282,6 @@ function stripPathsFromErrorText(
     if (candidate.length === 0) continue;
     cleaned = cleaned.replace(new RegExp(escapeRegExp(candidate), 'gi'), ' ');
   }
-  // Remove Unix/Windows path tokens (while preserving http(s):// URLs) so path names
-  // like /quota/doc.pdf or C:\google\drive.zip never skew fallback error classification.
   cleaned = cleaned.replace(/(^|[\s'"(])(?:[A-Za-z]:)?(?:\/|\\)[^\s'",;:()]+/g, '$1 ');
   return cleaned;
 }

@@ -456,8 +456,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       const batchOperations: Array<() => void> = [];
       let pageHadSuppressedChange = false;
 
-      // Track managed folders that have their own change event in this batch so crawling a newly
-      // created parent folder does not hijack a moved child folder's old-prefix inference.
       const batchManagedFolderIds = new Set<string>();
       for (const change of batch) {
         if (
@@ -546,7 +544,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         if (!file) continue;
 
         if (file.mimeType === 'application/vnd.google-apps.folder') {
-          // Defer unmanaged Drive folders until the user accepts external files inside them.
           const isManagedFolder = file.appProperties?.tsubasa_managed === 'true';
           if (!isManagedFolder) {
             folderPathCache.delete(change.fileId);
@@ -698,8 +695,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                   }
                   folderPathCache.set(change.fileId, folderPath);
 
-                  // Mirror cache was cold (e.g. after restart); crawl the remote folder subtree
-                  // to detect renamed/moved tracked descendants and infer the stale old prefix.
                   const otherBatchManagedFolderIds = new Set(batchManagedFolderIds);
                   otherBatchManagedFolderIds.delete(change.fileId);
                   const subtree = await crawlRemoteFolderSubtree(
@@ -747,8 +742,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                               staleOldPrefixes.add(inferred);
                             }
                           } else {
-                            // Simultaneous descendant rename: match the moved folder root by relative
-                            // subfolder depth so surviving strict ancestors are never pruned.
                             const relSubfolderDepth = Math.max(
                               0,
                               entry.relativePath.split('/').filter(Boolean).length - 1
@@ -1038,7 +1031,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
     throw err;
   }
 
-  // Refresh quota outside the error-marking try/catch so an about.get failure doesn't flip syncState to 'error'.
   await refreshAccountLiveQuota(accountId).catch((err) => {
     console.warn(`[delta-sync] Failed to refresh live quota for ${accountId}:`, err);
   });

@@ -35,10 +35,6 @@ export interface RemoteFolderTree {
   folders: RemoteFolderItem[];
 }
 
-/**
- * Recursively resolves the remote folder tree inside an account's pool root folder (_Tsubasa~ Pool <N>).
- * Discovers subfolders created directly in Google Drive as well as Tsubasa-created folders.
- */
 export async function resolveRemoteFolderTree(
   drive: drive_v3.Drive,
   rootFolderId: string

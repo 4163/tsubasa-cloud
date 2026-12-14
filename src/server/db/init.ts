@@ -7,7 +7,6 @@ import {
   SHARE_POOL_SORT_ORDER,
 } from '../../shared/poolSlug.js';
 
-// init.ts owns runtime DDL and migrations; keep all table, column, and index definitions synchronized with src/server/db/schema.ts.
 export const CURRENT_SCHEMA_VERSION = 6;
 
 export function initializeDatabase(): void {
@@ -18,7 +17,7 @@ export function initializeDatabase(): void {
 
   const fkWasEnabled = Boolean(sqlite.pragma('foreign_keys', { simple: true }));
   // SQLite ignores PRAGMA foreign_keys toggles inside a transaction, so disable before the
-  // atomic migration transaction and run PRAGMA foreign_key_check prior to commit.
+  // atomic migration transaction and run PRAGMA foreign_key_check before commit.
   sqlite.pragma('foreign_keys = OFF');
 
   try {
@@ -238,8 +237,6 @@ export function initializeDatabase(): void {
         sqlite.exec('ALTER TABLE pools ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;');
       }
 
-      // Move any legacy low-ID Share Pool (< 1_000_000) to reserved ID 1_000_000 so regular
-      // pools keep consecutive numbering and match Drive cold recovery.
       const legacySharePools = sqlite
         .prepare('SELECT id FROM pools WHERE is_share_pool = 1 AND id < ? ORDER BY id ASC')
         .all(SHARE_POOL_RESERVE_ID) as Array<{ id: number }>;
@@ -336,8 +333,6 @@ export function initializeDatabase(): void {
           .run(SHARE_POOL_RESERVE_ID, oldId);
       }
 
-      // Drop pools_slug_idx before seeding Pool 1 and backfilling slugs so transient slug swaps
-      // (such as a regular pool holding 'share') do not trigger unique constraint failures.
       sqlite.exec('DROP INDEX IF EXISTS pools_slug_idx;');
 
       sqlite

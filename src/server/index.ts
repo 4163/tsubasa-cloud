@@ -56,7 +56,6 @@ function bindHttpServer(
       try {
         server.close();
       } catch {
-        // Ignore close errors on a failed bind.
       }
       reject(err);
     };
@@ -109,8 +108,6 @@ export async function startTsubasaServer(
     | undefined;
 
   try {
-    // Dynamically import DB, app, and Drive modules only after home override and writer lock
-    // are established, preventing a blocked duplicate process from opening SQLite or workers.
     loadedModules = await Promise.all([
       import('./db/index.js'),
       import('./db/init.js'),
@@ -134,18 +131,15 @@ export async function startTsubasaServer(
     try {
       authPool.stopWatching();
     } catch {
-      // Ignore watcher stop errors during cleanup.
     }
     try {
       stopOutboxWorker();
     } catch {
-      // Ignore outbox worker stop errors during cleanup.
     }
     if (options.closeDbOnClose !== false) {
       try {
         sqlite.close();
       } catch {
-        // Ignore close errors if already closed.
       }
     }
     process.off('exit', onProcessExit);
@@ -219,12 +213,10 @@ export async function startTsubasaServer(
       try {
         authPool.stopWatching();
       } catch {
-        // Ignore watcher stop errors during shutdown.
       }
       try {
         stopOutboxWorker();
       } catch {
-        // Ignore outbox worker stop errors during shutdown.
       }
 
       let finalized = false;
@@ -317,7 +309,6 @@ function normalizeEntryPath(filePath: string): string {
   try {
     real = (fs.realpathSync.native ?? fs.realpathSync)(resolved);
   } catch {
-    // Fall back to resolved path if realpath fails (e.g. virtual/asar path).
   }
   const normalized = path.normalize(real);
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
@@ -343,7 +334,6 @@ function sendIpcMessage(message: unknown): void {
   try {
     process.send(message);
   } catch {
-    // Ignore IPC send errors if parent channel is already closed.
   }
 }
 

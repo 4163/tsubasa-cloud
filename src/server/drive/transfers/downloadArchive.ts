@@ -611,7 +611,6 @@ async function buildDriveDownloadHttpError(
         parsedData = parsed as Record<string, unknown>;
       }
     } catch {
-      // Ignore malformed JSON error bodies and rely on HTTP status and headers.
     }
   }
 

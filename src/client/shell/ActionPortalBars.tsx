@@ -374,7 +374,6 @@ function ShareCopyButton({
             markCopied();
           }
         } catch {
-          /* copy failed; leave button un-marked */
         }
       }}
       title={!isTruncatedBatch && compact ? (isCopied ? copiedLabel : defaultLabel) : undefined}

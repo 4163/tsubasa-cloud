@@ -124,7 +124,6 @@ export function useMarqueeSelection({
         const clientHeight = viewport.clientHeight;
         const scrollHeight = viewport.scrollHeight;
 
-        // Compute nextScrollTop before updating viewport.scrollTop so the marquee math stays in sync.
         const topDist = latestClientY - cachedViewportRect.top;
         const bottomDist = cachedViewportRect.bottom - latestClientY;
         let nextScrollTop = curScrollTop;

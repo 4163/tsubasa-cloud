@@ -511,7 +511,6 @@ export async function executePreparedRebalanceBatch(
     );
   } finally {
     release();
-    // Bump pool revision before emitting complete so immediate client reloads bypass stale ETags.
     if (results.length > 0) {
       bumpPoolRevision(sourcePoolId);
       invalidateDiscrepancyCache(sourceAccountId);

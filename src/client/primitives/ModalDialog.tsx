@@ -50,11 +50,6 @@ const styles = stylex.create({
   },
 });
 
-/**
- * Shared Top Layer native `<dialog>` shell.
- * Handles `showModal()`, `closedby` + pointer-bounds light dismiss fallback,
- * `cancel` blocking while busy, and `returnValue` cleanup.
- */
 export function ModalDialog({
   isOpen,
   onClose,

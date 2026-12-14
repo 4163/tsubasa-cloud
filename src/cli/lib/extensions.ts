@@ -213,7 +213,6 @@ export function resolveContainedEntryPath(
             };
           }
         } catch {
-          // Fall through to generic dangling symlink error.
         }
         return {
           ok: false,
@@ -233,7 +232,6 @@ export function resolveContainedEntryPath(
       };
     }
   } else if (realRoot !== null) {
-    // Reject missing entries nested under an existing symlinked ancestor that escapes the extension dir.
     let probeDir = path.dirname(candidate);
     while (probeDir !== rootResolved && isContainedWithin(rootResolved, probeDir)) {
       const ancestorLstat = tryLstat(probeDir);

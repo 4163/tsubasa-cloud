@@ -21,9 +21,7 @@ const UNIX_HOST_SHIFT = 3 << 8;
 const VERSION_20 = 20;
 const VERSION_45 = 45;
 
-// UNIX drwxr-xr-x + MS-DOS directory attribute (0x10)
 const EXTERNAL_ATTR_DIRECTORY = ((0o040755 << 16) | 0x10) >>> 0;
-// UNIX -rw-r--r--
 const EXTERNAL_ATTR_FILE = (0o100644 << 16) >>> 0;
 
 const LOCAL_HEADER_FIXED_BYTES = 30;
@@ -100,10 +98,6 @@ function encodeDosDateTime(mtime?: Date | number): { dosTime: number; dosDate: n
   return { dosTime, dosDate };
 }
 
-/**
- * Pre-computes exact ZIP64 STORE header offsets and total archive byte length
- * before streaming byte 0 so responses carry an exact Content-Length.
- */
 export function calculateZipLayout<T extends ZipStreamEntry>(entries: readonly T[]): ZipArchivePlan<T> {
   const planned: PlannedZipEntry<T>[] = [];
   let offset = 0n;
@@ -339,10 +333,6 @@ export type OpenZipFileStreamFn<T extends ZipStreamEntry> = (
   signal: AbortSignal
 ) => Promise<ReadableStream<Uint8Array>>;
 
-/**
- * Streams a ZIP64 STORE archive chunk-by-chunk with strict pull backpressure,
- * zero disk temp files, and on-the-fly Node 22 native CRC32 calculation.
- */
 export function createStreamingZip<T extends ZipStreamEntry>(
   plan: ZipArchivePlan<T>,
   openFileStream: OpenZipFileStreamFn<T>,

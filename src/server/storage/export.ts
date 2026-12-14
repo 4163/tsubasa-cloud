@@ -508,7 +508,6 @@ function* iterateFiles(conn: SqliteConnection, plan: ResolvedExportPlan): Genera
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-  // files.updatedAt reflects local SQLite index time because Drive modifiedTime is not synced.
   const stmt = conn.prepare(
     `SELECT id, pool_id as poolId, virtual_path as virtualPath, name,
             size_bytes as sizeBytes, mime_type as mimeType, hash,
@@ -881,14 +880,12 @@ export async function* iterateExportJsonl(options: ExportOptions = {}): AsyncGen
         snapshot.exec('ROLLBACK');
       }
     } catch {
-      // Ignore rollback errors during teardown
     }
     try {
       if (snapshot.open) {
         snapshot.close();
       }
     } catch {
-      // Ignore close errors during teardown
     }
   }
 }

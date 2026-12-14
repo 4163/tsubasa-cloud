@@ -154,7 +154,6 @@ export function useUploadQueue({
     resetRunner();
   }, [isOpen, normalizedItems, emptyFoldersKey, poolId, resetRunner]);
 
-  // Skip hashing unless the file size matches the existing record.
   useEffect(() => {
     if (!isOpen || conflictItems.length === 0) {
       setContentMatchByKey({});

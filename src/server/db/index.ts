@@ -16,13 +16,12 @@ if (dbPath !== ':memory:') {
 
 export const sqlite = new Database(dbPath);
 
-// Performance pragmas for zero-latency local operations
 sqlite.pragma('busy_timeout = 5000');
 export const journalMode = String(sqlite.pragma('journal_mode = WAL', { simple: true }) ?? 'wal');
 sqlite.pragma('synchronous = NORMAL');
-sqlite.pragma('cache_size = -64000'); // 64 MB
+sqlite.pragma('cache_size = -64000');
 sqlite.pragma('temp_store = MEMORY');
-sqlite.pragma('mmap_size = 268435456'); // 256 MB
+sqlite.pragma('mmap_size = 268435456');
 sqlite.pragma('foreign_keys = ON');
 sqlite.pragma('wal_autocheckpoint = 2000');
 sqlite.pragma('journal_size_limit = 67108864');
@@ -258,5 +257,4 @@ export function renameAccountInDb(
     bumpPoolRevision();
   }
 }
-
 

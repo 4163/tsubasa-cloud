@@ -562,7 +562,6 @@ export async function copyItems(
             const bytesByAccount = new Map<string, number>();
 
             for (const task of succeededTasks) {
-              // Guard against concurrent copy/move/upload TOCTOU claiming task.destVirtualPath while Drive copy ran.
               const hasActiveCollision = Boolean(stmts.selectActiveFileAtPath.get(poolId, task.destVirtualPath));
               const hasFolderCollision = Boolean(checkFolderAtPathStmt.get(poolId, task.destVirtualPath));
 
@@ -630,7 +629,6 @@ export async function copyItems(
             }
           }).immediate();
         } catch (commitErr) {
-          // Roll back remote Drive copies if SQLite commit fails so no orphans leak.
           for (const task of succeededTasks) {
             try {
               await deleteDriveFileWithOutboxFallback(getDriveClient(task.targetAccountId!), {
@@ -641,7 +639,6 @@ export async function copyItems(
                 contextLabel: 'copy commit failure cleanup',
               });
             } catch {
-              // Outbox fallback already logged/enqueued.
             }
           }
           throw commitErr;

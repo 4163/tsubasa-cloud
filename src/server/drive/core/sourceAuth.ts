@@ -244,7 +244,6 @@ export function clearSourceTokens(filter?: {
       fs.unlinkSync(item.tokenPath);
       deletedKeys.push(item.cacheKey);
     } catch {
-      // Ignore already-removed token files.
     }
   }
 
@@ -271,7 +270,6 @@ function tryOpenBrowser(url: string): void {
     });
     child.unref();
   } catch {
-    // Best-effort browser launch; auth URL is always emitted to stderr.
   }
 }
 
@@ -370,7 +368,6 @@ function startLoopbackServer(expectedState: string): Promise<{
           try {
             server.close();
           } catch {
-            // Ignore close errors.
           }
         },
       });
@@ -428,7 +425,6 @@ export async function acquireSourceOAuthClient(
       try {
         writeTokenRecordAtomic(tokenPath, current);
       } catch {
-        // Best-effort token cache refresh persistence.
       }
     });
   };
@@ -522,10 +518,6 @@ export async function acquireSourceOAuthClient(
   }
 }
 
-/**
- * Loads a cached external Drive client strictly from disk without ever launching
- * interactive browser OAuth or stdin prompts. Used on job cancellation and startup recovery.
- */
 export function tryLoadCachedSourceDriveNonInteractive(
   credPath: string | undefined,
   scopeMode: SourceAuthScopeMode = 'drive',

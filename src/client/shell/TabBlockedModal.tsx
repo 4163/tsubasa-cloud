@@ -79,9 +79,6 @@ interface TabBlockedModalProps {
   authCompleted?: AuthCompletedPayload | null;
 }
 
-/**
- * Static blocking dialog shown over a blurred workspace placeholder when another instance holds the lock.
- */
 export function TabBlockedModal({ ownerKind, authCompleted }: TabBlockedModalProps) {
   const effectiveTheme = useResolvedTheme();
   const isElectronOwner = ownerKind === 'electron';

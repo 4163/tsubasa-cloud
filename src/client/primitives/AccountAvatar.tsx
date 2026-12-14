@@ -9,9 +9,6 @@ export interface AccountAvatarProps {
   index?: number;
 }
 
-/**
- * Calculates the relative luminance of an sRGB color according to W3C WCAG 2.1 specs.
- */
 export function getRelativeLuminance(r: number, g: number, b: number): number {
   const [rs, gs, bs] = [r / 255, g / 255, b / 255].map((c) =>
     c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
@@ -42,10 +39,6 @@ export function hashString(str: string): number {
   return Math.abs(hash);
 }
 
-/**
- * Computes a deterministic avatar color with >= 7.0:1 contrast against #ffffff,
- * spaced by the golden angle of 137.508 degrees.
- */
 export function getAaaAvatarColor(
   index: number = 0,
   seed?: string

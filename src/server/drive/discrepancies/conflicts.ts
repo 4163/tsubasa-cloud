@@ -180,7 +180,6 @@ function buildOccupiedPathsForKeepBoth(
 }
 
 function reserveAvailableCopyPath(targetDir: string, baseName: string, occupiedPaths: Set<string>): string {
-  // Always skip the base path so conflict keep_both cannot steal an unindexed primary's path even if cache expired.
   const candidatePath = allocateUniqueVirtualPath({
     targetDir,
     baseName,

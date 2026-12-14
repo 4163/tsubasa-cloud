@@ -144,7 +144,6 @@ function lookupAffinityAccounts(
   startDir: string
 ): string[] {
   let currentDir = normalizeAffinityDir(startDir);
-  // Stop before '/' so root-level files and new top-level folders fall back to Best-Fit.
   while (currentDir && currentDir !== '.' && currentDir !== '/') {
     const counts = dirCounts.get(currentDir);
     if (counts && counts.size > 0) {

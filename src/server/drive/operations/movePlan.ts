@@ -189,7 +189,6 @@ export async function planMoveItems(
     }
   }
 
-  // Prune items whose ancestor folder is already included in this batch.
   const prunedInputs = resolvedInputs.filter((entry) => {
     if (entry.kind === 'missing') return true;
     const itemPath = entry.kind === 'file' ? entry.file.virtualPath : entry.folder.virtualPath;
@@ -380,7 +379,6 @@ export async function planMoveItems(
       };
     }
 
-    // Keep both (or same-batch name collision during overwrite where no pre-existing target remains).
     const keepBothPath = allocateKeepBothMovePath(
       poolId,
       targetDir,
@@ -747,7 +745,6 @@ export async function planMoveItems(
       continue;
     }
 
-    // Destination folder already exists: plan a silent folder merge.
     claimedFolderPaths.add(newFolderPath);
     const destFolderPathsToEnsure: string[] = [newFolderPath];
     const sourceFolderIdsAndPaths: Array<{ id: string; oldPath: string; newPath: string }> = [

@@ -258,7 +258,6 @@ export function findDuplicateFiles(options: {
             .all()
     ) as Array<{ hash: string; cnt: number }>;
 
-    // Omit ORDER BY in SQL so SQLite uses files_pool_trashed_hash_idx directly, then sort small groups in JS.
     const membersStmt =
       poolId !== undefined
         ? sqlite.prepare(
@@ -549,8 +548,8 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
       ];
     }
 
-    // Use files_folder_idx directly when listing a non-root directory (+pool_id prevents
-    // SQLite from scanning the entire pool via files_pool_trashed_path_idx to avoid a small sort).
+    // Use files_folder_idx for non-root listings; +pool_id stops SQLite from scanning
+    // the entire pool via files_pool_trashed_path_idx to avoid a small sort.
     fileStmt = sqlite.prepare<unknown[], FileFindRow>(
       targetFolderId !== null
         ? `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt

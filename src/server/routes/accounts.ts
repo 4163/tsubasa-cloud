@@ -76,7 +76,6 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
           return c.json({ error: result.error || 'Failed to import credentials' }, 400);
         }
         let resolvedPoolId = poolId;
-        // Initial OAuth import returns 0 because cold sync runs asynchronously in a background job.
         const filesIndexed = 0;
         const conflictsCount = 0;
         if (result.authorized && result.accountId) {
@@ -377,7 +376,6 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       const { accountId: targetAccountId } = await authPool.handleCallback(accountId, code, redirectUri);
 
       const hydRes = await hydrateAccount(targetAccountId);
-      // Initial OAuth callback returns 0 because cold sync runs asynchronously in a background job.
       const conflictsCount = 0;
       if (!isSharePoolId(hydRes.poolId)) {
         startBackgroundJob('oauth_cold_sync', hydRes.accountId, () => runColdReconciliation(hydRes.accountId));

@@ -78,8 +78,6 @@ export function useWorkspaceNavigation({
   });
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
-  // Marks the current search entry as checkpointed (initial URL, Enter, or popstate)
-  // so subsequent query edits push a new history entry instead of overwriting it.
   const searchEntryCommittedRef = useRef<boolean>(searchQuery.trim().length > 0);
 
   const [currentNav, setCurrentNav] = useState<'files' | 'trash'>(() => {
@@ -111,7 +109,6 @@ export function useWorkspaceNavigation({
           }
         }
       } catch {
-        // Ignore storage parse errors
       }
     }
     return new Set();
@@ -421,7 +418,6 @@ export function useWorkspaceNavigation({
     return () => window.removeEventListener('popstate', handlePopState);
   }, [setSelectedIds]);
 
-  // Prevent mouse back/forward buttons from triggering browser history navigation.
   useEffect(() => {
     function handlePointerDown(e: PointerEvent) {
       if (e.button === 3 || e.button === 4) {

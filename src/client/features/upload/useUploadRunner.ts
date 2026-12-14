@@ -177,7 +177,6 @@ export function useUploadRunner({
               return true;
             });
 
-            // Group items by target accountId for per-account fairness across the concurrency-3 pool
             const accountQueues = new Map<string, Array<{ item: NormalizedUploadItem; accountId?: string }>>();
             for (const item of eligibleQueue) {
               const chosenAccountId =

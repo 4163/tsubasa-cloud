@@ -122,7 +122,6 @@ async function drainAndRemoveEmptyAccountFromSystem(
     try {
       await drainOutboxForAccount(accountId, OUTBOX_DRAIN_BEFORE_REMOVE_MS);
     } catch {
-      // Verified authoritatively against drive_outbox inside the transaction below.
     }
   }
 

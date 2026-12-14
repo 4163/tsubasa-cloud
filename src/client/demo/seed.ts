@@ -16,7 +16,7 @@ const KB = 1024;
 const MB = 1024 * KB;
 const GB = 1024 * MB;
 
-const DEFAULT_QUOTA_LIMIT_BYTES = 15 * GB; // 16,106,127,360 B
+const DEFAULT_QUOTA_LIMIT_BYTES = 15 * GB;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -50,7 +50,6 @@ interface SeedFileSpec {
 }
 
 const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
-  // Account #1: Hitagi Senjougahara (~180 MB active, clean)
   {
     accountIndex: 1,
     virtualPath: '/Welcome to Tsubasa~.txt',
@@ -102,7 +101,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
     daysAgo: 11,
   },
 
-  // Account #2: Mayoi Hachikuji (~2.60 GB active + 2 Trash items = 634.5 MB reclaimable)
   {
     accountIndex: 2,
     virtualPath: '/Photos/Kyoto Trip 2025/IMG_4102.jpg',
@@ -180,7 +178,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
     trashedDaysAgo: 1,
   },
 
-  // Account #3: Suruga Kanbaru (~3.40 GB active Tsubasa + 11.30 GB external = 14.70 GB <= 15 GB)
   {
     accountIndex: 3,
     virtualPath: '/Archives/track-season-2025.tar.zst',
@@ -210,7 +207,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
     daysAgo: 8,
   },
 
-  // Account #4: Nadeko Sengoku (~1.20 GB active, plus modified + missingRemote active rows)
   {
     id: 'demo-file-4-modified',
     driveFileId: 'demo-drive-4-modified',
@@ -244,7 +240,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
     daysAgo: 19,
   },
 
-  // Account #5: Tsubasa Hanekawa (~45 MB active, ~14.20 GB free headroom for Auto-rebalance)
   {
     accountIndex: 5,
     virtualPath: '/Reading/distributed-storage-notes.pdf',
@@ -268,7 +263,6 @@ const MAIN_POOL_FILES: readonly SeedFileSpec[] = [
   },
 ];
 
-// External non-Tsubasa Drive usage on Account #3 so total quota reaches ~14.70 GB (> 14.5 GB usable, <= 15 GB limit).
 const ACCOUNT_3_EXTERNAL_BYTES = Math.round(11.3 * GB);
 
 function getBaseName(virtualPath: string): string {
@@ -368,7 +362,6 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     usedBytesByAccount.set(accountId, (usedBytesByAccount.get(accountId) ?? 0) + bytes);
   };
 
-  // Seed Main Pool (id: 1) files and folders
   MAIN_POOL_FILES.forEach((spec, idx) => {
     const persona = DEMO_ACCOUNT_ROSTER[spec.accountIndex - 1];
     const accountId = makeAccountId(persona);
@@ -404,11 +397,9 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
       ...(spec.contentText !== undefined ? { contentText: spec.contentText } : {}),
     });
 
-    // Both active and trashed files count toward Drive quotaUsedBytes; purge reclaims quota.
     addUsedBytes(accountId, spec.sizeBytes);
   });
 
-  // Seed Hocchan Union (id: 2) files and folders from static snapshot (Accounts #6-#8; #9 stays empty)
   HOCCHAN_SNAPSHOT_FILES.forEach((item, idx) => {
     const persona = DEMO_ACCOUNT_ROSTER[item.accountIndex - 1];
     const accountId = makeAccountId(persona);
@@ -436,7 +427,6 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     addUsedBytes(accountId, item.sizeBytes);
   });
 
-  // Account #3 external Drive usage triggers buffer breach (~14.70 GB <= 15 GB, > 14.5 GB usable)
   const account3Id = makeAccountId(DEMO_ACCOUNT_ROSTER[2]);
   const account3Tsubasa = usedBytesByAccount.get(account3Id) ?? 0;
   const account3QuotaUsed = Math.min(DEFAULT_QUOTA_LIMIT_BYTES, account3Tsubasa + ACCOUNT_3_EXTERNAL_BYTES);
@@ -465,7 +455,6 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     };
   });
 
-  // Light 24h rolling upload activity on #1 (4.20 GB) and #2 (1.85 GB)
   const account1Id = makeAccountId(DEMO_ACCOUNT_ROSTER[0]);
   const account2Id = makeAccountId(DEMO_ACCOUNT_ROSTER[1]);
   const transferLogs: DemoTransferLogRecord[] = [
@@ -492,7 +481,6 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     },
   ];
 
-  // Uncluttered external changes on Account #3 (1 overCeiling) and Account #4 (1 unindexed, 1 modified, 1 missingRemote)
   const account4Id = makeAccountId(DEMO_ACCOUNT_ROSTER[3]);
   const discrepancies: DemoDiscrepancyRecord[] = [
     {
@@ -507,7 +495,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
           driveFileId: 'demo-drive-3-over-ceiling',
           name: 'raw-camera-dump-4k.mov',
           virtualPath: '/Media/raw-camera-dump-4k.mov',
-          sizeBytes: Math.round(14.52 * GB), // 15,590,731,940 B (> 14.5 GB ceiling; not double-counted in quotaUsedBytes)
+          sizeBytes: Math.round(14.52 * GB),
           mimeType: 'video/quicktime',
           hash: makeDemoHash('3:/Media/raw-camera-dump-4k.mov:over'),
           accountId: account3Id,
@@ -538,7 +526,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
           driveFileId: 'demo-drive-4-modified',
           name: 'budget-2026.xlsx',
           virtualPath: '/Documents/budget-2026.xlsx',
-          sizeBytes: 312 * KB, // Remote size differs from local 245 KB
+          sizeBytes: 312 * KB,
           mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
           hash: makeDemoHash('4:/Documents/budget-2026.xlsx:remote'),
           accountId: account4Id,

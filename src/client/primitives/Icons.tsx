@@ -569,7 +569,6 @@ export function IconFileTerminal({ size = 18, ...props }: IconProps) {
 type IconComponent = (props: IconProps) => ReturnType<typeof IconFile>;
 
 const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
-  // Video: Camera & Broadcast (file-video-camera)
   avi: IconFileVideoCamera,
   mov: IconFileVideoCamera,
   ts: IconFileVideoCamera,
@@ -583,7 +582,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   braw: IconFileVideoCamera,
   r3d: IconFileVideoCamera,
 
-  // Video: Digital & Web (file-play)
   mp4: IconFilePlay,
   m4v: IconFilePlay,
   webm: IconFilePlay,
@@ -598,7 +596,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   amv: IconFilePlay,
   m4p: IconFilePlay,
 
-  // Video: Cinema & Media (film)
   mkv: IconFilm,
   vob: IconFilm,
   rmvb: IconFilm,
@@ -608,7 +605,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   rm: IconFilm,
   ifo: IconFilm,
 
-  // Images: Static Raster (image)
   bmp: IconImage,
   jfif: IconImage,
   jpeg: IconImage,
@@ -626,14 +622,12 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   qoi: IconImage,
   pcx: IconImage,
 
-  // Images: Animated (image-play)
   gif: IconImagePlay,
   apng: IconImagePlay,
   avis: IconImagePlay,
   mng: IconImagePlay,
   flif: IconImagePlay,
 
-  // Images: Vectors & Icons (vector-square)
   svg: IconVectorSquare,
   ico: IconVectorSquare,
   svgz: IconVectorSquare,
@@ -643,7 +637,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   emf: IconVectorSquare,
   cdr: IconVectorSquare,
 
-  // Images: Canvas, RAW & HDR (aperture)
   xcf: IconAperture,
   kra: IconAperture,
   psd: IconAperture,
@@ -665,7 +658,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   exr: IconAperture,
   hdr: IconAperture,
 
-  // Audio: Lossy (file-volume)
   m4a: IconFileVolume,
   mp3: IconFileVolume,
   wma: IconFileVolume,
@@ -685,7 +677,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   midi: IconFileVolume,
   kar: IconFileVolume,
 
-  // Audio: Lossless (file-music)
   flac: IconFileMusic,
   alac: IconFileMusic,
   dsf: IconFileMusic,
@@ -693,7 +684,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   dsd: IconFileMusic,
   mqa: IconFileMusic,
 
-  // Audio: Lossless Alt & Wave (file-signal)
   wav: IconFileSignal,
   ape: IconFileSignal,
   ogg: IconFileSignal,
@@ -719,7 +709,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   it: IconFileSignal,
   s3m: IconFileSignal,
 
-  // Text & Documents (file-text)
   log: IconFileText,
   nfo: IconFileText,
   txt: IconFileText,
@@ -746,7 +735,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   odp: IconFileText,
   key: IconFileText,
 
-  // Spreadsheets & Tabular (file-spreadsheet)
   xlsx: IconFileSpreadsheet,
   csv: IconFileSpreadsheet,
   xls: IconFileSpreadsheet,
@@ -759,7 +747,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   tab: IconFileSpreadsheet,
   parquet: IconFileSpreadsheet,
 
-  // Web & Source Code (file-code)
   html: IconFileCode,
   mhtml: IconFileCode,
   css: IconFileCode,
@@ -792,7 +779,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   xml: IconFileCode,
   wasm: IconFileCode,
 
-  // Structured Data (file-braces)
   json: IconFileBraces,
   jsonc: IconFileBraces,
   json5: IconFileBraces,
@@ -803,7 +789,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   gql: IconFileBraces,
   proto: IconFileBraces,
 
-  // Config (file-cog)
   ini: IconFileCog,
   cfg: IconFileCog,
   conf: IconFileCog,
@@ -824,7 +809,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   reg: IconFileCog,
   service: IconFileCog,
 
-  // Database (file-database)
   db: IconFileDatabase,
   sqlite: IconFileDatabase,
   sqlite3: IconFileDatabase,
@@ -844,7 +828,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   dump: IconFileDatabase,
   bak: IconFileDatabase,
 
-  // Archives: General & Comic (file-archive)
   '7z': IconFileArchive,
   zip: IconFileArchive,
   rar: IconFileArchive,
@@ -865,7 +848,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   vpk: IconFileArchive,
   pak: IconFileArchive,
 
-  // Archives: Tarballs & CBT (folder-archive)
   tar: IconFolderArchive,
   cbt: IconFolderArchive,
   tgz: IconFolderArchive,
@@ -875,7 +857,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   tzst: IconFolderArchive,
   tlz: IconFolderArchive,
 
-  // Applications & Scripts (file-terminal)
   bat: IconFileTerminal,
   exe: IconFileTerminal,
   cmd: IconFileTerminal,
@@ -898,7 +879,6 @@ const EXTENSION_ICON_MAP: Record<string, IconComponent> = {
   so: IconFileTerminal,
   dylib: IconFileTerminal,
 
-  // Explicit Default / Misc exclusions (file)
   accurip: IconFile,
   ass: IconFile,
   bin: IconFile,
@@ -940,8 +920,4 @@ export function FileTypeIcon({ name, ...props }: FileTypeIconProps) {
   const ResolvedIcon = resolveFileIcon(name);
   return <ResolvedIcon {...props} />;
 }
-
-
-
-
 

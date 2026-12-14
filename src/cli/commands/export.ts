@@ -267,7 +267,6 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
       return;
     }
 
-    // Stream line-by-line when projecting --fields on a single entity.
     const decoder = new TextDecoder();
     let buffer = '';
     try {

@@ -399,7 +399,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
         }
       }
 
-      // Fetch link metadata first WITHOUT creating public permissions yet.
       links = await fetchShareBatchLinksMetadata({
         batchFolderName,
         participatingAccountIds: Array.from(participatingAccountIds),
@@ -475,7 +474,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
       }).immediate();
       committedToSqlite = true;
 
-      // Only grant public anyone:reader permissions after SQLite commits cleanly.
       await grantShareBatchPublicPermissions(links, createdPublicPermissions);
     } catch (err) {
       for (const perm of createdPublicPermissions) {

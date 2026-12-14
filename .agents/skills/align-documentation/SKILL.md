@@ -17,15 +17,16 @@ Apply `.agents/skills/unslop/SKILL.md` to all edits. Keep everything concise, di
 - `docs/roadmap.md`: architecture spec, storage limits, and phase status (only when specs, limits, or phases change).
 - `docs/styling-guide.md`: layout breakpoints, StyleX tokens, and UI component contracts (only when UI layout, tokens, or component contracts change).
 - `.agents/AGENTS.md`: layering, module ownership, and core storage, streaming, SQLite, or sync invariants.
+- `.agents/skills/verify-tsubasa/features/*.md`: user-POV UI handles, routes, CLI flags, or desktop and site verification contracts (only when those contracts change).
 - Git: working tree, recent commits, current branch, or a user-specified range.
-- Skip all other markdown files (other `docs/` guides, teardowns, `.agents/skills/`, `.agents/historical/`, and internal audit or report files) unless explicitly asked.
+- Skip all other markdown files (other `docs/` guides, teardowns, all other `.agents/skills/` files, `.agents/historical/`, and internal audit or report files) unless explicitly asked.
 
 ## Rules
 
 - **Current state only.** Write direct facts. Never log change history, migrations, slice notes, or "we now..." commentary.
 - **Keep docs lean.** Replace stale lines instead of appending clarifications. Trim, split, merge, or reshape sections when text grows dense.
 - **Respect file ownership.** Keep `README.md` high-level and link to `src/cli/README.md`, `extensions/README.md`, and `site/README.md` rather than duplicating CLI, extension, or site details.
-- **Edit `.agents/AGENTS.md` sparingly.** Only touch project-specific sections (`### Performance first` and `## Architecture rules`) when ownership, limits, or an invariant actually shifts. Never modify `## Code guidelines`, `## Agent behavior`, or `### Guardrails`.
+- **Edit `.agents/AGENTS.md` sparingly.** Only touch project-specific sections (`### Performance first` and `## Architecture rules`) when ownership, limits, or an invariant actually shifts. Delete redundant prose from `.agents/AGENTS.md` whenever an invariant moves into Layer 2 static checks (`npm run check:deps`, `npm run check:guardrails`, or `npm run lint`). Never modify `## Code guidelines`, `## Agent behavior`, or `### Guardrails`.
 - **Formatting.** Prefer short bullets, compact tables, and runnable examples aligned with `package.json` and code. Wrap commands, flags, paths, env vars, and routes in backticks.
 
 ## Steps

@@ -278,7 +278,6 @@ export interface ModalHeaderProps {
   headerStyle?: stylex.StyleXStyles;
 }
 
-/** Standardized `<h2>` modal header so all dialogs share one heading level. */
 export function ModalHeader({
   titleId,
   title,

@@ -522,10 +522,6 @@ export function isCopiedFileIntegrityValid(params: {
   return true;
 }
 
-/**
- * Compares file sizes and normalized hashes of matching digest length.
- * Returns 'unverified' when sizes match but no comparable hash pair is present.
- */
 export function evaluateFileContentMatch(
   sizeA: number,
   hashesA: Array<string | null | undefined>,

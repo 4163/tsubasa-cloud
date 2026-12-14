@@ -1,16 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 
-/**
- * Tsubasa~ Cloud design tokens.
- * Fuses Hanekawa's cool monochrome slate, QuiviT sage-mint surfaces, and gold highlights
- * with Dropbox desktop spatial partitioning and MEGA mobile density.
- *
- * Primary and secondary text pairings on surface/canvas meet 7:1+ WCAG AAA.
- * Intentional hover states, surfaceElevated, surfaceAlt badge pairings, and
- * brandAccentHover/dangerHover sit at >= 5.5:1; disabledText is reserved for disabled controls.
- */
 export const colors = stylex.defineVars({
-  // Surfaces & canvas
   background: '#eef2ec',
   foreground: '#111d18',
   canvas: '#eef2ec',
@@ -19,7 +9,6 @@ export const colors = stylex.defineVars({
   surfaceElevated: '#ffffff',
   surfaceAlt: '#e4ede7',
 
-  // Text hierarchy (7:1+ on surface/canvas; disabledText reserved for disabled controls)
   primaryText: '#111d18',
   headingText: '#111d18',
   secondaryText: '#2d453b',
@@ -27,7 +16,6 @@ export const colors = stylex.defineVars({
   dimText: '#3b5249',
   disabledText: '#768d83',
 
-  // Brand & interactive states
   primary: '#111d18',
   primaryHover: '#2a4339',
   brandAccent: '#135349',
@@ -44,14 +32,12 @@ export const colors = stylex.defineVars({
   rowHover: '#e4ede7',
   focusRing: '#deb76c',
 
-  // Structural strokes & borders
   border: '#8ea194',
   borderSubtle: '#c2d1c7',
   outline: '#8ea194',
   progressTrack: '#b8cbc0',
   poolGold: '#d98e04',
 
-  // Status semantics (7:1+ on surface #f7faf5; hover states >= 5.5:1)
   success: '#116329',
   successSurface: '#e6f4ea',
   warning: '#6b3e00',
@@ -66,9 +52,6 @@ export const colors = stylex.defineVars({
   modalBackdrop: 'rgba(11, 20, 18, 0.65)',
 });
 
-/**
- * Dark theme token overrides.
- */
 export const darkColors = stylex.createTheme(colors, {
   background: '#0b1412',
   foreground: '#e5f2eb',
@@ -121,9 +104,6 @@ export const darkColors = stylex.createTheme(colors, {
   modalBackdrop: 'rgba(11, 20, 18, 0.65)',
 });
 
-/**
- * Spacing steps.
- */
 export const spacing = stylex.defineVars({
   space0: '0px',
   space1: '2px',
@@ -138,9 +118,6 @@ export const spacing = stylex.defineVars({
   space10: '48px',
 });
 
-/**
- * Corner radius scale.
- */
 export const radius = stylex.defineVars({
   none: '0px',
   compact: '4px',
@@ -151,9 +128,6 @@ export const radius = stylex.defineVars({
   pill: '9999px',
 });
 
-/**
- * Spatial layout dimensions.
- */
 export const layout = stylex.defineVars({
   headerHeight: '56px',
   drawerHeaderHeight: '48px',
@@ -179,9 +153,6 @@ export const layout = stylex.defineVars({
   shareResultListMaxHeight: '180px',
 });
 
-/**
- * Typography stacks and scale.
- */
 export const typography = stylex.defineVars({
   fontFamilyBrand: '"Pixelify Sans", monospace',
   fontFamilyBody: '"Montserrat", system-ui, -apple-system, sans-serif',
@@ -216,9 +187,6 @@ export const typography = stylex.defineVars({
   fontWeightBadge: '600',
 });
 
-/**
- * Animation timing.
- */
 export const motion = stylex.defineVars({
   durationFast: '150ms',
   easingOut: 'ease-out',

@@ -80,7 +80,6 @@ function sleepSync(ms: number): void {
   } catch {
     const deadline = Date.now() + ms;
     while (Date.now() < deadline) {
-      // Fallback busy wait if Atomics.wait is unavailable.
     }
   }
 }
@@ -150,14 +149,12 @@ function tryCreateExclusiveLockFile(filePath: string, payload: string): boolean 
     try {
       fs.fsyncSync(fd);
     } catch {
-      // Ignore filesystems that do not support fsync on regular files.
     }
     return true;
   } catch (err) {
     try {
       fs.unlinkSync(filePath);
     } catch {
-      // Best-effort cleanup if writing the lock payload failed.
     }
     throw err;
   } finally {
@@ -230,7 +227,6 @@ function tryCleanupStaleRecoveryLock(
       return true;
     }
   } catch {
-    // Already removed or unreadable; next acquire attempt will observe current state.
   }
   return false;
 }
@@ -251,7 +247,6 @@ function writeLockPayloadSafely(lockPath: string, payload: string, clock: Writer
       try {
         fs.fsyncSync(fd);
       } catch {
-        // Ignore filesystems that do not support fsync on regular files.
       }
     } finally {
       fs.closeSync(fd);
@@ -276,7 +271,6 @@ function writeLockPayloadSafely(lockPath: string, payload: string, clock: Writer
       try {
         fs.unlinkSync(tmpPath);
       } catch {
-        // Best-effort cleanup of temp file.
       }
     }
     console.warn(`Failed to atomically update writer lock ${lockPath}:`, renameErr);
@@ -405,8 +399,6 @@ export function acquireWriterLock(options: AcquireWriterLockOptions = {}): Write
       continue;
     }
 
-    // Serialize stale-lock reaping with a secondary atomic O_EXCL recovery lock so two
-    // contenders cannot both unlink the file and clobber each other's fresh acquisition.
     if (!tryCreateExclusiveLockFile(recoverPath, payload)) {
       const cleaned = tryCleanupStaleRecoveryLock(recoverPath, probe, clock, hasCustomProbe);
       if (cleaned) {
@@ -453,7 +445,6 @@ export function acquireWriterLock(options: AcquireWriterLockOptions = {}): Write
       try {
         fs.unlinkSync(recoverPath);
       } catch {
-        // Best-effort cleanup of recovery lock.
       }
     }
   }

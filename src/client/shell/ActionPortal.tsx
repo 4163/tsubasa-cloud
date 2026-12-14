@@ -297,8 +297,6 @@ export function ActionPortal({
 
   const styledBadgeBtnsRef = useRef<Set<HTMLElement>>(new Set());
 
-  // Compute badge floor widths once per layout signature so badges truncate
-  // down to 3.5ch before toolbar buttons collapse to icon-only.
   const syncBadgeFloorWidths = useCallback((container: HTMLElement) => {
     if (styledBadgeBtnsRef.current.size > 0) {
       for (const prevBtn of styledBadgeBtnsRef.current) {

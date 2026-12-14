@@ -69,7 +69,6 @@ function writePendingTempPermissionsLedger(records: PendingTempPermissionRecord[
     try {
       fs.unlinkSync(ledgerPath);
     } catch {
-      // Ignore already-removed ledger file.
     }
     return;
   }

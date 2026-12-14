@@ -389,7 +389,6 @@ export async function executeStreamingUpload(
         try {
           recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
         } catch {
-          // Best-effort accounting for discarded upload bytes.
         }
       }
       if (driveData.id) {
@@ -414,7 +413,6 @@ export async function executeStreamingUpload(
         try {
           recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
         } catch {
-          // Best-effort accounting for discarded upload bytes.
         }
       }
       if (driveData.id) {
@@ -445,7 +443,6 @@ export async function executeStreamingUpload(
         try {
           recordTransferSync(target.accountId, 'upload', finalBytes, Date.now(), target.poolId);
         } catch {
-          // Best-effort accounting for uploaded bytes before commit rollback.
         }
       }
       if (driveData.id) {

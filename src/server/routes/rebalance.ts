@@ -130,7 +130,6 @@ const router = new Hono()
               try {
                 controller.close();
               } catch {
-                // Stream may already be closed or cancelled on disconnect.
               }
             };
 

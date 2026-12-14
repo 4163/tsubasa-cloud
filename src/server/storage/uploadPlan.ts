@@ -211,7 +211,6 @@ export async function planDryRunUpload(
       }
     };
 
-    // Reuse placement.ts bottom-up branch sizing so dry runs match real uploads.
     let batchSucceeded = false;
     try {
       const batchPlan = await simulateBatchPlacementIndexed(
@@ -255,7 +254,6 @@ export async function planDryRunUpload(
       }
     }
 
-    // When the full batch cannot fit, diagnose each item individually without crediting replaced bytes.
     if (!batchSucceeded) {
       const affinityMap = await buildPoolFolderAffinityMap(poolId);
       const headroomMap = new Map<string, number>();

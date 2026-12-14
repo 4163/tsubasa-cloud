@@ -7,6 +7,7 @@ import { after, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
 import yauzl from 'yauzl';
+import { checkSourceText, runGuardrails } from '../../scripts/check-guardrails.mjs';
 import {
   createSignalTerminationHandler,
   findRecentZipArtifacts,
@@ -29,6 +30,17 @@ import {
   syncBuiltDemoDir,
   warnOnBackdropDrift,
 } from '../../scripts/sync-demo.mjs';
+import {
+  assertIsolatedRunDir,
+  buildIsolatedVerifyEnv,
+  computeVerifyDbFingerprint,
+  isPidAlive as isVerifyPidAlive,
+  parseVerifyEnvArgs,
+  readRunManifest,
+  runVerifyEnvDoctor,
+  runVerifyEnvDown,
+  type VerifyEnvRunManifest,
+} from '../../scripts/verify-env.mjs';
 import { acquireWriterLock } from '../../src/server/lock.js';
 import { getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
 import { createTempHomeDir, removeTempDir } from '../helpers/serverTestEnv.js';
@@ -36,6 +48,7 @@ import { createTempHomeDir, removeTempDir } from '../helpers/serverTestEnv.js';
 const REPO_ROOT = getPackageRootDir();
 const START_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'start.mjs');
 const SYNC_DEMO_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'sync-demo.mjs');
+const VERIFY_ENV_SCRIPT_PATH = path.join(REPO_ROOT, 'scripts', 'verify-env.mjs');
 
 interface SubprocessResult {
   exitCode: number | null;
@@ -1070,5 +1083,424 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
     });
     assert.equal(driftResult, null);
     assert.deepEqual(warnings, []);
+  });
+});
+
+function statPathSignature(filePath: string): string {
+  try {
+    const stat = fs.statSync(filePath);
+    return `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+describe('U3-V: scripts/verify-env.mjs contract checks', () => {
+  it('validates CLI arguments, rejects repo-root paths, and strips inherited TSUBASA_* and PORT env', async () => {
+    assert.deepEqual(parseVerifyEnvArgs(['up']), {
+      command: 'up',
+      accounts: 2,
+      serveStatic: null,
+      runDir: null,
+    });
+    assert.deepEqual(parseVerifyEnvArgs(['up', '--accounts', '0', '--no-serve-static']), {
+      command: 'up',
+      accounts: 0,
+      serveStatic: false,
+      runDir: null,
+    });
+    assert.deepEqual(parseVerifyEnvArgs(['doctor', '--run', 'C:\\tmp\\run.json', '--expected-pools', '1']), {
+      command: 'doctor',
+      runTarget: 'C:\\tmp\\run.json',
+      expectedPools: 1,
+      cdpPort: null,
+    });
+    assert.deepEqual(parseVerifyEnvArgs(['down', '--run', 'C:\\tmp\\run-dir']), {
+      command: 'down',
+      runTarget: 'C:\\tmp\\run-dir',
+    });
+
+    assert.throws(() => parseVerifyEnvArgs([]), /Missing subcommand/i);
+    assert.throws(() => parseVerifyEnvArgs(['bogus']), /Unknown subcommand/i);
+    assert.throws(() => parseVerifyEnvArgs(['up', '--unknown']), /Unsupported argument/i);
+    assert.throws(() => parseVerifyEnvArgs(['up', '--accounts', '99']), /--accounts must be <= 10/i);
+    assert.throws(() => parseVerifyEnvArgs(['doctor']), /doctor requires --run/i);
+    assert.throws(() => parseVerifyEnvArgs(['down']), /down requires --run/i);
+
+    assert.throws(() => assertIsolatedRunDir(REPO_ROOT), /inside repository root/i);
+    assert.throws(
+      () => assertIsolatedRunDir(path.join(REPO_ROOT, 'data', 'verify-test')),
+      /inside repository root/i
+    );
+    assert.throws(
+      () => assertIsolatedRunDir(path.join(REPO_ROOT, '.agents', 'verification-evidence', 'run-1')),
+      /inside repository root/i
+    );
+
+    const tempRunDir = allocTempDir('tsubasa-verify-env-unit-');
+    const prevTsubasa = process.env.TSUBASA_HOME;
+    const prevPort = process.env.PORT;
+    process.env.TSUBASA_HOME = path.join(REPO_ROOT, 'data');
+    process.env.PORT = '9999';
+    try {
+      const isolated = buildIsolatedVerifyEnv(tempRunDir);
+      assert.equal(isolated.TSUBASA_HOME, path.join(tempRunDir, 'home'));
+      assert.equal(isolated.TSUBASA_ELECTRON_USER_DATA, path.join(tempRunDir, 'userdata'));
+      assert.equal(isolated.TSUBASA_NO_ERROR_DIALOG, '1');
+      assert.equal(isolated.TSUBASA_DEBUG, '1');
+      assert.equal(isolated.TSUBASA_DRIVE_RETRY_SCALE, '0.01');
+      assert.equal('PORT' in isolated, false);
+    } finally {
+      if (prevTsubasa === undefined) {
+        delete process.env.TSUBASA_HOME;
+      } else {
+        process.env.TSUBASA_HOME = prevTsubasa;
+      }
+      if (prevPort === undefined) {
+        delete process.env.PORT;
+      } else {
+        process.env.PORT = prevPort;
+      }
+    }
+
+    const badSubcommand = await runNodeScript(VERIFY_ENV_SCRIPT_PATH, ['invalid-cmd']);
+    assert.equal(badSubcommand.exitCode, 1);
+    const badErr = JSON.parse(badSubcommand.stderr) as { ok: boolean; error: string };
+    assert.equal(badErr.ok, false);
+    assert.match(badErr.error, /Unknown subcommand/i);
+  });
+
+  it('runs up -> doctor -> down -> idempotent down cleanly without touching repo data/tsubasa.db', async () => {
+    const repoDbPath = path.join(REPO_ROOT, 'data', 'tsubasa.db');
+    const repoWalPath = `${repoDbPath}-wal`;
+    const dbSigBefore = statPathSignature(repoDbPath);
+    const walSigBefore = statPathSignature(repoWalPath);
+
+    let manifest: VerifyEnvRunManifest | null = null;
+    try {
+      const upResult = await runNodeScript(
+        VERIFY_ENV_SCRIPT_PATH,
+        ['up', '--accounts', '1', '--no-serve-static'],
+        { timeoutMs: 30_000 }
+      );
+      assert.equal(
+        upResult.exitCode,
+        0,
+        `verify-env up failed: stdout=${upResult.stdout} stderr=${upResult.stderr}`
+      );
+      manifest = JSON.parse(upResult.stdout) as VerifyEnvRunManifest;
+
+      assert.equal(manifest.version, 1);
+      assert.equal(fs.existsSync(manifest.runJsonPath), true);
+      assert.equal(fs.existsSync(manifest.dbPath), true);
+      assert.equal(fs.existsSync(manifest.writerLockPath), true);
+      assert.equal(fs.existsSync(path.join(manifest.oauthsDir, 'verify-1.json')), true);
+      assert.equal(fs.existsSync(path.join(manifest.oauthsDir, 'verify-1.tokens.json')), true);
+      assert.equal(manifest.accounts.length, 1);
+      assert.equal(isVerifyPidAlive(manifest.pids.daemon), true);
+      assert.equal(manifest.dbFingerprint, computeVerifyDbFingerprint(manifest.dbPath));
+
+      const doctorResult = await runNodeScript(
+        VERIFY_ENV_SCRIPT_PATH,
+        ['doctor', '--run', manifest.runDir],
+        { timeoutMs: 15_000 }
+      );
+      assert.equal(
+        doctorResult.exitCode,
+        0,
+        `verify-env doctor failed: stdout=${doctorResult.stdout} stderr=${doctorResult.stderr}`
+      );
+      const doctorJson = JSON.parse(doctorResult.stdout) as {
+        ok: boolean;
+        checks: Record<string, boolean | null>;
+        errors: string[];
+      };
+      assert.equal(doctorJson.ok, true);
+      assert.equal(doctorJson.checks.pidsAlive, true);
+      assert.equal(doctorJson.checks.healthOk, true);
+      assert.equal(doctorJson.checks.fingerprintMatch, true);
+      assert.equal(doctorJson.checks.debugStateOk, true);
+      assert.equal(doctorJson.checks.zeroInFlightReservations, true);
+      assert.equal(doctorJson.checks.poolCountMatch, true);
+      assert.equal(doctorJson.checks.fakeDriveOk, true);
+      assert.deepEqual(doctorJson.errors, []);
+
+      const downResult = await runNodeScript(
+        VERIFY_ENV_SCRIPT_PATH,
+        ['down', '--run', manifest.runJsonPath],
+        { timeoutMs: 15_000 }
+      );
+      assert.equal(
+        downResult.exitCode,
+        0,
+        `verify-env down failed: stdout=${downResult.stdout} stderr=${downResult.stderr}`
+      );
+      const downJson = JSON.parse(downResult.stdout) as {
+        ok: boolean;
+        alreadyCleaned: boolean;
+        removedRunDir: boolean;
+        writerLockExists: boolean;
+      };
+      assert.equal(downJson.ok, true);
+      assert.equal(downJson.alreadyCleaned, false);
+      assert.equal(downJson.removedRunDir, true);
+      assert.equal(downJson.writerLockExists, false);
+      assert.equal(isVerifyPidAlive(manifest.pids.daemon), false);
+      assert.equal(fs.existsSync(manifest.runDir), false);
+      assert.equal(fs.existsSync(manifest.writerLockPath), false);
+
+      const secondDown = await runNodeScript(
+        VERIFY_ENV_SCRIPT_PATH,
+        ['down', '--run', manifest.runJsonPath],
+        { timeoutMs: 10_000 }
+      );
+      assert.equal(secondDown.exitCode, 0);
+      const secondDownJson = JSON.parse(secondDown.stdout) as {
+        ok: boolean;
+        alreadyCleaned: boolean;
+      };
+      assert.equal(secondDownJson.ok, true);
+      assert.equal(secondDownJson.alreadyCleaned, true);
+
+      assert.equal(statPathSignature(repoDbPath), dbSigBefore);
+      assert.equal(statPathSignature(repoWalPath), walSigBefore);
+    } finally {
+      if (manifest && fs.existsSync(manifest.runDir)) {
+        await runVerifyEnvDown({ runTarget: manifest.runJsonPath });
+      }
+    }
+  });
+
+  it('fails closed on missing/corrupt run.json, dead PID, and mismatched dbFingerprint', async () => {
+    const missingDir = path.join(allocTempDir('tsubasa-verify-missing-'), 'absent-run');
+    const missingDoctor = await runVerifyEnvDoctor({ runTarget: missingDir });
+    assert.equal(missingDoctor.ok, false);
+    assert.ok(missingDoctor.errors.some((line) => /Run manifest not found/i.test(line)));
+
+    const corruptDir = allocTempDir('tsubasa-verify-corrupt-');
+    const corruptRunJson = path.join(corruptDir, 'run.json');
+    fs.writeFileSync(corruptRunJson, '{not-valid-json', 'utf8');
+    assert.throws(() => readRunManifest(corruptRunJson), /Corrupt JSON/i);
+
+    const corruptDoctor = await runNodeScript(VERIFY_ENV_SCRIPT_PATH, [
+      'doctor',
+      '--run',
+      corruptRunJson,
+    ]);
+    assert.equal(corruptDoctor.exitCode, 1);
+
+    const corruptDown = await runNodeScript(VERIFY_ENV_SCRIPT_PATH, [
+      'down',
+      '--run',
+      corruptRunJson,
+    ]);
+    assert.equal(corruptDown.exitCode, 1);
+    assert.equal(
+      fs.existsSync(corruptDir),
+      true,
+      'down must not delete a directory whose run.json is corrupt'
+    );
+
+    const foreignServer = http.createServer((req, res) => {
+      if (req.url === '/api/health') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            status: 'ok',
+            service: 'tsubasa-backend',
+            dbFingerprint: 'deadbeef00000000000000000000000000000000000000000000000000000000',
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/debug/state') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            serverCore: {
+              inFlightAccountReservations: {},
+              writerLock: { pid: process.pid },
+              sqlite: { userVersion: 6 },
+            },
+          })
+        );
+        return;
+      }
+      if (req.url === '/api/pools') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ pools: [{ id: 1 }] }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ accounts: [] }));
+    });
+
+    await new Promise<void>((resolve) => foreignServer.listen(0, '127.0.0.1', () => resolve()));
+    const addr = foreignServer.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const stubUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const mismatchDir = allocTempDir('tsubasa-verify-mismatch-');
+      const mismatchHome = path.join(mismatchDir, 'home');
+      const mismatchDbPath = path.join(mismatchHome, 'data', 'tsubasa.db');
+      fs.mkdirSync(path.dirname(mismatchDbPath), { recursive: true });
+      const mismatchManifest: VerifyEnvRunManifest = {
+        version: 1,
+        createdAt: new Date().toISOString(),
+        runDir: mismatchDir,
+        runJsonPath: path.join(mismatchDir, 'run.json'),
+        homeDir: mismatchHome,
+        userDataDir: path.join(mismatchDir, 'userdata'),
+        dbPath: mismatchDbPath,
+        writerLockPath: path.join(mismatchHome, 'data', 'tsubasa.writer.lock'),
+        oauthsDir: path.join(mismatchHome, '.oauths'),
+        dbFingerprint: computeVerifyDbFingerprint(mismatchDbPath),
+        expectedSchemaVersion: 6,
+        expectedPoolCount: 1,
+        pids: { daemon: process.pid, server: process.pid, fakeDrive: process.pid },
+        ports: { server: addr.port, fakeDrive: addr.port, control: addr.port },
+        urls: { server: stubUrl, fakeDrive: stubUrl, control: stubUrl },
+        control: { shutdownUrl: `${stubUrl}/shutdown`, shutdownToken: 'unused' },
+        env: {
+          TSUBASA_HOME: mismatchHome,
+          TSUBASA_ELECTRON_USER_DATA: path.join(mismatchDir, 'userdata'),
+          TSUBASA_NO_ERROR_DIALOG: '1',
+          TSUBASA_DEBUG: '1',
+          TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+          TSUBASA_DRIVE_ENDPOINT: stubUrl,
+        },
+        accounts: [],
+      };
+      fs.writeFileSync(mismatchManifest.runJsonPath, JSON.stringify(mismatchManifest), 'utf8');
+
+      const mismatchResult = await runVerifyEnvDoctor({ runTarget: mismatchManifest.runJsonPath });
+      assert.equal(mismatchResult.ok, false);
+      assert.equal(mismatchResult.checks.fingerprintMatch, false);
+      assert.ok(
+        mismatchResult.errors.some((line) => /belongs to a different Tsubasa instance/i.test(line))
+      );
+
+      const deadPidManifest: VerifyEnvRunManifest = {
+        ...mismatchManifest,
+        pids: { daemon: 999_999_991, server: 999_999_991, fakeDrive: 999_999_991 },
+      };
+      fs.writeFileSync(mismatchManifest.runJsonPath, JSON.stringify(deadPidManifest), 'utf8');
+
+      const deadPidResult = await runVerifyEnvDoctor({ runTarget: mismatchManifest.runJsonPath });
+      assert.equal(deadPidResult.ok, false);
+      assert.equal(deadPidResult.checks.pidsAlive, false);
+      assert.ok(deadPidResult.errors.some((line) => /not alive/i.test(line)));
+    } finally {
+      await new Promise<void>((resolve) => foreignServer.close(() => resolve()));
+    }
+  });
+});
+
+describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', () => {
+  it('counts contiguous comment blocks accurately and excludes shebangs, .d.ts, and test/**', () => {
+    const adjacent = checkSourceText(
+      'src/server/sample.ts',
+      ['// line one', '// line two', 'export const a = 1;'].join('\n')
+    );
+    assert.equal(adjacent.length, 1);
+    assert.equal(adjacent[0].rule, 'no-unallowlisted-comment');
+    assert.equal(adjacent[0].line, 1);
+
+    const blankSplit = checkSourceText(
+      'src/server/sample.ts',
+      ['// line one', '', '// line two', 'export const a = 1;'].join('\n')
+    );
+    assert.equal(blankSplit.length, 2);
+    assert.deepEqual(
+      blankSplit.map((v) => v.line),
+      [1, 3]
+    );
+
+    const trailingInline = checkSourceText(
+      'src/server/sample.ts',
+      [
+        '// leading standalone',
+        'export const a = 1; // trailing inline',
+        '// following standalone',
+        'export const b = 2;',
+      ].join('\n')
+    );
+    assert.equal(trailingInline.length, 3);
+    assert.deepEqual(
+      trailingInline.map((v) => v.line),
+      [1, 2, 3]
+    );
+
+    const blockAndJsdoc = checkSourceText(
+      'src/server/sample.ts',
+      [
+        '/* block comment */',
+        '/** jsdoc comment */',
+        'export const a = 1;',
+        '// eof comment',
+      ].join('\n')
+    );
+    assert.equal(blockAndJsdoc.length, 3);
+    assert.deepEqual(
+      blockAndJsdoc.map((v) => v.line),
+      [1, 2, 4]
+    );
+
+    const jsxComment = checkSourceText(
+      'src/client/sample.tsx',
+      'export function Demo() { return <div>{/* jsx comment */}</div>; }\n'
+    );
+    assert.equal(jsxComment.length, 1);
+    assert.equal(jsxComment[0].rule, 'no-unallowlisted-comment');
+
+    assert.deepEqual(
+      checkSourceText('scripts/sample.mjs', '#!/usr/bin/env node\nexport const ok = true;\n'),
+      []
+    );
+    assert.deepEqual(
+      checkSourceText('src/shared/types.d.ts', '// declaration comment\nexport type X = string;\n'),
+      []
+    );
+    assert.deepEqual(
+      checkSourceText('test/unit/sample.test.ts', '// test comment\nexport const t = 1;\n'),
+      []
+    );
+  });
+
+  it('enforces exact RULE_ALLOWLISTS counts and flags stale or exceeded allowlists', () => {
+    const allowlistedPath = 'scripts/dev.mjs';
+
+    const stale = checkSourceText(allowlistedPath, 'export const ok = true;\n');
+    assert.equal(stale.length, 1);
+    assert.equal(stale[0].rule, 'no-unallowlisted-comment');
+    assert.match(stale[0].detail ?? '', /stale allowlist expects 1, found 0/i);
+
+    const exact = checkSourceText(
+      allowlistedPath,
+      ['// Windows cmd.exe boundary note', 'export const ok = true;'].join('\n')
+    );
+    assert.deepEqual(exact, []);
+
+    const exceeded = checkSourceText(
+      allowlistedPath,
+      [
+        '// first comment block',
+        'export const a = 1;',
+        '// second comment block',
+        'export const b = 2;',
+      ].join('\n')
+    );
+    assert.equal(exceeded.length, 2);
+    for (const violation of exceeded) {
+      assert.equal(violation.rule, 'no-unallowlisted-comment');
+      assert.match(violation.detail ?? '', /allowlist expects 1, found 2/i);
+    }
+  });
+
+  it('passes runGuardrails across the live repository with zero violations', () => {
+    const result = runGuardrails(REPO_ROOT);
+    assert.ok(result.checkedCount > 200, `Expected checkedCount > 200, got ${result.checkedCount}`);
+    assert.deepEqual(result.violations, []);
   });
 });

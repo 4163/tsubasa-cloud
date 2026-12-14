@@ -92,7 +92,6 @@ export function resetResumableUploadStateForTests(): void {
     try {
       res.releaseCapacity();
     } catch {
-      // Ignore release errors during test state teardown.
     }
   }
   activeUploadReservations.clear();

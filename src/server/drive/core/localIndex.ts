@@ -6,8 +6,6 @@ export function formatFolderId(poolId: number, virtualPath: string): string {
   return `${poolId}:${virtualPath}`;
 }
 
-// Drive file IDs accepted locally whose Tsubasa appProperties are still being stamped in the background.
-// Cold reconciliation must not prune or clobber these rows with pre-stamp Drive metadata mid-flight.
 export const pendingAppPropertyDriveIds = new Set<string>();
 
 const inFlightUploadPaths = new Map<string, string>();
@@ -277,7 +275,6 @@ export function upsertFileRecord(f: DiscoveredFile): 'indexed' | 'conflict' {
   const parentPath = path.posix.dirname(f.virtualPath);
   const candidateFolderId =
     parentPath === '/' || parentPath === '.' ? null : formatFolderId(poolId, parentPath);
-  // Trashed files from deleted folders must not violate the files.folder_id foreign key.
   const folderId =
     candidateFolderId && (!f.isTrashed || Boolean(getSelectFolderExistsStmt().get(candidateFolderId)))
       ? candidateFolderId

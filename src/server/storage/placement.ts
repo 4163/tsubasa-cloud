@@ -188,7 +188,6 @@ function getAffinityAccountsForDirectory(
   startDir: string
 ): string[] {
   let currentDir = normalizeAffinityDirectory(startDir);
-  // Stop before '/' so root-level files and new top-level folders fall back to Best-Fit.
   while (currentDir && currentDir !== '.' && currentDir !== '/') {
     const accountCounts = dirCounts.get(currentDir);
     if (accountCounts && accountCounts.size > 0) {
@@ -252,7 +251,6 @@ function findFolderAffinityAccountsForDirectorySync(
 ): string[] {
   let currentDir = normalizeAffinityDirectory(startDir);
 
-  // Stop before '/' to avoid full-pool prefix scans and keep root/new top-level folders on Best-Fit.
   while (currentDir && currentDir !== '.' && currentDir !== '/') {
     const { lower, upper } = buildDirectoryPrefixBounds(currentDir);
 
@@ -397,7 +395,6 @@ function selectPlacementFromCandidatesSync(
     );
   }
 
-  // Skip affinity lookup when only one candidate is eligible since it cannot change the selection.
   const affinityAccountIds =
     eligible.length > 1
       ? affinityMap
@@ -685,11 +682,6 @@ export async function simulateBatchPlacement(
   };
 }
 
-/**
- * Plans batch upload placements using bottom-up branch sizing.
- * Subfolder branches fitting into an account are placed together.
- * Oversized branches split at subfolder boundaries.
- */
 export async function planBatchPlacement(
   items: PlacementItem[],
   nowMs = Date.now(),
@@ -699,9 +691,6 @@ export async function planBatchPlacement(
   return simulateBatchPlacement(items, candidates, poolId);
 }
 
-/**
- * Looks up active (non-trashed) pool files matching the given virtual paths.
- */
 export async function findExistingActiveFilesByPaths(
   poolId: number,
   virtualPaths: string[]
@@ -745,10 +734,6 @@ export async function findExistingActiveFilesByPaths(
   return result;
 }
 
-/**
- * Detects path collisions against active pool files and plans placement
- * for non-skipped items against real in-flight headroom, while reporting net storage delta.
- */
 export async function planUploadBatchWithConflicts(
   items: UploadPlacementRequestItem[],
   nowMs = Date.now(),
@@ -779,7 +764,6 @@ export async function planUploadBatchWithConflicts(
       } else if (item.conflictAction === 'keep_both') {
         itemsToPlace.push({ virtualPath: normPath, sizeBytes: item.sizeBytes });
       }
-      // Conflicts with action 'skip' or unset default to skip and are excluded from allocation.
       continue;
     }
 
@@ -808,10 +792,6 @@ export async function planUploadBatchWithConflicts(
   };
 }
 
-/**
- * Validates whether a specific target account can accept a file of sizeBytes.
- * Enforces the strict 512 MB reserve ceiling and 24-hour rolling transfer window.
- */
 function validateTargetPlacementSync(
   accountId: string,
   sizeBytes: number,
@@ -903,5 +883,4 @@ export async function validateTargetPlacement(
 ): Promise<CandidateAccount> {
   return validateTargetPlacementSync(accountId, sizeBytes, nowMs, expectedPoolId);
 }
-
 

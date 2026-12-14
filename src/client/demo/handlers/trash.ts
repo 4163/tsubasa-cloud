@@ -41,7 +41,6 @@ export async function handleTrashFile(fileId: string) {
       updatedAt: nowIso,
     };
 
-    // Soft-delete leaves account.quotaUsedBytes unchanged.
     await runStoreMutation(['files'], (tx) => {
       tx.objectStore('files').put(updated);
     });

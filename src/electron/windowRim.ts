@@ -10,11 +10,6 @@ import {
   type WebPreferences,
 } from 'electron';
 
-// Experimental native inset window rim, measured from Chrome's content frame:
-// 3px outer frame gap (BaseWindow background) + 1px border (View) around an
-// inset WebContentsView with rounded corners. Because the web page lives inside
-// the inset WebContentsView, top-layer dialogs and drawers can never paint over
-// the frame or border, and view transitions never touch the frame.
 const RIM_GAP_PX = 3;
 const RIM_BORDER_PX = 1;
 const RIM_RADIUS_PX = 8;
@@ -25,7 +20,7 @@ const BORDER_DARK = '#294138';
 
 let accentOnTitleBars = false;
 
-// Windows 10 paints the focused dark title bar pure black; Windows 11 (build 22000+) uses #202020.
+// Windows 10 paints the focused dark title bar pure black; Windows 11, build 22000+, uses #202020.
 const IS_WINDOWS_11 =
   process.platform === 'win32' && Number(os.release().split('.')[2] ?? 0) >= 22000;
 

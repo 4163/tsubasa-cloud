@@ -574,7 +574,6 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
       }
     }
   } catch {
-    // Ignore malformed payload JSON during conflict analysis
   }
 
   return { driveIds, folderPaths, isGlobal };
@@ -810,7 +809,6 @@ export async function drainOutboxForAccount(accountId: string, timeoutMs = 60_00
       break;
     }
 
-    // If no item is immediately ready, remaining rows are waiting in retry backoff or blocked behind one.
     if (!selectNextReadyForAccount(accountId, Date.now())) {
       const failedSummary = stmts.selectActiveFailedSummaryForAccount.get(accountId) as
         | { attempts: number; next_retry_at: number; last_error: string | null }
@@ -884,7 +882,6 @@ export function getPendingOutboxDriveIds(accountId: string): Set<string> {
         }
       }
     } catch {
-      // Ignore malformed payload JSON during read protection
     }
   }
 
@@ -901,11 +898,6 @@ function addSuppressedFolderPrefix(target: Set<string>, rawPath: unknown): void 
   }
 }
 
-/**
- * Returns normalized non-root folder path prefixes whose remote removal/relocation
- * is still active in drive_outbox (pending, processing, or retrying failed).
- * Scans and syncs use this to avoid re-inserting stale Drive folders mid-drain.
- */
 export function getPendingOutboxSuppressedFolderPaths(
   poolId: number,
   accountId?: string
@@ -941,7 +933,6 @@ export function getPendingOutboxSuppressedFolderPaths(
           break;
       }
     } catch {
-      // Ignore malformed payload JSON during read protection
     }
   }
 

@@ -382,8 +382,6 @@ export async function scanAccountDiscrepancies(
         !inFlightUploadPaths.has(`${poolId}:${item.virtualPath}`)
     );
 
-    // Group non-indexed acceptable files by virtualPath after all chunk workers finish so sibling
-    // collisions (duplicate files, duplicate Drive folders, or path normalization collisions) classify deterministically.
     const candidatesByPath = new Map<string, ScanAcceptableCandidate[]>();
     for (const candidate of acceptableCandidates) {
       if (pendingOutboxIds.has(candidate.item.driveFileId)) continue;
