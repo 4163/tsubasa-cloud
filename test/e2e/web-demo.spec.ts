@@ -833,6 +833,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       },
     ];
 
+    interface GatedDemoWindow extends Window {
+      __releaseDemoHydrationGate?: () => void;
+    }
+
     for (const entry of matrix) {
       const ctx = await createIsolatedContext(browser, { viewport: entry.viewport });
       try {
@@ -840,27 +844,96 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           if (window.location.origin !== 'null') {
             window.localStorage.setItem('tsubasa-demo-theme-choice', chosenTheme);
           }
+
+          const nativeOpen = window.indexedDB.open.bind(window.indexedDB);
+          let released = false;
+          const deferredOpens: Array<() => void> = [];
+
+          (window as GatedDemoWindow).__releaseDemoHydrationGate = () => {
+            if (released) return;
+            released = true;
+            while (deferredOpens.length > 0) {
+              deferredOpens.shift()?.();
+            }
+          };
+
+          window.indexedDB.open = ((name: string, version?: number): IDBOpenDBRequest => {
+            if (released || name !== 'tsubasa-demo-v1') {
+              return version === undefined ? nativeOpen(name) : nativeOpen(name, version);
+            }
+
+            let onupgradeneeded: IDBOpenDBRequest['onupgradeneeded'] = null;
+            let onsuccess: IDBOpenDBRequest['onsuccess'] = null;
+            let onerror: IDBOpenDBRequest['onerror'] = null;
+            let onblocked: IDBOpenDBRequest['onblocked'] = null;
+            let realReq: IDBOpenDBRequest | null = null;
+
+            const proxyReq = {
+              get result() {
+                return realReq!.result;
+              },
+              get error() {
+                return realReq ? realReq.error : null;
+              },
+              get onupgradeneeded() {
+                return onupgradeneeded;
+              },
+              set onupgradeneeded(fn: IDBOpenDBRequest['onupgradeneeded']) {
+                onupgradeneeded = fn;
+                if (realReq) realReq.onupgradeneeded = fn;
+              },
+              get onsuccess() {
+                return onsuccess;
+              },
+              set onsuccess(fn: IDBOpenDBRequest['onsuccess']) {
+                onsuccess = fn;
+                if (realReq) realReq.onsuccess = fn;
+              },
+              get onerror() {
+                return onerror;
+              },
+              set onerror(fn: IDBOpenDBRequest['onerror']) {
+                onerror = fn;
+                if (realReq) realReq.onerror = fn;
+              },
+              get onblocked() {
+                return onblocked;
+              },
+              set onblocked(fn: IDBOpenDBRequest['onblocked']) {
+                onblocked = fn;
+                if (realReq) realReq.onblocked = fn;
+              },
+            } as unknown as IDBOpenDBRequest;
+
+            deferredOpens.push(() => {
+              realReq = version === undefined ? nativeOpen(name) : nativeOpen(name, version);
+              realReq.onupgradeneeded = onupgradeneeded;
+              realReq.onsuccess = onsuccess;
+              realReq.onerror = onerror;
+              realReq.onblocked = onblocked;
+            });
+
+            return proxyReq;
+          }) as typeof window.indexedDB.open;
         }, entry.theme);
 
         const page = await ctx.newPage();
         await withGuardedDemoPage(
           page,
           async (guard) => {
-            const gate = { release: () => {} };
-            const appChunkGate = new Promise<void>((resolve) => {
-              gate.release = resolve;
-            });
-
-            await page.route(/\/assets\/App-[^/]+\.js$/, async (route) => {
-              await appChunkGate;
-              await route.continue();
-            });
+            const releaseGate = async () => {
+              await page
+                .evaluate(() => {
+                  (window as GatedDemoWindow).__releaseDemoHydrationGate?.();
+                })
+                .catch(() => {});
+            };
 
             try {
               await guard.race(page.goto(requirePreviewUrl(), { waitUntil: 'domcontentloaded' }));
               await guard.race(
                 page
-                  .locator('[data-theme] > div[aria-hidden="true"]')
+                  .locator('[aria-label="Loading workspace"] > div[aria-hidden="true"]')
                   .waitFor({ state: 'visible', timeout: 15_000 })
               );
               await guard.race(
@@ -873,7 +946,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
               const ghost = await measureShellGeometry(page, 'ghost');
 
-              gate.release();
+              await releaseGate();
               await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
 
               const live = await measureShellGeometry(page, 'live');
@@ -901,7 +974,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
                 expect(live.tableHeaderVisible).toBe(false);
               }
             } finally {
-              gate.release();
+              await releaseGate();
             }
           },
           { skipGoto: true }

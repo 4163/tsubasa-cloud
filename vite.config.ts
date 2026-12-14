@@ -55,6 +55,51 @@ export function resolveDebugFlag(
   return command === 'serve' || mode === 'demo' || env.TSUBASA_DEBUG === '1';
 }
 
+export function resolveDemoAppEntry(
+  source: string,
+  importer?: string,
+  rootDir: string = ROOT_DIR,
+): string | null {
+  const cleanSource = source.split(/[?#]/, 1)[0];
+  if (!cleanSource.toLowerCase().includes('lazyapp')) return null;
+
+  const srcDir = path.resolve(rootDir, './src');
+  let resolved: string;
+  if (cleanSource.startsWith('@/')) {
+    resolved = path.resolve(srcDir, cleanSource.slice(2));
+  } else if (cleanSource.startsWith('/src/')) {
+    resolved = path.resolve(srcDir, cleanSource.slice('/src/'.length));
+  } else if (cleanSource.startsWith('.')) {
+    if (!importer) return null;
+    resolved = path.resolve(path.dirname(importer), cleanSource);
+  } else if (path.isAbsolute(cleanSource)) {
+    resolved = path.resolve(cleanSource);
+  } else {
+    return null;
+  }
+
+  const targetBase = normalizePathForCompare(path.resolve(srcDir, './client/shell/lazyApp'));
+  const normalizedResolved = normalizePathForCompare(resolved);
+  if (
+    normalizedResolved === targetBase ||
+    normalizedResolved === `${targetBase}.js` ||
+    normalizedResolved === `${targetBase}.ts`
+  ) {
+    return path.resolve(srcDir, './client/shell/App.tsx');
+  }
+  return null;
+}
+
+function demoEagerAppPlugin(rootDir: string = ROOT_DIR): Plugin {
+  return {
+    name: 'tsubasa-demo-eager-app',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      return resolveDemoAppEntry(source, importer, rootDir);
+    },
+  };
+}
+
 export function resolveDemoModuleImport(
   source: string,
   importer?: string,
@@ -180,7 +225,7 @@ export default defineConfig(({ command, mode }) => {
       __TSUBASA_DEBUG__: JSON.stringify(isDebug),
     },
     plugins: [
-      ...(isDemo ? [demoHtmlPlugin()] : [stripDemoModulePlugin()]),
+      ...(isDemo ? [demoHtmlPlugin(), demoEagerAppPlugin()] : [stripDemoModulePlugin()]),
       stylexPlugin({
         stylex: {
           useCSSLayers: true,

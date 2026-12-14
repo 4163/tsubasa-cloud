@@ -9,6 +9,7 @@ import {
   DEMO_NOOP_VIRTUAL_ID,
   FORBIDDEN_STANDARD_BUILD_MARKERS,
   resolveDebugFlag,
+  resolveDemoAppEntry,
   resolveDemoModuleImport,
   scanBundleAssetsForForbiddenMarkers,
   stripDemoModulePlugin,
@@ -268,6 +269,46 @@ describe('S3-1 build and demo isolation', () => {
     assert.ok(
       themeTs.includes(`document.documentElement.style.color = theme === 'dark' ? '${darkPrimaryText}' : '${lightPrimaryText}';`),
       'theme.ts applyDocumentTheme color must match tokens.stylex.ts primaryText colors',
+    );
+  });
+
+  it('resolves lazyApp to eager App.tsx in demo mode and ignores unrelated imports', () => {
+    const mainImporter = path.join(ROOT_DIR, 'src', 'client', 'main.tsx');
+    const expectedAppPath = path.resolve(ROOT_DIR, './src/client/shell/App.tsx');
+
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp.js', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp.ts', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp.js?v=1#top', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(resolveDemoAppEntry('@/client/shell/lazyApp.js', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(resolveDemoAppEntry('/src/client/shell/lazyApp.ts', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(
+      resolveDemoAppEntry(path.join(ROOT_DIR, 'src', 'client', 'shell', 'lazyApp.ts'), mainImporter, ROOT_DIR),
+      expectedAppPath,
+    );
+
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp.js', undefined, ROOT_DIR), null);
+    assert.equal(resolveDemoAppEntry('./shell/lazyApp2.ts', mainImporter, ROOT_DIR), null);
+    assert.equal(resolveDemoAppEntry('./shell/App.js', mainImporter, ROOT_DIR), null);
+    assert.equal(resolveDemoAppEntry('./utils/lazyAppHelper.js', mainImporter, ROOT_DIR), null);
+    assert.equal(resolveDemoAppEntry('react', mainImporter, ROOT_DIR), null);
+  });
+
+  it('keeps App lazy in dist/assets/ while bundling App eagerly in dist/demo/assets/', () => {
+    const standardAssets = ensureStandardBuildAssets().map((p) => path.basename(p));
+    assert.ok(
+      standardAssets.some((name) => /^App-[^.]+\.js$/.test(name)),
+      `Expected separate lazy App-*.js chunk in dist/assets/, found: ${standardAssets.join(', ')}`,
+    );
+
+    ensureDemoBuildHtml();
+    const demoAssetsDir = path.join(ROOT_DIR, 'dist', 'demo', 'assets');
+    const demoAssets = fs.readdirSync(demoAssetsDir).filter((name) => name.endsWith('.js')).sort();
+    assert.ok(demoAssets.length > 0, 'Expected JS assets in dist/demo/assets/');
+    assert.equal(
+      demoAssets.some((name) => /^App-[^.]+\.js$/.test(name)),
+      false,
+      `Expected no separate lazy App-*.js chunk in dist/demo/assets/, found: ${demoAssets.join(', ')}`,
     );
   });
 });
