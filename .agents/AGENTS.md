@@ -38,11 +38,12 @@ Avoid dynamic evaluations and allocations in hot paths. Cache aggressively. The 
 
 Order for UI work is structure, then presentation, then behavior. Visual tokens, contrast rules, native `<dialog>` overlays, and UI interaction boundaries live in `docs/styling-guide.md`; exact storage limits and sync specs live in `docs/roadmap.md`.
 
-Static checks (`npm run check:deps`, `npm run check:guardrails`, `npm run lint`) enforce layer import boundaries, demo isolation, `process.cwd()`, inline `<style>`, UI timers, `any`/suppressions, and comments. Promote recurring architectural patterns into static rules or tests instead of adding prose here.
+Fix root causes in code and directory structure first. Enforce invariants through static checks and tests (`npm run check:deps`, `npm run check:guardrails`, `npm run lint`, `npm run typecheck:all`, and `test/`) covering layer import boundaries, demo isolation, `process.cwd()`, inline `<style>`, UI timers, `any`/suppressions, and comments. Prove user-facing runtime changes with `.agents/skills/verify-tsubasa/`, and keep this file thin by promoting recurring architectural patterns into static rules or tests.
 
 ### Shared
 - **One owner per concern.** Each responsibility has one writer (for example, account auth pooling, storage placement, SQLite schemas, streaming proxy, UI table virtualization).
 - **Pure modules first.** Keep server and domain logic (placement, quota, sync, database models) free of UI or DOM concerns; UI consumes backend capabilities through the typed Hono RPC client (`src/client/api.ts`).
+- **Context through directory structure.** Put cross-layer constants, types, and pure helpers in `src/shared/` (never import types directly across layers except `AppType` in `src/client/api.ts`), group client UI under one folder per feature in `src/client/features/<feature>/`, and keep Drive subsystems layered under `src/server/drive/<domain>/`. Add matching boundary rules in `.dependency-cruiser.cjs` when introducing a new feature or domain folder.
 
 ### Frontend and StyleX styling
 - **Compile-time CSS with StyleX.** Define styles with `@stylexjs/stylex` and consume tokens from `src/client/tokens.stylex.ts` rather than hardcoding visual values. Reserve inline `style` props for dynamic virtualization or progress transforms.
