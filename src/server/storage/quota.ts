@@ -137,11 +137,13 @@ export function getTransferStatsByAccountMapSync(
   accountIds: string[],
   nowMs = Date.now()
 ): Map<string, AccountTransferStats> {
+  return loadTransferStats(accountIds, nowMs).statsByAccount;
+}
+
+function loadTransferStats(accountIds: string[], nowMs: number) {
   const result = new Map<string, AccountTransferStats>();
+  let earliestExpiryMs = Infinity;
   const uniqueAccountIds = Array.from(new Set(accountIds));
-  if (uniqueAccountIds.length === 0) {
-    return result;
-  }
 
   const windowStart = nowMs - ROLLING_WINDOW_MS;
   const uploadByAccount = new Map<
@@ -186,6 +188,7 @@ export function getTransferStatsByAccountMapSync(
         latestTransferTimestamp: latestTs,
       });
       if (count > 0 && oldestTs !== null) {
+        earliestExpiryMs = Math.min(earliestExpiryMs, oldestTs + ROLLING_WINDOW_MS);
         expiringPairs.push(and(eq(transferLogs.accountId, row.accountId), eq(transferLogs.timestamp, oldestTs)));
       }
     }
@@ -214,6 +217,7 @@ export function getTransferStatsByAccountMapSync(
       .select({
         accountId: transferLogs.accountId,
         totalBytes: sql<number>`coalesce(sum(${transferLogs.byteCount}), 0)`,
+        oldestDownloadTimestamp: sql<number>`min(${transferLogs.timestamp})`,
       })
       .from(transferLogs)
       .where(
@@ -227,6 +231,7 @@ export function getTransferStatsByAccountMapSync(
       .all();
 
     for (const row of allDownloadTotals) {
+      earliestExpiryMs = Math.min(earliestExpiryMs, row.oldestDownloadTimestamp + ROLLING_WINDOW_MS);
       downloadsByAccount.set(row.accountId, Number(row.totalBytes || 0));
     }
   }
@@ -257,7 +262,7 @@ export function getTransferStatsByAccountMapSync(
     );
   }
 
-  return result;
+  return { statsByAccount: result, earliestExpiryMs };
 }
 
 export async function getTransferStatsByAccountMap(
@@ -280,11 +285,13 @@ const PRUNE_INSERT_THRESHOLD = 500;
 let lastPruneAtMs = 0;
 let insertsSincePrune = 0;
 
+type BaseOverview = Omit<PooledStorageOverview, 'totalHeadroomBytes' | 'clusterTransfer'>;
+
 interface CachedOverviewEntry {
   dbVersion: number;
   cachedAtMs: number;
   earliestExpiryMs: number;
-  value: PooledStorageOverview;
+  value: BaseOverview;
 }
 
 export interface OverviewCacheDebugEntry {
@@ -405,7 +412,7 @@ export async function getSystemStorageBreakdown(poolId = 1): Promise<SystemStora
   return getSystemStorageBreakdownSync(poolId);
 }
 
-function projectOverviewAtTime(base: PooledStorageOverview, nowMs: number): PooledStorageOverview {
+function projectOverviewAtTime(base: BaseOverview, nowMs: number): PooledStorageOverview {
   let totalHeadroom = 0;
   let totalUploaded24h = 0;
   let totalRemainingDailyTransfer = 0;
@@ -481,8 +488,7 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
     return projectOverviewAtTime(cached.value, nowMs);
   }
 
-  const startDbVersion = getDbTotalChanges();
-  const { allAccounts, systemStorage, activeFiles, transferStatsByAccount } = sqlite.transaction(() => {
+  const { allAccounts, systemStorage, activeFiles, transfers } = sqlite.transaction(() => {
     const accountsRows = db
       .select({
         id: accounts.id,
@@ -513,16 +519,11 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
       .groupBy(files.accountId)
       .all();
 
-    const statsMap = getTransferStatsByAccountMapSync(
-      accountsRows.map((acc) => acc.id),
-      nowMs
-    );
-
     return {
       allAccounts: accountsRows,
       systemStorage: breakdown,
       activeFiles: fileRows,
-      transferStatsByAccount: statsMap,
+      transfers: loadTransferStats(accountsRows.map((acc) => acc.id), nowMs),
     };
   })();
 
@@ -536,12 +537,6 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
 
   let totalLimit = 0;
   let totalUsed = 0;
-  let totalHeadroom = 0;
-  let totalUploaded24h = 0;
-  let totalRemainingDailyTransfer = 0;
-  let rateLimitedCount = 0;
-  let activeAccountsCount = 0;
-  let earliestExpiryMs = nowMs + MAX_OVERVIEW_CACHE_TTL_MS;
 
   const accountSummaries: AccountStorageSummary[] = [];
 
@@ -551,28 +546,9 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
 
     const usableLimit = calculateUsableLimit(acc.quotaLimitBytes);
     const headroom = calculateHeadroom(acc.quotaLimitBytes, acc.quotaUsedBytes);
-    const isActiveAccount = !acc.isDisabled && acc.syncState !== 'error';
-
     const transferStats =
-      transferStatsByAccount.get(acc.id) ?? buildEmptyTransferStats(acc.id);
+      transfers.statsByAccount.get(acc.id) ?? buildEmptyTransferStats(acc.id);
     const tsubasaUsed = tsubasaUsedByAccount.get(acc.id) || 0;
-
-    if (transferStats.oldestTransferTimestamp !== null) {
-      const expiry = transferStats.oldestTransferTimestamp + ROLLING_WINDOW_MS;
-      if (expiry < earliestExpiryMs) {
-        earliestExpiryMs = expiry;
-      }
-    }
-
-    if (isActiveAccount) {
-      activeAccountsCount++;
-      totalHeadroom += headroom;
-      totalUploaded24h += transferStats.uploadedBytes24h;
-      totalRemainingDailyTransfer += transferStats.remainingUploadBytes24h;
-      if (transferStats.isUploadRateLimited) {
-        rateLimitedCount++;
-      }
-    }
 
     accountSummaries.push({
       id: acc.id,
@@ -592,30 +568,21 @@ export function getPooledStorageOverviewSync(poolId = 1, nowMs = Date.now()): Po
     });
   }
 
-  const clusterDailyCapacity = activeAccountsCount * DAILY_UPLOAD_LIMIT_BYTES;
-
-  const baseOverview: PooledStorageOverview = {
+  const baseOverview: BaseOverview = {
     poolId,
     totalAccounts: allAccounts.length,
     totalLimitBytes: totalLimit,
     totalUsedBytes: totalUsed,
-    totalHeadroomBytes: totalHeadroom,
     totalTsubasaUsedBytes: totalTsubasaUsed,
     systemStorage,
-    clusterTransfer: {
-      totalUploadedBytes24h: totalUploaded24h,
-      totalRemainingUploadBytes24h: totalRemainingDailyTransfer,
-      dailyUploadLimitBytes: clusterDailyCapacity,
-      rateLimitedAccountsCount: rateLimitedCount,
-    },
     accounts: accountSummaries,
   };
 
-  if (getDbTotalChanges() === startDbVersion) {
+  if (getDbTotalChanges() === dbVersion) {
     overviewCache.set(poolId, {
-      dbVersion: startDbVersion,
+      dbVersion,
       cachedAtMs: nowMs,
-      earliestExpiryMs,
+      earliestExpiryMs: Math.min(nowMs + MAX_OVERVIEW_CACHE_TTL_MS, transfers.earliestExpiryMs),
       value: baseOverview,
     });
   }

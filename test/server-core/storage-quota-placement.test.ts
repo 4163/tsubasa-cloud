@@ -244,6 +244,21 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(allExpired.fullResetMs, null);
     });
 
+    it('expires cached downloads at exactly 24 hours without starting upload countdowns', () => {
+      env.reset();
+      seedAccount({ id: 'acc-1' });
+      quota.recordTransferSync('acc-1', 'download', 42, BASE_NOW_MS, 1);
+      const expiry = BASE_NOW_MS + quota.ROLLING_WINDOW_MS;
+      const before = quota.getPooledStorageOverviewSync(1, expiry - 1).accounts[0].transferStats;
+      assert.equal(before.downloadedBytes24h, 42);
+      assert.equal(before.nextResetMs, null);
+      assert.equal(before.fullResetMs, null);
+      assert.equal(before.oldestTransferTimestamp, null);
+      assert.equal(quota.getOverviewCacheDebugSnapshot()[0].earliestExpiryMs, expiry);
+      const atExpiry = quota.getPooledStorageOverviewSync(1, expiry).accounts[0].transferStats;
+      assert.equal(atExpiry.downloadedBytes24h, 0);
+    });
+
     it('keeps overviewCache countdowns fresh during TTL, invalidates on recordTransferSync, and reflects in-flight reservations', async () => {
       env.reset();
       seedAccount({ id: 'acc-1', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 2 * GIB });
@@ -525,6 +540,31 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
   });
 
   describe('planDryRunUpload', () => {
+    it('only counts successfully placed aliases as duplicates during partial placement', async () => {
+      env.reset();
+      seedAccount({ id: 'acc-1', quotaLimitBytes: quota.SAFETY_BUFFER_BYTES + 100 });
+      for (const defaultConflict of ['skip', 'reject'] as const) {
+        const plan = await uploadPlan.planDryRunUpload(
+          1,
+          [
+            { relativePath: 'large.bin', virtualPath: '/same.bin/', sizeBytes: 101 },
+            { relativePath: 'small.bin', virtualPath: '/same.bin', sizeBytes: 1 },
+            { relativePath: 'duplicate.bin', virtualPath: '/same.bin/', sizeBytes: 2 },
+          ],
+          { defaultConflict, nowMs: BASE_NOW_MS }
+        );
+        assert.deepEqual(plan.items.map((item) => item.status), [
+          'reject_headroom', 'ok', defaultConflict === 'skip' ? 'skip' : 'conflict',
+        ]);
+        assert.equal(plan.items[2].existingSizeBytes, 1);
+        assert.equal(plan.rejectedFiles, 1);
+        assert.equal(plan.plannedFiles, 1);
+        assert.equal(plan.plannedBytes, 1);
+        assert.equal(plan.skippedFiles, defaultConflict === 'skip' ? 1 : 0);
+        assert.equal(plan.conflictFiles, defaultConflict === 'reject' ? 1 : 0);
+      }
+    });
+
     it('handles conflict policies, partial-failure diagnostics, accurate replacedBytes, and duplicate paths', async () => {
       env.reset();
       // acc-1: 2 GiB headroom

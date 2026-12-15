@@ -282,13 +282,6 @@ function findFolderAffinityAccountsForDirectorySync(
   return [];
 }
 
-export async function findFolderAffinityAccountsForDirectory(
-  startDir: string,
-  poolId = 1
-): Promise<string[]> {
-  return findFolderAffinityAccountsForDirectorySync(startDir, poolId);
-}
-
 function findFolderAffinityAccountsSync(normalizedPath: string, poolId = 1): string[] {
   return findFolderAffinityAccountsForDirectorySync(path.posix.dirname(normalizedPath), poolId);
 }
