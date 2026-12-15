@@ -36,6 +36,10 @@ import {
   projectedFolderColumns,
 } from './shared.js';
 
+function getTargetFolderId(poolId: number, normPath: string): string | null {
+  return normPath === '/' ? null : formatFolderId(poolId, normPath);
+}
+
 const router = new Hono()
   .get(
     '/api/files',
@@ -58,7 +62,7 @@ const router = new Hono()
       }
 
       if (mode === 'dir') {
-        const targetFolderId = normPath === '/' ? null : formatFolderId(poolId, normPath);
+        const targetFolderId = getTargetFolderId(poolId, normPath);
         const fileRecords = await db
           .select(projectedFileColumns)
           .from(files)
@@ -333,6 +337,7 @@ const router = new Hono()
         glob,
         accountId,
         normPath,
+        targetFolderId: recursive ? null : getTargetFolderId(poolId, normPath),
         recursive,
         afterPath,
         limit,

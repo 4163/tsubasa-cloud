@@ -11,6 +11,7 @@ import {
   resumeImportDriveJob,
   cancelUploadJob,
   probeOrResumeUploadJob,
+  type TrackedBackgroundJob,
 } from '../drive/index.js';
 import {
   cancelGenericTransferJob,
@@ -19,6 +20,32 @@ import {
   listPersistedTransferJobs,
 } from '../storage/transferJobs.js';
 import { mapTransferError } from './shared.js';
+
+function serializeBackgroundJob(bg: TrackedBackgroundJob) {
+  return {
+    id: bg.id,
+    kind: bg.kind,
+    status: bg.status,
+    source: 'memory' as const,
+    poolId: null,
+    sourcePoolId: null,
+    accountId: bg.targetId,
+    conflictPolicy: null,
+    mode: null,
+    totalItems: 0,
+    completedItems: 0,
+    failedItems: 0,
+    skippedItems: 0,
+    totalBytes: 0,
+    transferredBytes: 0,
+    pauseReason: null,
+    lastError: bg.error ?? null,
+    metadata: bg.result !== undefined ? { result: bg.result } : null,
+    createdAt: bg.startedAt,
+    updatedAt: bg.finishedAt ?? bg.startedAt,
+    completedAt: bg.finishedAt,
+  };
+}
 
 const router = new Hono()
   .get('/api/jobs', (c) => {
@@ -44,29 +71,7 @@ const router = new Hono()
     const liveColdSyncJobs = listBackgroundJobs()
       .filter((bg) => bg.kind === 'oauth_cold_sync')
       .filter((bg) => (!kindFilter || kindFilter === bg.kind) && (!statusFilter || statusFilter === bg.status))
-      .map((bg) => ({
-        id: bg.id,
-        kind: bg.kind,
-        status: bg.status,
-        source: 'memory' as const,
-        poolId: null,
-        sourcePoolId: null,
-        accountId: bg.targetId,
-        conflictPolicy: null,
-        mode: null,
-        totalItems: 0,
-        completedItems: 0,
-        failedItems: 0,
-        skippedItems: 0,
-        totalBytes: 0,
-        transferredBytes: 0,
-        pauseReason: null,
-        lastError: bg.error ?? null,
-        metadata: bg.result !== undefined ? { result: bg.result } : null,
-        createdAt: bg.startedAt,
-        updatedAt: bg.finishedAt ?? bg.startedAt,
-        completedAt: bg.finishedAt,
-      }));
+      .map(serializeBackgroundJob);
 
     const jobs = [...liveColdSyncJobs, ...persistedJobs]
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -122,29 +127,7 @@ const router = new Hono()
     const liveBg = listBackgroundJobs().find((bg) => bg.id === jobId);
     if (liveBg) {
       return c.json({
-        job: {
-          id: liveBg.id,
-          kind: liveBg.kind,
-          status: liveBg.status,
-          source: 'memory' as const,
-          poolId: null,
-          sourcePoolId: null,
-          accountId: liveBg.targetId,
-          conflictPolicy: null,
-          mode: null,
-          totalItems: 0,
-          completedItems: 0,
-          failedItems: 0,
-          skippedItems: 0,
-          totalBytes: 0,
-          transferredBytes: 0,
-          pauseReason: null,
-          lastError: liveBg.error ?? null,
-          metadata: liveBg.result !== undefined ? { result: liveBg.result } : null,
-          createdAt: liveBg.startedAt,
-          updatedAt: liveBg.finishedAt ?? liveBg.startedAt,
-          completedAt: liveBg.finishedAt,
-        },
+        job: serializeBackgroundJob(liveBg),
         itemSummary: {},
         activeShareCount: 0,
         itemsPagination: {

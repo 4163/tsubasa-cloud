@@ -178,7 +178,22 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
           ['/docs/sub']
         );
         assert.equal(body.files.length, 2);
+
+        const findRes = await app.request(`/api/items/find?recursive=false&path=${encodeURIComponent(rawPath)}`);
+        assert.equal(findRes.status, 200);
+        const found = (await findRes.json()) as { path: string; items: Array<{ virtualPath: string }> };
+        assert.equal(found.path, '/docs');
+        assert.deepEqual(found.items.map((item) => item.virtualPath), [
+          '/docs/empty.txt',
+          '/docs/readme.txt',
+          '/docs/sub',
+        ]);
       }
+
+      const rootFindRes = await app.request('/api/items/find?recursive=false');
+      assert.equal(rootFindRes.status, 200);
+      const rootFound = (await rootFindRes.json()) as { items: Array<{ virtualPath: string }> };
+      assert.deepEqual(rootFound.items.map((item) => item.virtualPath), ['/docs']);
 
       // GET /api/items/stat with trailing slashes and traversal clamping
       for (const rawPath of ['/docs/sub/notes.md/', 'docs\\sub\\notes.md', '../../docs/sub/./notes.md/']) {
@@ -562,13 +577,21 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         const exact304 = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
         assert.equal(exact304.status, 304);
 
+        const strong304 = await app.request(endpoint, { headers: { 'If-None-Match': etag.slice(2) } });
+        assert.equal(strong304.status, 304);
+
         const list304 = await app.request(endpoint, {
-          headers: { 'If-None-Match': `W/"stale-1", ${etag}, "stale-2"` },
+          headers: { 'If-None-Match': `W/"stale,1", ${etag}, "stale-2"` },
         });
         assert.equal(list304.status, 304, `Comma list failed on ${endpoint}`);
 
-        const wildcard304 = await app.request(endpoint, { headers: { 'If-None-Match': '*' } });
+        const wildcard304 = await app.request(endpoint, { headers: { 'If-None-Match': ' * ' } });
         assert.equal(wildcard304.status, 304, `Wildcard * failed on ${endpoint}`);
+
+        for (const nonMatching of ['"foo,*,bar"', 'W/"foo,*,bar"', '"stale", *']) {
+          const quotedRes = await app.request(endpoint, { headers: { 'If-None-Match': nonMatching } });
+          assert.equal(quotedRes.status, 200, `Unexpected match for ${nonMatching} on ${endpoint}`);
+        }
 
         bumpPoolRevision(1);
         const afterBump = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
@@ -1019,6 +1042,60 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   });
 
   describe('/api/sync/audit/local, /api/sync/outbox, and /api/jobs', () => {
+    it('returns the same live cold-sync job payload in filtered lists and detail', async () => {
+      const { startBackgroundJob } = await import('../../src/server/drive/index.js');
+      const result = Promise.resolve({ imported: 3 });
+      const job = startBackgroundJob('oauth_cold_sync', 'cold-sync-account', () => result);
+      const evacuationResult = Promise.resolve({ moved: 1 });
+      const evacuation = startBackgroundJob('account_evacuate', 'evacuation-account', () => evacuationResult);
+      await Promise.all([result, evacuationResult]);
+
+      const app = env.createApp({ enableHttpLogger: false });
+      const listRes = await app.request('/api/jobs?kind=oauth_cold_sync&status=completed');
+      assert.equal(listRes.status, 200);
+      const { jobs } = (await listRes.json()) as { jobs: Array<Record<string, unknown>> };
+      assert.deepEqual(jobs, [{
+        id: job.id,
+        kind: 'oauth_cold_sync',
+        status: 'completed',
+        source: 'memory',
+        poolId: null,
+        sourcePoolId: null,
+        accountId: 'cold-sync-account',
+        conflictPolicy: null,
+        mode: null,
+        totalItems: 0,
+        completedItems: 0,
+        failedItems: 0,
+        skippedItems: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+        pauseReason: null,
+        lastError: null,
+        metadata: { result: { imported: 3 } },
+        createdAt: job.startedAt,
+        updatedAt: job.finishedAt,
+        completedAt: job.finishedAt,
+      }]);
+
+      const detailRes = await app.request(`/api/jobs/${job.id}`);
+      assert.equal(detailRes.status, 200);
+      const detail = (await detailRes.json()) as { job: Record<string, unknown> };
+      assert.deepEqual(detail.job, jobs[0]);
+
+      for (const query of ['kind=oauth_cold_sync&status=running', 'kind=account_evacuate']) {
+        const filteredRes = await app.request(`/api/jobs?${query}`);
+        assert.equal(filteredRes.status, 200);
+        assert.deepEqual((await filteredRes.json()) as { jobs: unknown[] }, { jobs: [] });
+      }
+
+      const evacuationDetailRes = await app.request(`/api/jobs/${evacuation.id}`);
+      assert.equal(evacuationDetailRes.status, 200);
+      const evacuationDetail = (await evacuationDetailRes.json()) as { job: { kind: string; accountId: string } };
+      assert.equal(evacuationDetail.job.kind, 'account_evacuate');
+      assert.equal(evacuationDetail.job.accountId, 'evacuation-account');
+    });
+
     it('aligns isOverCeiling boundary, preserves driftBytes including trash, and manages outbox & jobs', async () => {
       const usableLimit = calculateUsableLimit(QUOTA_15GB);
       // Account 1: exactly at usableLimit -> NOT over ceiling; has active + trashed files

@@ -88,6 +88,7 @@ export interface FindCatalogOptions {
   glob: string;
   accountId: string;
   normPath: string;
+  targetFolderId: string | null;
   recursive: boolean;
   afterPath: string;
   limit: number;
@@ -144,10 +145,6 @@ interface FileFindRow {
   mimeType: string;
   accountId: string;
   updatedAt: number;
-}
-
-function formatLocalFolderId(poolId: number, virtualPath: string): string {
-  return `${poolId}:${virtualPath}`;
 }
 
 function compileGlobRegex(pattern: string): RegExp {
@@ -502,7 +499,7 @@ export function statCatalogPath(poolId: number, normPath: string): StatCatalogRe
 }
 
 export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult {
-  const { poolId, q, glob, accountId, normPath, recursive, afterPath, limit } = options;
+  const { poolId, q, glob, accountId, normPath, targetFolderId, recursive, afterPath, limit } = options;
 
   const globRegex = glob ? compileGlobRegex(glob) : null;
   const qLower = q.toLowerCase();
@@ -531,7 +528,6 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
   let fileParams: unknown[];
 
   if (!recursive) {
-    const targetFolderId = normPath === '/' ? null : formatLocalFolderId(poolId, normPath);
     if (!accountId) {
       folderStmt = sqlite.prepare<unknown[], FolderFindRow>(
         `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, updated_at as updatedAt

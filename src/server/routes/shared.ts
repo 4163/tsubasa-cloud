@@ -96,12 +96,21 @@ export function checkPoolEtag(c: Context, key: string, poolId: number): boolean 
   if (!ifNoneMatch) {
     return false;
   }
+  if (ifNoneMatch.trim() === '*') {
+    return true;
+  }
   const target = normalizeWeakEtag(etag);
-  for (const part of ifNoneMatch.split(',')) {
-    const candidate = part.trim();
-    if (!candidate) continue;
-    if (candidate === '*' || normalizeWeakEtag(candidate) === target) {
-      return true;
+  let quoted = false;
+  let start = 0;
+  for (let i = 0; i <= ifNoneMatch.length; i += 1) {
+    if (ifNoneMatch[i] === '"') {
+      quoted = !quoted;
+    } else if (i === ifNoneMatch.length || (ifNoneMatch[i] === ',' && !quoted)) {
+      const candidate = ifNoneMatch.slice(start, i).trim();
+      if (normalizeWeakEtag(candidate) === target) {
+        return true;
+      }
+      start = i + 1;
     }
   }
   return false;
