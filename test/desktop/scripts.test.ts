@@ -1397,6 +1397,19 @@ describe('U3-V: scripts/verify-env.mjs contract checks', () => {
   });
 });
 
+describe('Architecture checks', () => {
+  it('skips an absent site and rejects a checkout missing its tsconfig', async () => {
+    const cwd = allocTempDir('tsubasa-site-types-');
+    const script = path.join(REPO_ROOT, 'scripts/check-site.mjs');
+    const absent = await runNodeScript(script, [], { cwd });
+    assert.equal(absent.exitCode, 0, absent.stderr);
+    writeTree(cwd, { 'site/package.json': '{}' });
+    const incomplete = await runNodeScript(script, [], { cwd });
+    assert.notEqual(incomplete.exitCode, 0);
+    assert.match(incomplete.stdout, /TS5058.*site\/tsconfig.json/);
+  });
+});
+
 describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', () => {
   it('counts contiguous comment blocks accurately and excludes shebangs, .d.ts, and test/**', () => {
     const adjacent = checkSourceText(
