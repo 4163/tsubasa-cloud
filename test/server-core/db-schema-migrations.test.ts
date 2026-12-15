@@ -286,6 +286,88 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
     });
   });
 
+  describe('v6 file path migration', () => {
+    beforeEach(() => {
+      env.sqlite.exec(`
+        PRAGMA user_version = 6;
+        UPDATE pools SET sort_order = 0 WHERE id = 1;
+        INSERT INTO accounts (id, email, display_name) VALUES ('acc', 'acc@example.com', 'Account');
+        INSERT INTO files (id, virtual_path, name, account_id, drive_file_id)
+          VALUES ('saved', '/saved.txt/', 'saved.txt', 'acc', 'remote');
+        INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id)
+          VALUES ('acc', 'remote', '/saved.txt/', 'saved');
+      `);
+    });
+
+    it('keeps legacy files addressable and updates queued paths without changing IDs or local paths', async () => {
+      const { statCatalogPath } = await import('../../src/server/storage/catalogQuery.js');
+      env.sqlite.exec(`
+        INSERT INTO transfer_jobs (id, kind, status, pool_id, metadata_json)
+          VALUES ('job', 'upload', 'paused', 1, '{"virtualPath":"/next.txt/","localPath":"/source/"}'),
+                 ('done', 'upload', 'completed', 1, '{"virtualPath":"/saved.txt/"}');
+        INSERT INTO transfer_job_items (id, job_id, status, virtual_path, file_name)
+          VALUES ('item', 'job', 'paused', '/next.txt/', 'next.txt'),
+                 ('old', 'done', 'completed', '/saved.txt/', 'saved.txt');
+        INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json)
+          VALUES ('move', 'acc', 1, 'file_move', '{"oldVirtualPath":"/old.txt/","newVirtualPath":"/saved.txt/"}'),
+                 ('folder', 'acc', 1, 'folder_rename_account', '{"files":[{"id":"saved","newVirtualPath":"/saved.txt/"}]}');
+      `);
+
+      initMod.initializeDatabase();
+
+      assert.equal(env.sqlite.pragma('user_version', { simple: true }), initMod.CURRENT_SCHEMA_VERSION);
+      assert.equal(env.sqlite.prepare('SELECT sort_order FROM pools WHERE id = 1').pluck().get(), 0);
+      const result = statCatalogPath(1, '/saved.txt');
+      assert.equal(result?.kind, 'file');
+      assert.equal(result.item.id, 'saved');
+      assert.equal(result.item.driveFileId, 'remote');
+      assert.deepEqual(env.sqlite.prepare('SELECT file_id, virtual_path FROM pending_drive_sync').get(), {
+        file_id: 'saved', virtual_path: '/saved.txt',
+      });
+      assert.deepEqual(env.sqlite.prepare(`
+        SELECT i.id, i.virtual_path, json_extract(j.metadata_json, '$.virtualPath') AS metadataPath,
+               json_extract(j.metadata_json, '$.localPath') AS localPath
+        FROM transfer_job_items i JOIN transfer_jobs j ON j.id = i.job_id ORDER BY i.id
+      `).all(), [
+        { id: 'item', virtual_path: '/next.txt', metadataPath: '/next.txt', localPath: '/source/' },
+        { id: 'old', virtual_path: '/saved.txt', metadataPath: '/saved.txt', localPath: null },
+      ]);
+      assert.deepEqual(env.sqlite.prepare('SELECT payload_json FROM drive_outbox ORDER BY id').pluck().all(), [
+        '{"files":[{"id":"saved","newVirtualPath":"/saved.txt"}]}',
+        '{"oldVirtualPath":"/old.txt","newVirtualPath":"/saved.txt"}',
+      ]);
+      assert.deepEqual(env.sqlite.pragma('foreign_key_check'), []);
+    });
+
+    it('leaves unreadable queued JSON intact while migrating catalog paths', () => {
+      env.sqlite.exec(`
+        INSERT INTO transfer_jobs (id, kind, status, pool_id, metadata_json)
+          VALUES ('job', 'upload', 'paused', 1, '{"virtualPath":"/next.txt/"');
+        INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json)
+          VALUES ('move', 'acc', 1, 'file_move', '{"newVirtualPath":"/saved.txt/"');
+      `);
+      initMod.initializeDatabase();
+      assert.equal(env.sqlite.prepare('SELECT virtual_path FROM files').pluck().get(), '/saved.txt');
+      assert.equal(env.sqlite.prepare('SELECT metadata_json FROM transfer_jobs').pluck().get(), '{"virtualPath":"/next.txt/"');
+      assert.equal(env.sqlite.prepare('SELECT payload_json FROM drive_outbox').pluck().get(), '{"newVirtualPath":"/saved.txt/"');
+    });
+
+    it('keeps both files and the original version when a canonical path is occupied', () => {
+      env.sqlite.exec(`
+        INSERT INTO files (id, virtual_path, name, account_id, drive_file_id)
+          VALUES ('other', '/saved.txt', 'saved.txt', 'acc', 'remote-other');
+      `);
+      assert.throws(() => initMod.initializeDatabase(), /collision at \/saved\.txt/i);
+      assert.equal(env.sqlite.pragma('user_version', { simple: true }), 6);
+      assert.equal(env.sqlite.pragma('foreign_keys', { simple: true }), 1);
+      assert.deepEqual(env.sqlite.prepare('SELECT id, virtual_path FROM files ORDER BY id').all(), [
+        { id: 'other', virtual_path: '/saved.txt' },
+        { id: 'saved', virtual_path: '/saved.txt/' },
+      ]);
+      assert.equal(env.sqlite.prepare('SELECT virtual_path FROM pending_drive_sync').pluck().get(), '/saved.txt/');
+    });
+  });
+
   describe('pre-v6 migrations and atomicity', () => {
     it('adds missing is_share_pool, slug, and sort_order columns and backfills slugs on pre-v6 pools', () => {
       dropAllAppTables(3);
