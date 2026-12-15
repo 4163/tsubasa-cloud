@@ -1,13 +1,13 @@
 import path from 'node:path';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
 import { isProcessAlive, readWriterLock } from '../server/lock.js';
-import { computeDbFingerprint, resolveWriterLockPath } from '../server/paths.js';
-import { getDefaultServerPort, isValidPort } from '../server/ports.js';
+import { computeDbFingerprint, resolveDbPath, resolveWriterLockPath } from '../server/paths.js';
+import { getDefaultServerPort, getDefaultWebDevUrl, isValidPort } from '../server/ports.js';
 import {
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
+  DEFAULT_HTML_PROBE_TIMEOUT_MS,
+  isHtmlEndpointAvailable,
   probeExistingBackend,
-  resolveAttachedRendererUrl,
-  resolveHostDbPath,
   resolveProbeTimeoutMs,
   type BackendProbeResult,
 } from './serverProbe.js';
@@ -19,8 +19,6 @@ import {
 
 export {
   probeExistingBackend,
-  resolveAttachedRendererUrl,
-  resolveHostDbPath,
   type BackendProbeResult,
   type ServerHostExitEvent,
   type ServerHostHandle,
@@ -35,6 +33,40 @@ export interface StartServerHostOptions {
   viteDevUrl?: string;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
   onUnexpectedExit?: (event: ServerHostExitEvent) => void;
+}
+
+export function resolveHostDbPath(homeDir: string): string {
+  const envDbPath = process.env.TSUBASA_DB_PATH?.trim();
+  if (envDbPath) {
+    return envDbPath === ':memory:' ? ':memory:' : path.resolve(envDbPath);
+  }
+  return resolveDbPath(homeDir);
+}
+
+export async function resolveAttachedRendererUrl(
+  serverUrl: string,
+  options: {
+    viteDevUrl?: string;
+    probeTimeoutMs?: number;
+  } = {}
+): Promise<string> {
+  const envRendererUrl = process.env.TSUBASA_RENDERER_URL?.trim();
+  if (envRendererUrl) {
+    return envRendererUrl;
+  }
+
+  const timeoutMs = resolveProbeTimeoutMs(options.probeTimeoutMs, DEFAULT_HTML_PROBE_TIMEOUT_MS);
+  const staticRootUrl = `${serverUrl}/`;
+  if (await isHtmlEndpointAvailable(staticRootUrl, timeoutMs)) {
+    return staticRootUrl;
+  }
+
+  const viteDevUrl = options.viteDevUrl?.trim() || `${getDefaultWebDevUrl()}/`;
+  if (await isHtmlEndpointAvailable(viteDevUrl, timeoutMs)) {
+    return viteDevUrl;
+  }
+
+  return staticRootUrl;
 }
 
 export async function startServerHost(options: StartServerHostOptions): Promise<ServerHostHandle> {

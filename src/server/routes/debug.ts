@@ -18,10 +18,7 @@ import {
   getOverviewCacheDebugSnapshot,
   resetQuotaStateForTests,
 } from '../storage/quota.js';
-import {
-  getDriveDebugState,
-  type DriveDebugState,
-} from '../drive/debugState.js';
+import { getDriveDebugState, type DriveDebugState } from '../drive/index.js';
 import {
   getActiveInstanceLeaseSnapshot,
   resetActiveInstanceLeaseForTests,

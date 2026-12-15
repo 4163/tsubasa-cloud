@@ -112,3 +112,5 @@ export * from './jobs/importDriveScan.js';
 export * from './jobs/importDriveStream.js';
 export * from './jobs/importDrive.js';
 export * from './jobs/recovery.js';
+
+export { getDriveDebugState, type DriveDebugState } from './debugState.js';

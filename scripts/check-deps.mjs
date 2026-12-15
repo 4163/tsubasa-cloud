@@ -12,14 +12,14 @@ const depcruiseBin = path.join(
   'bin',
   'dependency-cruiser.mjs'
 );
-const targets = ['src'];
+const targets = ['src', 'scripts', 'vite.config.ts'];
 if (fs.existsSync(path.join(rootDir, 'site', 'src'))) {
   targets.push('site/src');
 }
 
 const result = spawnSync(
   process.execPath,
-  [depcruiseBin, '--config', '.dependency-cruiser.cjs', ...targets, ...process.argv.slice(2)],
+  [depcruiseBin, '--config', '.dependency-cruiser.cjs', '--output-type', 'err-long', ...targets, ...process.argv.slice(2)],
   {
     cwd: rootDir,
     stdio: 'inherit',

@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const MESSAGES = {
+  'no-client-api-server-import':
+    'Import only AppType as a type from src/server/app.ts. Put shared contracts in src/shared/.',
   'no-process-cwd':
     'Resolve data/, .oauths/, and extensions/ via paths.ts, never process.cwd().',
   'no-route-sqlite-prepare':
@@ -29,8 +31,11 @@ const MESSAGES = {
 };
 
 const RULE_ALLOWLISTS = {
+  'no-process-cwd': new Map([
+    ['src/server/lock.ts', { count: 1, reason: 'WriterLockMetadata.cwd', matches: isWriterLockCwd }],
+  ]),
   'no-zero-delay-set-timeout': new Map([
-    ['src/client/utils/queryCache.ts', { count: 1, reason: 'permanent: yieldToMain' }],
+    ['src/client/utils/queryCache.ts', { count: 1, reason: 'permanent: yieldToMain', matches: inYieldToMain }],
   ]),
   'no-unallowlisted-comment': new Map([
     [
@@ -129,7 +134,8 @@ const RULE_ALLOWLISTS = {
 };
 
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs']);
-const TIMER_GLOBALS = new Set(['window', 'globalThis', 'self']);
+const UI_TIMERS = new Set(['setTimeout', 'setInterval', 'requestAnimationFrame', 'requestIdleCallback']);
+const CHECKED_API = /\b(?:cwd|prepare|setTimeout|setInterval|requestAnimationFrame|requestIdleCallback)\b|\\[ux]/;
 const COMMENT_SUPPRESSION_RE =
   /\b(?:eslint-disable(?:-next-line|-line)?|oxlint-disable(?:-next-line|-line)?|biome-ignore|prettier-ignore)\b/i;
 const COMMENT_BANNER_RE = /^(?:\/\/\s*(?:---+|===+|─{3,}|═{3,})|\/\*\*?\s*(?:---+|===+|─{3,}|═{3,}))/;
@@ -162,50 +168,141 @@ function unwrapExpression(node) {
   return current;
 }
 
-function getCallTarget(callExpr) {
-  const expr = unwrapExpression(callExpr.expression);
-  if (ts.isIdentifier(expr)) {
-    return { objectExpr: null, objectName: null, property: expr.text };
+function modulePath(file, specifier) {
+  const target = specifier.startsWith('.')
+    ? path.posix.join(path.posix.dirname(file), specifier)
+    : path.posix.normalize(specifier.replace(/^@\//, 'src/'));
+  return target.replace(/\.[jt]s$/, '');
+}
+
+function moduleSpecifier(node) {
+  if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return node.moduleSpecifier;
+  if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) return node.argument.literal;
+  if (ts.isExternalModuleReference(node)) return node.expression;
+  if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+    return node.arguments[0];
   }
-  if (ts.isPropertyAccessExpression(expr)) {
-    const objectExpr = unwrapExpression(expr.expression);
-    return {
-      objectExpr,
-      objectName: ts.isIdentifier(objectExpr) ? objectExpr.text : null,
-      property: expr.name.text,
-    };
+}
+
+function checkApiImports(sourceFile, recordHit) {
+  const localNames = new Set();
+  function visit(node) {
+    const specifier = moduleSpecifier(node);
+    const target = specifier && ts.isStringLiteralLike(specifier)
+      ? modulePath(sourceFile.fileName, specifier.text)
+      : null;
+    if (target?.startsWith('src/server/')) {
+      const clause = node.importClause;
+      const bindings = clause?.namedBindings;
+      const items = bindings && ts.isNamedImports(bindings) ? bindings.elements : [];
+      const item = items[0];
+      if (
+        target === 'src/server/app' &&
+        !clause?.name &&
+        items.length === 1 &&
+        (clause.isTypeOnly || item.isTypeOnly) &&
+        (item.propertyName ?? item.name).text === 'AppType'
+      ) {
+        localNames.add(item.name.text);
+      } else {
+        recordHit('no-client-api-server-import', node);
+      }
+    }
+    ts.forEachChild(node, visit);
   }
-  if (
-    ts.isElementAccessExpression(expr) &&
-    expr.argumentExpression &&
-    ts.isStringLiteralLike(expr.argumentExpression)
-  ) {
-    const objectExpr = unwrapExpression(expr.expression);
-    return {
-      objectExpr,
-      objectName: ts.isIdentifier(objectExpr) ? objectExpr.text : null,
-      property: expr.argumentExpression.text,
-    };
+  visit(sourceFile);
+  for (const statement of sourceFile.statements) {
+    if (!ts.isExportDeclaration(statement) || statement.moduleSpecifier) continue;
+    const exports = statement.exportClause;
+    if (
+      exports && ts.isNamedExports(exports) &&
+      exports.elements.some((item) => localNames.has((item.propertyName ?? item.name).text))
+    ) {
+      recordHit('no-client-api-server-import', statement);
+    }
   }
+}
+
+function isWriterLockCwd(call) {
+  const parent = call.parent;
+  const property = ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && parent.right === call
+    ? parent.parent
+    : parent;
+  if (!ts.isPropertyAssignment(property) || property.name.text !== 'cwd') return false;
+  const declaration = property.parent.parent;
+  return ts.isVariableDeclaration(declaration) && declaration.type?.getText() === 'WriterLockMetadata';
+}
+
+function inYieldToMain(call) {
+  const fn = ts.findAncestor(call, ts.isFunctionDeclaration);
+  return fn?.name?.text === 'yieldToMain' && ts.isSourceFile(fn.parent);
+}
+
+function apiMember(owner, name) {
+  if (owner === 'global' && (name === 'process' || UI_TIMERS.has(name))) return name;
+  if (owner === 'timers' && (name === 'setTimeout' || name === 'setInterval')) return name;
+  if (owner === 'process' && name === 'cwd') return 'process.cwd';
+  if (owner === 'db' && name === 'sqlite') return 'sqlite';
+  if (owner === 'sqlite' && name === 'prepare') return 'sqlite.prepare';
   return null;
 }
 
-function isProcessCwdCall(callExpr) {
-  const target = getCallTarget(callExpr);
-  if (!target || target.property !== 'cwd' || !target.objectExpr) return false;
-  if (target.objectName === 'process') return true;
-  if (ts.isPropertyAccessExpression(target.objectExpr) && target.objectExpr.name.text === 'process') {
-    const root = unwrapExpression(target.objectExpr.expression);
-    return ts.isIdentifier(root) && root.text === 'globalThis';
-  }
-  return false;
-}
+function createApiResolver(sourceFile) {
+  if (!CHECKED_API.test(sourceFile.text)) return () => null;
+  const options = { noLib: true, noResolve: true, types: [], allowJs: true };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = (file) => file === sourceFile.fileName ? sourceFile : undefined;
+  const program = ts.createProgram([sourceFile.fileName], options, host);
+  const checker = program.getTypeChecker();
+  const cache = new Map();
 
-function isGlobalTimerCall(callExpr, timerName) {
-  const target = getCallTarget(callExpr);
-  if (!target || target.property !== timerName) return false;
-  if (target.objectExpr === null) return true;
-  return target.objectName !== null && TIMER_GLOBALS.has(target.objectName);
+  function binding(declaration) {
+    if (ts.isVariableDeclaration(declaration) && declaration.initializer) {
+      return resolve(declaration.initializer);
+    }
+    if (ts.isBindingElement(declaration) && ts.isObjectBindingPattern(declaration.parent)) {
+      const owner = declaration.parent.parent;
+      if (!ts.isVariableDeclaration(owner) || !owner.initializer) return null;
+      const key = declaration.propertyName ?? declaration.name;
+      if (!ts.isComputedPropertyName(key)) return apiMember(resolve(owner.initializer), key.text);
+      const literal = unwrapExpression(key.expression);
+      return ts.isStringLiteralLike(literal) ? apiMember(resolve(owner.initializer), literal.text) : null;
+    }
+    const statement = ts.findAncestor(declaration, ts.isImportDeclaration);
+    if (!statement) return null;
+    const specifier = statement.moduleSpecifier.text;
+    const module = modulePath(sourceFile.fileName, specifier);
+    let owner;
+    if (/^(node:)?(process|timers)$/.test(specifier)) owner = specifier.replace(/^node:/, '');
+    else if (module === 'src/server/db/index' || module === 'src/server/db') owner = 'db';
+    else return null;
+    if (!ts.isImportSpecifier(declaration)) return owner;
+    const name = (declaration.propertyName ?? declaration.name).text;
+    return name === 'default' ? owner : apiMember(owner, name);
+  }
+
+  function resolve(expression) {
+    const node = unwrapExpression(expression);
+    if (ts.isPropertyAccessExpression(node)) return apiMember(resolve(node.expression), node.name.text);
+    if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) {
+      return apiMember(resolve(node.expression), node.argumentExpression.text);
+    }
+    if (!ts.isIdentifier(node)) return null;
+    const symbol = checker.resolveName(node.text, node, ts.SymbolFlags.Value | ts.SymbolFlags.Alias, false);
+    const declaration = symbol?.declarations?.[0];
+    if (!declaration) {
+      if (['window', 'self', 'globalThis'].includes(node.text)) return 'global';
+      if (node.text === 'sqlite') return 'sqlite';
+      return apiMember('global', node.text);
+    }
+    if (!cache.has(declaration)) {
+      cache.set(declaration, null);
+      cache.set(declaration, binding(declaration));
+    }
+    return cache.get(declaration);
+  }
+  return resolve;
 }
 
 function isZeroOrOmittedDelay(args) {
@@ -226,13 +323,9 @@ function isZeroOrOmittedDelay(args) {
   return false;
 }
 
-function isSqlitePrepareCall(callExpr) {
-  const target = getCallTarget(callExpr);
-  return target !== null && target.property === 'prepare' && target.objectName === 'sqlite';
-}
-
 function extractCommentRanges(sourceFile, sourceText) {
   const seen = new Map();
+  const jsxText = [];
   const addRanges = (ranges) => {
     if (!ranges) return;
     for (const range of ranges) {
@@ -242,6 +335,7 @@ function extractCommentRanges(sourceFile, sourceText) {
     }
   };
   const visitNode = (node) => {
+    if (ts.isJsxText(node)) jsxText.push(node);
     addRanges(ts.getLeadingCommentRanges(sourceText, node.pos));
     addRanges(ts.getTrailingCommentRanges(sourceText, node.end));
     for (const child of node.getChildren(sourceFile)) {
@@ -249,7 +343,9 @@ function extractCommentRanges(sourceFile, sourceText) {
     }
   };
   visitNode(sourceFile);
-  return [...seen.values()].sort((a, b) => a.pos - b.pos);
+  return [...seen.values()]
+    .filter(({ pos }) => !jsxText.some((text) => text.pos <= pos && pos < text.end))
+    .sort((a, b) => a.pos - b.pos);
 }
 
 function extractCommentBlocks(sourceFile, sourceText, ranges) {
@@ -289,7 +385,7 @@ function getApplicableChecks(relPath) {
       relPath.startsWith('scripts/')) &&
     !/\.d\.[cm]?ts$/i.test(relPath);
   const checkProcessCwd =
-    (relPath.startsWith('src/server/') && relPath !== 'src/server/lock.ts') ||
+    relPath.startsWith('src/server/') ||
     relPath.startsWith('src/electron/') ||
     relPath.startsWith('scripts/');
   const checkRouteSqlitePrepare = relPath.startsWith('src/server/routes/');
@@ -369,20 +465,30 @@ export function checkSourceText(relPathInput, sourceText) {
     getScriptKind(relPath)
   );
 
+  const violations = [];
   const hitsByRule = new Map();
-  const recordHitAtPos = (rule, pos) => {
-    const list = hitsByRule.get(rule) ?? [];
-    list.push({
+  const recordHitAtPos = (rule, pos, node) => {
+    const hit = {
       file: relPath,
       line: lineNumberAt(sourceFile, pos),
       rule,
       message: MESSAGES[rule],
-    });
+    };
+    const matches = RULE_ALLOWLISTS[rule]?.get(relPath)?.matches;
+    if (matches && !matches(node)) {
+      violations.push(hit);
+      return;
+    }
+    const list = hitsByRule.get(rule) ?? [];
+    list.push(hit);
     hitsByRule.set(rule, list);
   };
-  const recordHit = (rule, node) => recordHitAtPos(rule, node.getStart(sourceFile));
+  const recordHit = (rule, node) => recordHitAtPos(rule, node.getStart(sourceFile), node);
+
+  if (relPath === 'src/client/api.ts') checkApiImports(sourceFile, recordHit);
 
   if (checkProcessCwd || checkRouteSqlitePrepare || checkInlineStyle || checkUiTimers || checkTsxRawTimers) {
+    const resolveApi = createApiResolver(sourceFile);
     function visit(node, rafDepth) {
       if (checkInlineStyle) {
         if (
@@ -395,29 +501,28 @@ export function checkSourceText(relPathInput, sourceText) {
       }
 
       if (ts.isCallExpression(node)) {
-        if (checkProcessCwd && isProcessCwdCall(node)) {
+        const api = resolveApi(node.expression);
+        if (checkProcessCwd && api === 'process.cwd') {
           recordHit('no-process-cwd', node);
         }
 
-        if (checkRouteSqlitePrepare && isSqlitePrepareCall(node)) {
+        if (checkRouteSqlitePrepare && api === 'sqlite.prepare') {
           recordHit('no-route-sqlite-prepare', node);
         }
 
         if (
           checkTsxRawTimers &&
-          (isGlobalTimerCall(node, 'setTimeout') ||
-            isGlobalTimerCall(node, 'setInterval') ||
-            isGlobalTimerCall(node, 'requestAnimationFrame'))
+          (api === 'setTimeout' || api === 'setInterval' || api === 'requestAnimationFrame')
         ) {
           recordHit('no-tsx-raw-timer', node);
         }
 
         if (checkUiTimers) {
-          if (isGlobalTimerCall(node, 'requestIdleCallback')) {
+          if (api === 'requestIdleCallback') {
             recordHit('no-request-idle-callback', node);
-          } else if (isGlobalTimerCall(node, 'setTimeout') && isZeroOrOmittedDelay(node.arguments)) {
+          } else if (api === 'setTimeout' && isZeroOrOmittedDelay(node.arguments)) {
             recordHit('no-zero-delay-set-timeout', node);
-          } else if (isGlobalTimerCall(node, 'requestAnimationFrame')) {
+          } else if (api === 'requestAnimationFrame') {
             if (rafDepth > 0) {
               recordHit('no-nested-raf', node);
             }
@@ -458,7 +563,6 @@ export function checkSourceText(relPathInput, sourceText) {
     }
   }
 
-  const violations = [];
   const rulesToEvaluate = new Set(hitsByRule.keys());
   for (const [rule, allowlist] of Object.entries(RULE_ALLOWLISTS)) {
     if (allowlist.has(relPath) && isRuleApplicableToChecks(rule, checks)) {

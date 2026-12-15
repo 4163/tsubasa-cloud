@@ -1,7 +1,3 @@
-import path from 'node:path';
-import { resolveDbPath } from '../server/paths.js';
-import { getDefaultWebDevUrl } from '../server/ports.js';
-
 interface HealthProbeResponse {
   service?: unknown;
   dbFingerprint?: unknown;
@@ -9,7 +5,6 @@ interface HealthProbeResponse {
 
 export const DEFAULT_HEALTH_PROBE_TIMEOUT_MS = 2_000;
 export const DEFAULT_HTML_PROBE_TIMEOUT_MS = 2_000;
-const DEFAULT_VITE_DEV_URL = `${getDefaultWebDevUrl()}/`;
 
 const UNREACHABLE_ERROR_CODES = new Set([
   'ECONNREFUSED',
@@ -85,14 +80,6 @@ function classifyProbeFetchError(err: unknown): 'free' | 'timeout' | 'occupied' 
   return 'occupied';
 }
 
-export function resolveHostDbPath(homeDir: string): string {
-  const envDbPath = process.env.TSUBASA_DB_PATH?.trim();
-  if (envDbPath) {
-    return envDbPath === ':memory:' ? ':memory:' : path.resolve(envDbPath);
-  }
-  return resolveDbPath(homeDir);
-}
-
 export async function probeExistingBackend(
   port: number,
   expectedFingerprint: string,
@@ -124,7 +111,7 @@ export async function probeExistingBackend(
   }
 }
 
-async function isHtmlEndpointAvailable(url: string, timeoutMs: number): Promise<boolean> {
+export async function isHtmlEndpointAvailable(url: string, timeoutMs: number): Promise<boolean> {
   try {
     const res = await fetch(url, {
       method: 'GET',
@@ -137,30 +124,4 @@ async function isHtmlEndpointAvailable(url: string, timeoutMs: number): Promise<
   } catch {
     return false;
   }
-}
-
-export async function resolveAttachedRendererUrl(
-  serverUrl: string,
-  options: {
-    viteDevUrl?: string;
-    probeTimeoutMs?: number;
-  } = {}
-): Promise<string> {
-  const envRendererUrl = process.env.TSUBASA_RENDERER_URL?.trim();
-  if (envRendererUrl) {
-    return envRendererUrl;
-  }
-
-  const timeoutMs = resolveProbeTimeoutMs(options.probeTimeoutMs, DEFAULT_HTML_PROBE_TIMEOUT_MS);
-  const staticRootUrl = `${serverUrl}/`;
-  if (await isHtmlEndpointAvailable(staticRootUrl, timeoutMs)) {
-    return staticRootUrl;
-  }
-
-  const viteDevUrl = options.viteDevUrl?.trim() || DEFAULT_VITE_DEV_URL;
-  if (await isHtmlEndpointAvailable(viteDevUrl, timeoutMs)) {
-    return viteDevUrl;
-  }
-
-  return staticRootUrl;
 }

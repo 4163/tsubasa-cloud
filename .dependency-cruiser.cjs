@@ -15,6 +15,13 @@ module.exports = {
       },
     },
     {
+      name: 'no-client-api-to-server-internals',
+      severity: 'error',
+      comment: 'Only the AppType import from src/server/app.ts belongs in src/client/api.ts.',
+      from: { path: '^src/client/api\\.ts$' },
+      to: { path: '^src/server/', pathNot: '^src/server/app\\.ts$' },
+    },
+    {
       name: 'no-client-to-server-runtime',
       severity: 'error',
       comment:
@@ -23,7 +30,7 @@ module.exports = {
         path: '^src/client/api\\.ts$',
       },
       to: {
-        path: '^src/server/',
+        path: '^src/server/app\\.ts$',
         dependencyTypesNot: ['type-only'],
       },
     },
@@ -98,19 +105,7 @@ module.exports = {
         path: '^src/electron/',
       },
       to: {
-        path: '^(src/client/|src/server/app\\.ts$|node_modules/googleapis(/|$)|node_modules/better-sqlite3(/|$))',
-      },
-    },
-    {
-      name: 'no-electron-preload-forbidden-deps',
-      severity: 'error',
-      comment:
-        'Sandboxed Electron preloads must not import src/server/ or src/client/. Share IPC types via type-only src/shared/desktop.ts.',
-      from: {
-        path: '^src/electron/(preload|trayPreload)\\.ts$',
-      },
-      to: {
-        path: '^src/(server|client)/',
+        path: '^(src/client/|node_modules/googleapis(/|$)|node_modules/better-sqlite3(/|$))',
       },
     },
     {
@@ -150,29 +145,36 @@ module.exports = {
       },
     },
     {
-      name: 'no-electron-static-server-entry',
+      name: 'no-static-server-internals-in-hosts',
       severity: 'error',
-      comment:
-        'Share desktop IPC/auth types via src/shared/desktop.ts; load the server dynamically in serverHost.ts.',
-      from: {
-        path: '^src/electron/',
-      },
+      comment: 'Only paths, lock, and ports may load before the host chooses a server.',
+      from: { path: '^src/(electron/serverHost|cli/transport)\\.ts$' },
       to: {
-        path: '^src/server/index\\.ts$',
+        path: '^src/server/',
+        pathNot: '^src/server/(paths|lock|ports)\\.ts$',
         dynamic: false,
       },
     },
     {
-      name: 'no-electron-server-entry-outside-host',
+      name: 'no-electron-server-outside-host',
       severity: 'error',
-      comment:
-        'Share desktop IPC/auth types via src/shared/desktop.ts; load the server dynamically in serverHost.ts.',
+      comment: 'Only src/electron/serverHost.ts may import server modules. Share IPC types via src/shared/desktop.ts.',
       from: {
         path: '^src/electron/',
         pathNot: '^src/electron/serverHost\\.ts$',
       },
       to: {
-        path: '^src/server/index\\.ts$',
+        path: '^src/server/',
+      },
+    },
+    {
+      name: 'no-electron-dynamic-server-internals',
+      severity: 'error',
+      comment: 'Load the embedded server through src/server/index.ts.',
+      from: { path: '^src/electron/serverHost\\.ts$' },
+      to: {
+        path: '^src/server/',
+        pathNot: '^src/server/index\\.ts$',
         dynamic: true,
       },
     },
@@ -189,6 +191,20 @@ module.exports = {
       },
     },
     {
+      name: 'no-imports-from-cli',
+      severity: 'error',
+      comment: 'Move utilities shared with the CLI into src/shared/.',
+      from: { path: '^src/(client|server|electron)/' },
+      to: { path: '^src/cli/' },
+    },
+    {
+      name: 'no-server-to-client',
+      severity: 'error',
+      comment: 'Keep UI code out of the server. Share contracts through src/shared/.',
+      from: { path: '^src/server/' },
+      to: { path: '^src/client/' },
+    },
+    {
       name: 'no-shared-imports-from-layers',
       severity: 'error',
       comment:
@@ -199,6 +215,27 @@ module.exports = {
       to: {
         path: '^src/(server|client|cli|electron)/',
       },
+    },
+    {
+      name: 'no-shared-circular',
+      severity: 'error',
+      comment: 'Shared modules must remain acyclic.',
+      from: { path: '^src/shared/' },
+      to: { path: '^src/shared/', circular: true },
+    },
+    {
+      name: 'no-server-domain-to-entry',
+      severity: 'error',
+      comment: 'Server domains and routes must not import the app or server entry point.',
+      from: { path: '^src/server/(db|storage|drive|routes)/' },
+      to: { path: '^src/server/(app|index)\\.ts$' },
+    },
+    {
+      name: 'no-drive-to-routes',
+      severity: 'error',
+      comment: 'HTTP routes call Drive operations. Keep HTTP concerns out of Drive.',
+      from: { path: '^src/server/drive/' },
+      to: { path: '^src/server/routes/' },
     },
     {
       name: 'no-server-db-upward-imports',
@@ -235,6 +272,17 @@ module.exports = {
       },
       to: {
         path: '^src/server/',
+      },
+    },
+    {
+      name: 'no-cli-transport-dynamic-server-internals',
+      severity: 'error',
+      comment: 'The CLI may lazily import only db/index, db/init, drive/core/auth, drive/outbox/worker, and app.',
+      from: { path: '^src/cli/transport\\.ts$' },
+      to: {
+        path: '^src/server/',
+        pathNot: '^src/server/(db/index|db/init|drive/core/auth|drive/outbox/worker|app)\\.ts$',
+        dynamic: true,
       },
     },
     {
@@ -422,7 +470,8 @@ module.exports = {
       severity: 'error',
       comment: 'drive/jobs/ leaf helpers and planners must not import sibling job modules.',
       from: {
-        path: '^src/server/drive/jobs/(helpers|evacuatePlan|crossPoolMovePlan|importDriveScan|importDriveStream)\\.ts$',
+        path: '^src/server/drive/jobs/',
+        pathNot: '^src/server/drive/jobs/(rebalance|recovery|accountEvacuate|crossPoolMove|importDrive)\\.ts$',
       },
       to: {
         path: '^src/server/drive/jobs/',
@@ -497,30 +546,18 @@ module.exports = {
       },
       to: {
         path: '^src/server/drive/',
-        pathNot: '^src/server/drive/(index|debugState)\\.ts$',
+        pathNot: '^src/server/drive/index\\.ts$',
       },
     },
     {
-      name: 'no-external-drive-debug-state',
+      name: 'no-server-circular',
       severity: 'error',
-      comment: 'Only src/server/routes/debug.ts may import src/server/drive/debugState.ts.',
+      comment: 'src/server/ must remain strictly acyclic.',
       from: {
-        path: '^src/',
-        pathNot: '^(src/server/drive/|src/server/routes/debug\\.ts$)',
+        path: '^src/server/',
       },
       to: {
-        path: '^src/server/drive/debugState\\.ts$',
-      },
-    },
-    {
-      name: 'no-drive-circular',
-      severity: 'error',
-      comment: 'src/server/drive/ must remain strictly acyclic.',
-      from: {
-        path: '^src/server/drive/',
-      },
-      to: {
-        path: '^src/server/drive/',
+        path: '^src/server/',
         circular: true,
       },
     },
@@ -561,69 +598,13 @@ module.exports = {
       },
     },
     {
-      name: 'no-client-feature-table-cross-imports',
+      name: 'no-client-feature-cross-imports',
       severity: 'error',
-      comment: 'src/client/features/table/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/table/',
-      },
+      comment: 'Keep each feature independent of sibling features and the shell.',
+      from: { path: '^src/client/features/([^/]+)/' },
       to: {
-        path: '^src/client/(features/(upload|discrepancies|share|sidebar|items)/|shell/)',
-      },
-    },
-    {
-      name: 'no-client-feature-upload-cross-imports',
-      severity: 'error',
-      comment: 'src/client/features/upload/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/upload/',
-      },
-      to: {
-        path: '^src/client/(features/(table|discrepancies|share|sidebar|items)/|shell/)',
-      },
-    },
-    {
-      name: 'no-client-feature-discrepancies-cross-imports',
-      severity: 'error',
-      comment: 'src/client/features/discrepancies/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/discrepancies/',
-      },
-      to: {
-        path: '^src/client/(features/(table|upload|share|sidebar|items)/|shell/)',
-      },
-    },
-    {
-      name: 'no-client-feature-share-cross-imports',
-      severity: 'error',
-      comment: 'src/client/features/share/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/share/',
-      },
-      to: {
-        path: '^src/client/(features/(table|upload|discrepancies|sidebar|items)/|shell/)',
-      },
-    },
-    {
-      name: 'no-client-feature-sidebar-cross-imports',
-      severity: 'error',
-      comment: 'src/client/features/sidebar/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/sidebar/',
-      },
-      to: {
-        path: '^src/client/(features/(table|upload|discrepancies|share|items)/|shell/)',
-      },
-    },
-    {
-      name: 'no-client-feature-items-cross-imports',
-      severity: 'error',
-      comment: 'src/client/features/items/ must not import sibling features or shell/.',
-      from: {
-        path: '^src/client/features/items/',
-      },
-      to: {
-        path: '^src/client/(features/(table|upload|discrepancies|share|sidebar)/|shell/)',
+        path: '^src/client/(features/|shell/)',
+        pathNot: '^src/client/features/$1/',
       },
     },
     {
@@ -637,6 +618,24 @@ module.exports = {
         path: '^src/client/',
         circular: true,
       },
+    },
+    {
+      name: 'no-vite-server-or-site-internals',
+      severity: 'error',
+      comment: 'Vite may use src/server/ports.ts. Keep the root and site builds independent.',
+      from: { path: '^vite\\.config\\.ts$' },
+      to: {
+        path: '^(src/server|site/src)/',
+        pathNot: '^src/server/ports\\.ts$',
+        reachable: true,
+      },
+    },
+    {
+      name: 'no-root-src-to-site',
+      severity: 'error',
+      comment: 'Root applications must not import the standalone site.',
+      from: { path: '^src/' },
+      to: { path: '^site/src/' },
     },
     {
       name: 'no-site-to-root-src',

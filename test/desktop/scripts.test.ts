@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
+import type { ICruiseResult } from 'dependency-cruiser';
 import yauzl from 'yauzl';
 import { checkSourceText, runGuardrails } from '../../scripts/check-guardrails.mjs';
 import {
@@ -1398,6 +1399,72 @@ describe('U3-V: scripts/verify-env.mjs contract checks', () => {
 });
 
 describe('Architecture checks', () => {
+  it('limits the RPC exception to named type imports of AppType', () => {
+    const file = 'src/client/api.ts';
+    const valid = "import type { AppType } from '../server/app.js';";
+    assert.deepEqual(checkSourceText(file, valid), []);
+    for (const source of [
+      "import { AppType } from '../server/app.js';",
+      "import type { AppType, Other } from '../server/app.js';",
+      "import type * as API from '@/server/app.js';",
+      "export type { AppType } from '../server/app.js';",
+      valid + ' export type { AppType as Backend };',
+      "type Leak = import('../server/app.js').CreateAppOptions;",
+      "type Nested = import('react').RefObject<import('../server/app.js').CreateAppOptions>;",
+    ]) {
+      const violations = checkSourceText(file, source);
+      assert.deepEqual(violations.map((v) => v.rule), ['no-client-api-server-import'], source);
+    }
+  });
+
+  it('counts only writer metadata and yieldToMain calls against their exceptions', () => {
+    for (const [file, allowed, other] of [
+      ['src/server/lock.ts', 'const lock: WriterLockMetadata = { cwd: options.cwd ?? process.cwd() };',
+        'const paths = { cwd: process.cwd() };'],
+      ['src/client/utils/queryCache.ts', 'function yieldToMain() { setTimeout(resolve, 0); }',
+        'function defer() { setTimeout(resolve, 0); }'],
+    ]) {
+      assert.deepEqual(checkSourceText(file, allowed), []);
+      const extra = checkSourceText(file, allowed + '\n' + other);
+      assert.deepEqual(extra.map((v) => v.line), [2]);
+      const replaced = checkSourceText(file, '\n' + other);
+      assert.equal(replaced.length, 2);
+      assert.ok(replaced.some((v) => v.line === 2 && !v.detail));
+      assert.ok(replaced.some((v) => v.detail === 'stale allowlist expects 1, found 0'));
+    }
+  });
+
+  it('resolves process, sqlite and timer aliases within their lexical scopes', () => {
+    const route = checkSourceText('src/server/routes/sample.ts', [
+      "import { cwd as here } from 'node:process';",
+      "import * as database from '../db/index.js';",
+      "import { sqlite as connection } from '../db/index.js';",
+      'const { prepare: query } = database.sqlite;',
+      'const { cwd: directory } = globalThis.process;',
+      'here(); directory();',
+      'query(sql); connection.prepare(sql);',
+      'function local(process, sqlite, query) { process.cwd(); sqlite.prepare(sql); query(sql); }',
+    ].join('\n'));
+    assert.deepEqual(route.map((v) => [v.rule, v.line]), [
+      ['no-process-cwd', 6], ['no-process-cwd', 6],
+      ['no-route-sqlite-prepare', 7], ['no-route-sqlite-prepare', 7],
+    ]);
+    const ui = checkSourceText('src/client/sample.tsx', [
+      "import * as timers from 'node:timers';",
+      "import { setTimeout } from './scheduler.js';",
+      'const { requestIdleCallback: idle } = window;',
+      "const { ['setTimeout']: later } = window;",
+      'const frame = self.requestAnimationFrame;',
+      'timers.setInterval(fn, 20); later(fn, 0); idle(fn); frame(() => frame(fn));',
+      'setTimeout(fn, 0);',
+      'function local(frame, window) { frame(fn); window.setInterval(fn, 20); }',
+    ].join('\n'));
+    assert.deepEqual(ui.map((v) => v.rule).sort(), [
+      'no-nested-raf', 'no-request-idle-callback', 'no-tsx-raw-timer',
+      'no-tsx-raw-timer', 'no-tsx-raw-timer', 'no-tsx-raw-timer', 'no-zero-delay-set-timeout',
+    ]);
+  });
+
   it('skips an absent site and rejects a checkout missing its tsconfig', async () => {
     const cwd = allocTempDir('tsubasa-site-types-');
     const script = path.join(REPO_ROOT, 'scripts/check-site.mjs');
@@ -1407,6 +1474,84 @@ describe('Architecture checks', () => {
     const incomplete = await runNodeScript(script, [], { cwd });
     assert.notEqual(incomplete.exitCode, 0);
     assert.match(incomplete.stdout, /TS5058.*site\/tsconfig.json/);
+  });
+
+  it('checks host imports, layer boundaries, new subfolders and type cycles', async () => {
+    const cwd = allocTempDir('tsubasa-deps-');
+    const script = path.join(cwd, 'scripts/check-deps.mjs');
+    writeTree(cwd, {
+      'tsconfig.json': '{}',
+      'vite.config.ts': "import './src/server/ports.js'; import './scripts/config.mjs';",
+      'scripts/config.mjs': "import '../src/server/lock.js'; import '../site/src/page.js';",
+      'scripts/verify.mjs': "import('../src/server/db/index.js');",
+      'site/src/page.ts': '',
+      'src/cli/index.ts': '',
+      'src/cli/transport.ts': [
+        "import '../server/paths.js'; import '../server/db/index.js';",
+        "import('../server/app.js'); import('../server/drive/core/auth.js');",
+        "import('../server/drive/core/private.js');",
+      ].join('\n'),
+      'src/electron/serverHost.ts': [
+        "import '../server/ports.js'; import '../server/db/index.js';",
+        "import('../server/index.js'); import('../server/app.js');",
+      ].join('\n'),
+      'src/electron/serverProbe.ts': "import type { Lock } from '../server/lock.js'; import '../cli/index.js';",
+      'src/client/api.ts': "import type { AppType } from '../server/app.js'; import type { Lock } from '../server/lock.js';",
+      'src/client/features/new/index.ts': "import './helper.js'; import '../sibling/index.js'; import '../../shell/app.js';",
+      'src/client/features/new/helper.ts': '',
+      'src/client/features/sibling/index.ts': '',
+      'src/client/shell/app.ts': "import '../../cli/index.js'; import '../../../site/src/page.js';",
+      'src/server/app.ts': "import '../client/shell/app.js'; import '../cli/index.js';",
+      'src/server/index.ts': '',
+      'src/server/paths.ts': '',
+      'src/server/ports.ts': '',
+      'src/server/lock.ts': '',
+      'src/server/db/index.ts': "import '../app.js';",
+      'src/server/routes/debug.ts': "import '../drive/debugState.js';",
+      'src/server/drive/index.ts': "import '../routes/debug.js';",
+      'src/server/drive/debugState.ts': '',
+      'src/server/drive/core/auth.ts': '',
+      'src/server/drive/core/private.ts': '',
+      'src/server/drive/jobs/new.ts': "import './helpers.js';",
+      'src/server/drive/jobs/recovery.ts': "import './helpers.js';",
+      'src/server/drive/jobs/helpers.ts': '',
+      'src/server/a.ts': "import type { B } from './b.js';",
+      'src/server/b.ts': "import type { A } from './a.js';",
+      'src/shared/a.ts': "import type { B } from './b.js';",
+      'src/shared/b.ts': "import type { A } from './a.js';",
+    });
+    fs.copyFileSync(path.join(REPO_ROOT, 'scripts/check-deps.mjs'), script);
+    fs.copyFileSync(path.join(REPO_ROOT, '.dependency-cruiser.cjs'), path.join(cwd, '.dependency-cruiser.cjs'));
+    fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(cwd, 'node_modules'), 'junction');
+    const diagnostics = await runNodeScript(script, [], { cwd });
+    assert.notEqual(diagnostics.exitCode, 0);
+    assert.match(diagnostics.stdout + diagnostics.stderr, /Keep each feature independent/);
+    const json = await runNodeScript(script, ['--output-type', 'json'], { cwd });
+    const graph: ICruiseResult = JSON.parse(json.stdout);
+    assert.ok(graph.modules.some((module) => module.source === 'scripts/verify.mjs'));
+    assert.deepEqual(graph.summary.violations.map((violation) => violation.rule.name).sort(), [
+      'no-cli-transport-dynamic-server-internals',
+      'no-client-api-to-server-internals',
+      'no-client-feature-cross-imports',
+      'no-client-feature-cross-imports',
+      'no-drive-jobs-leaf-siblings',
+      'no-drive-to-routes',
+      'no-electron-dynamic-server-internals',
+      'no-electron-server-outside-host',
+      'no-external-drive-deep-imports',
+      'no-imports-from-cli',
+      'no-imports-from-cli',
+      'no-imports-from-cli',
+      'no-root-src-to-site',
+      'no-server-circular',
+      'no-server-domain-to-entry',
+      'no-server-to-client',
+      'no-shared-circular',
+      'no-static-server-internals-in-hosts',
+      'no-static-server-internals-in-hosts',
+      'no-vite-server-or-site-internals',
+      'no-vite-server-or-site-internals',
+    ]);
   });
 });
 
@@ -1466,6 +1611,12 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
     );
     assert.equal(jsxComment.length, 1);
     assert.equal(jsxComment[0].rule, 'no-unallowlisted-comment');
+
+    const jsxText = checkSourceText(
+      'src/client/sample.tsx',
+      '<div>// FIXME\n<span />/* rendered */\n{/* real comment */}</div>'
+    );
+    assert.deepEqual(jsxText.map((v) => [v.rule, v.line]), [['no-unallowlisted-comment', 3]]);
 
     assert.deepEqual(
       checkSourceText('scripts/sample.mjs', '#!/usr/bin/env node\nexport const ok = true;\n'),
