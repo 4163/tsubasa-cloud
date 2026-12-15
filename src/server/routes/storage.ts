@@ -197,6 +197,14 @@ const router = new Hono()
       if (rawFormat === 'jsonl') {
         const generator = iterateExportJsonl(options);
         const first = await generator.next();
+        const headers = {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        };
+        if (c.req.method === 'HEAD') {
+          await generator.return(undefined);
+          return new Response(null, { status: 200, headers });
+        }
         const encoder = new TextEncoder();
 
         const stream = new ReadableStream<Uint8Array>({
@@ -226,10 +234,7 @@ const router = new Hono()
 
         return new Response(stream, {
           status: 200,
-          headers: {
-            'Content-Type': 'application/x-ndjson; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-          },
+          headers,
         });
       }
 

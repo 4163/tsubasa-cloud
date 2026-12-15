@@ -139,6 +139,40 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
   }
 
   describe('compress() bypass for NDJSON streams and binary Range/ticket downloads', () => {
+    it('closes the JSONL export snapshot for HEAD before later writes and WAL checkpoints', async () => {
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        const headRes = await rawHttpRequest(server.url, '/api/export?format=jsonl', {
+          method: 'HEAD',
+          headers: { 'Accept-Encoding': 'gzip' },
+        });
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.body.byteLength, 0);
+        assert.equal(headRes.headers['content-type'], 'application/x-ndjson; charset=utf-8');
+        assert.equal(headRes.headers['cache-control'], 'no-cache, no-transform');
+        assert.equal(headRes.headers['content-encoding'], undefined);
+
+        env.sqlite.prepare(
+          `INSERT INTO folders (id, pool_id, virtual_path, name)
+           VALUES ('1:/after-head', 1, '/after-head', 'after-head')`
+        ).run();
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+
+        const invalidHead = await rawHttpRequest(server.url, '/api/export?format=jsonl&pool=does-not-exist', {
+          method: 'HEAD',
+        });
+        assert.equal(invalidHead.status, 404);
+        assert.equal(invalidHead.body.byteLength, 0);
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
+
     it('streams /api/export?format=jsonl without gzip buffering and preserves Range 200/206/416 and ticket GET/HEAD headers under Accept-Encoding: gzip', async () => {
       const { id: accId, fakeAcc } = await seedAuthorizedAccount('dl-acc', 'dl@example.com');
       const payload = Buffer.from('0123456789ABCDEF');
