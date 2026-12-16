@@ -542,14 +542,9 @@ export function tryLoadCachedSourceDriveNonInteractive(
     return { drive: null, reason: 'no cached source OAuth token on disk' };
   }
 
-  let record: Partial<CachedSourceTokenRecord>;
-  try {
-    record = JSON.parse(fs.readFileSync(tokenPath, 'utf8')) as Partial<CachedSourceTokenRecord>;
-  } catch (err) {
-    return {
-      drive: null,
-      reason: `unreadable cached source token (${err instanceof Error ? err.message : String(err)})`,
-    };
+  const record = readTokenRecord(tokenPath);
+  if (!record) {
+    return { drive: null, reason: 'unreadable cached source token' };
   }
 
   const tokens = record.tokens;

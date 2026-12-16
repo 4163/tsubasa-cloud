@@ -69,6 +69,8 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let renameItem: typeof import('../../src/server/drive/operations/crud.js').renameItem;
   let moveItems: typeof import('../../src/server/drive/operations/move.js').moveItems;
   let copyItems: typeof import('../../src/server/drive/operations/copy.js').copyItems;
+  let runIncrementalSync: typeof import('../../src/server/drive/sync/delta.js').runIncrementalSync;
+  let tryLoadCachedSourceDriveNonInteractive: typeof import('../../src/server/drive/core/sourceAuth.js').tryLoadCachedSourceDriveNonInteractive;
   let restoreFile: typeof import('../../src/server/drive/operations/trash.js').restoreFile;
   let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
   let MoveConflictError: typeof import('../../src/server/drive/core/errors.js').MoveConflictError;
@@ -107,6 +109,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       errorsMod,
       storageMod,
       poolRegMod,
+      deltaMod,
     ] = await Promise.all([
       import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
@@ -128,6 +131,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       import('../../src/server/drive/core/errors.js'),
       import('../../src/server/storage/index.js'),
       import('../../src/server/drive/core/poolRegistry.js'),
+      import('../../src/server/drive/sync/delta.js'),
     ]);
 
     authPool = authMod.authPool;
@@ -148,6 +152,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     recoverOrphanedTransferJobsOnStartup = recoveryMod.recoverOrphanedTransferJobsOnStartup;
     getSourceTokenCacheKey = sourceAuthMod.getSourceTokenCacheKey;
     getSourceTokenPath = sourceAuthMod.getSourceTokenPath;
+    tryLoadCachedSourceDriveNonInteractive = sourceAuthMod.tryLoadCachedSourceDriveNonInteractive;
     rebalanceFile = rebalanceMod.rebalanceFile;
     rebalanceFilesBatch = rebalanceMod.rebalanceFilesBatch;
     prepareRebalanceBatch = rebalanceMod.prepareRebalanceBatch;
@@ -161,6 +166,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     renameItem = opsMod.renameItem;
     moveItems = moveMod.moveItems;
     copyItems = copyMod.copyItems;
+    runIncrementalSync = deltaMod.runIncrementalSync;
     restoreFile = trashMod.restoreFile;
     ItemConflictError = errorsMod.ItemConflictError;
     MoveConflictError = errorsMod.MoveConflictError;
@@ -1710,6 +1716,155 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       false
     );
     assert.equal(fakeDrive.getFile(extFolder.id)?.permissions.some((p) => p.id === externalPerm.id), false);
+  });
+
+  it('copyItems adopts sync-indexed copies and preserves local edits and quota', async () => {
+    const acc = registerAccount('copy-sync', 'copy-sync@example.com');
+    seedManagedFile({ id: 'copy-sync-first', account: acc, virtualPath: '/src/first.txt', content: 'first' });
+    const second = seedManagedFile({
+      id: 'copy-sync-second', account: acc, virtualPath: '/src/second.txt', content: 'second',
+    });
+    await runIncrementalSync(acc.accountId);
+    const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix: `/drive/v3/files/${second.driveFileId}/copy` });
+    const pending = copyItems([
+      { kind: 'file', id: 'copy-sync-first' }, { kind: 'file', id: 'copy-sync-second' },
+    ], '/dest', 1);
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5_000);
+      await waitUntil(() => fakeDrive.getState().files.some((file) =>
+        file.name === 'first.txt' && file.appProperties.tsubasa_virtual_id !== 'copy-sync-first'
+      ));
+      await runIncrementalSync(acc.accountId);
+      const indexed = env.sqlite.prepare('SELECT id, drive_file_id FROM files WHERE virtual_path = ?')
+        .get('/dest/first.txt') as { id: string; drive_file_id: string };
+      assert.ok(indexed);
+      await renameItem('file', indexed.id, 'edited.txt', 1);
+      const quotaFault = fakeDrive.addFault({
+        method: 'GET', pathPrefix: '/drive/v3/about', once: true, status: 200,
+        body: { storageQuota: { usage: '22', limit: String(QUOTA_15GB) } },
+      });
+      try {
+        fakeDrive.releaseBarrier(barrier);
+        const result = await pending;
+        assert.equal(result.length, 2);
+        assert.ok(result.every((item) => item.success));
+        assert.equal(result[0].id, indexed.id);
+        assert.equal(result[0].destPath, '/dest/edited.txt');
+        const rows = env.sqlite.prepare('SELECT id, virtual_path, drive_file_id FROM files WHERE virtual_path LIKE ? ORDER BY virtual_path')
+          .all('/dest/%') as Array<{ id: string; virtual_path: string; drive_file_id: string }>;
+        assert.equal(rows.length, 2);
+        assert.equal(rows[0].virtual_path, '/dest/edited.txt');
+        assert.equal(rows[0].drive_file_id, indexed.drive_file_id);
+        assert.ok(rows.every((row) => fakeDrive.getFile(row.drive_file_id)));
+        assert.deepEqual(env.sqlite.prepare('SELECT COUNT(*) AS count, SUM(byte_count) AS bytes FROM transfer_logs WHERE account_id = ?')
+          .get(acc.accountId), { count: 2, bytes: 11 });
+        assert.deepEqual(env.sqlite.prepare('SELECT quota_used_bytes AS bytes FROM accounts WHERE id = ?')
+          .get(acc.accountId), { bytes: 22 });
+      } finally {
+        fakeDrive.removeFault(quotaFault);
+      }
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it('copyItems commit cleanup retains indexed copies when another insert fails', async () => {
+    const acc = registerAccount('copy-fail', 'copy-fail@example.com');
+    seedManagedFile({ id: 'copy-fail-first', account: acc, virtualPath: '/src/first.txt', content: 'first' });
+    const second = seedManagedFile({
+      id: 'copy-fail-second', account: acc, virtualPath: '/src/second.txt', content: 'second',
+    });
+    await runIncrementalSync(acc.accountId);
+    const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix: `/drive/v3/files/${second.driveFileId}/copy` });
+    const pending = copyItems([
+      { kind: 'file', id: 'copy-fail-first' }, { kind: 'file', id: 'copy-fail-second' },
+    ], '/dest', 1);
+    const rejection = assert.rejects(pending, /copy insert failure/);
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5_000);
+      await waitUntil(() => fakeDrive.getState().files.some((file) =>
+        file.name === 'first.txt' && file.appProperties.tsubasa_virtual_id !== 'copy-fail-first'
+      ));
+      await runIncrementalSync(acc.accountId);
+      const indexed = env.sqlite.prepare('SELECT id, drive_file_id FROM files WHERE virtual_path = ?')
+        .get('/dest/first.txt') as { id: string; drive_file_id: string };
+      assert.ok(indexed);
+      env.sqlite.exec(`CREATE TEMP TRIGGER reject_copy_insert BEFORE INSERT ON files
+        WHEN NEW.virtual_path = '/dest/second.txt' BEGIN SELECT RAISE(ABORT, 'copy insert failure'); END`);
+      fakeDrive.releaseBarrier(barrier);
+      await rejection;
+      assert.ok(fakeDrive.getFile(indexed.drive_file_id));
+      assert.deepEqual(env.sqlite.prepare('SELECT id FROM files WHERE drive_file_id = ?')
+        .get(indexed.drive_file_id), { id: indexed.id });
+      assert.equal(fakeDrive.getState().files.filter((file) =>
+        file.mimeType !== 'application/vnd.google-apps.folder'
+      ).length, 3);
+      assert.deepEqual(env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get(), { count: 0 });
+    } finally {
+      env.sqlite.exec('DROP TRIGGER IF EXISTS reject_copy_insert');
+      fakeDrive.releaseBarrier(barrier);
+      await rejection;
+    }
+  });
+
+  it('copyItems verification cleanup retains a copy already indexed by sync', async () => {
+    const source = registerAccount('copy-verify-source', 'copy-verify-source@example.com', { quotaUsedBytes: QUOTA_15GB });
+    const target = registerAccount('copy-verify-target', 'copy-verify-target@example.com');
+    const file = seedManagedFile({ id: 'copy-verify-file', account: source, virtualPath: '/first.txt', content: 'first' });
+    const barrier = fakeDrive.addBarrier({ method: 'DELETE', pathRegex: `^/drive/v3/files/${file.driveFileId}/permissions/` });
+    fakeDrive.mutateFile(source.email, file.driveFileId, {
+      md5Checksum: '00000000000000000000000000000000',
+    });
+    const pending = copyItems([{ kind: 'file', id: 'copy-verify-file' }], '/dest', 1);
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5_000);
+      await runIncrementalSync(target.accountId);
+      const indexed = env.sqlite.prepare('SELECT id, drive_file_id FROM files WHERE virtual_path = ? AND account_id = ?')
+        .get('/dest/first.txt', target.accountId) as { id: string; drive_file_id: string };
+      assert.ok(indexed);
+      fakeDrive.releaseBarrier(barrier);
+      const result = await pending;
+      assert.equal(result[0].success, false);
+      assert.match(result[0].error ?? '', /Copy verification failed/);
+      assert.ok(fakeDrive.getFile(indexed.drive_file_id));
+      assert.deepEqual(env.sqlite.prepare('SELECT id FROM files WHERE drive_file_id = ?')
+        .get(indexed.drive_file_id), { id: indexed.id });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await pending.catch(() => undefined);
+    }
+  });
+
+  it('startup recovery continues past invalid source token records', async () => {
+    const acc = registerAccount('token-recovery', 'token-recovery@example.com');
+    const external = registerExternalSourceAccount('token-recovery-external@example.com');
+    const tokenPath = getSourceTokenPath(external.handle.clientId, 'drive', env.homeDir);
+    for (const content of ['null', '{"tokens":{}}', '{invalid']) {
+      fs.writeFileSync(tokenPath, content);
+      const cached = tryLoadCachedSourceDriveNonInteractive(external.credPath, 'drive', env.homeDir);
+      assert.equal(cached.drive, null);
+      assert.equal(cached.reason, 'unreadable cached source token');
+    }
+    const folder = fakeDrive.seedFolder(external.handle.email, { name: 'shared', parents: [external.handle.rootFolderId] });
+    const permission = fakeDrive.grantPermission(external.handle.email, folder.id, {
+      type: 'user', role: 'reader', emailAddress: acc.email,
+    });
+    env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, pool_id, metadata_json)
+      VALUES ('invalid-token-import', 'import_drive', 'running', 1, ?), ('later-upload', 'upload', 'running', 1, NULL)`)
+      .run(JSON.stringify({ sourceAuthPath: external.credPath, homeDir: env.homeDir }));
+    env.sqlite.prepare(`INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id)
+      VALUES ('invalid-token-import', ?, ?, ?)`).run(folder.id, acc.accountId, permission.id);
+    fs.writeFileSync(tokenPath, 'null');
+    const recovery = await recoverOrphanedTransferJobsOnStartup();
+    assert.equal(recovery.recoveredJobs, 2);
+    assert.equal(recovery.failedShareRevocations, 1);
+    assert.deepEqual(env.sqlite.prepare('SELECT status FROM transfer_jobs ORDER BY id').all(), [
+      { status: 'paused' }, { status: 'paused' },
+    ]);
+    const job = env.sqlite.prepare('SELECT last_error FROM transfer_jobs WHERE id = ?')
+      .get('invalid-token-import') as { last_error: string };
+    assert.match(job.last_error, /unreadable cached source token/);
   });
 
   it('operations* & trash: Finding #19/#20 concurrent operationsMove/operationsCopy/renameItem TOCTOU, copy MD5 check, double-displaced .trashed-* restore, and file-vs-folder collision', async () => {

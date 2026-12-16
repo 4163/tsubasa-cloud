@@ -9,7 +9,7 @@ import {
   normalizeMd5,
   runBoundedConcurrency,
 } from '../core/errors.js';
-import { getDriveClient } from '../core/client.js';
+import { getDriveClient, refreshAccountLiveQuota } from '../core/client.js';
 import { buildTsubasaAppProperties } from '../core/appProperties.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { copyDriveFileCrossAccountWithMeta } from '../core/crossAccountCopy.js';
@@ -94,6 +94,29 @@ export async function copyItems(
   }
 
   const stmts = getStmts();
+  const selectCopiedFile = sqlite.prepare(
+    'SELECT virtual_path, name FROM files WHERE id = ? AND pool_id = ? AND account_id = ? AND drive_file_id = ?'
+  );
+  const selectDriveReference = sqlite.prepare(
+    'SELECT 1 FROM files WHERE account_id = ? AND drive_file_id = ? LIMIT 1'
+  );
+  const cleanupUnreferencedCopy = async (
+    accountId: string,
+    fileId: string,
+    driveFileId: string,
+    contextLabel: string
+  ) => {
+    if (selectDriveReference.get(accountId, driveFileId)) {
+      return;
+    }
+    await deleteDriveFileWithOutboxFallback(getDriveClient(accountId), {
+      accountId,
+      poolId,
+      fileId,
+      driveFileId,
+      contextLabel,
+    });
+  };
 
   const existingFilePaths = new Set<string>();
   const existingFolderPaths = new Set<string>();
@@ -526,13 +549,12 @@ export async function copyItems(
               actualMd5: copied.md5Checksum,
             })
           ) {
-            await deleteDriveFileWithOutboxFallback(driveTarget, {
-              accountId: targetAccountId,
-              poolId,
-              fileId: newFileId,
-              driveFileId: copied.id,
-              contextLabel: 'copy verification cleanup',
-            });
+            await cleanupUnreferencedCopy(
+              targetAccountId,
+              newFileId,
+              copied.id,
+              'copy verification cleanup'
+            );
             throw new Error(
               `Copy verification failed for "${task.destVirtualPath}": expected md5=${expectedMd5} size=${task.sizeBytes}, got md5=${copied.md5Checksum} size=${copied.size}`
             );
@@ -556,12 +578,29 @@ export async function copyItems(
         const checkFolderAtPathStmt = sqlite.prepare(
           'SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ? LIMIT 1'
         );
+        const adoptedAccountIds = new Set<string>();
 
         try {
           sqlite.transaction(() => {
             const bytesByAccount = new Map<string, number>();
 
             for (const task of succeededTasks) {
+              const indexedCopy = selectCopiedFile.get(
+                task.newFileId!,
+                poolId,
+                task.targetAccountId!,
+                task.newDriveFileId!
+              ) as { virtual_path: string; name: string } | undefined;
+
+              stmts.insertTransferLog.run(randomUUID(), task.targetAccountId!, task.sizeBytes, commitMs);
+              if (indexedCopy) {
+                task.destVirtualPath = indexedCopy.virtual_path;
+                task.destFileName = indexedCopy.name;
+                task.destParentDir = path.posix.dirname(indexedCopy.virtual_path);
+                adoptedAccountIds.add(task.targetAccountId!);
+                continue;
+              }
+
               const hasActiveCollision = Boolean(stmts.selectActiveFileAtPath.get(poolId, task.destVirtualPath));
               const hasFolderCollision = Boolean(checkFolderAtPathStmt.get(poolId, task.destVirtualPath));
 
@@ -615,7 +654,6 @@ export async function copyItems(
                 folderId
               );
 
-              stmts.insertTransferLog.run(randomUUID(), task.targetAccountId!, task.sizeBytes, commitMs);
               bytesByAccount.set(
                 task.targetAccountId!,
                 (bytesByAccount.get(task.targetAccountId!) ?? 0) + task.sizeBytes
@@ -631,13 +669,12 @@ export async function copyItems(
         } catch (commitErr) {
           for (const task of succeededTasks) {
             try {
-              await deleteDriveFileWithOutboxFallback(getDriveClient(task.targetAccountId!), {
-                accountId: task.targetAccountId!,
-                poolId,
-                fileId: task.newFileId!,
-                driveFileId: task.newDriveFileId!,
-                contextLabel: 'copy commit failure cleanup',
-              });
+              await cleanupUnreferencedCopy(
+                task.targetAccountId!,
+                task.newFileId!,
+                task.newDriveFileId!,
+                'copy commit failure cleanup'
+              );
             } catch {
             }
           }
@@ -646,6 +683,11 @@ export async function copyItems(
 
         invalidatePooledStorageOverview(poolId);
         bumpPoolRevision(poolId);
+        await Promise.all(
+          [...adoptedAccountIds].map((accountId) =>
+            refreshAccountLiveQuota(accountId).catch(() => null)
+          )
+        );
       }
     } finally {
       releaseAllRemainingCapacity();
