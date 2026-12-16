@@ -40,8 +40,8 @@ graph TD
 
 1. **Local-first reads.** Navigation, listings, and searches query indexed SQLite tables in under 2 ms without hitting Google Drive.
 2. **Zero-copy streaming.** Uploads and downloads stream through Hono without buffering whole files in memory or local disk, staying under 50 MB RAM on 14 GB transfers.
-3. **SQLite-first virtual writes.** Folder renames, moves, and soft-trashes commit locally right away. `drive_outbox` pushes Drive updates and `appProperties` asynchronously.
-4. **Incremental delta sync.** After hydration, sync uses `drive.changes.list` with stored page tokens instead of full tree crawls.
+3. **SQLite-first virtual writes.** Folder renames, moves, and soft-trashes commit locally right away. `drive_outbox` pushes Drive updates and `appProperties` asynchronously. A dead entry blocks later operations on the same files or folders until you retry or drop it.
+4. **Incremental delta sync.** After hydration, sync uses `drive.changes.list` with stored page tokens. SQLite records Drive folder IDs and their case-sensitive paths per account and root so sync can apply removals after a restart.
 5. **Constant-time DOM rendering.** TanStack Virtual keeps DOM node counts flat regardless of folder size.
 
 ## 3. Storage, transfers, and recovery
@@ -142,7 +142,7 @@ flowchart LR
 
 | Phase | Shipped scope |
 |---|---|
-| **1. Foundations** | TypeScript, Vite, StyleX (`unplugin-stylex`), Hono (`@hono/node-server`), and SQLite WAL (`better-sqlite3`, Drizzle ORM, runtime migrations in `src/server/db/init.ts`). Tables: `pools`, `accounts`, `folders`, `files`, `transfer_logs`, `share_links`, `pending_drive_sync`, `drive_outbox`, `transfer_jobs`, `transfer_job_items`, `transfer_job_shares`. |
+| **1. Foundations** | TypeScript, Vite, StyleX (`unplugin-stylex`), Hono (`@hono/node-server`), and SQLite WAL (`better-sqlite3`, Drizzle ORM, runtime migrations in `src/server/db/init.ts`). Tables include `pools`, `accounts`, `folders`, `files`, `drive_folder_paths`, `transfer_logs`, `share_links`, `pending_drive_sync`, `drive_outbox`, `transfer_jobs`, `transfer_job_items`, and `transfer_job_shares`. |
 | **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from mirrored folders and `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup documented in `README.md` (Desktop app client type and production consent screen, linking to `temp/` for the full walkthrough). |
 | **3. Pool & placement** | Dynamic 512 MB reserve headroom calculator, `/.tsubasa` system storage accounting, Folder-Cohesion Best-Fit placement with bottom-up branch sizing, Drive directory mirroring, and 24-hour rolling `transfer_logs` aggregation for the 750 GB daily cap. |
 | **4. Transfers & discrepancies** | Streaming upload (`<= 5 MiB` verified single-shot multipart, `> 5 MiB` resumable streaming in UI and chunked persisted resumable in CLI) with 14.5 GB rejection, `Range`-capable download proxy, soft-trash/restore/purge (`DELETE /api/trash/empty`), discrepancy scanner (`overCeiling`, `conflicts`, `unindexed`, `modified`, `missingRemote`), Move to root for over-ceiling files, and cloud-to-cloud account rebalance. |

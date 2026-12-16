@@ -1073,4 +1073,160 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.equal(unscopedRes.remaining, 0);
     assert.equal(unscopedRes.dead, 1);
   });
+  it('preserves a replacement target indexed while its final metadata check is in flight', async () => {
+    const accountId = 'acc-reindexed';
+    const account = registerAccount(accountId, 'reindexed@example.com');
+    const target = fakeDrive.seedFile(accountId, {
+      name: 'target.txt', parents: [account.rootFolderId], content: 'old',
+    });
+    const barrier = fakeDrive.addBarrier({ method: 'GET', pathPrefix: `/drive/v3/files/${target.id}`, once: true });
+    insertOutboxEntries([{
+      accountId, poolId: 1, opType: 'file_trash', driveFileId: target.id,
+      payload: {
+        fileId: target.id, driveFileId: target.id, virtualPath: '/target.txt',
+        expectedName: target.name, expectedParents: target.parents, requireUnindexed: true,
+      },
+    }]);
+    startOutboxWorker();
+    const cycle = runDrainCycle();
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      seedLocalFile({ id: 'recovered', accountId, driveFileId: target.id, virtualPath: '/recovered.txt' });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await cycle;
+      stopOutboxWorker();
+    }
+    assert.equal(fakeDrive.getFile(target.id)?.trashed, false);
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+    assert.deepEqual(env.sqlite.prepare('SELECT status FROM drive_outbox WHERE drive_file_id = ?').get(target.id),
+      { status: 'failed' });
+  });
+
+  it('schedules the actionable folder retry instead of overdue dependent stamps and rows', async () => {
+    const acc = registerAccount('acc-actionable', 'actionable@example.com');
+    const remote = fakeDrive.seedFile(acc.email, { name: 'old.txt', parents: [acc.rootFolderId], content: 'data' });
+    seedLocalFile({ id: 'actionable-file', accountId: acc.accountId, driveFileId: remote.id, virtualPath: '/renamed/new.txt' });
+    const [folderId] = insertOutboxEntries([{
+      accountId: acc.accountId, poolId: 1, opType: 'folder_rename_account',
+      payload: { oldFolderPath: '/original', newFolderPath: '/renamed', newName: 'renamed', files: [{ id: 'actionable-file', driveFileId: remote.id, newVirtualPath: '/renamed/new.txt' }] },
+    }, {
+      accountId: acc.accountId, poolId: 1, opType: 'file_rename', driveFileId: remote.id,
+      payload: { fileId: 'actionable-file', driveFileId: remote.id, newName: 'new.txt', newVirtualPath: '/renamed/new.txt' },
+    }]);
+    const retryAt = Date.now() + 60_000;
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'failed', next_retry_at = ? WHERE id = ?").run(retryAt, folderId);
+    env.sqlite.prepare('INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, next_retry_at) VALUES (?, ?, ?, ?, 1, ?)')
+      .run(acc.accountId, remote.id, '/renamed/new.txt', 'actionable-file', Date.now() - 1000);
+    await runDrainCycle();
+    const { getOutboxDebugSnapshot } = await import('../../src/server/drive/outbox/worker.js');
+    const scheduledAt = getOutboxDebugSnapshot().drainTimerAt;
+    assert.ok(scheduledAt !== null && scheduledAt >= retryAt && scheduledAt <= retryAt + 100);
+    assert.equal(fakeDrive.getFile(remote.id)?.name, 'old.txt');
+    const { deleteOutboxEntry } = await import('../../src/server/drive/outbox/queue.js');
+    assert.equal(deleteOutboxEntry(folderId, false).outcome, 'deleted');
+    const result = await drainOutbox({ timeoutMs: 5000 });
+    assert.equal(result.drained, true);
+    assert.equal(fakeDrive.getFile(remote.id)?.name, 'new.txt');
+    assert.equal(getPendingDriveSyncDriveIds(acc.accountId).size, 0);
+  });
+
+  it('keeps dead rename blockers transitive while draining unrelated files and reports blocked drains', async () => {
+    const acc = registerAccount('acc-dead-order', 'dead-order@example.com');
+    const remote = fakeDrive.seedFile(acc.email, { name: 'initial.txt', parents: [acc.rootFolderId], content: 'data' });
+    const unrelated = fakeDrive.seedFile(acc.email, { name: 'other.txt', parents: [acc.rootFolderId], content: 'other' });
+    seedLocalFile({ id: 'dead-file', accountId: acc.accountId, driveFileId: remote.id, virtualPath: '/final.txt' });
+    seedLocalFile({ id: 'other-file', accountId: acc.accountId, driveFileId: unrelated.id, virtualPath: '/other-final.txt' });
+    const [deadId, dependentId, transitiveId] = insertOutboxEntries([{
+      accountId: acc.accountId, opType: 'file_rename', driveFileId: remote.id,
+      payload: { fileId: 'dead-file', driveFileId: remote.id, newName: 'older.txt', newVirtualPath: '/blocked/older.txt' },
+    }, {
+      accountId: acc.accountId, opType: 'file_rename', driveFileId: remote.id,
+      payload: { fileId: 'dead-file', driveFileId: remote.id, newName: 'final.txt', newVirtualPath: '/next/final.txt' },
+    }, {
+      accountId: acc.accountId, opType: 'folder_prune_account',
+      payload: { sourceFolderPathsToPrune: ['/next'] },
+    }, {
+      accountId: acc.accountId, opType: 'file_rename', driveFileId: unrelated.id,
+      payload: { fileId: 'other-file', driveFileId: unrelated.id, newName: 'other-final.txt', newVirtualPath: '/other-final.txt' },
+    }]);
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'dead', attempts = ? WHERE id = ?").run(MAX_OUTBOX_ATTEMPTS, deadId);
+    env.sqlite.prepare('INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, next_retry_at) VALUES (?, ?, ?, ?, 1, ?)')
+      .run(acc.accountId, remote.id, '/final.txt', 'dead-file', Date.now() - 1000);
+    const result = await drainOutbox({ timeoutMs: 5000 });
+    assert.equal(result.drained, false);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.remaining, 3);
+    assert.equal(result.dead, 1);
+    assert.equal(fakeDrive.getFile(remote.id)?.name, 'initial.txt');
+    assert.equal(fakeDrive.getFile(remote.id)?.appProperties.tsubasa_managed, undefined);
+    assert.equal(fakeDrive.getFile(unrelated.id)?.name, 'other-final.txt');
+    const blocked = new Set(getBlockedOutboxTargetsSnapshot().map((entry) => entry.outboxId));
+    assert.ok(blocked.has(dependentId));
+    assert.ok(blocked.has(transitiveId));
+    const { getOutboxDebugSnapshot } = await import('../../src/server/drive/outbox/worker.js');
+    assert.equal(getOutboxDebugSnapshot().drainTimerAt, null);
+    await assert.rejects(drainOutboxForAccount(acc.accountId, 5000), /dead item/);
+    const { retryOutboxEntries } = await import('../../src/server/drive/outbox/queue.js');
+    assert.equal(retryOutboxEntries(acc.accountId).retriedCount, 1);
+    const retried = await drainOutbox({ timeoutMs: 5000 });
+    assert.equal(retried.drained, true);
+    assert.equal(fakeDrive.getFile(remote.id)?.name, 'final.txt');
+    assert.equal(getPendingDriveSyncDriveIds(acc.accountId).size, 0);
+  });
+
+  it('returns scoped dead-blocked work promptly despite unrelated older retry deadlines', async () => {
+    const account = registerAccount('acc-scoped-dead', 'scoped-dead@example.com');
+    const blocked = fakeDrive.seedFile(account.email, { name: 'blocked.txt', parents: [account.rootFolderId], content: 'blocked' });
+    const unrelated = fakeDrive.seedFile(account.email, { name: 'unrelated.txt', parents: [account.rootFolderId], content: 'unrelated' });
+    const [deadId, retryId] = insertOutboxEntries([{
+      accountId: account.accountId, opType: 'file_rename', driveFileId: blocked.id,
+      payload: { fileId: 'scoped-blocked', driveFileId: blocked.id, newName: 'old.txt', newVirtualPath: '/blocked/old.txt' },
+    }, {
+      accountId: account.accountId, opType: 'file_rename', driveFileId: unrelated.id,
+      payload: { fileId: 'scoped-unrelated', driveFileId: unrelated.id, newName: 'later.txt', newVirtualPath: '/unrelated/later.txt' },
+    }]);
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'dead' WHERE id = ?").run(deadId);
+    const unrelatedRetryAt = Date.now() + 60_000;
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'failed', next_retry_at = ? WHERE id = ?").run(unrelatedRetryAt, retryId);
+    const minId = getMaxOutboxId();
+    insertOutboxEntries([{
+      accountId: account.accountId, opType: 'file_rename', driveFileId: blocked.id,
+      payload: { fileId: 'scoped-blocked', driveFileId: blocked.id, newName: 'final.txt', newVirtualPath: '/next/final.txt' },
+    }, {
+      accountId: account.accountId, opType: 'folder_prune_account', payload: { sourceFolderPathsToPrune: ['/next'] },
+    }]);
+    const { getNextActionableRetryAt } = await import('../../src/server/drive/outbox/queue.js');
+    assert.equal(getNextActionableRetryAt(), unrelatedRetryAt);
+    assert.equal(getNextActionableRetryAt(minId), null);
+    const result = await drainOutbox({ minId, timeoutMs: 2000 });
+    assert.equal(result.drained, false);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.remaining, 2);
+    assert.equal(result.dead, 0);
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+  });
+
+  it('includes older retry prerequisites when calculating a scoped drain deadline', async () => {
+    const account = registerAccount('acc-scoped-retry', 'scoped-retry@example.com');
+    const remote = fakeDrive.seedFile(account.email, { name: 'initial.txt', parents: [account.rootFolderId], content: 'data' });
+    const [olderId] = insertOutboxEntries([{
+      accountId: account.accountId, opType: 'file_rename', driveFileId: remote.id,
+      payload: { fileId: 'scoped-retry', driveFileId: remote.id, newName: 'older.txt', newVirtualPath: '/older.txt' },
+    }]);
+    const retryAt = Date.now() + 150;
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'failed', next_retry_at = ? WHERE id = ?").run(retryAt, olderId);
+    const minId = getMaxOutboxId();
+    insertOutboxEntries([{
+      accountId: account.accountId, opType: 'file_rename', driveFileId: remote.id,
+      payload: { fileId: 'scoped-retry', driveFileId: remote.id, newName: 'final.txt', newVirtualPath: '/final.txt' },
+    }]);
+    const { getNextActionableRetryAt } = await import('../../src/server/drive/outbox/queue.js');
+    assert.equal(getNextActionableRetryAt(minId), retryAt);
+    const result = await drainOutbox({ minId, timeoutMs: 5000 });
+    assert.equal(result.drained, true);
+    assert.equal(result.timedOut, false);
+    assert.equal(fakeDrive.getFile(remote.id)?.name, 'final.txt');
+  });
+
 });

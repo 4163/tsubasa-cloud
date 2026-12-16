@@ -353,6 +353,12 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
 
     // Verify atomic applySync() + accounts.sync_state/last_sync_token commit on failure.
     const tokenBeforeCrash = getAccountSyncState('acc-cold').last_sync_token;
+    const rollbackFolder = fakeDrive.seedFolder(handle.email, {
+      name: 'rollback', parents: [docsFolder.id], appProperties: { tsubasa_managed: 'true' },
+    });
+    const rollbackMapping = env.sqlite.prepare(
+      'SELECT virtual_path FROM drive_folder_paths WHERE account_id = ? AND drive_folder_id = ?'
+    );
     fakeDrive.seedFile(handle.email, {
       name: 'should-rollback.txt',
       parents: [docsFolder.id],
@@ -381,6 +387,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const stateAfterRollback = getAccountSyncState('acc-cold');
     assert.equal(stateAfterRollback.sync_state, 'error');
     assert.equal(stateAfterRollback.last_sync_token, tokenBeforeCrash);
+    assert.equal(rollbackMapping.get('acc-cold', rollbackFolder.id), undefined);
     assert.ok(
       !listLocalFiles('acc-cold').some((f) => f.virtual_path === '/docs/should-rollback.txt'),
       'failed account commit must roll back all file inserts in the same transaction'
@@ -407,6 +414,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const deltaRollbackState = getAccountSyncState('acc-cold');
     assert.equal(deltaRollbackState.sync_state, 'error');
     assert.equal(deltaRollbackState.last_sync_token, tokenBeforeCrash);
+    assert.equal(rollbackMapping.get('acc-cold', rollbackFolder.id), undefined);
     assert.ok(
       !listLocalFiles('acc-cold').some((f) => f.virtual_path === '/docs/should-rollback.txt'),
       'failed delta commit must roll back batch file updates atomically'
@@ -675,6 +683,204 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.ok(!foldersFinal.includes('/to-eject'));
   });
 
+  it('keeps case-distinct subtrees separate through rename, cache eviction, trash and restore', async () => {
+    const accountId = 'acc-case';
+    const { handle, poolRootId } = registerPoolAccount(accountId, 'case@example.com');
+    const appProperties = { tsubasa_managed: 'true' };
+    const seed = (name: string) => {
+      const folder = fakeDrive.seedFolder(handle.email, { name, parents: [poolRootId], appProperties });
+      const child = fakeDrive.seedFolder(handle.email, { name: 'sub', parents: [folder.id], appProperties });
+      fakeDrive.seedFile(handle.email, {
+        name: 'a.txt', parents: [child.id], content: name, appProperties,
+      });
+      return folder;
+    };
+    const docs = seed('Docs');
+    seed('docs');
+    await runColdReconciliation(accountId);
+    fakeDrive.mutateFile(handle.email, docs.id, { name: 'DOCS' });
+    await runIncrementalSync(accountId);
+    assert.deepEqual(listLocalFolderPaths(), ['/DOCS', '/DOCS/sub', '/docs', '/docs/sub']);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/DOCS/sub/a.txt', '/docs/sub/a.txt']);
+
+    clearRemoteFolderCache(poolRootId);
+    fakeDrive.mutateFile(handle.email, docs.id, { trashed: true });
+    await runIncrementalSync(accountId);
+    assert.deepEqual(listLocalFiles().map((f) => f.is_trashed), [1, 0]);
+    assert.deepEqual(listLocalFolderPaths(), ['/docs', '/docs/sub']);
+
+    fakeDrive.mutateFile(handle.email, docs.id, { trashed: false });
+    await runIncrementalSync(accountId);
+    assert.deepEqual(listLocalFiles().map((f) => f.is_trashed), [0, 0]);
+    assert.deepEqual(listLocalFolderPaths(), ['/DOCS', '/DOCS/sub', '/docs', '/docs/sub']);
+  });
+
+  it('replays a removed folder after a pending child rename drains and the mirror is cleared', async () => {
+    const accountId = 'acc-removed';
+    const { handle, poolRootId } = registerPoolAccount(accountId, 'removed@example.com');
+    const appProperties = { tsubasa_managed: 'true' };
+    const folder = fakeDrive.seedFolder(handle.email, {
+      name: 'gone', parents: [poolRootId], appProperties,
+    });
+    const child = fakeDrive.seedFile(handle.email, {
+      name: 'a.txt', parents: [folder.id], content: 'a', appProperties,
+    });
+    await runColdReconciliation(accountId);
+    const token = getAccountSyncState(accountId).last_sync_token;
+    const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+    stopOutboxWorker();
+    await renameItem('file', child.id, 'b.txt');
+    fakeDrive.deleteFile(handle.email, folder.id);
+    assert.equal((await runIncrementalSync(accountId)).newToken, token);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/gone/b.txt']);
+    startOutboxWorker();
+    try {
+      assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+    } finally {
+      stopOutboxWorker();
+    }
+    clearRemoteFolderCache(poolRootId);
+    assert.notEqual((await runIncrementalSync(accountId)).newToken, token);
+    assert.deepEqual(listLocalFiles(), []);
+    assert.deepEqual(listLocalFolderPaths(), []);
+  });
+
+  it('recovers a legacy token once, then removes only old descendants when a path is reused', async () => {
+    const accountId = 'acc-legacy';
+    const { handle, poolRootId } = registerPoolAccount(accountId, 'legacy@example.com');
+    const appProperties = { tsubasa_managed: 'true' };
+    const seed = (name: string, recordChange: boolean) => {
+      const folder = fakeDrive.seedFolder(handle.email, {
+        name: 'docs', parents: [poolRootId], appProperties, recordChange,
+      });
+      fakeDrive.seedFile(handle.email, {
+        name, parents: [folder.id], content: name, appProperties, recordChange,
+      });
+      return folder;
+    };
+    const old = seed('old', false);
+    await runColdReconciliation(accountId);
+    env.sqlite.prepare('DELETE FROM drive_folder_paths WHERE account_id = ?').run(accountId);
+    clearRemoteFolderCache(poolRootId);
+    fakeDrive.deleteFile(handle.email, old.id);
+    const current = seed('current', false);
+    await runIncrementalSync(accountId);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/docs/current']);
+    clearRemoteFolderCache(poolRootId);
+    seed('replacement', true);
+    fakeDrive.deleteFile(handle.email, current.id);
+    const report = await runIncrementalSync(accountId);
+    assert.equal(report.filesRemoved, 1);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/docs/replacement']);
+    assert.deepEqual(listLocalFolderPaths(), ['/docs']);
+  });
+
+  it('seeds missing folder mappings once while a dead rename holds the previous token', async () => {
+    const accountId = 'acc-coverage';
+    const { handle, poolRootId } = registerPoolAccount(accountId, 'coverage@example.com');
+    const appProperties = { tsubasa_managed: 'true' };
+    const folder = fakeDrive.seedFolder(handle.email, {
+      name: 'pending', parents: [poolRootId], appProperties,
+    });
+    const file = fakeDrive.seedFile(handle.email, {
+      name: 'a.txt', parents: [folder.id], content: 'a', appProperties,
+    });
+    await runColdReconciliation(accountId);
+    const token = getAccountSyncState(accountId).last_sync_token;
+    assert.ok(token);
+    env.sqlite.prepare('DELETE FROM drive_folder_paths WHERE drive_folder_id = ?').run(poolRootId);
+    const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+    stopOutboxWorker();
+    await renameItem('file', file.id, 'local.txt');
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'dead' WHERE account_id = ?").run(accountId);
+    fakeDrive.mutateFile(handle.email, folder.id, { name: 'remote' });
+    const other = fakeDrive.seedFolder(handle.email, {
+      name: 'other', parents: [poolRootId], appProperties, recordChange: false,
+    });
+    fakeDrive.seedFile(handle.email, {
+      name: 'b.txt', parents: [other.id], content: 'b', appProperties, recordChange: false,
+    });
+    assert.equal((await runIncrementalSync(accountId)).newToken, token);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/other/b.txt', '/pending/local.txt']);
+    clearRemoteFolderCache(poolRootId);
+    fakeDrive.deleteFile(handle.email, other.id);
+    const delta = await runIncrementalSync(accountId);
+    assert.equal(delta.filesRemoved, 1);
+    assert.equal(delta.newToken, token);
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'pending' WHERE account_id = ?").run(accountId);
+    startOutboxWorker();
+    try {
+      assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+    } finally {
+      stopOutboxWorker();
+    }
+    assert.notEqual((await runIncrementalSync(accountId)).newToken, token);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/remote/local.txt']);
+    assert.deepEqual(listLocalFolderPaths(), ['/remote']);
+  });
+
+  it('keeps files in a same-name sibling when the other Drive folder leaves the pool', async () => {
+    const accountId = 'acc-sibling';
+    const { handle, poolRootId } = registerPoolAccount(accountId, 'sibling@example.com');
+    const appProperties = { tsubasa_managed: 'true' };
+    const seed = (name: string) => {
+      const folder = fakeDrive.seedFolder(handle.email, {
+        name: 'docs', parents: [poolRootId], appProperties,
+      });
+      fakeDrive.seedFile(handle.email, { name, parents: [folder.id], content: name, appProperties });
+      return folder;
+    };
+    const ejected = seed('old');
+    seed('current');
+    await runColdReconciliation(accountId);
+    clearRemoteFolderCache(poolRootId);
+    fakeDrive.mutateFile(handle.email, ejected.id, { addParents: ['root'], removeParents: [poolRootId] });
+    await runIncrementalSync(accountId);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/docs/current']);
+    assert.deepEqual(listLocalFolderPaths(), ['/docs']);
+  });
+
+  for (const scenario of ['cold', 'delta', 'removed', 'drained'] as const) {
+    it(`preserves a local rename during orphan PATCH in ${scenario} sync`, async () => {
+      const accountId = 'acc-patch';
+      const { handle, poolRootId } = registerPoolAccount(accountId, 'patch@example.com');
+      const appProperties = { tsubasa_managed: 'true' };
+      const target = fakeDrive.seedFile(handle.email, {
+        name: 'a.txt', parents: [poolRootId], content: 'a', appProperties,
+      });
+      await runColdReconciliation(accountId);
+      const token = getAccountSyncState(accountId).last_sync_token;
+      if (scenario === 'removed') {
+        fakeDrive.deleteFile(handle.email, target.id);
+      } else {
+        fakeDrive.mutateFile(handle.email, target.id, { content: 'external' });
+      }
+      const orphan = fakeDrive.seedFile(handle.email, {
+        name: 'escaped', parents: ['root'], content: 'orphan', appProperties,
+      });
+      const barrier = fakeDrive.addBarrier({
+        method: 'PATCH', pathPrefix: `/drive/v3/files/${orphan.id}`, once: true,
+      });
+      const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+      stopOutboxWorker();
+      const sync = scenario === 'cold' ? runColdReconciliation(accountId) : runIncrementalSync(accountId);
+      try {
+        await fakeDrive.waitForBarrierHit(barrier);
+        await renameItem('file', target.id, 'local.txt');
+        if (scenario === 'drained') {
+          startOutboxWorker();
+          assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+        }
+      } finally {
+        stopOutboxWorker();
+        fakeDrive.releaseBarrier(barrier);
+        await sync;
+      }
+      assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/local.txt']);
+      assert.equal(getAccountSyncState(accountId).last_sync_token, token);
+    });
+  }
+
   it('holds back lastSyncToken when outbox suppresses a driveFileId so concurrent external edits replay after drain', async () => {
     const { handle, poolRootId } = registerPoolAccount('acc-outbox-sync', 'outboxsync@example.com');
 
@@ -880,6 +1086,12 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     // Pending-stamp file was excluded from orphan clearing; true outside-pool orphan was stripped.
     assert.equal(fakeDrive.getFile(pendingStampFile.id)?.appProperties.tsubasa_managed, 'true');
     assert.equal(fakeDrive.getFile(trueOrphan.id)?.appProperties.tsubasa_managed, undefined);
+
+    clearRemoteFolderCache(poolRootId);
+    fakeDrive.deleteFile(handle.email, remoteUploaded.parents[0]);
+    await runIncrementalSync('acc-barrier');
+    assert.deepEqual(listLocalFolderPaths(), ['/existing']);
+    assert.deepEqual(listLocalFiles().map((f) => f.virtual_path), ['/existing/old.txt']);
   });
 
   it('prevents stale-ID reverse eviction and generation-bump duplicate remote folder creation in mirror.ts', async () => {

@@ -94,6 +94,10 @@ function prepareRenameStatements() {
     updateAccountIdAndEmail: sqlite.prepare('UPDATE accounts SET id = ?, email = ? WHERE id = ?'),
     deleteAccountById: sqlite.prepare('DELETE FROM accounts WHERE id = ?'),
     updateFilesAccount: sqlite.prepare('UPDATE files SET account_id = ? WHERE account_id = ?'),
+    updateDriveFolderPathsAccount: sqlite.prepare(
+      'UPDATE OR IGNORE drive_folder_paths SET account_id = ? WHERE account_id = ?'
+    ),
+    deleteMergedDriveFolderPaths: sqlite.prepare('DELETE FROM drive_folder_paths WHERE account_id = ?'),
     updateTransferLogsAccount: sqlite.prepare('UPDATE transfer_logs SET account_id = ? WHERE account_id = ?'),
     updateShareLinksAccount: sqlite.prepare('UPDATE share_links SET account_id = ? WHERE account_id = ?'),
     deleteConflictingShareLinks: sqlite.prepare(
@@ -108,6 +112,11 @@ function prepareRenameStatements() {
     ),
     updatePendingDriveSyncAccount: sqlite.prepare('UPDATE pending_drive_sync SET account_id = ? WHERE account_id = ?'),
     updateDriveOutboxAccount: sqlite.prepare('UPDATE drive_outbox SET account_id = ? WHERE account_id = ?'),
+    updateReplacementTargetAccount: sqlite.prepare(`
+      UPDATE drive_outbox SET payload_json = json_set(payload_json, '$.conditionalTrash.accountId', ?)
+      WHERE op_type = 'file_rename'
+        AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conditionalTrash.accountId') END = ?
+    `),
     updateTransferJobsAccount: sqlite.prepare('UPDATE transfer_jobs SET account_id = ? WHERE account_id = ?'),
     updateTransferJobItemsSourceAccount: sqlite.prepare(
       'UPDATE transfer_job_items SET source_account_id = ? WHERE source_account_id = ?'
@@ -144,6 +153,7 @@ function prepareRenameStatements() {
     hasAnyChildRowsForAccount: sqlite.prepare(
       `SELECT 1 WHERE
          EXISTS (SELECT 1 FROM files WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM drive_folder_paths WHERE account_id = ?) OR
          EXISTS (SELECT 1 FROM transfer_logs WHERE account_id = ?) OR
          EXISTS (SELECT 1 FROM share_links WHERE account_id = ?) OR
          EXISTS (SELECT 1 FROM pending_drive_sync WHERE account_id = ?) OR
@@ -170,10 +180,13 @@ function reassignAccountRows(stmts: RenameStatements, oldId: string, targetId: s
   stmts.deleteConflictingPendingDriveSync.run(oldId, targetId);
   stmts.deleteConflictingTransferJobShares.run(oldId, targetId);
   const filesRes = stmts.updateFilesAccount.run(targetId, oldId);
+  stmts.updateDriveFolderPathsAccount.run(targetId, oldId);
+  stmts.deleteMergedDriveFolderPaths.run(oldId);
   stmts.updateTransferLogsAccount.run(targetId, oldId);
   stmts.updateShareLinksAccount.run(targetId, oldId);
   stmts.updatePendingDriveSyncAccount.run(targetId, oldId);
   stmts.updateDriveOutboxAccount.run(targetId, oldId);
+  stmts.updateReplacementTargetAccount.run(targetId, oldId);
   stmts.updateTransferJobsAccount.run(targetId, oldId);
   stmts.updateTransferJobItemsSourceAccount.run(targetId, oldId);
   stmts.updateTransferJobItemsTargetAccount.run(targetId, oldId);
@@ -233,6 +246,7 @@ export function renameAccountInDb(
         filesChanged = reassignAccountRows(stmts, oldId, targetAccount.id);
       } else {
         const hasChildRows = stmts.hasAnyChildRowsForAccount.get(
+          oldId,
           oldId,
           oldId,
           oldId,

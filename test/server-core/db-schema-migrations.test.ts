@@ -44,6 +44,7 @@ const APP_TABLES = [
   'transfer_jobs',
   'drive_outbox',
   'pending_drive_sync',
+  'drive_folder_paths',
   'share_links',
   'transfer_logs',
   'files',
@@ -283,6 +284,62 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
           }
         }
       }
+    });
+  });
+
+  describe('Drive folder path migration and ownership', () => {
+    it('upgrades version 7 without discarding sync progress or pending writes', () => {
+      env.sqlite.exec(`
+        DROP TRIGGER clear_retargeted_drive_folder_paths;
+        DROP TABLE drive_folder_paths;
+        PRAGMA user_version = 7;
+        INSERT INTO accounts (id, email, display_name, last_sync_token, root_folder_id)
+          VALUES ('acc', 'acc@example.com', 'Account', 'page-1', 'root');
+        INSERT INTO drive_outbox (id, account_id, op_type, payload_json)
+          VALUES ('op', 'acc', 'file_trash', '{"driveFileId":"remote"}');
+      `);
+      initMod.initializeDatabase();
+      assert.equal(env.sqlite.pragma('user_version', { simple: true }), initMod.CURRENT_SCHEMA_VERSION);
+      assert.equal(env.sqlite.prepare('SELECT last_sync_token FROM accounts').pluck().get(), 'page-1');
+      assert.equal(env.sqlite.prepare('SELECT payload_json FROM drive_outbox').pluck().get(), '{"driveFileId":"remote"}');
+      env.sqlite.prepare("INSERT INTO drive_folder_paths VALUES ('acc', 'root', 'folder', '/Docs')").run();
+      initMod.initializeDatabase();
+      assert.equal(env.sqlite.prepare('SELECT virtual_path FROM drive_folder_paths').pluck().get(), '/Docs');
+      env.sqlite.prepare("UPDATE accounts SET root_folder_id = 'other' WHERE id = 'acc'").run();
+      assert.equal(env.sqlite.prepare('SELECT count(*) FROM drive_folder_paths').pluck().get(), 0);
+    });
+
+    it('tracks folder IDs across case-sensitive subtree moves, account renames, merges and deletes', async () => {
+      const paths = await import('../../src/server/db/driveFolderPaths.js');
+      env.sqlite.exec(`
+        INSERT INTO accounts (id, email, display_name, root_folder_id)
+          VALUES ('a', 'a@example.com', 'A', 'r'), ('b', 'b@example.com', 'B', 'r');
+        INSERT INTO drive_outbox (id, account_id, op_type, payload_json)
+          VALUES ('replace', 'b', 'file_rename', '{"conditionalTrash":{"accountId":"a","driveFileId":"old"}}');
+      `);
+      paths.setDriveFolderPath('a', 'r', 'upper', '/Docs📁');
+      paths.setDriveFolderPath('a', 'r', 'nested', '/Docs📁/sub');
+      paths.setDriveFolderPath('a', 'r', 'lower', '/docs📁/sub');
+      paths.setDriveFolderPath('b', 'r', 'upper', '/Docs📁');
+      paths.moveDriveFolderSubtree('a', 'r', '/Docs📁', '/New');
+      dbMod.renameAccountInDb('a', 'renamed');
+      const replacement = env.sqlite.prepare(
+        "SELECT json_extract(payload_json, '$.conditionalTrash.accountId') FROM drive_outbox WHERE id = 'replace'"
+      ).pluck();
+      assert.equal(replacement.get(), 'renamed');
+      assert.equal(paths.getDriveFolderPath('renamed', 'r', 'upper'), '/New');
+      assert.equal(paths.getDriveFolderPath('renamed', 'r', 'nested'), '/New/sub');
+      assert.equal(paths.getDriveFolderPath('renamed', 'r', 'lower'), '/docs📁/sub');
+      assert.equal(paths.getDriveFolderPath('b', 'r', 'upper'), '/Docs📁');
+      paths.removeDriveFolderSubtree('renamed', 'r', '/New/sub');
+      dbMod.renameAccountInDb('renamed', 'b');
+      assert.equal(replacement.get(), 'b');
+      assert.equal(paths.getDriveFolderPath('b', 'r', 'upper'), '/Docs📁');
+      assert.equal(paths.getDriveFolderPath('b', 'r', 'nested'), undefined);
+      assert.equal(paths.getDriveFolderPath('b', 'r', 'lower'), '/docs📁/sub');
+      env.sqlite.prepare("DELETE FROM accounts WHERE id = 'b'").run();
+      assert.equal(env.sqlite.prepare('SELECT count(*) FROM drive_folder_paths').pluck().get(), 0);
+      assert.deepEqual(env.sqlite.pragma('foreign_key_check'), []);
     });
   });
 

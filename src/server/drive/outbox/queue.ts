@@ -30,11 +30,24 @@ export interface FileMoveOutboxPayload {
   sourceFolder?: string;
 }
 
+export interface ConditionalTrashOutboxPayload {
+  accountId: string;
+  poolId: number;
+  fileId: string;
+  driveFileId: string;
+  virtualPath: string;
+  expectedName?: string;
+  expectedParents?: string[];
+}
+
 export interface FileRenameOutboxPayload {
   fileId: string;
   driveFileId: string;
   newName: string;
   newVirtualPath: string;
+  checksum?: string | null;
+  strict?: boolean;
+  conditionalTrash?: ConditionalTrashOutboxPayload;
 }
 
 export interface FileTrashOutboxPayload {
@@ -43,6 +56,9 @@ export interface FileTrashOutboxPayload {
   clearAppProperties?: boolean;
   virtualPath?: string;
   sourceFolder?: string;
+  expectedName?: string;
+  expectedParents?: string[];
+  requireUnindexed?: boolean;
 }
 
 export interface FileRestoreOutboxPayload {
@@ -232,20 +248,20 @@ type SqliteStmt = Database.Statement;
 
 let cachedStmts: {
   insert: SqliteStmt;
-  resetProcessing: SqliteStmt;
   selectReadyAccounts: SqliteStmt;
   selectActiveForAccount: SqliteStmt;
   markProcessing: SqliteStmt;
   deleteById: SqliteStmt;
   markFailed: SqliteStmt;
   markDead: SqliteStmt;
-  selectMinNextRetryAt: SqliteStmt;
   countActiveForAccount: SqliteStmt;
   countDeadForAccount: SqliteStmt;
   selectActiveFailedSummaryForAccount: SqliteStmt;
   selectFileVirtualPath: SqliteStmt;
   selectPendingDeleteDriveIds: SqliteStmt;
   selectPendingDriveRows: SqliteStmt;
+  selectConditionalTrashOutboxRows: SqliteStmt;
+  selectPendingSyncDeadlines: SqliteStmt;
   selectPendingFolderOutboxRows: SqliteStmt;
   selectStatusCounts: SqliteStmt;
   selectRecentFailures: SqliteStmt;
@@ -255,7 +271,6 @@ let cachedStmts: {
   selectDuePendingDriveSync: SqliteStmt;
   selectPendingDriveSyncIdsForAccount: SqliteStmt;
   markPendingDriveSyncFailed: SqliteStmt;
-  selectMinPendingDriveSyncRetryAt: SqliteStmt;
   selectActiveFileByDriveId: SqliteStmt;
   hasPendingOutboxForDriveFile: SqliteStmt;
   selectPendingDriveSyncCounts: SqliteStmt;
@@ -275,16 +290,13 @@ export function getStmts() {
         status, attempts, next_retry_at, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, 0, unixepoch(), unixepoch())`
     ),
-    resetProcessing: sqlite.prepare(
-      `UPDATE drive_outbox SET status = 'pending', updated_at = unixepoch() WHERE status = 'processing'`
-    ),
     selectReadyAccounts: sqlite.prepare(
       `SELECT DISTINCT account_id FROM drive_outbox
        WHERE status IN ('pending', 'failed') AND next_retry_at <= ?`
     ),
     selectActiveForAccount: sqlite.prepare(
       `SELECT * FROM drive_outbox
-       WHERE account_id = ? AND status IN ('pending', 'processing', 'failed')
+       WHERE account_id = ? AND status IN ('pending', 'processing', 'failed', 'dead')
        ORDER BY created_at ASC, rowid ASC`
     ),
     markProcessing: sqlite.prepare(
@@ -300,9 +312,6 @@ export function getStmts() {
       `UPDATE drive_outbox
        SET status = 'dead', attempts = ?, last_error = ?, updated_at = unixepoch()
        WHERE id = ?`
-    ),
-    selectMinNextRetryAt: sqlite.prepare(
-      `SELECT MIN(next_retry_at) AS min_retry FROM drive_outbox WHERE status = 'failed'`
     ),
     countActiveForAccount: sqlite.prepare(
       `SELECT COUNT(*) AS cnt FROM drive_outbox WHERE account_id = ? AND status IN ('pending', 'processing', 'failed')`
@@ -323,15 +332,23 @@ export function getStmts() {
     selectPendingDeleteDriveIds: sqlite.prepare(
       `SELECT drive_file_id FROM drive_outbox
        WHERE account_id = ? AND op_type = 'file_delete'
-         AND status IN ('pending', 'processing', 'failed') AND drive_file_id IS NOT NULL`
+         AND status IN ('pending', 'processing', 'failed', 'dead') AND drive_file_id IS NOT NULL`
     ),
     selectPendingDriveRows: sqlite.prepare(
       `SELECT op_type, drive_file_id, payload_json FROM drive_outbox
-       WHERE account_id = ? AND status IN ('pending', 'processing', 'failed')`
+       WHERE account_id = ? AND status IN ('pending', 'processing', 'failed', 'dead')`
+    ),
+    selectConditionalTrashOutboxRows: sqlite.prepare(
+      `SELECT payload_json FROM drive_outbox
+       WHERE op_type = 'file_rename' AND status IN ('pending', 'processing', 'failed', 'dead')
+         AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conditionalTrash.accountId') END = ?`
+    ),
+    selectPendingSyncDeadlines: sqlite.prepare(
+      'SELECT account_id, drive_file_id, next_retry_at FROM pending_drive_sync WHERE attempts < ?'
     ),
     selectPendingFolderOutboxRows: sqlite.prepare(
       `SELECT op_type, payload_json FROM drive_outbox
-       WHERE status IN ('pending', 'processing', 'failed')
+       WHERE status IN ('pending', 'processing', 'failed', 'dead')
          AND op_type IN (
            'folder_trash_account',
            'folder_prune_account',
@@ -380,11 +397,6 @@ export function getStmts() {
        SET attempts = ?, last_error = ?, next_retry_at = ?
        WHERE account_id = ? AND drive_file_id = ?`
     ),
-    selectMinPendingDriveSyncRetryAt: sqlite.prepare(
-      `SELECT MIN(next_retry_at) AS min_retry
-       FROM pending_drive_sync
-       WHERE attempts < ? AND next_retry_at > 0`
-    ),
     selectActiveFileByDriveId: sqlite.prepare(
       `SELECT id, virtual_path
        FROM files
@@ -394,7 +406,7 @@ export function getStmts() {
     hasPendingOutboxForDriveFile: sqlite.prepare(
       `SELECT 1
        FROM drive_outbox
-       WHERE account_id = ? AND drive_file_id = ? AND status IN ('pending', 'processing', 'failed')
+       WHERE account_id = ? AND drive_file_id = ? AND status IN ('pending', 'processing', 'failed', 'dead')
        LIMIT 1`
     ),
     selectPendingDriveSyncCounts: sqlite.prepare(
@@ -413,13 +425,56 @@ export function getStmts() {
        LIMIT 50`
     ),
     selectAllActiveOutboxRows: sqlite.prepare(
-      `SELECT * FROM drive_outbox
-       WHERE status IN ('pending', 'processing', 'failed')
+      `SELECT rowid AS queue_rowid, * FROM drive_outbox
+       WHERE status IN ('pending', 'processing', 'failed', 'dead')
        ORDER BY account_id ASC, created_at ASC, rowid ASC`
     ),
   };
 
   return cachedStmts;
+}
+
+const enqueueObservers = new Set<(entry: EnqueueOutboxEntry) => void>();
+
+export function observeOutboxEnqueues(
+  poolId: number,
+  accountId: string,
+  driveIds: Set<string>,
+  suppressedFolders: Set<string>
+): () => void {
+  const observe = (entry: EnqueueOutboxEntry) => {
+    if (entry.accountId === accountId) {
+      if (entry.driveFileId) driveIds.add(entry.driveFileId);
+      addPendingDriveIds(driveIds, entry.opType, entry.payload);
+    }
+    if (entry.opType === 'file_rename') {
+      addConditionalTrashId(driveIds, accountId, entry.payload);
+    }
+    if (entry.poolId === poolId || entry.accountId === accountId) {
+      addSuppressedFolderPrefixes(suppressedFolders, entry.opType, entry.payload);
+    }
+  };
+  enqueueObservers.add(observe);
+  return () => enqueueObservers.delete(observe);
+}
+
+const inlineOutboxIds = new Set<string>();
+
+export function claimInlineOutboxEntries(ids: string[]): void {
+  for (const id of ids) inlineOutboxIds.add(id);
+}
+
+export function releaseInlineOutboxEntries(ids: string[]): void {
+  for (const id of ids) inlineOutboxIds.delete(id);
+  scheduleDrainTrigger?.(0);
+}
+
+export function resetUnownedOutboxProcessing(): void {
+  const rows = sqlite.prepare("SELECT id FROM drive_outbox WHERE status = 'processing'").all() as Array<{ id: string }>;
+  const reset = sqlite.prepare("UPDATE drive_outbox SET status = 'pending', updated_at = unixepoch() WHERE id = ?");
+  for (const row of rows) {
+    if (!inlineOutboxIds.has(row.id)) reset.run(row.id);
+  }
 }
 
 const accountDrainWaiters = new Map<string, Array<() => void>>();
@@ -485,6 +540,12 @@ export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
             addNormalizedFolderTarget(folderPaths, fileObj.destFolder);
           }
         }
+      }
+
+      if (row.op_type === 'file_rename' && payload.conditionalTrash && typeof payload.conditionalTrash === 'object') {
+        const trash = payload.conditionalTrash as Record<string, unknown>;
+        if (typeof trash.driveFileId === 'string') driveIds.add(trash.driveFileId);
+        addNormalizedParentFolderTarget(folderPaths, trash.virtualPath);
       }
 
       switch (row.op_type) {
@@ -635,6 +696,62 @@ export function selectNextReadyForAccount(accountId: string, now: number): Outbo
   return undefined;
 }
 
+export function getNextActionableRetryAt(minRowId?: number): number | null {
+  const rows = getStmts().selectAllActiveOutboxRows.all() as Array<OutboxRow & { queue_rowid: number }>;
+  type Prerequisite = { targets: OutboxTargets; deadline: number | null };
+  const previousByAccount = new Map<string, Prerequisite[]>();
+  const prerequisitesByAccount = new Map<string, Map<string, number | null>>();
+  let nextRetryAt: number | null = null;
+  const includeDeadline = (deadline: number | null) => {
+    if (deadline !== null) {
+      nextRetryAt = nextRetryAt === null ? deadline : Math.min(nextRetryAt, deadline);
+    }
+  };
+  const addDrivePrerequisite = (accountId: string, driveFileId: string, deadline: number | null) => {
+    const byDriveId = prerequisitesByAccount.get(accountId) ?? new Map<string, number | null>();
+    const previous = byDriveId.get(driveFileId);
+    byDriveId.set(driveFileId, previous === undefined ? deadline
+      : previous === null || deadline === null ? null : Math.min(previous, deadline));
+    prerequisitesByAccount.set(accountId, byDriveId);
+  };
+  for (const row of rows) {
+    const previous = previousByAccount.get(row.account_id) ?? [];
+    const targets = extractOutboxTargets(row);
+    let deadline: number | null = null;
+    if (row.status === 'pending' || row.status === 'failed') {
+      deadline = row.next_retry_at;
+      let hasPrerequisite = false;
+      for (const prerequisite of previous) {
+        if (!targetsOverlap(prerequisite.targets, targets)) continue;
+        if (minRowId === undefined || prerequisite.deadline === null) {
+          deadline = null;
+          break;
+        }
+        deadline = hasPrerequisite ? Math.min(deadline, prerequisite.deadline) : prerequisite.deadline;
+        hasPrerequisite = true;
+      }
+    }
+    if (minRowId === undefined || row.queue_rowid > minRowId) includeDeadline(deadline);
+    previous.push({ targets, deadline });
+    previousByAccount.set(row.account_id, previous);
+    for (const id of targets.driveIds) addDrivePrerequisite(row.account_id, id, deadline);
+    if (row.op_type === 'file_rename') {
+      try {
+        const payload = JSON.parse(row.payload_json) as FileRenameOutboxPayload;
+        const trash = payload.conditionalTrash;
+        if (trash) addDrivePrerequisite(trash.accountId, trash.driveFileId, deadline);
+      } catch {
+      }
+    }
+  }
+  const pendingSync = getStmts().selectPendingSyncDeadlines.all(MAX_OUTBOX_ATTEMPTS) as Array<{ account_id: string; drive_file_id: string; next_retry_at: number }>;
+  for (const row of pendingSync) {
+    const prerequisite = prerequisitesByAccount.get(row.account_id)?.get(row.drive_file_id);
+    includeDeadline(prerequisite === undefined ? row.next_retry_at : prerequisite);
+  }
+  return nextRetryAt;
+}
+
 export function notifyAccountDrainWaitersIfIdle(accountId: string): void {
   const waiters = accountDrainWaiters.get(accountId);
   if (!waiters || waiters.length === 0) {
@@ -668,8 +785,8 @@ export function insertOutboxEntries(entries: EnqueueOutboxEntry[]): string[] {
       JSON.stringify(entry.payload)
     );
     ids.push(id);
+    for (const observe of enqueueObservers) observe(entry);
   }
-
   return ids;
 }
 
@@ -810,6 +927,7 @@ export async function drainOutboxForAccount(accountId: string, timeoutMs = 60_00
     }
 
     if (!selectNextReadyForAccount(accountId, Date.now())) {
+      assertNoDeadForAccount(accountId);
       const failedSummary = stmts.selectActiveFailedSummaryForAccount.get(accountId) as
         | { attempts: number; next_retry_at: number; last_error: string | null }
         | undefined;
@@ -847,6 +965,28 @@ export function getPendingOutboxDeleteDriveIds(accountId: string): Set<string> {
   return ids;
 }
 
+function addPendingDriveIds(ids: Set<string>, opType: DriveOutboxOpType, payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return;
+  const { driveFileId, files } = payload as { driveFileId?: string; files?: Array<{ driveFileId?: string }> };
+  if (typeof driveFileId === 'string' && driveFileId) ids.add(driveFileId);
+  if (!Array.isArray(files)) return;
+  if (
+    opType === 'folder_rename_account' ||
+    opType === 'folder_move_account' ||
+    opType === 'folder_merge_account' ||
+    opType === 'folder_trash_account'
+  ) {
+    for (const file of files) {
+      if (typeof file?.driveFileId === 'string' && file.driveFileId) ids.add(file.driveFileId);
+    }
+  }
+}
+
+function addConditionalTrashId(ids: Set<string>, accountId: string, payload: unknown): void {
+  const trash = (payload as FileRenameOutboxPayload | null)?.conditionalTrash;
+  if (trash?.accountId === accountId && trash.driveFileId) ids.add(trash.driveFileId);
+}
+
 export function getPendingOutboxDriveIds(accountId: string): Set<string> {
   const rows = getStmts().selectPendingDriveRows.all(accountId) as Array<{
     op_type: DriveOutboxOpType;
@@ -860,31 +1000,17 @@ export function getPendingOutboxDriveIds(accountId: string): Set<string> {
       ids.add(row.drive_file_id);
     }
     try {
-      const parsed = JSON.parse(row.payload_json) as {
-        driveFileId?: string;
-        files?: Array<{ driveFileId?: string }>;
-      };
-      if (parsed && typeof parsed === 'object') {
-        if (typeof parsed.driveFileId === 'string' && parsed.driveFileId) {
-          ids.add(parsed.driveFileId);
-        }
-        if (
-          row.op_type === 'folder_rename_account' ||
-          row.op_type === 'folder_move_account' ||
-          row.op_type === 'folder_merge_account' ||
-          row.op_type === 'folder_trash_account'
-        ) {
-          for (const f of parsed.files || []) {
-            if (f.driveFileId) {
-              ids.add(f.driveFileId);
-            }
-          }
-        }
-      }
+      addPendingDriveIds(ids, row.op_type, JSON.parse(row.payload_json));
     } catch {
     }
   }
 
+  for (const row of getStmts().selectConditionalTrashOutboxRows.all(accountId) as Array<{ payload_json: string }>) {
+    try {
+      addConditionalTrashId(ids, accountId, JSON.parse(row.payload_json));
+    } catch {
+    }
+  }
   return ids;
 }
 
@@ -895,6 +1021,30 @@ function addSuppressedFolderPrefix(target: Set<string>, rawPath: unknown): void 
   const normalized = normalizeFolderPath(rawPath);
   if (normalized !== '/') {
     target.add(normalized);
+  }
+}
+
+function addSuppressedFolderPrefixes(
+  suppressed: Set<string>, opType: DriveOutboxOpType, rawPayload: unknown
+): void {
+  if (!rawPayload || typeof rawPayload !== 'object') return;
+  const payload = rawPayload as Record<string, unknown>;
+  switch (opType) {
+    case 'folder_trash_account':
+      addSuppressedFolderPrefix(suppressed, payload.normPath);
+      break;
+    case 'folder_move_account':
+    case 'folder_rename_account':
+      addSuppressedFolderPrefix(suppressed, payload.oldFolderPath);
+      break;
+    case 'folder_merge_account':
+    case 'folder_prune_account':
+      if (Array.isArray(payload.sourceFolderPathsToPrune)) {
+        for (const p of payload.sourceFolderPathsToPrune) {
+          addSuppressedFolderPrefix(suppressed, p);
+        }
+      }
+      break;
   }
 }
 
@@ -911,27 +1061,7 @@ export function getPendingOutboxSuppressedFolderPaths(
   const suppressed = new Set<string>();
   for (const row of rows) {
     try {
-      const payload = JSON.parse(row.payload_json) as Record<string, unknown> | null;
-      if (!payload || typeof payload !== 'object') {
-        continue;
-      }
-      switch (row.op_type) {
-        case 'folder_trash_account':
-          addSuppressedFolderPrefix(suppressed, payload.normPath);
-          break;
-        case 'folder_move_account':
-        case 'folder_rename_account':
-          addSuppressedFolderPrefix(suppressed, payload.oldFolderPath);
-          break;
-        case 'folder_merge_account':
-        case 'folder_prune_account':
-          if (Array.isArray(payload.sourceFolderPathsToPrune)) {
-            for (const p of payload.sourceFolderPathsToPrune) {
-              addSuppressedFolderPrefix(suppressed, p);
-            }
-          }
-          break;
-      }
+      addSuppressedFolderPrefixes(suppressed, row.op_type, JSON.parse(row.payload_json));
     } catch {
     }
   }
@@ -969,6 +1099,8 @@ export function resetOutboxQueueStateForTests(): void {
     }
   }
   accountDrainWaiters.clear();
+  inlineOutboxIds.clear();
+  enqueueObservers.clear();
   cachedStmts = null;
 }
 
@@ -1224,6 +1356,7 @@ export function deleteOutboxEntry(id: string, force: boolean): DeleteOutboxEntry
   }
 
   getStmts().deleteById.run(id);
+  scheduleDrainTrigger?.(0);
   return {
     outcome: 'deleted',
     id: existing.id,
@@ -1237,7 +1370,7 @@ export function purgeOutboxEntries(options: {
   accountId?: string;
 }): { deletedCount: number; droppedPendingCount: number } {
   const { force, accountId } = options;
-  return sqlite
+  const result = sqlite
     .transaction(() => {
       const statuses: OutboxStatus[] = force ? ['dead', 'failed', 'pending'] : ['dead', 'failed'];
       const placeholders = statuses.map(() => '?').join(', ');
@@ -1271,4 +1404,6 @@ export function purgeOutboxEntries(options: {
       };
     })
     .immediate();
+  if (result.deletedCount > 0) scheduleDrainTrigger?.(0);
+  return result;
 }

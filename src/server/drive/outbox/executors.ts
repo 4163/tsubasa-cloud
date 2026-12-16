@@ -1,5 +1,11 @@
 import path from 'node:path';
 import type { drive_v3 } from 'googleapis';
+import { sqlite } from '../../db/index.js';
+import {
+  deleteDriveFolderPath,
+  moveDriveFolderSubtree,
+  removeDriveFolderSubtree,
+} from '../../db/driveFolderPaths.js';
 import {
   getDriveClient,
   markAccountQuotaDecreased,
@@ -14,6 +20,9 @@ import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from '../core/mir
 import { normalizeFolderPath } from '../core/pathHelpers.js';
 import {
   getStmts,
+  insertOutboxEntries,
+  claimInlineOutboxEntries,
+  releaseInlineOutboxEntries,
   ITEM_BATCH_CONCURRENCY,
   type ClearShareAccountOutboxPayload,
   type FileDeleteOutboxPayload,
@@ -134,6 +143,7 @@ async function partitionDuplicateRemoteFolders(
 
 async function pruneEmptyRemoteFolders(
   drive: ReturnType<typeof getDriveClient>,
+  accountId: string,
   rootFolderId: string,
   sourceFolderPathsToPrune: string[],
   excludePaths?: Iterable<string>
@@ -185,6 +195,7 @@ async function pruneEmptyRemoteFolders(
           continue;
         }
         await trashDriveFileIgnoreNotFound(drive, remoteFolderId);
+        deleteDriveFolderPath(accountId, rootFolderId, remoteFolderId);
       }
     }
   } finally {
@@ -245,21 +256,101 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
               name: p.newName,
               appProperties: buildTsubasaAppProperties({
                 virtualId: p.fileId,
+                ...('checksum' in p ? { checksum: p.checksum } : {}),
               }),
             },
             supportsAllDrives: false,
           })
         );
       } catch (err) {
-        if (isDriveNotFoundError(err)) return;
+        if (!p.strict && isDriveNotFoundError(err)) return;
         throw err;
+      }
+      if (p.conditionalTrash && sqlite.open) {
+        let trashId = '';
+        sqlite.transaction(() => {
+          const persisted = sqlite.prepare('SELECT payload_json FROM drive_outbox WHERE id = ?').pluck()
+            .get(row.id) as string | undefined;
+          if (!persisted) return;
+          const { conditionalTrash: target, ...completedPayload } = JSON.parse(persisted) as FileRenameOutboxPayload;
+          if (!target) return;
+          [trashId] = insertOutboxEntries([{
+            accountId: target.accountId,
+            poolId: target.poolId,
+            opType: 'file_trash',
+            driveFileId: target.driveFileId,
+            payload: {
+              fileId: target.fileId,
+              driveFileId: target.driveFileId,
+              virtualPath: target.virtualPath,
+              clearAppProperties: true,
+              expectedName: target.expectedName,
+              expectedParents: target.expectedParents,
+              requireUnindexed: true,
+            },
+          }]);
+          sqlite.prepare('UPDATE drive_outbox SET payload_json = ? WHERE id = ?')
+            .run(JSON.stringify(completedPayload), row.id);
+          getStmts().markProcessing.run(trashId);
+        }).immediate();
+        if (!trashId) return;
+        claimInlineOutboxEntries([trashId]);
+        try {
+          const trashRow = sqlite.prepare('SELECT * FROM drive_outbox WHERE id = ?').get(trashId) as OutboxRow;
+          await executeOutboxItem(trashRow);
+          if (sqlite.open) getStmts().deleteById.run(trashId);
+        } catch (err) {
+          console.warn(`Failed to trash replaced Drive file ${p.conditionalTrash.driveFileId}:`, err);
+          if (sqlite.open) {
+            sqlite.prepare("UPDATE drive_outbox SET status = 'pending' WHERE id = ?").run(trashId);
+          }
+        } finally {
+          releaseInlineOutboxEntries([trashId]);
+        }
       }
       return;
     }
 
     case 'file_trash': {
       const p = payload as FileTrashOutboxPayload;
-      await trashDriveFileIgnoreNotFound(drive, p.driveFileId, Boolean(p.clearAppProperties));
+      if (p.expectedName !== undefined || p.expectedParents !== undefined || p.requireUnindexed) {
+        try {
+          await withDriveRetry(async () => {
+            if (p.expectedName !== undefined || p.expectedParents !== undefined) {
+              const current = await drive.files.get({
+                fileId: p.driveFileId,
+                fields: 'id, name, parents, trashed',
+                supportsAllDrives: false,
+              });
+              if (current.data.trashed) return;
+              if (
+                current.data.id !== p.driveFileId ||
+                current.data.name !== p.expectedName ||
+                JSON.stringify([...(current.data.parents ?? [])].sort()) !== JSON.stringify([...(p.expectedParents ?? [])].sort())
+              ) {
+                throw new Error(`Replaced Drive file ${p.driveFileId} changed before trash`);
+              }
+            }
+            if (p.requireUnindexed && sqlite.prepare(
+              'SELECT 1 FROM files WHERE account_id = ? AND drive_file_id = ? AND is_trashed = 0 LIMIT 1'
+            ).get(row.account_id, p.driveFileId)) {
+              throw new Error(`Replaced Drive file ${p.driveFileId} was indexed again before trash`);
+            }
+            await drive.files.update({
+              fileId: p.driveFileId,
+              requestBody: {
+                trashed: true,
+                ...(p.clearAppProperties ? { appProperties: getClearedAppPropertiesRequest() } : {}),
+              },
+              supportsAllDrives: false,
+            }, { retry: false });
+          });
+        } catch (err) {
+          if (!isDriveNotFoundError(err)) throw err;
+        }
+      } else {
+        await trashDriveFileIgnoreNotFound(drive, p.driveFileId, Boolean(p.clearAppProperties));
+      }
       return;
     }
 
@@ -355,7 +446,9 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
 
         await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
           await trashDriveFileIgnoreNotFound(drive, duplicateId);
+          deleteDriveFolderPath(row.account_id, rootFolderId, duplicateId);
         });
+        moveDriveFolderSubtree(row.account_id, rootFolderId, oldFolderPath, normalizeFolderPath(p.newFolderPath));
       } finally {
         clearRemoteFolderCache(rootFolderId);
       }
@@ -409,7 +502,9 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
 
         await runBoundedConcurrency(emptyDuplicateIds, ITEM_BATCH_CONCURRENCY, async (duplicateId) => {
           await trashDriveFileIgnoreNotFound(drive, duplicateId);
+          deleteDriveFolderPath(row.account_id, rootFolderId, duplicateId);
         });
+        moveDriveFolderSubtree(row.account_id, rootFolderId, oldFolderPath, normalizeFolderPath(p.newFolderPath));
       } finally {
         clearRemoteFolderCache(rootFolderId);
       }
@@ -461,7 +556,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       }
 
       if (p.sourceFolderPathsToPrune.length > 0) {
-        await pruneEmptyRemoteFolders(drive, rootFolderId, p.sourceFolderPathsToPrune, p.ensuredFolderPaths);
+        await pruneEmptyRemoteFolders(drive, row.account_id, rootFolderId, p.sourceFolderPathsToPrune, p.ensuredFolderPaths);
       }
       return;
     }
@@ -488,6 +583,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
         await runBoundedConcurrency(Array.from(folderIdsToTrash), ITEM_BATCH_CONCURRENCY, async (folderId) => {
           await trashDriveFileIgnoreNotFound(drive, folderId);
         });
+        removeDriveFolderSubtree(row.account_id, rootFolderId, normPath);
       } finally {
         clearRemoteFolderCache(rootFolderId);
       }
@@ -498,7 +594,7 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       const p = payload as FolderPruneAccountOutboxPayload;
       if (p.sourceFolderPathsToPrune.length > 0) {
         const rootFolderId = await getAccountRootFolderId(row.account_id);
-        await pruneEmptyRemoteFolders(drive, rootFolderId, p.sourceFolderPathsToPrune);
+        await pruneEmptyRemoteFolders(drive, row.account_id, rootFolderId, p.sourceFolderPathsToPrune);
       }
       return;
     }

@@ -2,6 +2,13 @@ import type Database from 'better-sqlite3';
 import type { drive_v3 } from 'googleapis';
 import { eq, and } from 'drizzle-orm';
 import { db, sqlite, bumpPoolRevision } from '../../db/index.js';
+import {
+  deleteDriveFolderPath,
+  getDriveFolderPath,
+  getDriveFolderPaths,
+  setDriveFolderPath,
+} from '../../db/driveFolderPaths.js';
+import { watchLocalWrites } from './localWrites.js';
 import { accounts, files } from '../../db/schema.js';
 import { MAX_SINGLE_FILE_BYTES } from '../../storage/index.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
@@ -28,9 +35,6 @@ import {
 } from '../core/localIndex.js';
 import {
   getPendingDriveSyncDriveIds,
-  getPendingOutboxDeleteDriveIds,
-  getPendingOutboxDriveIds,
-  getPendingOutboxSuppressedFolderPaths,
   isFolderPathSuppressed,
 } from '../outbox/queue.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
@@ -180,6 +184,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
 
   await db.update(accounts).set({ syncState: 'syncing' }).where(eq(accounts.id, accountId));
 
+  let writes: ReturnType<typeof watchLocalWrites> | undefined;
   try {
     const accountRecord = await db.query.accounts.findFirst({
       where: eq(accounts.id, accountId),
@@ -189,6 +194,11 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       throw new Error(`Account ${accountId} does not have a registered root folder`);
     }
 
+    const rootFolderId = accountRecord.rootFolderId;
+    const poolId = accountRecord.poolId ?? 1;
+    writes = watchLocalWrites(poolId, accountId);
+    const { suppressedFolders, pendingOutboxDriveIds, refresh } = writes;
+    const previousFolderPaths = getDriveFolderPaths(accountId, rootFolderId);
     const tokenRes = await withDriveRetry(() =>
       drive.changes.getStartPageToken({
         supportsAllDrives: false,
@@ -199,14 +209,17 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       throw new Error(`Drive did not return a startPageToken for account ${accountId}`);
     }
 
-    const poolId = accountRecord.poolId ?? 1;
     // Capture outbox, pending stamp, and local file state before Drive calls so ops and uploads
     // that complete mid-crawl are neither pruned nor stripped as false orphans.
-    const suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
-    const pendingOutboxDeleteIdsBefore = getPendingOutboxDeleteDriveIds(accountId);
-    const pendingOutboxDriveIdsBefore = getPendingOutboxDriveIds(accountId);
-    const pendingAppPropertyDriveIdsBefore = new Set<string>(pendingAppPropertyDriveIds);
-    const pendingDbDriveIdsBefore = getPendingDriveSyncDriveIds(accountId);
+    const pendingAppPropertyIds = new Set(pendingAppPropertyDriveIds);
+    const pendingDbDriveIds = getPendingDriveSyncDriveIds(accountId);
+    const refreshGuards = () => {
+      refresh();
+      for (const id of pendingAppPropertyDriveIds) pendingAppPropertyIds.add(id);
+      for (const id of getPendingDriveSyncDriveIds(accountId)) pendingDbDriveIds.add(id);
+    };
+    const protectedFile = (id: string) =>
+      pendingOutboxDriveIds.has(id) || pendingAppPropertyIds.has(id) || pendingDbDriveIds.has(id);
     const localAccountFilesBefore = await db.query.files.findMany({
       where: and(eq(files.accountId, accountId), eq(files.poolId, poolId)),
     });
@@ -330,26 +343,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       }
     }
 
-    const pendingDbDriveIds = new Set<string>([
-      ...pendingDbDriveIdsBefore,
-      ...getPendingDriveSyncDriveIds(accountId),
-    ]);
-    const pendingAppPropertyIds = new Set<string>([
-      ...pendingAppPropertyDriveIdsBefore,
-      ...pendingAppPropertyDriveIds,
-    ]);
-    const pendingOutboxDeleteIds = new Set<string>([
-      ...pendingOutboxDeleteIdsBefore,
-      ...getPendingOutboxDeleteDriveIds(accountId),
-    ]);
-    const pendingOutboxDriveIds = new Set<string>([
-      ...pendingOutboxDriveIdsBefore,
-      ...getPendingOutboxDriveIds(accountId),
-    ]);
-    const suppressedFolders = new Set<string>([
-      ...suppressedFoldersBefore,
-      ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
-    ]);
+    refreshGuards();
 
     const orphanDriveIds: string[] = [];
     if (candidateOrphans.length > 0) {
@@ -362,13 +356,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         if (seenCandidateIds.has(candidate.id)) continue;
         seenCandidateIds.add(candidate.id);
 
-        if (
-          discoveredDriveIds.has(candidate.id) ||
-          pendingOutboxDriveIds.has(candidate.id) ||
-          pendingOutboxDeleteIds.has(candidate.id) ||
-          pendingAppPropertyIds.has(candidate.id) ||
-          pendingDbDriveIds.has(candidate.id)
-        ) {
+        if (discoveredDriveIds.has(candidate.id) || protectedFile(candidate.id)) {
           continue;
         }
 
@@ -393,7 +381,10 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       }
     }
 
-    await clearOrphanAppProperties(drive, orphanDriveIds);
+    if (orphanDriveIds.length > 0) {
+      refreshGuards();
+      await clearOrphanAppProperties(drive, orphanDriveIds.filter((id) => !protectedFile(id)));
+    }
 
     let indexedCount = 0;
     let conflictsDetected = 0;
@@ -407,12 +398,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       indexedFolderPaths.clear();
 
       for (const lf of localAccountFilesBefore) {
-        if (
-          !discoveredDriveIds.has(lf.driveFileId) &&
-          !pendingAppPropertyIds.has(lf.driveFileId) &&
-          !pendingDbDriveIds.has(lf.driveFileId) &&
-          !pendingOutboxDriveIds.has(lf.driveFileId)
-        ) {
+        if (!discoveredDriveIds.has(lf.driveFileId) && !protectedFile(lf.driveFileId)) {
           deleteFileStmt.run(lf.driveFileId, accountId);
         }
       }
@@ -452,7 +438,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
       }
 
       for (const f of discoveredFiles) {
-        if (pendingOutboxDeleteIds.has(f.driveFileId) || pendingOutboxDriveIds.has(f.driveFileId)) {
+        if (protectedFile(f.driveFileId)) {
           continue;
         }
 
@@ -492,9 +478,22 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         }
       }
 
-      getUpdateAccountSyncCompleteStmt().run(startToken, accountId);
+      const holdToken = pendingOutboxDriveIds.size > 0 || suppressedFolders.size > 0;
+      for (const [id, folderPath] of folderTree.folderPathById) {
+        const previous = previousFolderPaths.get(id);
+        if (previous === folderPath) continue;
+        if (holdToken && (previous || getDriveFolderPath(accountId, rootFolderId, id))) continue;
+        setDriveFolderPath(accountId, rootFolderId, id, folderPath);
+      }
+      if (!holdToken) {
+        for (const id of previousFolderPaths.keys()) {
+          if (!validFolderIds.has(id)) deleteDriveFolderPath(accountId, rootFolderId, id);
+        }
+      }
+      getUpdateAccountSyncCompleteStmt().run(holdToken ? accountRecord.lastSyncToken : startToken, accountId);
     });
 
+    refreshGuards();
     applySync();
     bumpPoolRevision(poolId);
     invalidateDiscrepancyCache(accountId);
@@ -514,5 +513,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
   } catch (err) {
     await markAccountSyncError(accountId, err);
     throw err;
+  } finally {
+    writes?.stop();
   }
 }

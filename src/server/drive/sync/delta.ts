@@ -25,20 +25,22 @@ import {
 } from './cold.js';
 import {
   evictRemoteFolderByDriveId,
-  getCachedVirtualPathByDriveId,
   getRemoteFolderCacheGeneration,
   setCachedRemoteFolder,
 } from '../core/mirror.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { MAX_SINGLE_FILE_BYTES } from '../../storage/index.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
-import { db, sqlite, bumpPoolRevision } from '../../db/index.js';
+import { db, sqlite, bumpPoolRevision, buildDirectoryPrefixBounds } from '../../db/index.js';
 import {
-  getPendingOutboxDeleteDriveIds,
-  getPendingOutboxDriveIds,
-  getPendingOutboxSuppressedFolderPaths,
-  isFolderPathSuppressed,
-} from '../outbox/queue.js';
+  getDriveFolderPath,
+  listOtherDriveFolderIds,
+  moveDriveFolderSubtree,
+  removeDriveFolderSubtree,
+  setDriveFolderPath,
+} from '../../db/driveFolderPaths.js';
+import { isFolderPathSuppressed } from '../outbox/queue.js';
+import { watchLocalWrites } from './localWrites.js';
 import { accounts } from '../../db/schema.js';
 import { eq } from 'drizzle-orm';
 
@@ -48,10 +50,6 @@ export interface DeltaSyncReport {
   filesUpdated: number;
   filesRemoved: number;
   newToken: string | null;
-}
-
-function escapeSqlLike(value: string): string {
-  return value.replace(/[\\%_]/g, '\\$&');
 }
 
 function evictFolderPathCacheSubtree(
@@ -72,6 +70,7 @@ interface CrawledSubtreeFile {
 }
 
 interface CrawledRemoteSubtree {
+  folderPathById: Map<string, string>;
   managedFolderPaths: string[];
   files: CrawledSubtreeFile[];
 }
@@ -219,7 +218,7 @@ async function crawlRemoteFolderSubtree(
     } while (pageToken);
   });
 
-  return { managedFolderPaths, files: discoveredFiles };
+  return { folderPathById, managedFolderPaths, files: discoveredFiles };
 }
 
 function evictSuppressedCachedFolders(
@@ -292,7 +291,11 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
     throw new Error(`Account ${accountId} not found in database`);
   }
 
-  if (!accountRecord.lastSyncToken) {
+  if (
+    !accountRecord.lastSyncToken ||
+    (accountRecord.rootFolderId &&
+      getDriveFolderPath(accountId, accountRecord.rootFolderId, accountRecord.rootFolderId) !== '/')
+  ) {
     return fallbackToColdSync(accountId);
   }
 
@@ -300,6 +303,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
   await db.update(accounts).set({ syncState: 'syncing' }).where(eq(accounts.id, accountId));
 
   let report: DeltaSyncReport;
+  let writes: ReturnType<typeof watchLocalWrites> | undefined;
 
   try {
     const rootFolderId = accountRecord.rootFolderId;
@@ -308,8 +312,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
     }
 
     const poolId = accountRecord.poolId ?? 1;
-    const folderPathCache = new Map<string, string | null>([[rootFolderId, '/']]);
-    const orphanDriveIds: string[] = [];
 
     const initialSyncToken = accountRecord.lastSyncToken;
     let pageToken: string | undefined = initialSyncToken;
@@ -322,31 +324,31 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
     let removedCount = 0;
     let foldersMutated = false;
 
-    let suppressedFoldersBefore = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
-    let pendingOutboxDeleteIdsBefore = getPendingOutboxDeleteDriveIds(accountId);
-    let pendingOutboxDriveIdsBefore = getPendingOutboxDriveIds(accountId);
+    writes = watchLocalWrites(poolId, accountId);
+    const { suppressedFolders, pendingOutboxDriveIds, refresh } = writes;
     let cacheGenerationBefore = getRemoteFolderCacheGeneration(rootFolderId);
 
     const selectFolderExistsStmt = sqlite.prepare('SELECT 1 FROM folders WHERE id = ? LIMIT 1');
     const selectAccountFilesUnderPrefixStmt = sqlite.prepare(
       `SELECT id, virtual_path, name, size_bytes, mime_type, hash, drive_file_id, is_trashed
        FROM files
-       WHERE pool_id = ? AND account_id = ? AND virtual_path LIKE ? ESCAPE '\\'`
+       WHERE pool_id = ? AND account_id = ? AND virtual_path >= ? AND virtual_path < ?`
     );
     const selectLocalFilePathByDriveIdStmt = sqlite.prepare(
-      `SELECT virtual_path FROM files WHERE pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1`
+      `SELECT virtual_path, is_trashed FROM files WHERE pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1`
     );
     const selectFoldersUnderPrefixStmt = sqlite.prepare(
-      `SELECT virtual_path FROM folders WHERE pool_id = ? AND (virtual_path = ? OR virtual_path LIKE ? ESCAPE '\\')`
+      `SELECT virtual_path FROM folders WHERE pool_id = ?
+       AND (virtual_path = ? OR (virtual_path >= ? AND virtual_path < ?))`
     );
     const hasOtherAccountActiveFileUnderPrefixStmt = sqlite.prepare(
       `SELECT 1 FROM files
-       WHERE pool_id = ? AND account_id != ? AND is_trashed = 0 AND virtual_path LIKE ? ESCAPE '\\'
+       WHERE pool_id = ? AND account_id != ? AND is_trashed = 0 AND virtual_path >= ? AND virtual_path < ?
        LIMIT 1`
     );
     const hasAnyActiveFileInFolderSubtreeStmt = sqlite.prepare(
       `SELECT 1 FROM files
-       WHERE pool_id = ? AND is_trashed = 0 AND (folder_id = ? OR virtual_path LIKE ? ESCAPE '\\')
+       WHERE pool_id = ? AND is_trashed = 0 AND (folder_id = ? OR (virtual_path >= ? AND virtual_path < ?))
        LIMIT 1`
     );
     const hasChildFolderStmt = sqlite.prepare(
@@ -389,25 +391,27 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       return true;
     };
 
-    const pruneStaleLocalFolderSubtree = (oldFolderPath: string): void => {
+    const pruneStaleLocalFolderSubtree = (oldFolderPath: string, retained?: Set<string>): void => {
       const normalizedOld = normalizeFolderPath(oldFolderPath);
       if (normalizedOld === '/') return;
 
-      const oldPrefixLike = `${escapeSqlLike(normalizedOld)}/%`;
+      const { lower, upper } = buildDirectoryPrefixBounds(normalizedOld);
       const existingFolders = selectFoldersUnderPrefixStmt.all(
         poolId,
         normalizedOld,
-        oldPrefixLike
+        lower,
+        upper
       ) as Array<{ virtual_path: string }>;
       if (existingFolders.length === 0) return;
 
       existingFolders.sort((a, b) => b.virtual_path.length - a.virtual_path.length);
 
       for (const row of existingFolders) {
+        if (retained?.has(row.virtual_path)) continue;
         const folderId = formatFolderId(poolId, row.virtual_path);
-        const subtreeLike = `${escapeSqlLike(row.virtual_path)}/%`;
+        const subtree = buildDirectoryPrefixBounds(row.virtual_path);
         const hasActiveFile = Boolean(
-          hasAnyActiveFileInFolderSubtreeStmt.get(poolId, folderId, subtreeLike)
+          hasAnyActiveFileInFolderSubtreeStmt.get(poolId, folderId, subtree.lower, subtree.upper)
         );
         if (hasActiveFile) {
           continue;
@@ -423,7 +427,30 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       }
     };
 
+    const findSiblings = async (folderId: string, oldPath: string) => {
+      const ids = listOtherDriveFolderIds(accountId, rootFolderId, folderId, oldPath);
+      if (ids.length === 0) return;
+      const fileIds = new Set<string>();
+      const folders = new Map<string, string>();
+      for (const id of ids) {
+        const tree = await crawlRemoteFolderSubtree(
+          drive, rootFolderId, accountId, poolId, id, oldPath, cacheGenerationBefore
+        );
+        for (const { file } of tree.files) fileIds.add(file.driveFileId);
+        for (const [childId, childPath] of tree.folderPathById) folders.set(childId, childPath);
+      }
+      return {
+        fileIds,
+        paths: new Set(folders.values()),
+        restorePaths() {
+          for (const [id, folder] of folders) setDriveFolderPath(accountId, rootFolderId, id, folder);
+        },
+      };
+    };
+
     while (pageToken) {
+      const folderPathCache = new Map<string, string | null>([[rootFolderId, '/']]);
+      const orphanDriveIds: string[] = [];
       const currentPageToken = pageToken;
       const res: { data: drive_v3.Schema$ChangeList } = await withDriveRetry(() =>
         drive.changes.list({
@@ -437,22 +464,13 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         })
       );
 
-      const batch = res.data.changes || [];
-      changesCount += batch.length;
+      const changes = res.data.changes || [];
+      changesCount += changes.length;
+      const batch = Array.from(new Map(changes.map((change) => [change.fileId, change])).values());
 
-      const pendingOutboxDeleteIds = new Set<string>([
-        ...pendingOutboxDeleteIdsBefore,
-        ...getPendingOutboxDeleteDriveIds(accountId),
-      ]);
-      const pendingOutboxDriveIds = new Set<string>([
-        ...pendingOutboxDriveIdsBefore,
-        ...getPendingOutboxDriveIds(accountId),
-      ]);
-      const suppressedFolders = new Set<string>([
-        ...suppressedFoldersBefore,
-        ...getPendingOutboxSuppressedFolderPaths(poolId, accountId),
-      ]);
+      refresh();
       const batchFolderPaths = new Set<string>();
+      const subtreeOperations: Array<() => void> = [];
       const batchOperations: Array<() => void> = [];
       let pageHadSuppressedChange = false;
 
@@ -470,32 +488,33 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         }
       }
 
-      const enqueueFolderRemovalCleanup = (
+      const enqueueFolderRemovalCleanup = async (
+        driveFolderId: string,
         oldFolderPath: string,
         mode: 'trash' | 'delete'
-      ): void => {
+      ): Promise<void> => {
         const normalizedOld = normalizeFolderPath(oldFolderPath);
         if (normalizedOld === '/') return;
-        batchOperations.push(() => {
+        const siblings = await findSiblings(driveFolderId, normalizedOld);
+        subtreeOperations.push(() => {
           if (isFolderPathSuppressed(normalizedOld, suppressedFolders)) {
             pageHadSuppressedChange = true;
             return;
           }
-          const prefixLike = `${escapeSqlLike(normalizedOld)}/%`;
+          const { lower, upper } = buildDirectoryPrefixBounds(normalizedOld);
           const descendantFiles = selectAccountFilesUnderPrefixStmt.all(
             poolId,
             accountId,
-            prefixLike
+            lower,
+            upper
           ) as Array<{ drive_file_id: string }>;
 
+          if (descendantFiles.some((df) => pendingOutboxDriveIds.has(df.drive_file_id))) {
+            pageHadSuppressedChange = true;
+            return;
+          }
           for (const df of descendantFiles) {
-            if (
-              pendingOutboxDeleteIds.has(df.drive_file_id) ||
-              pendingOutboxDriveIds.has(df.drive_file_id)
-            ) {
-              pageHadSuppressedChange = true;
-              continue;
-            }
+            if (siblings?.fileIds.has(df.drive_file_id)) continue;
             if (mode === 'trash') {
               const info = trashFileDetachFolderStmt.run(df.drive_file_id, accountId);
               if (info.changes > 0) {
@@ -509,29 +528,36 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
             }
           }
 
-          pruneStaleLocalFolderSubtree(normalizedOld);
+          pruneStaleLocalFolderSubtree(normalizedOld, siblings?.paths);
+          removeDriveFolderSubtree(accountId, rootFolderId, normalizedOld);
+          siblings?.restorePaths();
         });
       };
 
       for (const change of batch) {
         if (!change.fileId) continue;
-        if (pendingOutboxDeleteIds.has(change.fileId) || pendingOutboxDriveIds.has(change.fileId)) {
+        if (pendingOutboxDriveIds.has(change.fileId)) {
           pageHadSuppressedChange = true;
           continue;
         }
 
         if (change.removed) {
-          const cachedFolderPath = getCachedVirtualPathByDriveId(rootFolderId, change.fileId);
+          const cachedFolderPath = getDriveFolderPath(accountId, rootFolderId, change.fileId);
           folderPathCache.delete(change.fileId);
           if (cachedFolderPath) {
             evictFolderPathCacheSubtree(folderPathCache, cachedFolderPath);
           }
           evictRemoteFolderByDriveId(rootFolderId, change.fileId);
           if (cachedFolderPath && cachedFolderPath !== '/') {
-            enqueueFolderRemovalCleanup(cachedFolderPath, 'delete');
+            await enqueueFolderRemovalCleanup(change.fileId, cachedFolderPath, 'delete');
           } else {
+            const driveFileId = change.fileId;
             batchOperations.push(() => {
-              const info = deleteFileStmt.run(change.fileId, accountId);
+              if (pendingOutboxDriveIds.has(driveFileId)) {
+                pageHadSuppressedChange = true;
+                return;
+              }
+              const info = deleteFileStmt.run(driveFileId, accountId);
               if (info.changes > 0) {
                 removedCount++;
               }
@@ -551,7 +577,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
             continue;
           }
 
-          const cachedFolderPath = getCachedVirtualPathByDriveId(rootFolderId, change.fileId);
+          const cachedFolderPath = getDriveFolderPath(accountId, rootFolderId, change.fileId);
           let folderInsidePool = false;
 
           if (!file.trashed && file.name && file.parents && file.parents.length > 0) {
@@ -586,6 +612,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
 
                 if (cachedFolderPath && cachedFolderPath !== folderPath) {
                   const oldFolderPath = normalizeFolderPath(cachedFolderPath);
+                  const siblings = await findSiblings(change.fileId, oldFolderPath);
                   evictFolderPathCacheSubtree(folderPathCache, oldFolderPath);
                   const cacheFresh =
                     getRemoteFolderCacheGeneration(rootFolderId) === cacheGenerationBefore;
@@ -596,7 +623,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                   }
                   folderPathCache.set(change.fileId, folderPath);
 
-                  batchOperations.push(() => {
+                  subtreeOperations.push(() => {
                     if (
                       isFolderPathSuppressed(oldFolderPath, suppressedFolders) ||
                       isFolderPathSuppressed(folderPath, suppressedFolders)
@@ -606,16 +633,18 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                     }
                     ensureFolderPathInTx(folderPath, suppressedFolders);
 
-                    const oldPrefixLike = `${escapeSqlLike(oldFolderPath)}/%`;
+                    const { lower, upper } = buildDirectoryPrefixBounds(oldFolderPath);
                     const localSubfolders = selectFoldersUnderPrefixStmt.all(
                       poolId,
                       oldFolderPath,
-                      oldPrefixLike
+                      lower,
+                      upper
                     ) as Array<{ virtual_path: string }>;
                     const descendantFiles = selectAccountFilesUnderPrefixStmt.all(
                       poolId,
                       accountId,
-                      oldPrefixLike
+                      lower,
+                      upper
                     ) as Array<{
                       id: string;
                       virtual_path: string;
@@ -627,15 +656,20 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                       is_trashed: number;
                     }>;
 
+                    if (descendantFiles.some((df) => pendingOutboxDriveIds.has(df.drive_file_id))) {
+                      pageHadSuppressedChange = true;
+                      return;
+                    }
                     for (const sub of localSubfolders) {
-                      if (sub.virtual_path === oldFolderPath) continue;
+                      if (sub.virtual_path === oldFolderPath || siblings?.paths.has(sub.virtual_path)) continue;
                       const subSuffix = sub.virtual_path.slice(oldFolderPath.length);
-                      const subPrefixLike = `${escapeSqlLike(sub.virtual_path)}/%`;
+                      const subBounds = buildDirectoryPrefixBounds(sub.virtual_path);
                       const ownedByOtherAccount = Boolean(
                         hasOtherAccountActiveFileUnderPrefixStmt.get(
                           poolId,
                           accountId,
-                          subPrefixLike
+                          subBounds.lower,
+                          subBounds.upper
                         )
                       );
                       if (!ownedByOtherAccount) {
@@ -645,13 +679,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                     }
 
                     for (const df of descendantFiles) {
-                      if (
-                        pendingOutboxDeleteIds.has(df.drive_file_id) ||
-                        pendingOutboxDriveIds.has(df.drive_file_id)
-                      ) {
-                        pageHadSuppressedChange = true;
-                        continue;
-                      }
+                      if (siblings?.fileIds.has(df.drive_file_id)) continue;
                       const suffix = df.virtual_path.slice(oldFolderPath.length);
                       const nextVirtualPath = normalizeVirtualPath(`${folderPath}${suffix}`);
                       const nextParent = path.posix.dirname(nextVirtualPath);
@@ -680,9 +708,12 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                       }
                     }
 
-                    pruneStaleLocalFolderSubtree(oldFolderPath);
+                    pruneStaleLocalFolderSubtree(oldFolderPath, siblings?.paths);
+                    moveDriveFolderSubtree(accountId, rootFolderId, oldFolderPath, folderPath);
+                    siblings?.restorePaths();
                   });
                 } else if (!cachedFolderPath) {
+                  const folderId = change.fileId;
                   const cacheFresh =
                     getRemoteFolderCacheGeneration(rootFolderId) === cacheGenerationBefore;
                   if (cacheFresh) {
@@ -707,9 +738,15 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                     cacheGenerationBefore,
                     otherBatchManagedFolderIds
                   );
+                  for (const [id, folder] of subtree.folderPathById) {
+                    folderPathCache.set(id, folder);
+                  }
                   for (const managedSubPath of subtree.managedFolderPaths) {
                     if (!isFolderPathSuppressed(managedSubPath, suppressedFolders)) {
                       batchFolderPaths.add(managedSubPath);
+                    } else {
+                      folderPathCache.delete(folderId);
+                      pageHadSuppressedChange = true;
                     }
                   }
                   if (subtree.files.length > 0) {
@@ -717,10 +754,8 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                       const staleOldPrefixes = new Set<string>();
                       for (const entry of subtree.files) {
                         const driveFileId = entry.file.driveFileId;
-                        if (
-                          pendingOutboxDeleteIds.has(driveFileId) ||
-                          pendingOutboxDriveIds.has(driveFileId)
-                        ) {
+                        if (pendingOutboxDriveIds.has(driveFileId)) {
+                          folderPathCache.delete(folderId);
                           pageHadSuppressedChange = true;
                           continue;
                         }
@@ -728,7 +763,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                           poolId,
                           accountId,
                           driveFileId
-                        ) as { virtual_path: string } | undefined;
+                        ) as { virtual_path: string; is_trashed: number } | undefined;
 
                         if (existingRow && existingRow.virtual_path !== entry.file.virtualPath) {
                           if (existingRow.virtual_path.endsWith(entry.relativePath)) {
@@ -761,11 +796,16 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                           parentDir !== '.' &&
                           !ensureFolderPathInTx(parentDir, suppressedFolders)
                         ) {
+                          folderPathCache.delete(folderId);
                           pageHadSuppressedChange = true;
                           continue;
                         }
 
-                        if (!existingRow || existingRow.virtual_path !== entry.file.virtualPath) {
+                        if (
+                          !existingRow ||
+                          existingRow.virtual_path !== entry.file.virtualPath ||
+                          Boolean(existingRow.is_trashed) !== entry.file.isTrashed
+                        ) {
                           const status = upsertFileRecord(entry.file);
                           if (status === 'indexed') {
                             updatedCount++;
@@ -801,7 +841,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
             }
             evictRemoteFolderByDriveId(rootFolderId, change.fileId);
             if (cachedFolderPath && cachedFolderPath !== '/') {
-              enqueueFolderRemovalCleanup(cachedFolderPath, file.trashed ? 'trash' : 'delete');
+              await enqueueFolderRemovalCleanup(change.fileId, cachedFolderPath, file.trashed ? 'trash' : 'delete');
             }
           }
           continue;
@@ -810,10 +850,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         if (file.trashed) {
           const driveFileId = change.fileId;
           batchOperations.push(() => {
-            if (
-              pendingOutboxDeleteIds.has(driveFileId) ||
-              pendingOutboxDriveIds.has(driveFileId)
-            ) {
+            if (pendingOutboxDriveIds.has(driveFileId)) {
               pageHadSuppressedChange = true;
               return;
             }
@@ -852,10 +889,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         if (!isInsidePool) {
           const driveFileId = change.fileId;
           batchOperations.push(() => {
-            if (
-              pendingOutboxDeleteIds.has(driveFileId) ||
-              pendingOutboxDriveIds.has(driveFileId)
-            ) {
+            if (pendingOutboxDriveIds.has(driveFileId)) {
               pageHadSuppressedChange = true;
               return;
             }
@@ -896,10 +930,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
           }
 
           batchOperations.push(() => {
-            if (
-              pendingOutboxDeleteIds.has(driveFileId) ||
-              pendingOutboxDriveIds.has(driveFileId)
-            ) {
+            if (pendingOutboxDriveIds.has(driveFileId)) {
               pageHadSuppressedChange = true;
               return;
             }
@@ -930,27 +961,13 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         }
       }
 
-      const suppressedFoldersAtCommit = getPendingOutboxSuppressedFolderPaths(poolId, accountId);
-      for (const prefix of suppressedFoldersAtCommit) {
-        suppressedFolders.add(prefix);
-      }
-      const pendingOutboxDeleteIdsAtCommit = getPendingOutboxDeleteDriveIds(accountId);
-      for (const id of pendingOutboxDeleteIdsAtCommit) {
-        pendingOutboxDeleteIds.add(id);
-      }
-      const pendingOutboxDriveIdsAtCommit = getPendingOutboxDriveIds(accountId);
-      for (const id of pendingOutboxDriveIdsAtCommit) {
-        pendingOutboxDriveIds.add(id);
-      }
-
-      evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
-
-      const pageOrphanDriveIds = orphanDriveIds.splice(0, orphanDriveIds.length).filter(
-        (id) => !pendingOutboxDeleteIds.has(id) && !pendingOutboxDriveIds.has(id)
-      );
+      refresh();
+      const pageOrphanDriveIds = orphanDriveIds.filter((id) => !pendingOutboxDriveIds.has(id));
       if (pageOrphanDriveIds.length > 0) {
         await clearOrphanAppProperties(drive, pageOrphanDriveIds);
+        refresh();
       }
+      evictSuppressedCachedFolders(rootFolderId, folderPathCache, suppressedFolders);
 
       const nextPageToken = res.data.nextPageToken || undefined;
       const isFinalPage = Boolean(res.data.newStartPageToken) || !nextPageToken;
@@ -959,6 +976,9 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
       }
 
       sqlite.transaction(() => {
+        for (const op of subtreeOperations) {
+          op();
+        }
         for (const folder of batchFolderPaths) {
           if (isFolderPathSuppressed(folder, suppressedFolders)) {
             pageHadSuppressedChange = true;
@@ -971,6 +991,16 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         }
         for (const op of batchOperations) {
           op();
+        }
+
+        for (const [id, folder] of folderPathCache) {
+          if (
+            folder && folder !== '/' &&
+            !isFolderPathSuppressed(folder, suppressedFolders) &&
+            !getDriveFolderPath(accountId, rootFolderId, id)
+          ) {
+            setDriveFolderPath(accountId, rootFolderId, id, folder);
+          }
         }
 
         if (pageHadSuppressedChange && heldBackToken === null) {
@@ -987,9 +1017,6 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         }
       })();
 
-      suppressedFoldersBefore = suppressedFoldersAtCommit;
-      pendingOutboxDeleteIdsBefore = pendingOutboxDeleteIdsAtCommit;
-      pendingOutboxDriveIdsBefore = pendingOutboxDriveIdsAtCommit;
       cacheGenerationBefore = getRemoteFolderCacheGeneration(rootFolderId);
 
       if (res.data.newStartPageToken) {
@@ -1029,6 +1056,8 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
 
     await markAccountSyncError(accountId, err);
     throw err;
+  } finally {
+    writes?.stop();
   }
 
   await refreshAccountLiveQuota(accountId).catch((err) => {

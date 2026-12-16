@@ -1,4 +1,5 @@
 import type { drive_v3 } from 'googleapis';
+import { rememberEnsuredFolder } from '../../db/driveFolderPaths.js';
 import { isDriveNotFoundError, withDriveRetry } from './errors.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 
@@ -267,7 +268,10 @@ export async function ensureRemoteFolderHierarchy(
             }
           }
 
-          setCachedRemoteFolder(rootFolderId, pathForSegment, folderId, capturedGeneration);
+          if (getCacheGeneration(rootFolderId) === capturedGeneration) {
+            rememberEnsuredFolder(rootFolderId, folderId, pathForSegment);
+            setCachedRemoteFolder(rootFolderId, pathForSegment, folderId);
+          }
           return folderId;
         })().finally(() => {
           const active = inFlightFolderPromises.get(segmentCacheKey);

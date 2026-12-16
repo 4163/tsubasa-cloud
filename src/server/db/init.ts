@@ -8,7 +8,7 @@ import {
   SHARE_POOL_SORT_ORDER,
 } from '../../shared/poolSlug.js';
 
-export const CURRENT_SCHEMA_VERSION = 7;
+export const CURRENT_SCHEMA_VERSION = 8;
 
 export function initializeDatabase(): void {
   const currentVersion = sqlite.pragma('user_version', { simple: true }) as number;
@@ -26,7 +26,12 @@ export function initializeDatabase(): void {
       if (currentVersion < 6) {
         migrateToVersion6();
       }
-      migrateFilePaths();
+      if (currentVersion < 7) {
+        migrateFilePaths();
+      }
+      if (currentVersion < 8) {
+        migrateToVersion8();
+      }
 
       if (fkWasEnabled) {
         const fkViolations = sqlite.pragma('foreign_key_check') as Array<unknown>;
@@ -42,6 +47,26 @@ export function initializeDatabase(): void {
   } finally {
     sqlite.pragma(`foreign_keys = ${fkWasEnabled ? 'ON' : 'OFF'}`);
   }
+}
+
+function migrateToVersion8(): void {
+  sqlite.exec(`
+    CREATE TABLE IF NOT EXISTS drive_folder_paths (
+      account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+      root_folder_id TEXT NOT NULL,
+      drive_folder_id TEXT NOT NULL,
+      virtual_path TEXT NOT NULL,
+      PRIMARY KEY (account_id, root_folder_id, drive_folder_id)
+    );
+    CREATE INDEX IF NOT EXISTS drive_folder_paths_path_idx
+      ON drive_folder_paths(account_id, root_folder_id, virtual_path);
+    CREATE TRIGGER IF NOT EXISTS clear_retargeted_drive_folder_paths
+    AFTER UPDATE OF pool_id, root_folder_id ON accounts
+    WHEN OLD.pool_id IS NOT NEW.pool_id OR OLD.root_folder_id IS NOT NEW.root_folder_id
+    BEGIN
+      DELETE FROM drive_folder_paths WHERE account_id = OLD.id;
+    END;
+  `);
 }
 
 function migrateToVersion6(): void {

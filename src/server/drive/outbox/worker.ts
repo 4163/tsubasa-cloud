@@ -16,6 +16,8 @@ import { getDeletePendingDriveSyncStmt } from '../core/localIndex.js';
 import { deleteRemoteFileIgnoreNotFound, executeOutboxItem } from './executors.js';
 import {
   getBlockedOutboxTargetsSnapshot,
+  getNextActionableRetryAt,
+  resetUnownedOutboxProcessing,
   getPendingOutboxDriveIds,
   getStmts,
   insertOutboxEntries,
@@ -63,10 +65,7 @@ let standaloneStmts: {
   maxRowId: SqliteStmt;
   countsAll: SqliteStmt;
   countsSince: SqliteStmt;
-  minRetryAll: SqliteStmt;
-  minRetrySince: SqliteStmt;
   pendingSyncCounts: SqliteStmt;
-  minPendingSyncRetry: SqliteStmt;
 } | null = null;
 
 function getStandaloneStmts() {
@@ -79,27 +78,12 @@ function getStandaloneStmts() {
       countsSince: sqlite.prepare(
         `SELECT status, COUNT(*) AS cnt FROM drive_outbox WHERE rowid > ? GROUP BY status`
       ),
-      minRetryAll: sqlite.prepare(
-        `SELECT MIN(next_retry_at) AS min_retry
-         FROM drive_outbox
-         WHERE status IN ('pending', 'failed')`
-      ),
-      minRetrySince: sqlite.prepare(
-        `SELECT MIN(next_retry_at) AS min_retry
-         FROM drive_outbox
-         WHERE rowid > ? AND status IN ('pending', 'failed')`
-      ),
       pendingSyncCounts: sqlite.prepare(
         `SELECT
            SUM(CASE WHEN attempts = 0 THEN 1 ELSE 0 END) AS pending,
            SUM(CASE WHEN attempts > 0 AND attempts < ? THEN 1 ELSE 0 END) AS failed,
            SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END) AS exhausted
          FROM pending_drive_sync`
-      ),
-      minPendingSyncRetry: sqlite.prepare(
-        `SELECT MIN(next_retry_at) AS min_retry
-         FROM pending_drive_sync
-         WHERE attempts < ?`
       ),
     };
   }
@@ -183,7 +167,7 @@ export function scheduleOutboxDrain(delayMs = 0): void {
 
 export function startOutboxWorker(): void {
   workerStopped = false;
-  getStmts().resetProcessing.run();
+  resetUnownedOutboxProcessing();
   scheduleOutboxDrain(0);
 }
 
@@ -369,18 +353,7 @@ export async function runDrainCycle(): Promise<void> {
       } while (drainRequestedDuringRun && !workerStopped && sqlite.open);
 
       if (!workerStopped && sqlite.open) {
-        const stmts = getStmts();
-        const minOutboxRow = stmts.selectMinNextRetryAt.get() as { min_retry: number | null } | undefined;
-        const minPendingSyncRow = stmts.selectMinPendingDriveSyncRetryAt.get(MAX_OUTBOX_ATTEMPTS) as
-          | { min_retry: number | null }
-          | undefined;
-
-        const candidates = [minOutboxRow?.min_retry, minPendingSyncRow?.min_retry].filter(
-          (v): v is number => v !== null && v !== undefined
-        );
-        if (candidates.length > 0) {
-          nextScheduledRetryAt = Math.min(...candidates);
-        }
+        nextScheduledRetryAt = getNextActionableRetryAt();
       }
     } finally {
       activeDrainPromise = null;
@@ -424,6 +397,7 @@ export async function drainAccountQueue(accountId: string): Promise<void> {
             return;
           }
           stmts.deleteById.run(row.id);
+          scheduleOutboxDrain(0);
         } catch (err) {
           if (!sqlite.open) {
             return;
@@ -509,21 +483,6 @@ function readOutboxScopeCounts(
   return counts;
 }
 
-function readMinRetryAt(minRowId?: number): number | null {
-  const stmts = getStandaloneStmts();
-  const outboxRow = (
-    minRowId !== undefined ? stmts.minRetrySince.get(minRowId) : stmts.minRetryAll.get()
-  ) as { min_retry: number | null } | undefined;
-  const pendingSyncRow = stmts.minPendingSyncRetry.get(MAX_OUTBOX_ATTEMPTS) as
-    | { min_retry: number | null }
-    | undefined;
-
-  const candidates = [outboxRow?.min_retry, pendingSyncRow?.min_retry].filter(
-    (v): v is number => v !== null && v !== undefined
-  );
-  return candidates.length > 0 ? Math.min(...candidates) : null;
-}
-
 async function waitInterruptible(ms: number): Promise<void> {
   if (ms <= 0 || workerStopped) {
     return;
@@ -594,7 +553,7 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
   }
 
   if (!activeDrainPromise && activeAccountDrains.size === 0) {
-    getStmts().resetProcessing.run();
+    resetUnownedOutboxProcessing();
   }
 
   while (!workerStopped) {
@@ -622,7 +581,7 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
       continue;
     }
 
-    const nextRetryAt = readMinRetryAt(minRowId);
+    const nextRetryAt = getNextActionableRetryAt(minRowId);
     const now = Date.now();
 
     if (nextRetryAt !== null && nextRetryAt > now) {
@@ -643,22 +602,12 @@ export async function drainOutbox(options: DrainOutboxOptions = {}): Promise<Dra
     const afterRemaining = afterCounts.pending + afterCounts.processing + afterCounts.failed;
     if (afterRemaining > 0 && afterRemaining === remaining && !activeDrainPromise && activeAccountDrains.size === 0) {
       const afterNow = Date.now();
-      const globalOutboxRetryRow = getStmts().selectMinNextRetryAt.get() as
-        | { min_retry: number | null }
-        | undefined;
-      const globalPendingSyncRetryRow = getStmts().selectMinPendingDriveSyncRetryAt.get(
-        MAX_OUTBOX_ATTEMPTS
-      ) as { min_retry: number | null } | undefined;
-      const futureRetries = [
-        globalOutboxRetryRow?.min_retry,
-        globalPendingSyncRetryRow?.min_retry,
-      ].filter((v): v is number => v !== null && v !== undefined && v > afterNow);
-      const blockerWait =
-        futureRetries.length > 0 ? Math.min(...futureRetries) - afterNow : 50;
-      const waitMs = Math.min(blockerWait, Math.max(0, deadline - afterNow));
-      if (waitMs <= 0) {
-        return buildResult(true);
+      const nextActionable = getNextActionableRetryAt(minRowId);
+      if (nextActionable === null) {
+        return buildResult(false);
       }
+      const waitMs = Math.min(Math.max(1, nextActionable - afterNow), Math.max(0, deadline - afterNow));
+      if (waitMs <= 0) return buildResult(true);
       await waitInterruptible(waitMs);
     }
   }

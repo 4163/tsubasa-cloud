@@ -19,6 +19,7 @@ const APPLICATION_TABLES = [
   'transfer_jobs',
   'drive_outbox',
   'pending_drive_sync',
+  'drive_folder_paths',
   'share_links',
   'transfer_logs',
   'files',

@@ -100,6 +100,16 @@ export const shareLinks = sqliteTable('share_links', {
   index('share_links_account_idx').on(table.accountId),
 ]);
 
+export const driveFolderPaths = sqliteTable('drive_folder_paths', {
+  accountId: text('account_id').notNull().references(() => accounts.id, { onDelete: 'cascade' }),
+  rootFolderId: text('root_folder_id').notNull(),
+  driveFolderId: text('drive_folder_id').notNull(),
+  virtualPath: text('virtual_path').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.accountId, table.rootFolderId, table.driveFolderId] }),
+  index('drive_folder_paths_path_idx').on(table.accountId, table.rootFolderId, table.virtualPath),
+]);
+
 export const pendingDriveSync = sqliteTable('pending_drive_sync', {
   accountId: text('account_id').notNull().references(() => accounts.id, { onDelete: 'cascade' }),
   driveFileId: text('drive_file_id').notNull(),
