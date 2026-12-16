@@ -1,3 +1,4 @@
+import type { ExpectedConflictTarget } from '../../../shared/discrepancyConflict.js';
 import type {
   AccountMoveProgressEvent,
   DiscrepancyReport,
@@ -588,6 +589,7 @@ export async function handleResolveConflict(input: {
   resolution: 'keep_both' | 'deduplicate' | 'replace_existing' | 'eject';
   targetVirtualPath?: string;
   replacedDriveFileId?: string;
+  expectedTarget?: ExpectedConflictTarget;
 }) {
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
@@ -685,17 +687,17 @@ export async function handleResolveConflict(input: {
       parentDir !== '/'
         ? ensureFolderChainRecords(account.poolId, parentDir, existingFolders, nowIso)
         : [];
-    const replaced =
-      state.files.find(
-        (f) =>
-          f.poolId === account.poolId &&
-          !f.isTrashed &&
-          f.virtualPath === targetPath &&
-          f.driveFileId !== conflict.driveFileId
-      ) ??
-      (conflict.existingFile.fileId
-        ? state.files.find((f) => f.id === conflict.existingFile.fileId)
-        : undefined);
+    const replaced = state.files.find((f) =>
+      f.poolId === account.poolId && !f.isTrashed && f.virtualPath === targetPath && f.driveFileId !== conflict.driveFileId
+    );
+    const expected = input.expectedTarget;
+    if (expected && (
+      expected.source === 'indexed'
+        ? !replaced || replaced.id !== expected.fileId || replaced.accountId !== expected.accountId || replaced.driveFileId !== expected.driveFileId
+        : Boolean(replaced) || expected.accountId !== input.accountId || expected.driveFileId !== conflict.existingFile.driveFileId
+    )) {
+      throw new DemoHttpError(409, 'The conflict target changed. Scan again before replacing it.', 'ITEM_EXISTS');
+    }
     const replacedUnindexedDriveId = !replaced
       ? (input.replacedDriveFileId ??
         (conflict.conflictSource === 'unindexed' ? conflict.existingFile.driveFileId : undefined))

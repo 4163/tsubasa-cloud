@@ -6,19 +6,16 @@ export const DISCREPANCY_CACHE_TTL_MS = 30_000;
 export const discrepancyCache = new Map<string, { report: DiscrepancyReport; expiresAt: number }>();
 export const inFlightScans = new Map<string, Promise<DiscrepancyReport>>();
 export const scanGenerationByAccount = new Map<string, number>();
-export const driveFileParentsCache = new Map<string, string[]>();
 
 export interface DiscrepancyCacheDebugSnapshot {
   cachedAccounts: string[];
   inFlightScanAccounts: string[];
-  parentsCacheSize: number;
 }
 
 export function getDiscrepancyCacheDebugSnapshot(): DiscrepancyCacheDebugSnapshot {
   return {
     cachedAccounts: Array.from(discrepancyCache.keys()),
     inFlightScanAccounts: Array.from(inFlightScans.keys()),
-    parentsCacheSize: driveFileParentsCache.size,
   };
 }
 
@@ -26,7 +23,6 @@ export function resetDiscrepancyCacheStateForTests(): void {
   discrepancyCache.clear();
   inFlightScans.clear();
   scanGenerationByAccount.clear();
-  driveFileParentsCache.clear();
 }
 
 export function bumpScanGeneration(accountId?: string): void {
@@ -47,15 +43,8 @@ export function bumpScanGeneration(accountId?: string): void {
 export function invalidateDiscrepancyCache(accountId?: string): void {
   if (accountId) {
     discrepancyCache.delete(accountId);
-    const prefix = `${accountId}:`;
-    for (const key of driveFileParentsCache.keys()) {
-      if (key.startsWith(prefix)) {
-        driveFileParentsCache.delete(key);
-      }
-    }
   } else {
     discrepancyCache.clear();
-    driveFileParentsCache.clear();
   }
   bumpScanGeneration(accountId);
 }

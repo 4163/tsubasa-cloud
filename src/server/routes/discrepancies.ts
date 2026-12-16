@@ -1,3 +1,4 @@
+import { isExpectedConflictTarget, type ExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
 import { bumpPoolRevision } from '../db/index.js';
@@ -202,6 +203,7 @@ const router = new Hono()
             resolution: ConflictResolutionAction;
             targetVirtualPath?: string;
             replacedDriveFileId?: string;
+            expectedTarget?: ExpectedConflictTarget;
           }
         | Response => {
         const body = value as Record<string, unknown>;
@@ -222,10 +224,14 @@ const router = new Hono()
             400
           );
         }
+        if (body.expectedTarget !== undefined && !isExpectedConflictTarget(body.expectedTarget)) {
+          return c.json({ error: 'Invalid expected conflict target' }, 400);
+        }
         return {
           accountId: body.accountId,
           driveFileId: body.driveFileId,
           resolution,
+          expectedTarget: body.expectedTarget,
           targetVirtualPath: typeof body.targetVirtualPath === 'string' ? body.targetVirtualPath : undefined,
           replacedDriveFileId:
             typeof body.replacedDriveFileId === 'string' ? body.replacedDriveFileId : undefined,
@@ -233,7 +239,7 @@ const router = new Hono()
       }
     ),
     async (c) => {
-      const { accountId, driveFileId, resolution, targetVirtualPath, replacedDriveFileId } = c.req.valid('json');
+      const { accountId, driveFileId, resolution, targetVirtualPath, replacedDriveFileId, expectedTarget } = c.req.valid('json');
       if (isAccountInSharePool(accountId)) {
         return c.json(
           sharePoolReadOnlyError('Conflict resolution is disabled for Share Pool accounts'),
@@ -246,7 +252,8 @@ const router = new Hono()
           driveFileId,
           resolution,
           targetVirtualPath,
-          replacedDriveFileId
+          replacedDriveFileId,
+          expectedTarget
         );
         bumpPoolRevision(getAccountPoolId(accountId));
         return c.json(res);

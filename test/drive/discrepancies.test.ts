@@ -42,7 +42,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
   let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/core/localIndex.js').pendingAppPropertyDriveIds;
   let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
-  let driveFileParentsCache: typeof import('../../src/server/drive/discrepancies/cache.js').driveFileParentsCache;
   let scanAccountDiscrepancies: typeof import('../../src/server/drive/discrepancies/scan.js').scanAccountDiscrepancies;
   let acceptExternalFile: typeof import('../../src/server/drive/discrepancies/actions.js').acceptExternalFile;
   let ejectFileToDriveRoot: typeof import('../../src/server/drive/discrepancies/actions.js').ejectFileToDriveRoot;
@@ -95,7 +94,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     ItemConflictError = errorsMod.ItemConflictError;
     pendingAppPropertyDriveIds = syncMod.pendingAppPropertyDriveIds;
     discrepancyCache = cacheMod.discrepancyCache;
-    driveFileParentsCache = cacheMod.driveFileParentsCache;
     scanAccountDiscrepancies = scanMod.scanAccountDiscrepancies;
     acceptExternalFile = detectorMod.acceptExternalFile;
     ejectFileToDriveRoot = detectorMod.ejectFileToDriveRoot;
@@ -500,6 +498,217 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       report.missingRemote.map((m) => m.driveFileId),
       ['drv-does-not-exist', 'drv-miss-outside', 'drv-miss-trashed']
     );
+  });
+
+  for (const changedState of ['removed', 'moved', 'replaced'] as const) {
+    it(`rejects an expected indexed target that was ${changedState} before replacement`, async () => {
+      const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+      const old = fakeDrive.seedFile('acc-1', { name: 'stale.txt', parents: [poolRootId], content: 'old' });
+      const incoming = fakeDrive.seedFile('acc-1', { name: 'stale.txt', parents: [poolRootId], content: 'new' });
+      seedLocalFile({ id: 'old-local', accountId: 'acc-1', driveFileId: old.id, virtualPath: '/stale.txt', sizeBytes: 3 });
+      if (changedState === 'moved') {
+        env.sqlite.prepare('UPDATE files SET virtual_path = ?, name = ? WHERE id = ?').run('/moved.txt', 'moved.txt', 'old-local');
+      } else {
+        env.sqlite.prepare('DELETE FROM files WHERE id = ?').run('old-local');
+        if (changedState === 'replaced') {
+          seedLocalFile({ id: 'winner', accountId: 'acc-1', driveFileId: 'winner-drive', virtualPath: '/stale.txt', sizeBytes: 4 });
+        }
+      }
+      fakeDrive.clearRequests();
+      await assert.rejects(() => resolvePathConflict('acc-1', incoming.id, 'replace_existing', '/stale.txt', old.id, {
+        source: 'indexed', fileId: 'old-local', accountId: 'acc-1', driveFileId: old.id,
+      }), ItemConflictError);
+      assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+      assert.equal(getFakeFile(old.id)?.trashed, false);
+    });
+  }
+
+  it('rejects an expected unindexed sibling after an external rename', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const old = fakeDrive.seedFile('acc-1', { name: 'moved.txt', parents: [poolRootId], content: 'old' });
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'stale.txt', parents: [poolRootId], content: 'new' });
+    await assert.rejects(() => resolvePathConflict('acc-1', incoming.id, 'replace_existing', '/stale.txt', old.id, {
+      source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: old.id,
+    }), ItemConflictError);
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+    assert.equal(getFakeFile(old.id)?.trashed, false);
+  });
+
+  for (const mode of ['single', 'batch'] as const) {
+    for (const roundTrip of [false, true]) {
+      it(`preserves a concurrent rename${roundTrip ? ' away and back' : ''} after a failed ${mode} keep_both PATCH and replays in order`, async () => {
+        const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+        const incoming = fakeDrive.seedFile('acc-1', { name: 'race.txt', parents: [poolRootId], content: 'incoming' });
+        const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, once: true });
+        const fault = fakeDrive.addFault({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, status: 500 });
+        stopOutboxWorker();
+        const operation = mode === 'single'
+          ? resolvePathConflict('acc-1', incoming.id, 'keep_both', '/race.txt').then(() => false, () => true)
+          : resolvePathConflictsBatch('acc-1', [{ driveFileId: incoming.id, targetVirtualPath: '/race.txt' }], 'keep_both')
+            .then((result) => result.failedCount === 1);
+        try {
+          await fakeDrive.waitForBarrierHit(barrier);
+          const row = env.sqlite.prepare('SELECT * FROM files WHERE drive_file_id = ?').get(incoming.id) as { id: string; name: string; updated_at: number };
+          const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+          await renameItem('file', row.id, 'newer.txt');
+          if (roundTrip) {
+            await renameItem('file', row.id, row.name);
+            env.sqlite.prepare('UPDATE files SET updated_at = ? WHERE id = ?').run(row.updated_at, row.id);
+            assert.deepEqual(env.sqlite.prepare('SELECT * FROM files WHERE id = ?').get(row.id), row);
+          }
+        } finally {
+          fakeDrive.releaseBarrier(barrier);
+        }
+        assert.equal(await operation, true);
+        const current = env.sqlite.prepare('SELECT virtual_path FROM files WHERE drive_file_id = ?').get(incoming.id) as { virtual_path: string };
+        assert.equal(current.virtual_path, roundTrip ? '/race (copy).txt' : '/newer.txt');
+        const durable = env.sqlite.prepare('SELECT payload_json FROM drive_outbox WHERE drive_file_id = ? ORDER BY rowid').all(incoming.id) as Array<{ payload_json: string }>;
+        assert.equal(durable.length, roundTrip ? 3 : 2);
+        assert.equal((JSON.parse(durable[0].payload_json) as { checksum: string }).checksum, md5Hex('incoming'));
+        fakeDrive.removeFault(fault);
+        startOutboxWorker();
+        assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+        assert.equal(getFakeFile(incoming.id)?.name, roundTrip ? 'race (copy).txt' : 'newer.txt');
+        assert.equal(getFakeFile(incoming.id)?.appProperties.tsubasa_checksum, md5Hex('incoming'));
+      });
+    }
+  }
+
+  it('preserves a provisional file after a folder rename away and back before a failed PATCH', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const docs = fakeDrive.seedFolder('acc-1', { name: 'docs', parents: [poolRootId] });
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'race.txt', parents: [docs.id], content: 'incoming' });
+    const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, once: true });
+    const fault = fakeDrive.addFault({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, status: 500 });
+    stopOutboxWorker();
+    const operation = resolvePathConflict('acc-1', incoming.id, 'keep_both', '/docs/race.txt').then(() => false, () => true);
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      const row = env.sqlite.prepare('SELECT * FROM files WHERE drive_file_id = ?').get(incoming.id) as { id: string; updated_at: number };
+      const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+      await renameItem('folder', '/docs', 'temporary');
+      await renameItem('folder', '/temporary', 'docs');
+      env.sqlite.prepare('UPDATE files SET updated_at = ? WHERE id = ?').run(row.updated_at, row.id);
+      assert.deepEqual(env.sqlite.prepare('SELECT * FROM files WHERE id = ?').get(row.id), row);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    assert.equal(await operation, true);
+    assert.ok(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(incoming.id));
+    fakeDrive.removeFault(fault);
+    startOutboxWorker();
+    assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+    assert.equal(getFakeFile(incoming.id)?.name, 'race (copy).txt');
+  });
+
+  it('rolls back a failed batch item while later sibling PATCHes remain in flight', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const docs = fakeDrive.seedFolder('acc-1', { name: 'docs', parents: [poolRootId] });
+    const incoming = Array.from({ length: 12 }, (_, index) => fakeDrive.seedFile('acc-1', {
+      name: `sibling-${index}.txt`, parents: [docs.id], content: `body-${index}`,
+    }));
+    stopOutboxWorker();
+    fakeDrive.addFault({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming[0].id}`, status: 400 });
+    const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming[1].id}`, once: true });
+    const operation = resolvePathConflictsBatch('acc-1', incoming.map((file) => ({
+      driveFileId: file.id, targetVirtualPath: `/docs/${file.name}`,
+    })), 'keep_both');
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      await waitForCondition(() => !env.sqlite.prepare('SELECT 1 FROM drive_outbox WHERE drive_file_id = ?').get(incoming[0].id));
+      assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(incoming[0].id), undefined);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    const result = await operation;
+    assert.equal(result.failedCount, 1);
+    assert.equal(result.resolvedCount, 11);
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM drive_outbox WHERE drive_file_id = ?').get(incoming[0].id), undefined);
+    assert.equal(getFakeFile(incoming[0].id)?.name, 'sibling-0.txt');
+    assert.equal(getFakeFile(incoming[0].id)?.appProperties.tsubasa_managed, undefined);
+  });
+
+  it('rejects duplicate incoming IDs in one keep_both batch', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'duplicate.txt', parents: [poolRootId], content: 'incoming' });
+    const result = await resolvePathConflictsBatch('acc-1', [
+      { driveFileId: incoming.id, targetVirtualPath: '/duplicate.txt' },
+      { driveFileId: incoming.id, targetVirtualPath: '/duplicate.txt' },
+    ], 'keep_both');
+    assert.equal(result.resolvedCount, 1);
+    assert.equal(result.failedCount, 1);
+    assert.equal(result.results[0].virtualPath, '/duplicate (copy).txt');
+    assert.equal(result.results[1].success, false);
+    assert.equal(getFakeFile(incoming.id)?.name, 'duplicate (copy).txt');
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM files WHERE drive_file_id = ?').get(incoming.id) as { count: number }).count, 1);
+  });
+
+  it('rejects replacement while the target has older queued work in another account', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'busy.txt', parents: [poolRootId], content: 'new' });
+    seedLocalFile({ id: 'old-local', accountId: 'acc-2', driveFileId: 'old-drive', virtualPath: '/busy.txt', sizeBytes: 3 });
+    stopOutboxWorker();
+    const { enqueueDriveOutbox } = await import('../../src/server/drive/outbox/worker.js');
+    enqueueDriveOutbox([{ accountId: 'acc-2', poolId: 1, opType: 'file_rename', driveFileId: 'old-drive',
+      payload: { fileId: 'old-local', driveFileId: 'old-drive', newName: 'busy.txt', newVirtualPath: '/busy.txt' } }]);
+    await assert.rejects(() => resolvePathConflict('acc-1', incoming.id, 'replace_existing', '/busy.txt', 'old-drive', {
+      source: 'indexed', fileId: 'old-local', accountId: 'acc-2', driveFileId: 'old-drive',
+    }), ItemConflictError);
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+  });
+
+  it('keeps an unindexed target safe if it moves while the incoming PATCH is in flight', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const old = fakeDrive.seedFile('acc-1', { name: 'shared.txt', parents: [poolRootId], content: 'old' });
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'shared.txt', parents: [poolRootId], content: 'new' });
+    const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, once: true });
+    stopOutboxWorker();
+    const operation = resolvePathConflict('acc-1', incoming.id, 'replace_existing', '/shared.txt', old.id, {
+      source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: old.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      fakeDrive.mutateFile('acc-1', old.id, { name: 'moved.txt' });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    await operation;
+    assert.equal(getFakeFile(old.id)?.trashed, false);
+    const remaining = env.sqlite.prepare('SELECT op_type FROM drive_outbox WHERE drive_file_id = ?').get(old.id) as { op_type: string };
+    assert.equal(remaining.op_type, 'file_trash');
+  });
+
+  it('recovers an interrupted replacement PATCH with checksum before trashing its old target', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const old = fakeDrive.seedFile('acc-1', { name: 'old.txt', parents: [poolRootId], content: 'old' });
+    const incoming = fakeDrive.seedFile('acc-1', { name: 'incoming.txt', parents: [poolRootId], content: 'new' });
+    seedLocalFile({ id: 'old-local', accountId: 'acc-1', driveFileId: old.id, virtualPath: '/old.txt', sizeBytes: 3 });
+    const { captureCommitSnapshot, persistCommittedPatch } = await import('../../src/server/drive/discrepancies/provisional.js');
+    const { upsertIndexedFileInCurrentTx } = await import('../../src/server/drive/discrepancies/indexing.js');
+    stopOutboxWorker();
+    env.sqlite.transaction(() => {
+      const snapshot = captureCommitSnapshot(1, 'acc-1', incoming.id, '/old.txt', 'old-local');
+      upsertIndexedFileInCurrentTx({ poolId: 1, accountId: 'acc-1', driveFileId: incoming.id, virtualPath: '/old.txt',
+        sizeBytes: 3, mimeType: 'text/plain', hash: md5Hex('new'), resolvedFileId: 'incoming-local',
+        replacedActiveFile: { id: 'old-local', accountId: 'acc-1', driveFileId: old.id } });
+      persistCommittedPatch(snapshot, 1, { fileId: 'incoming-local', driveFileId: incoming.id, newName: 'old.txt',
+        newVirtualPath: '/old.txt', checksum: md5Hex('new'),
+        conditionalTrash: { fileId: 'old-local', accountId: 'acc-1', poolId: 1, driveFileId: old.id, virtualPath: '/old.txt' } });
+    }).immediate();
+    assert.equal(getFakeFile(old.id)?.trashed, false);
+    const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${incoming.id}`, once: true });
+    startOutboxWorker();
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      assert.equal(getFakeFile(old.id)?.trashed, false);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    assert.equal((await drainOutbox({ timeoutMs: 5_000 })).drained, true);
+    assert.equal(getFakeFile(incoming.id)?.name, 'old.txt');
+    assert.equal(getFakeFile(incoming.id)?.appProperties.tsubasa_checksum, md5Hex('new'));
+    assert.equal(getFakeFile(old.id)?.trashed, true);
   });
 
   it('replace_existing rolls back cleanly on Drive step 2 failure and never trashes active file', async () => {
@@ -952,7 +1161,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       report.unindexed.map((u) => u.driveFileId),
       [movedFile.id]
     );
-    assert.deepEqual(driveFileParentsCache.get(`acc-1:${movedFile.id}`), [subA.id]);
 
     // User externally moves the file from subA to subB on Drive before clicking Eject.
     fakeDrive.mutateFile('acc-1', movedFile.id, {
@@ -960,7 +1168,9 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       addParents: [subB.id],
     });
 
+    fakeDrive.clearRequests();
     await ejectFileToDriveRoot('acc-1', movedFile.id);
+    assert.ok(fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${movedFile.id}` }).length > 0);
 
     const ejected = getFakeFile(movedFile.id);
     assert.ok(ejected);

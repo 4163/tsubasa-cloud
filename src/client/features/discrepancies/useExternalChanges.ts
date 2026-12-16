@@ -471,8 +471,16 @@ export function useExternalChanges({
           driveFileId: item.driveFileId,
           resolution,
           targetVirtualPath: item.virtualPath,
-          ...(item.conflictSource === 'unindexed' && resolution === 'replace_existing'
-            ? { replacedDriveFileId: item.existingFile.driveFileId }
+          ...(resolution === 'replace_existing'
+            ? {
+                replacedDriveFileId: item.existingFile.driveFileId,
+                expectedTarget: {
+                  source: item.conflictSource ?? 'indexed',
+                  fileId: item.existingFile.fileId,
+                  accountId: item.existingFile.accountId,
+                  driveFileId: item.existingFile.driveFileId,
+                },
+              }
             : {}),
         },
       });

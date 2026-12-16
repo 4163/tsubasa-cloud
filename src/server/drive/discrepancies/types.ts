@@ -82,5 +82,4 @@ export interface CommitIndexedFileParams {
   ensuredFolders?: Set<string>;
   markPendingDriveSync?: boolean;
   replacedActiveFile?: { id: string; accountId: string; driveFileId: string; virtualPath?: string } | null;
-  enqueueTrashForReplaced?: boolean;
 }

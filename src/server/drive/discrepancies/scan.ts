@@ -28,7 +28,6 @@ import {
   discrepancyCache,
   inFlightScans,
   scanGenerationByAccount,
-  driveFileParentsCache,
   bumpScanGeneration,
   getCachedDiscrepancyReport,
 } from './cache.js';
@@ -204,10 +203,6 @@ export async function scanAccountDiscrepancies(
               if (!remote.id || !remote.name) continue;
               if (foundRemoteIds.has(remote.id)) continue;
               foundRemoteIds.add(remote.id);
-
-              if (Array.isArray(remote.parents) && remote.parents.length > 0) {
-                driveFileParentsCache.set(`${accountId}:${remote.id}`, remote.parents);
-              }
 
               if (pendingOutboxIdsBefore.has(remote.id)) {
                 continue;

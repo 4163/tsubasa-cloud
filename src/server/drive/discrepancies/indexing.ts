@@ -24,9 +24,8 @@ import {
   pendingAppPropertyDriveIds,
 } from '../core/localIndex.js';
 import { displaceTrashedFileAtPath } from '../operations/db.js';
-import { enqueueDriveOutbox, scheduleOutboxDrain } from '../outbox/worker.js';
+import { scheduleOutboxDrain } from '../outbox/worker.js';
 import {
-  driveFileParentsCache,
   bumpScanGeneration,
   removeDriveIdFromCachedReport,
 } from './cache.js';
@@ -142,29 +141,13 @@ export function upsertIndexedFileInCurrentTx(params: CommitIndexedFileParams): s
     ensuredFolders,
     markPendingDriveSync,
     replacedActiveFile,
-    enqueueTrashForReplaced,
   } = params;
 
   if (replacedActiveFile && replacedActiveFile.driveFileId !== driveFileId) {
     if (replacedActiveFile.id) {
       getDeleteByIdStmt().run(replacedActiveFile.id);
     }
-    if (enqueueTrashForReplaced) {
-      enqueueDriveOutbox([
-        {
-          accountId: replacedActiveFile.accountId,
-          poolId,
-          opType: 'file_trash',
-          driveFileId: replacedActiveFile.driveFileId,
-          payload: {
-            fileId: replacedActiveFile.id || replacedActiveFile.driveFileId,
-            driveFileId: replacedActiveFile.driveFileId,
-            clearAppProperties: true,
-            virtualPath: replacedActiveFile.virtualPath ?? virtualPath,
-          },
-        },
-      ]);
-    }
+
   }
 
   const activeOccupant = getSelectActiveByPathStmt().get(poolId, virtualPath) as
@@ -309,7 +292,6 @@ export async function performEjectFileToDriveRoot(accountId: string, driveFileId
   }
 
   const drive = getDriveClient(accountId);
-  driveFileParentsCache.delete(`${accountId}:${driveFileId}`);
 
   const fileRes = await withDriveRetry(() =>
     drive.files.get({

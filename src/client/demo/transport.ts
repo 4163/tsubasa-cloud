@@ -1,3 +1,4 @@
+import { isExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
 import type { AccountMoveProgressEvent } from '../types.js';
 import {
   DemoHttpError,
@@ -469,8 +470,12 @@ async function dispatchDemoRequest(
     ) {
       throw new DemoHttpError(400, 'accountId, driveFileId, and valid resolution required');
     }
+    if (body.expectedTarget !== undefined && !isExpectedConflictTarget(body.expectedTarget)) {
+      return jsonResponse({ error: 'Invalid expected conflict target' }, 400);
+    }
     return jsonResponse(
       await handleResolveConflict({
+        expectedTarget: body.expectedTarget,
         accountId: body.accountId,
         driveFileId: body.driveFileId,
         resolution: body.resolution,
