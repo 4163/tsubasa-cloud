@@ -6,6 +6,7 @@ import {
   type SourceAuthScopeMode,
 } from '../core/sourceAuth.js';
 import {
+  appendJobWarning,
   reconcileTransferJobCounters,
   revokeExternalImportJobShares,
   revokeJobShares,
@@ -28,16 +29,39 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
 
   const orphanedJobs = sqlite
     .prepare(
-      `SELECT id, kind, metadata_json as metadataJson
+      `SELECT id, kind
        FROM transfer_jobs
        WHERE status = 'running'
          AND kind IN ('upload', 'account_evacuate', 'cross_pool_move', 'import_drive')`
     )
-    .all() as Array<{ id: string; kind: string; metadataJson: string | null }>;
+    .all() as Array<{ id: string; kind: string }>;
+
+  sqlite.transaction(() => {
+    const pauseJob = sqlite.prepare(
+      `UPDATE transfer_jobs
+       SET status = 'paused', pause_reason = 'SERVER_RESTART_RECOVERY', last_error = ?, updated_at = unixepoch()
+       WHERE id = ? AND status = 'running'`
+    );
+    const resetItems = sqlite.prepare(
+      `UPDATE transfer_job_items SET status = ?, updated_at = unixepoch()
+       WHERE job_id = ? AND status = 'running'`
+    );
+    for (const job of orphanedJobs) {
+      const upload = job.kind === 'upload';
+      pauseJob.run(
+        upload
+          ? 'Paused after server restart recovery. Probe or resume the upload, or cancel it.'
+          : "Paused after server restart recovery. Resume with 'tsubasa job resume'.",
+        job.id
+      );
+      resetItems.run(upload ? 'paused' : 'pending', job.id);
+      if (!upload) reconcileTransferJobCounters(job.id);
+    }
+  }).immediate();
 
   const unrevokedShareJobRows = sqlite
     .prepare(
-      `SELECT DISTINCT s.job_id as jobId, j.kind as kind, j.status as status, j.metadata_json as metadataJson, j.last_error as lastError
+      `SELECT DISTINCT s.job_id as jobId, j.kind as kind, j.status as status, j.metadata_json as metadataJson
        FROM transfer_job_shares s
        LEFT JOIN transfer_jobs j ON j.id = s.job_id
        WHERE s.revoked_at IS NULL`
@@ -47,12 +71,10 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
     kind: string | null;
     status: string | null;
     metadataJson: string | null;
-    lastError: string | null;
   }>;
 
   let revokedShares = 0;
   let failedShareRevocations = 0;
-  const shareWarningByJob = new Map<string, string>();
 
   for (const row of unrevokedShareJobRows) {
     const internalRes = await revokeJobShares(row.jobId);
@@ -97,79 +119,14 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
       }
     }
 
-    if (warningParts.length > 0) {
-      shareWarningByJob.set(row.jobId, warningParts.join('; '));
+    if (warningParts.length > 0 && row.status) {
+      appendJobWarning(row.jobId, row.status, `Startup recovery warning: ${warningParts.join('; ')}.`);
     }
   }
 
   const orphanedTempPermRes = await revokeOrphanedTempPermissions();
   revokedShares += orphanedTempPermRes.revokedCount;
   failedShareRevocations += orphanedTempPermRes.failedCount;
-
-  const orphanedJobIds = new Set(orphanedJobs.map((j) => j.id));
-
-  for (const job of orphanedJobs) {
-    const shareWarning = shareWarningByJob.get(job.id);
-    const recoveryMessage =
-      job.kind === 'upload'
-        ? 'Paused after server restart recovery; probe/resume upload or cancel.'
-        : shareWarning
-          ? `Paused after server restart recovery; resume with 'tsubasa job resume'. Warning: ${shareWarning}.`
-          : "Paused after server restart recovery; resume with 'tsubasa job resume'.";
-
-    sqlite.transaction(() => {
-      if (job.kind === 'upload') {
-        sqlite
-          .prepare(
-            `UPDATE transfer_job_items
-             SET status = 'paused', updated_at = unixepoch()
-             WHERE job_id = ? AND status = 'running'`
-          )
-          .run(job.id);
-        sqlite
-          .prepare(
-            `UPDATE transfer_jobs
-             SET status = 'paused',
-                 pause_reason = 'SERVER_RESTART_RECOVERY',
-                 last_error = ?,
-                 updated_at = unixepoch()
-             WHERE id = ?`
-          )
-          .run(recoveryMessage, job.id);
-      } else {
-        sqlite
-          .prepare(
-            `UPDATE transfer_job_items
-             SET status = 'pending', updated_at = unixepoch()
-             WHERE job_id = ? AND status = 'running'`
-          )
-          .run(job.id);
-        sqlite
-          .prepare(
-            `UPDATE transfer_jobs
-             SET status = 'paused',
-                 pause_reason = 'SERVER_RESTART_RECOVERY',
-                 last_error = ?,
-                 updated_at = unixepoch()
-             WHERE id = ?`
-          )
-          .run(recoveryMessage, job.id);
-        reconcileTransferJobCounters(job.id);
-      }
-    }).immediate();
-  }
-
-  for (const row of unrevokedShareJobRows) {
-    if (orphanedJobIds.has(row.jobId)) {
-      continue;
-    }
-    const shareWarning = shareWarningByJob.get(row.jobId);
-    if (shareWarning && !row.lastError) {
-      sqlite
-        .prepare('UPDATE transfer_jobs SET last_error = ?, updated_at = unixepoch() WHERE id = ?')
-        .run(`Startup recovery warning: ${shareWarning}.`, row.jobId);
-    }
-  }
 
   return {
     recoveredJobs: orphanedJobs.length,

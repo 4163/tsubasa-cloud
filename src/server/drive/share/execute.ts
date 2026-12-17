@@ -3,11 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { bumpPoolRevision, db, sqlite } from '../../db/index.js';
 import { accounts } from '../../db/schema.js';
-import { InsufficientStorageError } from '../../storage/placement.js';
+import { InsufficientStorageError, validateAndReserveBatchPlacement } from '../../storage/placement.js';
 import {
+  type CapacityRelease,
   invalidatePooledStorageOverview,
   recordTransferSync,
-  reserveAccountCapacity,
 } from '../../storage/quota.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { switchAccountPool } from '../accounts/hydration.js';
@@ -212,17 +212,13 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
     const bytesByAccount = new Map<string, number>();
     const createdBatchFolderIds = new Map<string, { rootFolderId: string; batchFolderId: string }>();
     const createdPublicPermissions: Array<{ accountId: string; batchFolderId: string; permissionId: string }> = [];
-    const capacityReleases: Array<() => void> = [];
+    let capacityReleases: CapacityRelease[] = [];
     let committedToSqlite = false;
     let links: ShareAccountLinkResult[];
 
     try {
       if (plan) {
-        for (const [accountId, alloc] of Object.entries(plan.accountAllocations)) {
-          if (alloc.bytesAllocated > 0) {
-            capacityReleases.push(reserveAccountCapacity(accountId, alloc.bytesAllocated));
-          }
-        }
+        capacityReleases = validateAndReserveBatchPlacement(plan.decisions, sharePoolId);
       }
 
       if (targets.files.length === 0 && targets.folders.length > 0) {
@@ -325,6 +321,16 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
               fields: 'id, name, size, md5Checksum',
             });
 
+            createdRemoteFiles.push({
+              accountId: decision.accountId,
+              fileId: newFileId,
+              driveFileId: copied.id,
+              virtualPath: decision.virtualPath,
+            });
+
+            const uploadedBytes = copied.size ?? decision.sizeBytes;
+            recordTransferSync(decision.accountId, 'upload', uploadedBytes, Date.now(), sharePoolId);
+            capacityReleases[index].accountForLoggedBytes(uploadedBytes);
             const expectedMd5 = normalizeMd5(sourceFile.hash);
             if (
               !isCopiedFileIntegrityValid({
@@ -334,13 +340,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
                 actualMd5: copied.md5Checksum,
               })
             ) {
-              await deleteDriveFileWithOutboxFallback(getDriveClient(decision.accountId), {
-                accountId: decision.accountId,
-                poolId: sharePoolId,
-                fileId: newFileId,
-                driveFileId: copied.id,
-                contextLabel: 'share verification cleanup',
-              });
               throw new Error(
                 `Share copy verification failed for "${decision.virtualPath}": expected md5=${expectedMd5} size=${decision.sizeBytes}, got md5=${copied.md5Checksum} size=${copied.size}`
               );
@@ -349,13 +348,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
             if (parentDir !== '/' && parentDir !== '.') {
               createdParentDirs.add(parentDir);
             }
-
-            createdRemoteFiles.push({
-              accountId: decision.accountId,
-              fileId: newFileId,
-              driveFileId: copied.id,
-              virtualPath: decision.virtualPath,
-            });
 
             resultsSlot[index] = {
               newFileId,
@@ -406,7 +398,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
         createdBatchFolderIds,
       });
 
-      const transferTimestamp = Date.now();
       sqlite.transaction(() => {
         ensureLocalFolderPath(`/${batchFolderName}`, sharePoolId);
 
@@ -441,7 +432,6 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
         );
         for (const [accountId, bytes] of bytesByAccount.entries()) {
           updateQuotaStmt.run(bytes, accountId);
-          recordTransferSync(accountId, 'upload', bytes, transferTimestamp, sharePoolId);
         }
 
         for (const folder of targets.folders) {
@@ -473,6 +463,8 @@ export async function executeShare(params: ExecuteShareParams): Promise<ExecuteS
         }
       }).immediate();
       committedToSqlite = true;
+      for (const release of capacityReleases) release();
+      capacityReleases = [];
 
       await grantShareBatchPublicPermissions(links, createdPublicPermissions);
     } catch (err) {

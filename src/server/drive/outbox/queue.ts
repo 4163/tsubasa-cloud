@@ -259,6 +259,7 @@ let cachedStmts: {
   selectActiveFailedSummaryForAccount: SqliteStmt;
   selectFileVirtualPath: SqliteStmt;
   selectPendingDeleteDriveIds: SqliteStmt;
+  hasPendingOutboxDelete: SqliteStmt;
   selectPendingDriveRows: SqliteStmt;
   selectConditionalTrashOutboxRows: SqliteStmt;
   selectPendingSyncDeadlines: SqliteStmt;
@@ -333,6 +334,11 @@ export function getStmts() {
       `SELECT drive_file_id FROM drive_outbox
        WHERE account_id = ? AND op_type = 'file_delete'
          AND status IN ('pending', 'processing', 'failed', 'dead') AND drive_file_id IS NOT NULL`
+    ),
+    hasPendingOutboxDelete: sqlite.prepare(
+      `SELECT 1 FROM drive_outbox
+       WHERE account_id = ? AND drive_file_id = ? AND op_type = 'file_delete'
+         AND status IN ('pending', 'processing', 'failed', 'dead') LIMIT 1`
     ),
     selectPendingDriveRows: sqlite.prepare(
       `SELECT op_type, drive_file_id, payload_json FROM drive_outbox
@@ -952,6 +958,10 @@ export function getPendingDriveSyncDriveIds(accountId: string): Set<string> {
     }
   }
   return ids;
+}
+
+export function hasPendingOutboxDelete(accountId: string, driveFileId: string): boolean {
+  return Boolean(getStmts().hasPendingOutboxDelete.get(accountId, driveFileId));
 }
 
 export function getPendingOutboxDeleteDriveIds(accountId: string): Set<string> {

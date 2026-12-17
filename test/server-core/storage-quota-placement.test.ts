@@ -486,6 +486,41 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(affDecision.reason, 'folder_affinity');
     });
 
+    it('reserves batch totals atomically across targets and releases individual files in input order', () => {
+      env.reset();
+      seedAccount({ id: 'large', quotaLimitBytes: 32 * GIB });
+      seedAccount({ id: 'limited', quotaLimitBytes: quota.SAFETY_BUFFER_BYTES + GIB });
+      const items = [
+        { accountId: 'large', sizeBytes: 8 * GIB },
+        { accountId: 'limited', sizeBytes: GIB },
+        { accountId: 'large', sizeBytes: 9 * GIB },
+      ];
+      const reserve = (batch: typeof items) =>
+        placement.validateAndReserveBatchPlacement(batch, 1, BASE_NOW_MS);
+      assert.throws(
+        () => reserve([...items, { accountId: 'limited', sizeBytes: 1 }]),
+        placement.InsufficientStorageError
+      );
+      assert.throws(
+        () => reserve([{ accountId: 'large', sizeBytes: quota.MAX_SINGLE_FILE_BYTES + 1 }]),
+        placement.FileExceedsCeilingError
+      );
+      assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), {});
+      quota.recordTransferSync('large', 'upload', quota.DAILY_UPLOAD_LIMIT_BYTES - 17 * GIB, BASE_NOW_MS, 1);
+      const releases = reserve(items);
+      try {
+        assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), { large: 17 * GIB, limited: GIB });
+        assert.throws(() => reserve([{ accountId: 'large', sizeBytes: 1 }]), placement.InsufficientStorageError);
+        releases[0]();
+        releases[0]();
+        releases[1]();
+        assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), { large: 9 * GIB });
+      } finally {
+        for (const release of releases) release();
+      }
+      assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), {});
+    });
+
     it('prevents concurrent overshoot of 512 MiB reserve and 750 GiB daily cap with atomic reservation', async () => {
       env.reset();
       // Single account with exactly 1 GiB headroom above 512 MiB reserve

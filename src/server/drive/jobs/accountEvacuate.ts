@@ -5,7 +5,6 @@ import {
   FileExceedsCeilingError,
   InsufficientStorageError,
   invalidatePooledStorageOverview,
-  recordTransferSync,
   simulateBatchPlacement,
   validateAndReserveTargetPlacement,
 } from '../../storage/index.js';
@@ -19,22 +18,26 @@ import {
   runBoundedConcurrency,
   UploadJobStateError,
   UploadValidationError,
-  withDriveRetry,
 } from '../core/errors.js';
 import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
 import { drainOutboxForAccount, insertOutboxEntries } from '../outbox/queue.js';
-import { enqueueDriveOutbox } from '../outbox/worker.js';
 import { resolveEvacuationCandidates } from './evacuatePlan.js';
 import {
+  assertJobCopyAvailable,
+  assertMoveSourceUnchanged,
+  cancelInactiveInternalJob,
+  cleanupUnreferencedJobCopy,
   completeCommittedSourceDelete,
   copyInternalFileWithFallbackAndVerify,
   ensureFolderShareForJob,
   findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
+  preserveCopiedTrash,
   readTransferJobDiagnostics,
   reconcileTransferJobCounters,
+  prepareCopyRecovery,
   revokeJobShares,
   type TransferJobFailedItemSummary,
   type TransferJobTargetAccountSummary,
@@ -294,9 +297,9 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
   let fatalError: string | null = null;
   let removed = false;
 
-  await revokeJobShares(jobId);
-
+  const recovery = await prepareCopyRecovery(pendingItems, poolId);
   try {
+    await revokeJobShares(jobId);
     if (sourceAccountRow && pendingItems.length > 0) {
       let sourceRootFolderId: string | null = sourceAccountRow.rootFolderId;
       if (!sourceRootFolderId) {
@@ -347,7 +350,8 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
         .prepare(`UPDATE transfer_job_items SET status = 'running', attempts = attempts + 1, updated_at = unixepoch() WHERE id = ?`)
         .run(item.id);
 
-      let releaseCapacity: () => void = () => {};
+      let releaseCapacity: (() => void) | undefined;
+      let uncommittedCopyId: string | undefined;
 
       try {
         const currentFile = sqlite
@@ -386,30 +390,14 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           return;
         }
 
-        const reserved = validateAndReserveTargetPlacement(
-          item.targetAccountId,
-          currentFile.sizeBytes,
-          Date.now(),
-          poolId
-        );
-        releaseCapacity = reserved.release;
-
         const driveSource = getDriveClient(sourceAccountId);
         const driveTarget = getDriveClient(item.targetAccountId);
-        const targetRootFolderId = await getAccountRootFolderId(item.targetAccountId);
         const parentDir = path.posix.dirname(currentFile.virtualPath);
-        const targetRemoteFolderId = await ensureRemoteFolderHierarchy(
-          driveTarget,
-          targetRootFolderId,
-          parentDir
-        );
-
         const expectedMd5 = normalizeMd5(currentFile.hash ?? item.expectedHash);
         const existingCopy = await findOrVerifyExistingRemoteCopy({
-          driveTarget,
           targetAccountId: item.targetAccountId,
           targetPoolId: poolId,
-          targetRemoteFolderId,
+          parentDir,
           virtualId: currentFile.id,
           existingDestDriveFileId: item.destDriveFileId,
           previousAttempts: item.attempts,
@@ -421,6 +409,22 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
 
         let copied = existingCopy;
         if (!copied) {
+          recovery.releaseItem(item.id);
+          const reserved = validateAndReserveTargetPlacement(
+            item.targetAccountId,
+            currentFile.sizeBytes,
+            Date.now(),
+            poolId
+          );
+          releaseCapacity = reserved.release;
+
+          const targetRootFolderId = await getAccountRootFolderId(item.targetAccountId);
+          const targetRemoteFolderId = await ensureRemoteFolderHierarchy(
+            driveTarget,
+            targetRootFolderId,
+            parentDir
+          );
+
           const appProperties = buildTsubasaAppProperties({
             virtualId: currentFile.id,
             checksum: currentFile.hash,
@@ -428,6 +432,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           });
 
           copied = await copyInternalFileWithFallbackAndVerify({
+            release: reserved.release,
             sourceAccountId,
             sourceDriveFileId: currentFile.driveFileId,
             sourceFileId: currentFile.id,
@@ -445,6 +450,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           });
         }
 
+        uncommittedCopyId = copied.id;
         sqlite
           .prepare(
             `UPDATE transfer_job_items
@@ -453,32 +459,16 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           )
           .run(copied.id, copied.md5Checksum ?? expectedMd5, item.id);
 
-        if (Boolean(currentFile.isTrashed)) {
-          try {
-            await withDriveRetry(() =>
-              driveTarget.files.update({
-                fileId: copied.id,
-                requestBody: { trashed: true },
-                supportsAllDrives: false,
-              })
-            );
-          } catch (trashErr) {
-            console.warn(`Failed to preserve trashed state on evacuated file ${copied.id}:`, trashErr);
-            enqueueDriveOutbox([
-              {
-                accountId: item.targetAccountId,
-                poolId,
-                opType: 'file_trash',
-                driveFileId: copied.id,
-                payload: { fileId: currentFile.id, driveFileId: copied.id },
-              },
-            ]);
-          }
-        }
+        const enqueueTrash = currentFile.isTrashed
+          ? await preserveCopiedTrash(driveTarget, item.targetAccountId, poolId, currentFile.id, copied.id)
+          : undefined;
 
         let sourceDeleteOutboxId = '';
         sqlite.transaction(() => {
-          sqlite
+          assertMoveSourceUnchanged(currentFile, poolId, sourceAccountId);
+          assertJobCopyAvailable(item.targetAccountId, poolId, copied.id);
+          enqueueTrash?.();
+          const updated = sqlite
             .prepare(
               `UPDATE files
                SET account_id = ?, drive_file_id = ?, hash = COALESCE(?, hash), updated_at = unixepoch()
@@ -486,18 +476,20 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
             )
             .run(item.targetAccountId, copied.id, copied.md5Checksum, currentFile.id);
 
+          if (updated.changes !== 1) throw new Error('Source file update failed');
+
           sqlite
             .prepare(
               'UPDATE accounts SET quota_used_bytes = MAX(0, quota_used_bytes - ?), updated_at = unixepoch() WHERE id = ?'
             )
             .run(currentFile.sizeBytes, sourceAccountId);
-          sqlite
-            .prepare(
-              'UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?'
-            )
-            .run(currentFile.sizeBytes, item.targetAccountId);
-
-          recordTransferSync(item.targetAccountId, 'upload', currentFile.sizeBytes, Date.now(), poolId);
+          if (!existingCopy || recovery.hasHold(item.id)) {
+            sqlite
+              .prepare(
+                'UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?'
+              )
+              .run(currentFile.sizeBytes, item.targetAccountId);
+          }
 
           const [outboxId] = insertOutboxEntries([
             {
@@ -530,6 +522,10 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           incrementTransferJobProgress(jobId, { completedDelta: 1, bytesDelta: currentFile.sizeBytes });
         }).immediate();
 
+        uncommittedCopyId = undefined;
+        recovery.releaseItem(item.id);
+        releaseCapacity?.();
+        releaseCapacity = undefined;
         touchedAccounts.add(item.targetAccountId);
 
         await completeCommittedSourceDelete(driveSource, {
@@ -539,6 +535,16 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           contextLabel: 'evacuation source cleanup',
         });
       } catch (err) {
+        if (uncommittedCopyId) {
+          await cleanupUnreferencedJobCopy(getDriveClient(item.targetAccountId), {
+            accountId: item.targetAccountId,
+            poolId,
+            fileId: item.sourceFileId,
+            driveFileId: uncommittedCopyId,
+            contextLabel: 'job pre-commit cleanup',
+          });
+          sqlite.prepare('UPDATE transfer_job_items SET dest_drive_file_id = NULL WHERE id = ?').run(item.id);
+        }
         const msg = err instanceof Error ? err.message : String(err);
         fatalError = fatalError ?? msg;
         sqlite.transaction(() => {
@@ -548,10 +554,12 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
           incrementTransferJobProgress(jobId, { failedDelta: 1 });
         }).immediate();
       } finally {
-        releaseCapacity();
+        recovery.releaseItem(item.id);
+        releaseCapacity?.();
       }
     });
   } finally {
+    recovery.releaseAll();
     await revokeJobShares(jobId);
     bumpPoolRevision(poolId);
     invalidatePooledStorageOverview(poolId);
@@ -774,6 +782,7 @@ export async function startAccountEvacuation(
 
   const runPromise = executeAccountEvacuationJobInternal(jobId).finally(() => {
     activeEvacuationJobs.delete(jobId);
+    cancelledEvacuationJobs.delete(jobId);
   });
   activeEvacuationJobs.set(jobId, runPromise);
 
@@ -837,6 +846,7 @@ export async function resumeAccountEvacuationJob(
 
   const runPromise = executeAccountEvacuationJobInternal(jobId).finally(() => {
     activeEvacuationJobs.delete(jobId);
+    cancelledEvacuationJobs.delete(jobId);
   });
   activeEvacuationJobs.set(jobId, runPromise);
 
@@ -858,23 +868,10 @@ export async function cancelAccountEvacuationJob(jobId: string): Promise<Account
     throw new ItemNotFoundError(`Account evacuation job '${jobId}' not found`);
   }
 
-  cancelledEvacuationJobs.add(jobId);
-
-  if (!activeEvacuationJobs.has(jobId)) {
-    await revokeJobShares(jobId);
-    if (job.status !== 'completed') {
-      sqlite.transaction(() => {
-        sqlite
-          .prepare(
-            `UPDATE transfer_job_items SET status = 'cancelled', updated_at = unixepoch()
-             WHERE job_id = ? AND status NOT IN ('completed', 'skipped')`
-          )
-          .run(jobId);
-        sqlite
-          .prepare(`UPDATE transfer_jobs SET status = 'cancelled', pause_reason = NULL, updated_at = unixepoch() WHERE id = ?`)
-          .run(jobId);
-      }).immediate();
-    }
+  if (activeEvacuationJobs.has(jobId)) {
+    if (job.status === 'running') cancelledEvacuationJobs.add(jobId);
+  } else {
+    await cancelInactiveInternalJob(jobId, job.status);
   }
 
   return readEvacuationJobResult(jobId, false, false);

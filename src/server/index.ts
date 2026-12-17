@@ -153,6 +153,23 @@ export async function startTsubasaServer(
     throw err;
   }
 
+  if (!options.skipBackgroundStartup) {
+    await recoverOrphanedTransferJobsOnStartup()
+      .then((summary) => {
+        if (summary.recoveredJobs > 0 || summary.revokedShares > 0 || summary.failedShareRevocations > 0) {
+          console.log(
+            `Startup transfer job recovery: paused=${summary.recoveredJobs}, revokedShares=${summary.revokedShares}, failedShareRevocations=${summary.failedShareRevocations}`
+          );
+        }
+      })
+      .catch((err) => {
+        console.warn(
+          'Startup orphaned transfer job recovery failed:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+  }
+
   const app = createApp({
     enableHttpLogger: options.enableHttpLogger,
     enableCompress: options.enableCompress,
@@ -278,21 +295,6 @@ export async function startTsubasaServer(
         err instanceof Error ? err.message : String(err)
       );
     });
-
-    void recoverOrphanedTransferJobsOnStartup()
-      .then((summary) => {
-        if (summary.recoveredJobs > 0 || summary.revokedShares > 0 || summary.failedShareRevocations > 0) {
-          console.log(
-            `Startup transfer job recovery: paused=${summary.recoveredJobs}, revokedShares=${summary.revokedShares}, failedShareRevocations=${summary.failedShareRevocations}`
-          );
-        }
-      })
-      .catch((err) => {
-        console.warn(
-          'Startup orphaned transfer job recovery failed:',
-          err instanceof Error ? err.message : String(err)
-        );
-      });
   }
 
   return {

@@ -1,18 +1,23 @@
 import type { drive_v3 } from 'googleapis';
 import { sqlite } from '../../db/index.js';
-import { getDriveClient } from '../core/client.js';
+import { type CapacityRelease, recordTransferSync, reserveAccountCapacity } from '../../storage/index.js';
+import { getDriveClient, refreshAccountLiveQuota } from '../core/client.js';
 import { copyDriveFileCrossAccountWithMeta, type CopyCrossAccountResult } from '../core/crossAccountCopy.js';
 import { scaleDriveDelayMs } from '../core/endpoint.js';
 import {
   getDriveErrorStatus,
   isCopiedFileIntegrityValid,
   isDriveNotFoundError,
+  ItemConflictError,
+  runBoundedConcurrency,
   normalizeMd5,
   withDriveRetry,
 } from '../core/errors.js';
+import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
+import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { deleteRemoteFileIgnoreNotFound } from '../outbox/executors.js';
-import { notifyAccountDrainWaitersIfIdle } from '../outbox/queue.js';
-import { deleteDriveFileWithOutboxFallback, scheduleOutboxDrain } from '../outbox/worker.js';
+import { getPendingOutboxDeleteDriveIds, hasPendingOutboxDelete, notifyAccountDrainWaitersIfIdle } from '../outbox/queue.js';
+import { deleteDriveFileWithOutboxFallback, enqueueDriveOutbox, scheduleOutboxDrain } from '../outbox/worker.js';
 
 export const INTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500] as const;
 export const EXTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500, 4_000] as const;
@@ -157,17 +162,12 @@ async function revokeTransferJobShares(params: {
   );
 
   for (const share of shares) {
-    const driveSource =
-      params.scope === 'external'
-        ? params.externalDrive!
-        : share.sourceAccountId
-          ? getDriveClient(share.sourceAccountId)
-          : null;
-    if (!driveSource) {
-      continue;
-    }
-
     try {
+      const driveSource = share.sourceAccountId ? getDriveClient(share.sourceAccountId) : params.externalDrive;
+      if (!driveSource) {
+        failedCount += 1;
+        continue;
+      }
       await withDriveRetry(() =>
         driveSource.permissions.delete({
           fileId: share.sourceFolderId,
@@ -192,6 +192,37 @@ async function revokeTransferJobShares(params: {
   }
 
   return { revokedCount, failedCount };
+}
+
+export function appendJobWarning(jobId: string, status: string, warning: string): void {
+  sqlite.prepare(
+    `UPDATE transfer_jobs
+     SET last_error = COALESCE(NULLIF(last_error, '') || ' ', '') || ?, updated_at = unixepoch()
+     WHERE id = ? AND status = ?`
+  ).run(warning, jobId, status);
+}
+
+export function cancelInactiveJob(jobId: string): void {
+  sqlite.transaction(() => {
+    const result = sqlite.prepare(
+      `UPDATE transfer_jobs SET status = 'cancelled', pause_reason = NULL, updated_at = unixepoch()
+       WHERE id = ? AND status NOT IN ('completed', 'cancelled')`
+    ).run(jobId);
+    if (!result.changes) return;
+    sqlite.prepare(
+      `UPDATE transfer_job_items SET status = 'cancelled', updated_at = unixepoch()
+       WHERE job_id = ? AND status NOT IN ('completed', 'skipped')`
+    ).run(jobId);
+  }).immediate();
+}
+
+export async function cancelInactiveInternalJob(jobId: string, status: string): Promise<void> {
+  cancelInactiveJob(jobId);
+  const { failedCount } = await revokeJobShares(jobId);
+  if (failedCount > 0) {
+    appendJobWarning(jobId, status === 'completed' ? status : 'cancelled',
+      `${failedCount} temporary Drive share(s) could not be revoked.`);
+  }
 }
 
 export async function revokeJobShares(jobId: string): Promise<{ revokedCount: number; failedCount: number }> {
@@ -256,11 +287,134 @@ export async function copyDriveFileWithAclRetry(params: {
   throw lastErr;
 }
 
+export async function preserveCopiedTrash(
+  drive: drive_v3.Drive,
+  accountId: string,
+  poolId: number,
+  fileId: string,
+  driveFileId: string,
+  signal?: AbortSignal
+): Promise<(() => void) | undefined> {
+  try {
+    await withDriveRetry(
+      () => drive.files.update(
+        { fileId: driveFileId, requestBody: { trashed: true }, supportsAllDrives: false },
+        { signal }
+      ),
+      { signal }
+    );
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    console.warn(`Failed to preserve trashed state on copied file ${driveFileId}:`, err);
+    return () => enqueueDriveOutbox([{
+      accountId,
+      poolId,
+      opType: 'file_trash',
+      driveFileId,
+      payload: { fileId, driveFileId },
+    }]);
+  }
+}
+
+export function assertMoveSourceUnchanged(source: {
+  id: string;
+  poolId: number;
+  accountId: string;
+  driveFileId: string;
+  virtualPath: string;
+  hash: string | null;
+  sizeBytes: number;
+  isTrashed: boolean | number;
+}, sourcePoolId: number, sourceAccountId: string): void {
+  const current = sqlite.prepare(
+    `SELECT 1 FROM files WHERE id = ? AND pool_id = ? AND account_id = ? AND drive_file_id = ?
+     AND virtual_path = ? AND hash IS ? AND size_bytes = ? AND is_trashed = ?`
+  ).get(source.id, sourcePoolId, sourceAccountId, source.driveFileId, source.virtualPath,
+    source.hash, source.sizeBytes, Number(source.isTrashed));
+  if (!current || source.poolId !== sourcePoolId || source.accountId !== sourceAccountId) {
+    throw new ItemConflictError(`Source file changed during transfer: ${source.virtualPath}`);
+  }
+}
+
+function isEligibleJobTarget(accountId: string, poolId: number): boolean {
+  return Boolean(sqlite.prepare(
+    "SELECT 1 FROM accounts WHERE id = ? AND pool_id = ? AND is_disabled = 0 AND sync_state != 'error'"
+  ).get(accountId, poolId));
+}
+
+export function assertJobCopyAvailable(accountId: string, poolId: number, driveFileId: string): void {
+  if (!isEligibleJobTarget(accountId, poolId) || hasPendingOutboxDelete(accountId, driveFileId)) {
+    throw new ItemConflictError(`Drive copy ${driveFileId} is no longer available in pool ${poolId}`);
+  }
+}
+
+export async function cleanupUnreferencedJobCopy(
+  drive: drive_v3.Drive,
+  params: Parameters<typeof deleteDriveFileWithOutboxFallback>[1]
+): Promise<void> {
+  const { accountId, driveFileId } = params;
+  if (sqlite.prepare('SELECT 1 FROM files WHERE account_id = ? AND drive_file_id = ? LIMIT 1')
+    .get(accountId, driveFileId) || hasPendingOutboxDelete(accountId, driveFileId)) return;
+  await deleteDriveFileWithOutboxFallback(drive, params);
+}
+
+export async function prepareCopyRecovery(
+  items: readonly {
+    id: string;
+    targetAccountId: string | null;
+    sizeBytes: number;
+    destDriveFileId: string | null;
+    attempts: number;
+  }[],
+  poolId: number
+) {
+  const pendingByAccount = new Map<string, string[]>();
+  const holds = new Map<string, CapacityRelease>();
+  const releaseItem = (itemId: string) => {
+    holds.get(itemId)?.();
+    holds.delete(itemId);
+  };
+  const releaseAll = () => {
+    for (const release of holds.values()) release();
+    holds.clear();
+  };
+
+  try {
+    for (const item of items) {
+      const { targetAccountId, sizeBytes } = item;
+      if (!targetAccountId || (!item.destDriveFileId && !item.attempts)) continue;
+      let ids = pendingByAccount.get(targetAccountId);
+      if (!ids) {
+        if (!isEligibleJobTarget(targetAccountId, poolId)) continue;
+        ids = [];
+        pendingByAccount.set(targetAccountId, ids);
+      }
+      ids.push(item.id);
+      holds.set(item.id, reserveAccountCapacity(targetAccountId, sizeBytes, sizeBytes));
+    }
+    await runBoundedConcurrency([...pendingByAccount], 4, async ([accountId, ids]) => {
+      try {
+        if (await refreshAccountLiveQuota(accountId) === null) return;
+        for (const id of ids) releaseItem(id);
+      } catch (err) {
+        console.warn(`Could not refresh Drive quota for ${accountId} during copy recovery:`, err);
+      }
+    });
+    return { releaseItem, releaseAll, hasHold: (itemId: string) => holds.has(itemId) };
+  } catch (err) {
+    releaseAll();
+    throw err;
+  }
+}
+
+export function recordJobCopy(accountId: string, poolId: number, driveFileId: string, bytes: number): void {
+  recordTransferSync(accountId, 'upload', bytes, Date.now(), poolId, `job-copy:${accountId}:${driveFileId}`);
+}
+
 export async function findOrVerifyExistingRemoteCopy(params: {
-  driveTarget: drive_v3.Drive;
   targetAccountId: string;
   targetPoolId: number;
-  targetRemoteFolderId: string;
+  parentDir: string;
   virtualId: string;
   existingDestDriveFileId: string | null;
   previousAttempts: number;
@@ -269,12 +423,18 @@ export async function findOrVerifyExistingRemoteCopy(params: {
   expectedTrashed?: boolean;
   contextLabel: string;
 }): Promise<CopyCrossAccountResult | null> {
+  const { targetAccountId, targetPoolId } = params;
+  if ((!params.existingDestDriveFileId && params.previousAttempts <= 0)
+      || !isEligibleJobTarget(targetAccountId, targetPoolId)) return null;
+
+  const pendingDeletes = getPendingOutboxDeleteDriveIds(targetAccountId);
+  const driveTarget = getDriveClient(targetAccountId);
   const expectedTrashed = params.expectedTrashed ?? false;
 
   const inspectById = async (fileId: string): Promise<CopyCrossAccountResult | null> => {
     try {
       const res = await withDriveRetry(() =>
-        params.driveTarget.files.get({
+        driveTarget.files.get({
           fileId,
           fields: 'id, size, md5Checksum, trashed',
           supportsAllDrives: false,
@@ -299,7 +459,7 @@ export async function findOrVerifyExistingRemoteCopy(params: {
           actualMd5,
         })
       ) {
-        await deleteDriveFileWithOutboxFallback(params.driveTarget, {
+        await cleanupUnreferencedJobCopy(driveTarget, {
           accountId: params.targetAccountId,
           poolId: params.targetPoolId,
           fileId: params.virtualId,
@@ -318,9 +478,10 @@ export async function findOrVerifyExistingRemoteCopy(params: {
     }
   };
 
-  if (params.existingDestDriveFileId) {
+  if (params.existingDestDriveFileId && !pendingDeletes.has(params.existingDestDriveFileId)) {
     const verified = await inspectById(params.existingDestDriveFileId);
     if (verified) {
+      recordJobCopy(targetAccountId, targetPoolId, verified.id, verified.size ?? params.expectedSizeBytes);
       return verified;
     }
   }
@@ -329,11 +490,13 @@ export async function findOrVerifyExistingRemoteCopy(params: {
     return null;
   }
 
-  const escapedParent = params.targetRemoteFolderId.replace(/'/g, "\\'");
+  const root = await getAccountRootFolderId(targetAccountId);
+  const folderId = await ensureRemoteFolderHierarchy(driveTarget, root, params.parentDir);
+  const escapedParent = folderId.replace(/'/g, "\\'");
   const escapedVirtualId = params.virtualId.replace(/'/g, "\\'");
   const listRes = await withDriveRetry(() =>
-    params.driveTarget.files.list({
-      q: `'${escapedParent}' in parents and appProperties has { key='tsubasa_virtual_id' and value='${escapedVirtualId}' } and trashed = ${expectedTrashed ? 'true' : 'false'}`,
+    driveTarget.files.list({
+      q: `'${escapedParent}' in parents and appProperties has { key='tsubasa_virtual_id' and value='${escapedVirtualId}' }${expectedTrashed ? '' : ' and trashed = false'}`,
       spaces: 'drive',
       fields: 'files(id, size, md5Checksum, trashed)',
       pageSize: 10,
@@ -344,7 +507,7 @@ export async function findOrVerifyExistingRemoteCopy(params: {
   const candidates = listRes.data.files ?? [];
   let matched: CopyCrossAccountResult | null = null;
   for (const cand of candidates) {
-    if (!cand.id) continue;
+    if (!cand.id || pendingDeletes.has(cand.id)) continue;
     const parsedSize = cand.size !== undefined && cand.size !== null ? Number(cand.size) : null;
     const actualSize = parsedSize !== null && Number.isFinite(parsedSize) ? parsedSize : null;
     const actualMd5 = cand.md5Checksum ? cand.md5Checksum.toLowerCase() : null;
@@ -358,7 +521,7 @@ export async function findOrVerifyExistingRemoteCopy(params: {
     if (valid && !matched) {
       matched = { id: cand.id, size: actualSize, md5Checksum: actualMd5 };
     } else {
-      await deleteDriveFileWithOutboxFallback(params.driveTarget, {
+      await cleanupUnreferencedJobCopy(driveTarget, {
         accountId: params.targetAccountId,
         poolId: params.targetPoolId,
         fileId: params.virtualId,
@@ -368,10 +531,14 @@ export async function findOrVerifyExistingRemoteCopy(params: {
     }
   }
 
+  if (matched) {
+    recordJobCopy(targetAccountId, targetPoolId, matched.id, matched.size ?? params.expectedSizeBytes);
+  }
   return matched;
 }
 
 export async function copyInternalFileWithFallbackAndVerify(params: {
+  release: CapacityRelease;
   sourceAccountId: string;
   sourceDriveFileId: string;
   sourceFileId: string;
@@ -416,6 +583,9 @@ export async function copyInternalFileWithFallbackAndVerify(params: {
     }
   }
 
+  const uploadedBytes = copied.size ?? params.expectedSizeBytes;
+  recordJobCopy(params.targetAccountId, params.targetPoolId, copied.id, uploadedBytes);
+  params.release.accountForLoggedBytes(uploadedBytes);
   const expectedMd5 = normalizeMd5(params.expectedHash);
   if (
     !isCopiedFileIntegrityValid({
@@ -425,7 +595,7 @@ export async function copyInternalFileWithFallbackAndVerify(params: {
       actualMd5: copied.md5Checksum,
     })
   ) {
-    await deleteDriveFileWithOutboxFallback(driveTarget, {
+    await cleanupUnreferencedJobCopy(driveTarget, {
       accountId: params.targetAccountId,
       poolId: params.targetPoolId,
       fileId: params.sourceFileId,

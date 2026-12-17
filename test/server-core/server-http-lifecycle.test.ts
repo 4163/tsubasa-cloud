@@ -109,12 +109,12 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     }
   });
 
-  async function seedAuthorizedAccount(accountId: string, email: string) {
+  async function seedAuthorizedAccount(accountId: string, email: string, liveUsage = 0) {
     const fakeAcc = fakeDrive.addAccount({
       accountId,
       email,
       quotaLimitBytes: QUOTA_15GB,
-      quotaUsedBytes: 0,
+      quotaUsedBytes: liveUsage,
     });
     const creds = JSON.stringify({
       installed: {
@@ -137,6 +137,185 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       .run(id, fakeAcc.email, fakeAcc.displayName, QUOTA_15GB, fakeAcc.rootFolderId);
     return { id, fakeAcc };
   }
+
+  async function seedTransferSource(trashed = false) {
+    const source = await seedAuthorizedAccount('source', 'source@example.com');
+    const file = fakeDrive.seedFile(source.fakeAcc.email, {
+      name: 'source.txt',
+      parents: [source.fakeAcc.rootFolderId],
+      content: 'payload',
+      trashed,
+    });
+    env.sqlite.prepare(
+      `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
+       VALUES ('source-id', 1, '/source.txt', 'source.txt', 7, 'text/plain', ?, ?, ?)`
+    ).run(source.id, file.id, Number(trashed));
+    return { accountId: source.id, driveFileId: file.id };
+  }
+
+  async function waitForIdle(active: () => readonly unknown[]) {
+    const deadline = Date.now() + 5000;
+    while (active().length && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(active(), []);
+  }
+
+  it('limits downloads by pool and trash state for every supported identifier', async () => {
+    const { driveFileId } = await seedTransferSource();
+    const app = env.createApp({ enableHttpLogger: false });
+    const paths = ['source-id', '/source.txt', driveFileId].map(
+      (id) => `/api/files/${encodeURIComponent(id)}/download`
+    );
+    for (const path of paths) {
+      const response = await app.request(`${path}?poolId=1`);
+      assert.equal(response.status, 200, path);
+      assert.equal(await response.text(), 'payload');
+    }
+    fakeDrive.clearRequests();
+    for (const path of paths) {
+      assert.equal((await app.request(`${path}?poolId=2`)).status, 404, path);
+    }
+    env.sqlite.prepare("UPDATE files SET is_trashed = 1 WHERE id = 'source-id'").run();
+    for (const path of paths) {
+      assert.equal((await app.request(`${path}?poolId=1`)).status, 404, path);
+    }
+    assert.deepEqual(fakeDrive.getRequests({ method: 'GET', pathPrefix: '/drive/v3/files/' }), []);
+  });
+
+  it('rolls back a share pool switch when live quota invalidates the planned placement', async () => {
+    await seedTransferSource();
+    const target = await seedAuthorizedAccount('donor', 'donor@example.com', QUOTA_15GB);
+    const root = fakeDrive.seedFolder(target.fakeAcc.email, {
+      name: '_Tsubasa~ Pool 1',
+      parents: [target.fakeAcc.rootFolderId],
+      appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '1' },
+    });
+    env.sqlite.prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?').run(root.id, target.id);
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/share/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ kind: 'file', id: 'source-id' }],
+        selectedAccountIds: [target.id],
+      }),
+    });
+    const result = await response.json() as { code: string };
+    assert.equal(response.status, 507, JSON.stringify(result));
+    assert.equal(result.code, 'INSUFFICIENT_STORAGE');
+    assert.equal(fakeDrive.getFile(root.id)?.name, '_Tsubasa~ Pool 1');
+    assert.deepEqual(
+      env.sqlite.prepare('SELECT pool_id, quota_used_bytes FROM accounts WHERE id = ?').get(target.id),
+      { pool_id: 1, quota_used_bytes: QUOTA_15GB }
+    );
+    assert.equal(fakeDrive.getRequests().some((request) => request.path.endsWith('/copy')), false);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+  });
+
+  it('cancels rebalance during trash propagation without deleting the source or losing transfer accounting', async () => {
+    const source = await seedTransferSource(true);
+    const target = await seedAuthorizedAccount('target', 'target@example.com');
+    const barrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: '/drive/v3/files/',
+      account: target.fakeAcc.email,
+      once: true,
+    });
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/sync/rebalance/batch/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIds: ['source-id'], targetAccountId: target.id }),
+    });
+    try {
+      assert.equal(response.status, 200);
+      assert.ok(response.body);
+      await fakeDrive.waitForBarrierHit(barrier, 5000);
+      await response.body.cancel();
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await waitForIdle(() => env.buildDebugState().drive.activeRebalanceAccounts);
+    }
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+    assert.deepEqual(
+      env.sqlite.prepare("SELECT account_id, drive_file_id FROM files WHERE id = 'source-id'").get(),
+      { account_id: source.accountId, drive_file_id: source.driveFileId }
+    );
+    assert.ok(fakeDrive.getFile(source.driveFileId));
+    assert.equal(fakeDrive.getState().files.some((file) => file.ownerEmail === target.fakeAcc.email), false);
+    assert.deepEqual(env.sqlite.prepare('SELECT op_type FROM drive_outbox').all(), []);
+    assert.deepEqual(
+      env.sqlite.prepare("SELECT byte_count FROM transfer_logs WHERE account_id = ? AND transfer_type = 'upload'").all(target.id),
+      [{ byte_count: 7 }]
+    );
+  });
+
+  it('reports a failed queued import when source credentials disappear before resume', async () => {
+    env.sqlite.prepare(
+      `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)
+       VALUES ('retry-import', 'import_drive', 'paused', 1, 1, ?)`
+    ).run(JSON.stringify({
+      sourceAuthPath: path.join(env.homeDir, 'missing.json'),
+      homeDir: env.homeDir,
+      sourceScopeMode: 'drive',
+      noBrowser: true,
+    }));
+    env.sqlite.prepare(
+      `INSERT INTO transfer_job_items (id, job_id, virtual_path, file_name)
+       VALUES ('retry-item', 'retry-import', '/resume.txt', 'resume.txt')`
+    ).run();
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/jobs/retry-import/resume', { method: 'POST' });
+    assert.equal(response.status, 202);
+    await waitForIdle(() => env.buildDebugState().drive.activeJobs.importDrive);
+    const detail = await app.request('/api/jobs/retry-import');
+    assert.equal(detail.status, 200);
+    const { job, items } = await detail.json() as {
+      job: { status: string; lastError: string };
+      items: Array<{ status: string }>;
+    };
+    assert.equal(job.status, 'failed');
+    assert.match(job.lastError, /credential file not found/i);
+    assert.deepEqual(items.map((item) => item.status), ['pending']);
+  });
+
+  it('pauses orphans before revoking shares and continues past missing account credentials', async () => {
+    const { recoverOrphanedTransferJobsOnStartup } = await import('../../src/server/drive/index.js');
+    const { id, fakeAcc } = await seedAuthorizedAccount('recovery', 'recovery@example.com');
+    const folder = fakeDrive.seedFolder(fakeAcc.email, { name: 'shared' });
+    const permission = fakeDrive.grantPermission(fakeAcc.email, folder.id, {
+      type: 'user', role: 'reader', emailAddress: 'recipient@example.com',
+    });
+    env.sqlite.prepare(
+      `INSERT INTO transfer_jobs (id, kind, status, pool_id)
+       VALUES ('orphan', 'cross_pool_move', 'running', 1), ('upload', 'upload', 'running', 1)`
+    ).run();
+    env.sqlite.prepare(
+      `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+       VALUES ('orphan', 'missing', 'recipient', 'unresolved', 'no-credentials'),
+              ('orphan', ?, 'recipient', ?, ?)`
+    ).run(folder.id, permission.id, id);
+    const barrier = fakeDrive.addBarrier({ method: 'DELETE', pathPrefix: `/drive/v3/files/${folder.id}/permissions/` });
+    const recovery = recoverOrphanedTransferJobsOnStartup();
+    const statuses = env.sqlite.prepare('SELECT id, status FROM transfer_jobs ORDER BY id');
+    let result;
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5000);
+      assert.deepEqual(statuses.all(), [{ id: 'orphan', status: 'paused' }, { id: 'upload', status: 'paused' }]);
+      env.sqlite.prepare("UPDATE transfer_jobs SET status = 'cancelled' WHERE id = 'upload'").run();
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      result = await recovery;
+    }
+    assert.deepEqual(result, { recoveredJobs: 2, revokedShares: 1, failedShareRevocations: 1 });
+    assert.deepEqual(statuses.all(), [{ id: 'orphan', status: 'paused' }, { id: 'upload', status: 'cancelled' }]);
+    assert.deepEqual(
+      env.buildDebugState().drive.unrevokedTransferJobShares.map((share) => share.permissionId),
+      ['unresolved']
+    );
+    assert.equal(fakeDrive.getFile(folder.id)?.permissions.some((p) => p.id === permission.id), false);
+  });
 
   describe('compress() bypass for NDJSON streams and binary Range/ticket downloads', () => {
     it('closes the JSONL export snapshot for HEAD before later writes and WAL checkpoints', async () => {

@@ -578,6 +578,72 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(md5Hex(resumedRemote.content), md5Hex(resumePayload));
   });
 
+  it('rehashes local retries, replays stdin after a partial 308 and reports the committed cancel status', async () => {
+    const acc = registerAccount('retry', 'retry@example.com');
+    const data = makePatternBuffer(5 * MIB + 97, 79);
+    const file = path.join(workDir, 'retry.bin');
+    fs.writeFileSync(file, data);
+    const rule = { method: 'PUT', pathPrefix: '/upload/drive/v3/files', once: true };
+    fakeDrive.addFault({ ...rule, status: 308 });
+    fakeDrive.addFault({ ...rule, status: 308, headers: { Range: `bytes=0-${data.length - 1}` } });
+    const local = await runCliHttp(['upload', file, '/retry.bin', '--chunk-size', '8MiB', '--json']);
+    const result = assertJsonCliContract<{ jobId: string }>(local, { expectExitCode: 0 });
+    const jobId = result.stdoutJson?.jobId;
+    assert.ok(jobId);
+    const cancel = await runCliHttp(['job', 'cancel', jobId]);
+    assert.equal(cancel.exitCode, 0);
+    assert.equal(cancel.stdout.trim(), `Job ${jobId} is already completed.`);
+
+    const barrier = fakeDrive.addBarrier({ ...rule, queryMatch: { uploadType: 'resumable' } });
+    const upload = runCliHttp([
+      'upload', '-', '/retry-stdin.bin', '--size', String(data.length), '--chunk-size', '1MiB', '--json',
+    ], { stdin: data });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      const session = fakeDrive.getState().uploadSessions.find((item) => item.status === 'open');
+      assert.ok(session);
+      const prefix = 256 * KIB + 3;
+      const range = `bytes 0-${prefix - 1}/${data.length}`;
+      const partial = await fetch(`${fakeDrive.url}/upload/drive/v3/files?upload_id=${session.uploadId}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${acc.accessToken}`, 'Content-Range': range },
+        body: toZeroCopyUint8ArrayView(data.subarray(0, prefix)),
+      });
+      assert.equal(partial.status, 308);
+      fakeDrive.addFault({ ...rule, status: 308, headers: { Range: `bytes=0-${prefix - 1}` } });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    assertJsonCliContract(await upload, { expectExitCode: 0 });
+    assert.deepEqual(env.sqlite.prepare('SELECT hash FROM files ORDER BY virtual_path').all(),
+      [{ hash: md5Hex(data) }, { hash: md5Hex(data) }]);
+  });
+
+  it('cancels stdin when Drive rewinds past retained data or never confirms completion', async () => {
+    registerAccount('rewind', 'rewind@example.com');
+    const data = makePatternBuffer(5 * MIB + 97, 97);
+    const rule = { method: 'PUT', pathPrefix: '/upload/drive/v3/files' };
+    const upload = (file: string, chunk: string) => runCliHttp([
+      'upload', '-', file, '--size', String(data.length), '--chunk-size', chunk, '--json',
+    ], { stdin: data });
+    fakeDrive.addFault({ ...rule, once: true, delayMs: 1 });
+    fakeDrive.addFault({ ...rule, once: true, status: 308 });
+    const rewind = assertJsonCliContract(await upload('/rewind.bin', '1MiB'), { expectExitCode: 1 });
+    assert.match(rewind.errorEnvelope!.error.message, /Cannot replay stdin/);
+    const job = env.sqlite.prepare('SELECT id, status FROM transfer_jobs').get() as { id: string; status: string };
+    assert.equal(job.status, 'cancelled');
+    const cancel = await runCliHttp(['job', 'cancel', job.id]);
+    assert.equal(cancel.exitCode, 0);
+    assert.equal(cancel.stdout.trim(), `Cancelled job ${job.id}.`);
+
+    fakeDrive.addFault({ ...rule, remaining: 5, delayMs: 1 });
+    fakeDrive.addFault({ ...rule, remaining: 5, status: 308, headers: { Range: `bytes=0-${data.length - 1}` } });
+    const stalled = assertJsonCliContract(await upload('/stalled.bin', '1MiB'), { expectExitCode: 1 });
+    assert.match(stalled.errorEnvelope!.error.message, /did not confirm completion/);
+    assert.deepEqual(env.sqlite.prepare('SELECT status FROM transfer_jobs').all(),
+      [{ status: 'cancelled' }, { status: 'cancelled' }]);
+  });
+
   it('exits 4 (LOCAL_FILE_CHANGED) when local file shrinks mid-upload', async () => {
     registerAccount('u-shrink-1', 'shrink@example.com');
 
@@ -1179,12 +1245,13 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       .get() as { id: string } | undefined;
     assert.ok(activeJob?.id);
 
-    const cancelResp = await fetch(
-      `${server.url}/api/jobs/${encodeURIComponent(activeJob.id)}/cancel`,
-      { method: 'POST' }
-    );
-    assert.equal(cancelResp.status, 200);
-    fakeDrive.releaseBarrier(barrier);
+    try {
+      const requested = await runCliHttp(['job', 'cancel', activeJob.id]);
+      assert.equal(requested.exitCode, 0);
+      assert.equal(requested.stdout.trim(), `Cancellation requested for job ${activeJob.id} (status=running).`);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
 
     const cancelledRes = await evacPromise;
     const cancelledContract = assertJsonCliContract(cancelledRes, { expectExitCode: 4 });

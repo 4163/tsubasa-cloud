@@ -261,11 +261,49 @@ export async function uploadSmallLocalFile(
   };
 }
 
-async function streamLocalChunksForJob(
+function createStdinReader(sizeBytes: number) {
+  const input = process.stdin[Symbol.asyncIterator]();
+  let received = 0;
+  let retained = Buffer.alloc(0);
+  let retainedStart = 0;
+  let ended = false;
+
+  return async (start: number, length: number) => {
+    if (start < retainedStart || start > received) {
+      throw new CliError('RUNTIME_ERROR', `Cannot replay stdin at byte ${start}. Run the upload again.`);
+    }
+    const end = start + length;
+    const parts: Buffer[] = [retained.subarray(start - retainedStart)];
+    while (!ended && (received < end || end === sizeBytes)) {
+      const { value, done } = await input.next();
+      if (done) {
+        ended = true;
+        break;
+      }
+      const buf = typeof value === 'string' ? Buffer.from(value) : value;
+      received += buf.byteLength;
+      if (received > sizeBytes) {
+        throw new CliError(
+          'VALIDATION_ERROR',
+          `Stdin stream exceeded declared --size ${sizeBytes} bytes (received at least ${received} bytes).`
+        );
+      }
+      parts.push(buf);
+    }
+    if (received < end) {
+      throw new CliError('VALIDATION_ERROR', `Stdin stream ended at ${received} bytes, expected --size ${sizeBytes}.`);
+    }
+    retained = parts.length === 1 ? retained.subarray(start - retainedStart) : Buffer.concat(parts);
+    retainedStart = start;
+    return retained.subarray(0, length);
+  };
+}
+
+async function streamUploadChunks(
   ctx: CliContext,
   opts: {
     jobId: string;
-    localPath: string;
+    localPath: string | null;
     virtualPath: string;
     totalBytes: number;
     chunkSizeBytes: number;
@@ -273,124 +311,109 @@ async function streamLocalChunksForJob(
     progressIntervalMs?: number;
   }
 ): Promise<ChunkUploadResponse> {
-  const progressIntervalMs = resolveProgressIntervalMs(
-    { json: ctx.flags.json },
-    opts.progressIntervalMs
-  );
+  const { jobId, localPath, totalBytes } = opts;
+  const progressIntervalMs = resolveProgressIntervalMs({ json: ctx.flags.json }, opts.progressIntervalMs);
+  const base = `/api/transfers/${encodeURIComponent(jobId)}`;
+  const readStdin = localPath ? null : createStdinReader(totalBytes);
+  const startedAt = Date.now();
+  let lastProgressAt = startedAt;
   let offset = opts.initialOffset;
-  let restartedOnce = false;
+  let highWater = offset;
+  let stalled = 0;
+  let hasher = localPath ? await hashLocalFilePrefix(localPath, offset) : createHash('md5');
+
+  async function probe(localMd5?: string): Promise<ChunkUploadResponse> {
+    const stats = localPath ? fs.statSync(localPath) : null;
+    const params = new URLSearchParams({ sizeBytes: String(stats?.size ?? totalBytes) });
+    if (stats) params.set('mtimeMs', String(Math.round(stats.mtimeMs)));
+    if (localMd5) params.set('localMd5', localMd5);
+    const result = await ctx.transport.requestJson<ProbeUploadResponse>(`${base}/probe?${params}`);
+    return { ...result, completed: result.status === 'completed' };
+  }
 
   while (true) {
-    const hasher = await hashLocalFilePrefix(opts.localPath, offset);
-    const startedAt = Date.now();
-    const startOffset = offset;
-    let lastProgressAt = startedAt;
-
-    if (opts.totalBytes === 0) {
-      const emptyHash = hasher.digest('hex').toLowerCase();
-      return ctx.transport.requestJson<ChunkUploadResponse>(
-        `/api/transfers/${encodeURIComponent(opts.jobId)}/chunk`,
-        {
-          method: 'PUT',
-          headers: {
-            'Content-Range': 'bytes 0-0/0',
-            'X-Tsubasa-Local-Md5': emptyHash,
-          },
-        }
-      );
-    }
-
-    let current = offset;
-    let needRestart = false;
-    let finalRes: ChunkUploadResponse | null = null;
-
-    while (current < opts.totalBytes) {
-      const size = Math.min(opts.chunkSizeBytes, opts.totalBytes - current);
-      const end = current + size - 1;
-      const chunkBuf = await readLocalRange(opts.localPath, current, size);
-      if (chunkBuf.byteLength !== size) {
-        throw new CliError(
-          'LOCAL_FILE_CHANGED',
-          `Local file '${opts.localPath}' shrank unexpectedly during upload.`,
-          { exitCode: EXIT_CODES.CONFLICT }
-        );
-      }
-
-      hasher.update(chunkBuf);
-      const isFinalChunk = end + 1 === opts.totalBytes;
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/octet-stream',
-        'Content-Range': buildContentRangeHeader(current, end, opts.totalBytes),
-      };
-      if (isFinalChunk) {
-        headers['X-Tsubasa-Local-Md5'] = hasher.digest('hex').toLowerCase();
-      }
-
-      try {
-        const res = await ctx.transport.requestJson<ChunkUploadResponse>(
-          `/api/transfers/${encodeURIComponent(opts.jobId)}/chunk`,
-          {
-            method: 'PUT',
-            headers,
-            body: toZeroCopyUint8ArrayView(chunkBuf),
-          }
-        );
-
-        current = res.offsetBytes;
-        const now = Date.now();
-        if (res.completed || (progressIntervalMs > 0 && now - lastProgressAt >= progressIntervalMs)) {
-          const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-          emitUploadProgress(ctx, {
-            jobId: opts.jobId,
-            virtualPath: opts.virtualPath,
-            label: path.basename(opts.localPath),
-            currentBytes: current,
-            totalBytes: opts.totalBytes,
-            speedBytesPerSec: (current - startOffset) / elapsedSec,
-            done: res.completed,
-          });
-          lastProgressAt = now;
-        }
-
-        if (res.completed) {
-          finalRes = res;
-          break;
-        }
-      } catch (err) {
-        if (err instanceof CliError && err.code === 'UPLOAD_SESSION_EXPIRED' && !restartedOnce) {
-          restartedOnce = true;
-          const stats = fs.statSync(opts.localPath);
-          const probe = await ctx.transport.requestJson<ProbeUploadResponse>(
-            `/api/transfers/${encodeURIComponent(opts.jobId)}/probe?sizeBytes=${stats.size}&mtimeMs=${Math.round(stats.mtimeMs)}`
-          );
-          if (probe.status === 'completed') {
-            return {
-              jobId: probe.jobId,
-              status: 'completed',
-              completed: true,
-              offsetBytes: probe.totalBytes,
-              totalBytes: probe.totalBytes,
-              file: probe.file,
-            };
-          }
-          offset = probe.offsetBytes;
-          needRestart = true;
-          break;
-        }
-        throw err;
-      }
-    }
-
-    if (needRestart) {
-      continue;
-    }
-
-    if (!finalRes) {
-      throw new CliError('RUNTIME_ERROR', `Upload job '${opts.jobId}' did not finish cleanly.`, {
-        exitCode: EXIT_CODES.RUNTIME,
+    const length = Math.min(opts.chunkSizeBytes, totalBytes - offset);
+    const end = offset + length;
+    const chunk = localPath
+      ? await readLocalRange(localPath, offset, length)
+      : await readStdin!(offset, length);
+    if (chunk.byteLength !== length) {
+      throw new CliError('LOCAL_FILE_CHANGED', `Local file '${localPath}' shrank unexpectedly during upload.`, {
+        exitCode: EXIT_CODES.CONFLICT,
       });
     }
-    return finalRes;
+
+    const nextHash = hasher.copy().update(chunk);
+    const finalMd5 = end === totalBytes ? nextHash.copy().digest('hex') : undefined;
+    let res: ChunkUploadResponse;
+    if (offset === totalBytes && totalBytes > 0) {
+      res = await probe(finalMd5);
+    } else {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/octet-stream',
+        'Content-Range': buildContentRangeHeader(offset, Math.max(0, end - 1), totalBytes),
+      };
+      if (finalMd5) headers['X-Tsubasa-Local-Md5'] = finalMd5;
+      try {
+        res = await ctx.transport.requestJson<ChunkUploadResponse>(`${base}/chunk`, {
+          method: 'PUT',
+          headers,
+          body: length ? toZeroCopyUint8ArrayView(chunk) : undefined,
+        });
+      } catch (err) {
+        if (!(err instanceof CliError) ||
+            !['UPLOAD_SESSION_EXPIRED', 'JOB_NOT_ACTIVE', 'SERVER_UNREACHABLE'].includes(err.code)) {
+          throw err;
+        }
+        res = await probe(finalMd5);
+      }
+    }
+
+    for (let attempt = 0; !res.completed && res.offsetBytes === totalBytes; attempt++) {
+      if (attempt === 3) {
+        throw new CliError('RUNTIME_ERROR', `Drive did not confirm completion of upload job '${jobId}'.`);
+      }
+      res = await probe(finalMd5);
+    }
+    const confirmed = res.offsetBytes;
+    if (!Number.isSafeInteger(confirmed) || confirmed < 0 || confirmed > totalBytes ||
+        (res.completed && (res.status !== 'completed' || confirmed !== totalBytes))) {
+      throw new CliError('RUNTIME_ERROR', `Invalid upload response for job '${jobId}'.`);
+    }
+    if (!res.completed) {
+      if (confirmed > highWater) {
+        highWater = confirmed;
+        stalled = 0;
+      } else if (confirmed <= offset && ++stalled >= 4) {
+        throw new CliError('RUNTIME_ERROR', `Upload job '${jobId}' stalled at byte ${confirmed}.`);
+      }
+      if (confirmed === end) {
+        hasher = nextHash;
+      } else if (localPath) {
+        hasher = await hashLocalFilePrefix(localPath, confirmed);
+      } else if (confirmed >= offset && confirmed < end) {
+        hasher.update(chunk.subarray(0, confirmed - offset));
+      } else {
+        throw new CliError('RUNTIME_ERROR', `Cannot replay stdin at byte ${confirmed}. Run the upload again.`);
+      }
+    }
+
+    offset = confirmed;
+    const now = Date.now();
+    if (res.completed || (progressIntervalMs > 0 && now - lastProgressAt >= progressIntervalMs)) {
+      const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+      emitUploadProgress(ctx, {
+        jobId,
+        virtualPath: opts.virtualPath,
+        label: localPath ? path.basename(localPath) : path.posix.basename(opts.virtualPath),
+        currentBytes: offset,
+        totalBytes,
+        speedBytesPerSec: Math.max(0, offset - opts.initialOffset) / elapsedSec,
+        done: res.completed,
+      });
+      lastProgressAt = now;
+    }
+    if (res.completed) return res;
   }
 }
 
@@ -439,7 +462,7 @@ export async function resumeLocalUploadJob(
     };
   }
 
-  const chunkResult = await streamLocalChunksForJob(ctx, {
+  const chunkResult = await streamUploadChunks(ctx, {
     jobId: probe.jobId,
     localPath,
     virtualPath: probe.virtualPath,
@@ -451,7 +474,7 @@ export async function resumeLocalUploadJob(
   return {
     jobId: chunkResult.jobId,
     status: chunkResult.status,
-    virtualPath: probe.virtualPath,
+    virtualPath: chunkResult.file?.virtualPath ?? probe.virtualPath,
     totalBytes: chunkResult.totalBytes,
     offsetBytes: chunkResult.offsetBytes,
     sessionRestarted: probe.sessionRestarted,
@@ -498,7 +521,7 @@ export async function uploadResumableLocalFile(
   }
 
   const jobId = initRes.jobId as string;
-  const chunkRes = await streamLocalChunksForJob(ctx, {
+  const chunkRes = await streamUploadChunks(ctx, {
     jobId,
     localPath: candidate.localPath,
     virtualPath: initRes.virtualPath,
@@ -655,103 +678,25 @@ export async function uploadFromStdin(
     };
   }
 
-  const resolvedProgressIntervalMs = resolveProgressIntervalMs(
-    { json: ctx.flags.json },
-    progressIntervalMs
-  );
   const jobId = initRes.jobId as string;
-  const effectiveChunk = initRes.chunkSizeBytes ?? chunkSizeBytes;
-  const hasher = createHash('md5');
-  const pendingBuffers: Buffer[] = [];
-  let pendingLen = 0;
-  let sentBytes = 0;
-  const startedAt = Date.now();
-  let lastProgressAt = startedAt;
-
-  const flushChunk = async (buf: Buffer, isFinal: boolean): Promise<ChunkUploadResponse> => {
-    hasher.update(buf);
-    const start = sentBytes;
-    const end = start + buf.byteLength - 1;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/octet-stream',
-      'Content-Range': buildContentRangeHeader(start, end, sizeBytes),
-    };
-    if (isFinal) {
-      headers['X-Tsubasa-Local-Md5'] = hasher.digest('hex').toLowerCase();
-    }
-    const res = await ctx.transport.requestJson<ChunkUploadResponse>(
-      `/api/transfers/${encodeURIComponent(jobId)}/chunk`,
-      {
-        method: 'PUT',
-        headers,
-        body: toZeroCopyUint8ArrayView(buf),
-      }
-    );
-    sentBytes = res.offsetBytes;
-    const now = Date.now();
-    if (
-      res.completed ||
-      (resolvedProgressIntervalMs > 0 && now - lastProgressAt >= resolvedProgressIntervalMs)
-    ) {
-      const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-      emitUploadProgress(ctx, {
-        jobId,
-        virtualPath: initRes.virtualPath,
-        label: path.posix.basename(virtualPath),
-        currentBytes: sentBytes,
-        totalBytes: sizeBytes,
-        speedBytesPerSec: sentBytes / elapsedSec,
-        done: res.completed,
-      });
-      lastProgressAt = now;
-    }
-    return res;
-  };
-
-  for await (const rawChunk of process.stdin) {
-    const buf = typeof rawChunk === 'string' ? Buffer.from(rawChunk) : rawChunk;
-    if (buf.byteLength === 0) continue;
-    if (sentBytes + pendingLen + buf.byteLength > sizeBytes) {
-      pendingBuffers.length = 0;
-      process.stdin.pause();
-      process.stdin.destroy();
-      await ctx.transport
-        .request(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
-        .catch(() => {});
-      throw new CliError(
-        'VALIDATION_ERROR',
-        `Stdin stream exceeded declared --size ${sizeBytes} bytes (received at least ${sentBytes + pendingLen + buf.byteLength} bytes).`,
-        { exitCode: EXIT_CODES.USAGE }
-      );
-    }
-    pendingBuffers.push(buf);
-    pendingLen += buf.byteLength;
-
-    while (pendingLen >= effectiveChunk && sentBytes + effectiveChunk < sizeBytes) {
-      const combined = Buffer.concat(pendingBuffers);
-      const slice = combined.subarray(0, effectiveChunk);
-      const rest = combined.subarray(effectiveChunk);
-      pendingBuffers.length = 0;
-      if (rest.byteLength > 0) {
-        pendingBuffers.push(rest);
-      }
-      pendingLen = rest.byteLength;
-      await flushChunk(slice, false);
-    }
-  }
-
-  const remaining = pendingBuffers.length > 0 ? Buffer.concat(pendingBuffers) : Buffer.alloc(0);
-  if (sentBytes + remaining.byteLength !== sizeBytes) {
+  let finalRes: ChunkUploadResponse;
+  try {
+    finalRes = await streamUploadChunks(ctx, {
+      jobId,
+      localPath: null,
+      virtualPath: initRes.virtualPath,
+      totalBytes: sizeBytes,
+      chunkSizeBytes: initRes.chunkSizeBytes ?? chunkSizeBytes,
+      initialOffset: 0,
+      progressIntervalMs,
+    });
+  } catch (err) {
+    process.stdin.destroy();
     await ctx.transport
       .request(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
       .catch(() => {});
-    throw new CliError(
-      'VALIDATION_ERROR',
-      `Stdin stream ended at ${sentBytes + remaining.byteLength} bytes, expected --size ${sizeBytes}.`,
-      { exitCode: EXIT_CODES.USAGE }
-    );
+    throw err;
   }
-  const finalRes = await flushChunk(remaining, true);
 
   const fileObj = finalRes.file as { id?: string; virtualPath?: string; accountId?: string } | undefined;
   const accountId = fileObj?.accountId ?? initRes.accountId ?? null;

@@ -17,6 +17,7 @@ import {
   type ShareTargetInput,
 } from '../core/pathHelpers.js';
 import { allocateUniqueVirtualPath } from '../operations/db.js';
+import { readBoundedErrorBody } from './downloadErrorBody.js';
 import {
   calculateZipLayout,
   createStreamingZip,
@@ -535,8 +536,6 @@ export function getDownloadArchiveTicket(ticketId: string): DownloadArchiveTicke
   return ticket;
 }
 
-const MAX_ERROR_BODY_BYTES = 64 * 1024;
-
 interface DriveDownloadHttpError extends Error {
   status?: number;
   reason?: string;
@@ -546,51 +545,6 @@ interface DriveDownloadHttpError extends Error {
     headers: Headers;
     data?: Record<string, unknown>;
   };
-}
-
-async function readBoundedErrorBody(res: Response, signal: AbortSignal): Promise<string> {
-  if (!res.body) {
-    return '';
-  }
-
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  let truncated = false;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-
-      const remaining = MAX_ERROR_BODY_BYTES - totalBytes;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        totalBytes += remaining;
-        truncated = true;
-        break;
-      }
-
-      chunks.push(value);
-      totalBytes += value.byteLength;
-    }
-  } catch (err) {
-    if (signal.aborted) {
-      throw signal.reason ?? err;
-    }
-  } finally {
-    if (truncated) {
-      await reader.cancel().catch(() => {});
-    }
-    reader.releaseLock();
-  }
-
-  return chunks.length > 0 ? Buffer.concat(chunks, totalBytes).toString('utf8') : '';
 }
 
 async function buildDriveDownloadHttpError(

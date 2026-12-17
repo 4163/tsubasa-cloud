@@ -1,6 +1,6 @@
 import path from 'node:path';
 import crypto, { randomUUID } from 'node:crypto';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, or } from 'drizzle-orm';
 import { SMALL_UPLOAD_FAST_PATH_BYTES } from '../../../shared/storageLimits.js';
 import { db } from '../../db/index.js';
 import { files, type FileRecord } from '../../db/schema.js';
@@ -26,6 +26,7 @@ import {
 import { releaseInFlightUploadPath, tryClaimInFlightUploadPath } from '../core/localIndex.js';
 import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
+import { readBoundedErrorBody } from './downloadErrorBody.js';
 import {
   buildDriveMultipartBody,
   commitUploadedFileToSqlite,
@@ -469,7 +470,11 @@ export async function getStreamingDownload(
   totalBytes: number;
 }> {
   const conditions = [
-    sql`${files.id} = ${fileIdOrPath} OR ${files.virtualPath} = ${fileIdOrPath} OR ${files.driveFileId} = ${fileIdOrPath}`,
+    or(
+      eq(files.id, fileIdOrPath),
+      eq(files.virtualPath, fileIdOrPath),
+      eq(files.driveFileId, fileIdOrPath)
+    ),
     eq(files.isTrashed, false),
   ];
   if (poolId !== undefined) {
@@ -506,7 +511,7 @@ export async function getStreamingDownload(
         let errorBodyText = '';
         let parsedData: unknown;
         if (res.status === 403 || res.status === 429 || res.status >= 500) {
-          errorBodyText = await res.text().catch(() => '');
+          errorBodyText = await readBoundedErrorBody(res, options?.signal);
           if (errorBodyText) {
             try {
               parsedData = JSON.parse(errorBodyText);

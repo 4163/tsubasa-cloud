@@ -680,7 +680,8 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     await new Promise((r) => setTimeout(r, 25));
     fakeDrive.releaseBarrier(barrierFinal);
 
-    const [finalRes] = await Promise.all([finalChunkPromise, racingCancelPromise]);
+    const [finalRes, lateCancel] = await Promise.all([finalChunkPromise, racingCancelPromise]);
+    assert.equal(lateCancel.status, 'completed');
     assert.equal(finalRes.completed, true);
 
     const job2Row = env.sqlite
@@ -720,6 +721,11 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       (err: unknown) => err instanceof UploadSessionExpiredError && err.code === 'UPLOAD_SESSION_EXPIRED'
     );
 
+    await assert.rejects(uploadResumableChunk({
+      jobId: initExpire.jobId,
+      contentRangeHeader: `bytes 0-${KIB_256 - 1}/${payload.byteLength}`,
+      bodyStream: bufferToStream(payload.subarray(0, KIB_256)),
+    }), UploadJobStateError);
     const restarted = await probeOrResumeUploadJob(initExpire.jobId);
     assert.equal(restarted.sessionRestarted, true);
     assert.equal(restarted.offsetBytes, 0);
@@ -820,6 +826,145 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       (err: unknown) => err instanceof UploadIntegrityError
     );
     assert.equal(fakeDrive.getFile(createdRemote2.id), undefined, '200 OK probe MD5 mismatch must delete remote file');
+  });
+
+  async function uploadDirectly(jobId: string, accessToken: string, payload: Buffer, total = payload.length) {
+    const uploadId = getJobSessionUploadId(jobId);
+    return fetch(`${fakeDrive.url}/upload/drive/v3/files?uploadType=resumable&upload_id=${encodeURIComponent(uploadId)}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Range': `bytes 0-${payload.length - 1}/${total}`,
+      },
+      body: new Uint8Array(payload),
+    });
+  }
+
+  it('adopts the synced identity and preserves edits, quota and transfer totals on probe retry', async () => {
+    const acc = registerAccount('synced', 'synced@example.com');
+    const data = makePatternBuffer(KIB_256);
+    const init = await initChunkedResumableUpload({ virtualPath: '/original.bin', sizeBytes: data.length });
+    assert.equal(init.skipped, false);
+    const direct = await uploadDirectly(init.jobId, acc.accessToken, data);
+    assert.equal(direct.status, 200);
+    const { id } = await direct.json() as { id: string };
+    env.sqlite.prepare(
+      `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, account_id, drive_file_id, is_trashed)
+       VALUES ('synced-id', 1, '/edited.bin', 'edited.bin', ?, ?, ?, 1)`
+    ).run(data.length, acc.accountId, id);
+    env.sqlite.prepare('UPDATE accounts SET quota_used_bytes = ? WHERE id = ?').run(data.length, acc.accountId);
+    for (let retry = 0; retry < 2; retry++) {
+      const probe = await probeOrResumeUploadJob(init.jobId);
+      assert.equal(probe.status, 'completed');
+      assert.equal(probe.virtualPath, '/edited.bin');
+      assert.equal(probe.file?.id, 'synced-id');
+      assert.equal(probe.file?.isTrashed, true);
+    }
+    assert.deepEqual(env.sqlite.prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?').get(acc.accountId),
+      { quota_used_bytes: data.length });
+    assert.equal(sumUploadTransferLogs(acc.accountId), data.length);
+    assert.ok(fakeDrive.getFile(id));
+  });
+
+  it('compares the initialized MD5 with the final PUT and completed probe and protects indexed objects', async () => {
+    const acc = registerAccount('integrity', 'integrity@example.com');
+    const data = makePatternBuffer(KIB_256);
+    const init = await initChunkedResumableUpload({
+      virtualPath: '/mismatch.bin', sizeBytes: data.length, expectedMd5: 'f'.repeat(32),
+    });
+    assert.equal(init.skipped, false);
+    await assert.rejects(uploadResumableChunk({
+      jobId: init.jobId,
+      contentRangeHeader: `bytes 0-${data.length - 1}/${data.length}`,
+      localMd5Header: md5Hex(data),
+      bodyStream: bufferToStream(data),
+    }), UploadIntegrityError);
+    await assert.rejects(probeOrResumeUploadJob(init.jobId), UploadJobStateError);
+    assert.equal(getRemoteNonFolderFiles().length, 0);
+    const other = await initChunkedResumableUpload({
+      virtualPath: '/indexed.bin', sizeBytes: data.length, expectedMd5: 'e'.repeat(32),
+    });
+    assert.equal(other.skipped, false);
+    const direct = await uploadDirectly(other.jobId, acc.accessToken, data);
+    assert.equal(direct.status, 200);
+    const { id } = await direct.json() as { id: string };
+    env.sqlite.prepare(
+      `INSERT INTO files (id, virtual_path, name, size_bytes, account_id, drive_file_id)
+       VALUES (?, '/indexed.bin', 'indexed.bin', ?, ?, ?)`
+    ).run(other.fileId, data.length, acc.accountId, id);
+    await assert.rejects(probeOrResumeUploadJob(other.jobId, { localMd5: md5Hex(data) }), UploadIntegrityError);
+    assert.ok(fakeDrive.getFile(id));
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM drive_outbox WHERE drive_file_id = ?').get(id), undefined);
+  });
+
+  it('reallocates keep_both across late file, folder and in-flight conflicts and persists the actual path', async () => {
+    const acc = registerAccount('keep', 'keep@example.com');
+    const data = makePatternBuffer(KIB_256);
+    const init = await initChunkedResumableUpload({
+      virtualPath: '/keep.bin', sizeBytes: data.length, conflictMode: 'keep_both',
+    });
+    assert.equal(init.skipped, false);
+    const inFlight = await initChunkedResumableUpload({ virtualPath: '/keep (2).bin', sizeBytes: data.length });
+    assert.equal(inFlight.skipped, false);
+    try {
+      env.sqlite.prepare(
+        `INSERT INTO files (id, virtual_path, name, account_id, drive_file_id)
+         VALUES ('winner', '/keep.bin', 'keep.bin', ?, 'winner-remote')`
+      ).run(acc.accountId);
+      env.sqlite.prepare("INSERT INTO folders (id, virtual_path, name) VALUES ('folder', '/keep (1).bin', 'keep (1).bin')").run();
+      await assert.rejects(initChunkedResumableUpload({
+        virtualPath: '/keep (1).bin', sizeBytes: data.length, conflictMode: 'replace',
+      }), UploadConflictError);
+      const res = await uploadResumableChunk({
+        jobId: init.jobId,
+        contentRangeHeader: `bytes 0-${data.length - 1}/${data.length}`,
+        bodyStream: bufferToStream(data),
+      });
+      assert.equal(res.file?.virtualPath, '/keep (3).bin');
+      assert.deepEqual(env.sqlite.prepare("SELECT id FROM files WHERE virtual_path = '/keep.bin'").get(), { id: 'winner' });
+      assert.deepEqual(env.sqlite.prepare(
+        `SELECT i.virtual_path, i.file_name, json_extract(j.metadata_json, '$.virtualPath') AS metaPath
+         FROM transfer_jobs j JOIN transfer_job_items i ON j.id = i.job_id WHERE j.id = ?`
+      ).get(init.jobId), { virtual_path: '/keep (3).bin', file_name: 'keep (3).bin', metaPath: '/keep (3).bin' });
+      assert.deepEqual(env.sqlite.prepare('SELECT op_type FROM drive_outbox').all(), [{ op_type: 'file_rename' }]);
+    } finally {
+      await cancelUploadJob(inFlight.jobId);
+    }
+  });
+
+  it('keeps disk reserved and charges only unlogged transfer bytes through a restart and failed probe', async () => {
+    const { getPooledStorageOverviewSync } = await import('../../src/server/storage/index.js');
+    const acc = registerAccount('reserve', 'reserve@example.com');
+    const data = makePatternBuffer(KIB_256);
+    const total = 3 * KIB_256;
+    const init = await initChunkedResumableUpload({ virtualPath: '/reserve.bin', sizeBytes: total });
+    assert.equal(init.skipped, false);
+    const chunk = () => uploadResumableChunk({
+      jobId: init.jobId, contentRangeHeader: `bytes 0-${data.length - 1}/${total}`, bodyStream: bufferToStream(data),
+    });
+    resetResumableUploadStateForTests();
+    await assert.rejects(chunk(), UploadJobStateError);
+    const direct = await uploadDirectly(init.jobId, acc.accessToken, data, total);
+    assert.equal(direct.status, 308);
+    const update = env.sqlite.prepare('UPDATE accounts SET quota_used_bytes = ? WHERE id = ?');
+    update.run(QUOTA_15GB - RESERVE_512MB - 2 * KIB_256, acc.accountId);
+    await assert.rejects(probeOrResumeUploadJob(init.jobId), InsufficientStorageError);
+    assert.equal(sumUploadTransferLogs(acc.accountId), KIB_256);
+    assert.deepEqual(getTransferInFlightUploadPathsSnapshot(), []);
+    update.run(0, acc.accountId);
+    await probeOrResumeUploadJob(init.jobId);
+    const assertDemand = () => {
+      const [account] = getPooledStorageOverviewSync().accounts;
+      assert.equal(account.headroomBytes, QUOTA_15GB - RESERVE_512MB - total);
+      assert.equal(account.transferStats.remainingUploadBytes24h, DAILY_UPLOAD_CAP_750GB - total);
+    };
+    assertDemand();
+    await uploadResumableChunk({
+      jobId: init.jobId, contentRangeHeader: `bytes ${KIB_256}-${2 * KIB_256 - 1}/${total}`, bodyStream: bufferToStream(data),
+    });
+    assertDemand();
+    await cancelUploadJob(init.jobId);
+    assert.equal(getPooledStorageOverviewSync().accounts[0].headroomBytes, QUOTA_15GB - RESERVE_512MB);
   });
 
   it('Finding #15c: post-restart resume records exact transfer_logs bytes without double-counting', async () => {

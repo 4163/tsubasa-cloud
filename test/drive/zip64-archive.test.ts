@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { crc32 } from 'node:zlib';
 import yauzl from 'yauzl';
+import { readBoundedErrorBody } from '../../src/server/drive/transfers/downloadErrorBody.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
 import {
   startFakeDriveServer,
@@ -17,6 +18,47 @@ const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const UINT16_MAX = 0xffff;
 const UINT32_MAX = 0xffffffff;
 const WINDOWS_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+
+describe('Drive download error bodies', () => {
+  it('stops and cancels at the byte limit without waiting for another chunk', { timeout: 1_000 }, async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(Buffer.alloc(64 * 1024, 0x61));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const text = await readBoundedErrorBody(new Response(body));
+    assert.equal(text, 'a'.repeat(64 * 1024));
+    assert.equal(cancelled, true);
+    assert.equal(body.locked, false);
+  });
+
+  it('truncates oversized chunks and preserves smaller JSON error bodies', async () => {
+    const largeBody = 'b'.repeat(80 * 1024);
+    assert.equal(await readBoundedErrorBody(new Response(largeBody)), largeBody.slice(0, 64 * 1024));
+    const errorBody = JSON.stringify({ error: { errors: [{ reason: 'rateLimitExceeded' }] } });
+    assert.equal(await readBoundedErrorBody(new Response(errorBody)), errorBody);
+  });
+
+  it('cancels a pending read and rejects with the abort reason', { timeout: 1_000 }, async () => {
+    const controller = new AbortController();
+    const reason = new Error('download disconnected');
+    let cancelReason: unknown;
+    const body = new ReadableStream<Uint8Array>({
+      cancel(value) {
+        cancelReason = value;
+      },
+    });
+    const read = readBoundedErrorBody(new Response(body), controller.signal);
+    controller.abort(reason);
+    await assert.rejects(read, (err) => err === reason);
+    assert.equal(cancelReason, reason);
+    assert.equal(body.locked, false);
+  });
+});
 
 async function collectWebStream(stream: ReadableStream<Uint8Array>): Promise<Buffer> {
   const reader = stream.getReader();

@@ -499,7 +499,15 @@ export async function handleJobCancel(ctx: CliContext, args: string[]): Promise<
     `/api/jobs/${encodeURIComponent(jobId)}/cancel`,
     { method: 'POST' }
   );
-  emitSuccess(ctx, res, `Cancelled job ${jobId}.`);
+  const status = res.status;
+  const message = status === 'cancelled'
+    ? `Cancelled job ${jobId}.`
+    : status === 'completed'
+      ? `Job ${jobId} is already completed.`
+      : status === 'running' || status === 'queued' || status === 'paused'
+        ? `Cancellation requested for job ${jobId} (status=${status}).`
+        : `Job ${jobId}: status=${String(status ?? 'unknown')}.`;
+  emitSuccess(ctx, res, message);
 }
 
 export async function handleJob(ctx: CliContext, args: string[]): Promise<void> {

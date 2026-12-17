@@ -120,6 +120,28 @@ export function allocateCrossPoolKeepBothPath(
   return allocated;
 }
 
+export function resolveCrossPoolDestination(
+  destPoolId: number,
+  finalDestPath: string,
+  reservedPaths: Set<string>,
+  existingFile: boolean,
+  conflictMode: MoveConflictMode
+): { finalDestPath: string; action: CrossPoolMovePlanResolvedItem['action'] } {
+  const batchCollision = reservedPaths.has(finalDestPath);
+  if (existingFile || batchCollision) {
+    if (conflictMode === 'reject') return { finalDestPath, action: 'conflict' };
+    if (conflictMode === 'skip') return { finalDestPath, action: 'skip' };
+    if (conflictMode === 'keep_both' || batchCollision) {
+      return {
+        finalDestPath: allocateCrossPoolKeepBothPath(destPoolId, finalDestPath, reservedPaths),
+        action: 'keep_both',
+      };
+    }
+  }
+  reservedPaths.add(finalDestPath);
+  return { finalDestPath, action: existingFile ? 'overwrite' : 'move' };
+}
+
 export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
   filesToMove: ResolvedSourceFile[];
   sourceFolderPaths: string[];
@@ -333,33 +355,13 @@ export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<
       continue;
     }
 
-    const isBatchCollision = reservedDestPaths.has(file.destVirtualPath);
-    if (existingFile || isBatchCollision) {
-      if (conflictMode === 'reject') {
-        conflicts.push({
-          sourcePath: file.virtualPath,
-          destPath: file.destVirtualPath,
-          existingKind: 'file',
-        });
-        plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'conflict' });
-        continue;
-      }
-      if (conflictMode === 'skip') {
-        plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'skip' });
-        continue;
-      }
-      if (conflictMode === 'keep_both' || isBatchCollision) {
-        const allocated = allocateCrossPoolKeepBothPath(destPoolId, file.destVirtualPath, reservedDestPaths);
-        plannedEntries.push({ file, finalDestPath: allocated, action: 'keep_both' });
-        continue;
-      }
-      reservedDestPaths.add(file.destVirtualPath);
-      plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'overwrite' });
-      continue;
+    const destination = resolveCrossPoolDestination(
+      destPoolId, file.destVirtualPath, reservedDestPaths, existingFile, conflictMode
+    );
+    if (destination.action === 'conflict') {
+      conflicts.push({ sourcePath: file.virtualPath, destPath: file.destVirtualPath, existingKind: 'file' });
     }
-
-    reservedDestPaths.add(file.destVirtualPath);
-    plannedEntries.push({ file, finalDestPath: file.destVirtualPath, action: 'move' });
+    plannedEntries.push({ file, ...destination });
   }
 
   const activeEntries = plannedEntries.filter((e) => e.action !== 'skip' && e.action !== 'conflict');

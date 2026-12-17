@@ -6,7 +6,7 @@ import {
   calculateHeadroom,
   calculateUsableLimit,
   recordTransferSync,
-  validateAndReserveTargetPlacement,
+  validateAndReserveBatchPlacement,
 } from '../../storage/index.js';
 import { getTransferStatsByAccountMap } from '../../storage/quota.js';
 import { buildTsubasaAppProperties } from '../core/appProperties.js';
@@ -16,13 +16,17 @@ import {
   isCopiedFileIntegrityValid,
   normalizeMd5,
   runBoundedConcurrency,
-  withDriveRetry,
 } from '../core/errors.js';
 import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
 import { insertOutboxEntries } from '../outbox/queue.js';
-import { deleteDriveFileWithOutboxFallback, enqueueDriveOutbox } from '../outbox/worker.js';
-import { completeCommittedSourceDelete } from './helpers.js';
+import {
+  assertJobCopyAvailable,
+  assertMoveSourceUnchanged,
+  cleanupUnreferencedJobCopy,
+  completeCommittedSourceDelete,
+  preserveCopiedTrash,
+} from './helpers.js';
 
 export class RebalanceValidationError extends Error {
   constructor(message: string) {
@@ -102,6 +106,7 @@ export interface PreparedRebalanceBatch {
   driveSource: ReturnType<typeof getDriveClient>;
   driveTarget: ReturnType<typeof getDriveClient>;
   release: () => void;
+  accountForLoggedBytes?: (fileId: string, bytes: number) => void;
   releaseFileCapacity?: (fileId: string) => void;
 }
 
@@ -228,24 +233,11 @@ export async function prepareRebalanceBatch(
   // and concurrent uploads/evacuations cannot race on target headroom or 24h transfer quota.
   assertAccountsNotBusy(sourceAccountId, targetAccountId);
 
-  const nowMs = Date.now();
-  const capacityReleaseByFile = new Map<string, () => void>();
-  try {
-    for (const file of batchFiles) {
-      const reserved = validateAndReserveTargetPlacement(
-        targetAccountId,
-        file.sizeBytes,
-        nowMs,
-        sourceAccount.poolId
-      );
-      capacityReleaseByFile.set(file.id, reserved.release);
-    }
-  } catch (err) {
-    for (const releaseFn of capacityReleaseByFile.values()) {
-      releaseFn();
-    }
-    throw err;
-  }
+  const releases = validateAndReserveBatchPlacement(
+    batchFiles.map(({ sizeBytes }) => ({ accountId: targetAccountId, sizeBytes })),
+    sourceAccount.poolId
+  );
+  const capacityReleaseByFile = new Map(batchFiles.map((file, i) => [file.id, releases[i]]));
 
   activeRebalanceAccounts.add(sourceAccountId);
   activeRebalanceAccounts.add(targetAccountId);
@@ -282,6 +274,7 @@ export async function prepareRebalanceBatch(
     driveSource,
     driveTarget,
     release,
+    accountForLoggedBytes: (fileId, bytes) => capacityReleaseByFile.get(fileId)?.accountForLoggedBytes(bytes),
     releaseFileCapacity,
   };
 }
@@ -370,6 +363,9 @@ export async function executePreparedRebalanceBatch(
             signal,
           });
           createdTargetDriveFileId = copied.id;
+          const uploadedBytes = copied.size ?? file.sizeBytes;
+          recordTransferSync(targetAccountId, 'upload', uploadedBytes, Date.now(), targetPoolId);
+          prepared.accountForLoggedBytes?.(file.id, uploadedBytes);
 
           const expectedMd5 = normalizeMd5(file.hash);
           if (
@@ -380,65 +376,28 @@ export async function executePreparedRebalanceBatch(
               actualMd5: copied.md5Checksum,
             })
           ) {
-            await deleteDriveFileWithOutboxFallback(driveTarget, {
-              accountId: targetAccountId,
-              poolId: targetPoolId,
-              fileId: file.id,
-              driveFileId: copied.id,
-              contextLabel: 'rebalance verification cleanup',
-            });
-            createdTargetDriveFileId = null;
             throw new Error(
               `Rebalance verification failed for "${file.virtualPath}": expected md5=${expectedMd5} size=${file.sizeBytes}, got md5=${copied.md5Checksum} size=${copied.size}`
             );
           }
 
-          if (signal?.aborted) {
-            await deleteDriveFileWithOutboxFallback(driveTarget, {
-              accountId: targetAccountId,
-              poolId: targetPoolId,
-              fileId: file.id,
-              driveFileId: copied.id,
-              contextLabel: 'rebalance abort cleanup',
-            });
-            createdTargetDriveFileId = null;
-            return;
-          }
-
+          signal?.throwIfAborted();
           const newDriveFileId = copied.id;
-
-          if (file.isTrashed) {
-            try {
-              await withDriveRetry(
-                () =>
-                  driveTarget.files.update({
-                    fileId: newDriveFileId,
-                    requestBody: { trashed: true },
-                    supportsAllDrives: false,
-                  }),
-                { signal }
-              );
-            } catch (err) {
-              console.warn(`Failed to preserve trashed state on copied file ${newDriveFileId}:`, err);
-              enqueueDriveOutbox([
-                {
-                  accountId: targetAccountId,
-                  poolId: targetPoolId,
-                  opType: 'file_trash',
-                  driveFileId: newDriveFileId,
-                  payload: { fileId: file.id, driveFileId: newDriveFileId },
-                },
-              ]);
-            }
-          }
+          const enqueueTrash = file.isTrashed
+            ? await preserveCopiedTrash(driveTarget, targetAccountId, targetPoolId, file.id, newDriveFileId, signal)
+            : undefined;
+          signal?.throwIfAborted();
 
           const stmts = getRebalanceCommitStmts();
           let sourceDeleteOutboxId = '';
           sqlite.transaction(() => {
-            stmts.updateFile.run(targetAccountId, newDriveFileId, copied.md5Checksum, file.id);
+            assertMoveSourceUnchanged(file, sourcePoolId, sourceAccountId);
+            assertJobCopyAvailable(targetAccountId, targetPoolId, newDriveFileId);
+            enqueueTrash?.();
+            const updated = stmts.updateFile.run(targetAccountId, newDriveFileId, copied.md5Checksum, file.id);
+            if (updated.changes !== 1) throw new Error('Source file update failed');
             stmts.decrementSourceQuota.run(file.sizeBytes, sourceAccountId);
             stmts.incrementTargetQuota.run(file.sizeBytes, targetAccountId);
-            recordTransferSync(targetAccountId, 'upload', file.sizeBytes, Date.now(), sourcePoolId);
             const [outboxId] = insertOutboxEntries([
               {
                 accountId: sourceAccountId,
@@ -482,7 +441,7 @@ export async function executePreparedRebalanceBatch(
           });
         } catch (err) {
           if (createdTargetDriveFileId && !committedToSqlite) {
-            await deleteDriveFileWithOutboxFallback(driveTarget, {
+            await cleanupUnreferencedJobCopy(driveTarget, {
               accountId: targetAccountId,
               poolId: targetPoolId,
               fileId: file.id,

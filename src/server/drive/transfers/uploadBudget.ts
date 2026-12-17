@@ -1,5 +1,6 @@
 import type crypto from 'node:crypto';
 import { MAX_IN_FLIGHT_RAM_BYTES } from '../../../shared/storageLimits.js';
+import type { CapacityRelease } from '../../storage/index.js';
 import { UploadValidationError } from '../core/errors.js';
 import {
   getInFlightUploadPathsSnapshot,
@@ -16,7 +17,7 @@ export interface ActiveHashTracker {
 }
 
 export interface ActiveUploadReservation {
-  releaseCapacity: () => void;
+  releaseCapacity: CapacityRelease;
   poolId: number;
   virtualPath: string;
   inFlightKey: string;
@@ -57,6 +58,10 @@ export function deleteActiveUploadHash(jobId: string): void {
 
 export function hasActiveUploadReservation(jobId: string): boolean {
   return activeUploadReservations.has(jobId);
+}
+
+export function accountForLoggedUploadBytes(jobId: string, loggedBytes: number): void {
+  activeUploadReservations.get(jobId)?.releaseCapacity.accountForLoggedBytes(loggedBytes);
 }
 
 export function setActiveUploadReservation(jobId: string, reservation: ActiveUploadReservation): void {

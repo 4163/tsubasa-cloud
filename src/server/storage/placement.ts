@@ -4,7 +4,8 @@ import { accounts, files } from '../db/schema.js';
 import { eq, and, gte, lt, sql, not, inArray, asc } from 'drizzle-orm';
 import {
   calculateHeadroom,
-  getInFlightAccountReservation,
+  applyInFlightReservation,
+  type CapacityRelease,
   getInFlightAccountReservationsSnapshot,
   getTransferStatsByAccountMapSync,
   isOverCeiling,
@@ -96,28 +97,6 @@ export function assertValidFileSize(sizeBytes: number): void {
   if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
     throw new FileExceedsCeilingError(sizeBytes);
   }
-}
-
-function applyInFlightReservation(
-  accountId: string,
-  rawHeadroom: number,
-  rawTransferStats: AccountTransferStats
-): { headroomBytes: number; transferStats: AccountTransferStats } {
-  const reserved = getInFlightAccountReservation(accountId);
-  if (reserved <= 0) {
-    return { headroomBytes: rawHeadroom, transferStats: rawTransferStats };
-  }
-
-  const headroomBytes = Math.max(0, rawHeadroom - reserved);
-  const remainingUploadBytes24h = Math.max(0, rawTransferStats.remainingUploadBytes24h - reserved);
-  return {
-    headroomBytes,
-    transferStats: {
-      ...rawTransferStats,
-      remainingUploadBytes24h,
-      isUploadRateLimited: remainingUploadBytes24h <= 0,
-    },
-  };
 }
 
 export function getEligibleAccountsSync(
@@ -429,7 +408,7 @@ export function selectAndReservePlacementForFile(
   item: PlacementItem,
   nowMs = Date.now(),
   poolId = 1
-): { decision: PlacementDecision; release: () => void } {
+): { decision: PlacementDecision; release: CapacityRelease } {
   assertValidFileSize(item.sizeBytes);
   const candidates = getEligibleAccountsSync(poolId, nowMs);
   const decision = selectPlacementFromCandidatesSync(item, candidates, undefined, undefined, poolId);
@@ -785,21 +764,14 @@ export async function planUploadBatchWithConflicts(
   };
 }
 
-function validateTargetPlacementSync(
+function validateAccountCapacity(
   accountId: string,
+  account: typeof accounts.$inferSelect | undefined,
+  rawTransferStats: AccountTransferStats,
   sizeBytes: number,
-  nowMs = Date.now(),
-  expectedPoolId?: number
+  expectedPoolId?: number,
+  loggedBytes = 0
 ): CandidateAccount {
-  assertValidFileSize(sizeBytes);
-
-  const account = db
-    .select()
-    .from(accounts)
-    .where(eq(accounts.id, accountId))
-    .limit(1)
-    .all()[0];
-
   if (!account) {
     throw new Error(`Target account ${accountId} not found in database`);
   }
@@ -829,7 +801,6 @@ function validateTargetPlacementSync(
   }
 
   const rawHeadroom = calculateHeadroom(account.quotaLimitBytes, account.quotaUsedBytes);
-  const rawTransferStats = getTransferStatsByAccountMapSync([accountId], nowMs).get(accountId)!;
   const { headroomBytes: headroom, transferStats } = applyInFlightReservation(
     accountId,
     rawHeadroom,
@@ -842,7 +813,7 @@ function validateTargetPlacementSync(
     );
   }
 
-  if (transferStats.remainingUploadBytes24h < sizeBytes) {
+  if (transferStats.remainingUploadBytes24h < sizeBytes - loggedBytes) {
     throw new InsufficientStorageError(
       `Drive "${account.displayName || accountId}" has exhausted its Google 750 GB daily transfer quota (${(transferStats.remainingUploadBytes24h / (1024 * 1024 * 1024)).toFixed(2)} GB remaining)`
     );
@@ -857,14 +828,51 @@ function validateTargetPlacementSync(
   };
 }
 
+function validateTargetPlacementSync(
+  accountId: string,
+  sizeBytes: number,
+  nowMs: number,
+  expectedPoolId?: number,
+  loggedBytes = 0
+): CandidateAccount {
+  assertValidFileSize(sizeBytes);
+  const account = db.select().from(accounts).where(eq(accounts.id, accountId)).get();
+  const stats = getTransferStatsByAccountMapSync([accountId], nowMs).get(accountId)!;
+  return validateAccountCapacity(accountId, account, stats, sizeBytes, expectedPoolId, loggedBytes);
+}
+
+export function validateAndReserveBatchPlacement(
+  items: readonly { accountId: string; sizeBytes: number }[],
+  expectedPoolId: number,
+  nowMs = Date.now()
+): CapacityRelease[] {
+  const totals = new Map<string, number>();
+  for (const { accountId, sizeBytes } of items) {
+    assertValidFileSize(sizeBytes);
+    totals.set(accountId, (totals.get(accountId) ?? 0) + sizeBytes);
+  }
+
+  const ids = Array.from(totals.keys());
+  const stats = getTransferStatsByAccountMapSync(ids, nowMs);
+  for (const chunk of chunkArray(ids, 400)) {
+    const rows = db.select().from(accounts).where(inArray(accounts.id, chunk)).all();
+    const byId = new Map(rows.map((account) => [account.id, account]));
+    for (const id of chunk) {
+      validateAccountCapacity(id, byId.get(id), stats.get(id)!, totals.get(id)!, expectedPoolId);
+    }
+  }
+  return items.map(({ accountId, sizeBytes }) => reserveAccountCapacity(accountId, sizeBytes));
+}
+
 export function validateAndReserveTargetPlacement(
   accountId: string,
   sizeBytes: number,
   nowMs = Date.now(),
-  expectedPoolId?: number
-): { account: CandidateAccount; release: () => void } {
-  const account = validateTargetPlacementSync(accountId, sizeBytes, nowMs, expectedPoolId);
-  const release = reserveAccountCapacity(account.id, sizeBytes);
+  expectedPoolId?: number,
+  loggedBytes = 0
+): { account: CandidateAccount; release: CapacityRelease } {
+  const account = validateTargetPlacementSync(accountId, sizeBytes, nowMs, expectedPoolId, loggedBytes);
+  const release = reserveAccountCapacity(account.id, sizeBytes, loggedBytes);
   return { account, release };
 }
 

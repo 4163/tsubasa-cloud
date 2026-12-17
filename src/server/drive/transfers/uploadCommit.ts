@@ -1,8 +1,11 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { bumpPoolRevision, sqlite } from '../../db/index.js';
-import type { FileRecord } from '../../db/schema.js';
+import type Database from 'better-sqlite3';
+import { eq } from 'drizzle-orm';
+import { bumpPoolRevision, db, sqlite } from '../../db/index.js';
+import { files, type FileRecord } from '../../db/schema.js';
 import {
+  type CapacityRelease,
   invalidatePooledStorageOverview,
   recordTransferSync,
   selectAndReservePlacementForFile,
@@ -17,6 +20,7 @@ import {
   validateItemName,
 } from '../core/errors.js';
 import {
+  claimInFlightUploadPathForOwner,
   ensureLocalParentFolders,
   formatFolderId,
   hasInFlightUploadPath,
@@ -99,6 +103,21 @@ export function resolveUploadPoolIdSync(poolIdOption?: number, targetAccountId?:
   return poolId;
 }
 
+let selectFolderAtPath: Database.Statement<unknown[], unknown> | undefined;
+
+function folderAtPath(poolId: number, virtualPath: string): boolean {
+  selectFolderAtPath ??= sqlite.prepare('SELECT 1 FROM folders WHERE pool_id = ? AND virtual_path = ?');
+  return Boolean(selectFolderAtPath.get(poolId, virtualPath));
+}
+
+function findIndexedUpload(accountId: string, driveFileId: string) {
+  return sqlite
+    .prepare('SELECT id, pool_id, virtual_path, name FROM files WHERE account_id = ? AND drive_file_id = ? LIMIT 1')
+    .get(accountId, driveFileId) as
+    | { id: string; pool_id: number; virtual_path: string; name: string }
+    | undefined;
+}
+
 export function allocateKeepBothUploadPath(poolId: number, basePath: string): string {
   const checkActiveStmt = sqlite.prepare(
     'SELECT 1 FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
@@ -110,7 +129,9 @@ export function allocateKeepBothUploadPath(poolId: number, basePath: string): st
     style: 'numbered',
     startCounter: 1,
     isTaken: (candidatePath) =>
-      hasInFlightUploadPath(poolId, candidatePath) || Boolean(checkActiveStmt.get(poolId, candidatePath)),
+      hasInFlightUploadPath(poolId, candidatePath) ||
+      Boolean(checkActiveStmt.get(poolId, candidatePath)) ||
+      folderAtPath(poolId, candidatePath),
   });
 }
 
@@ -128,6 +149,12 @@ export function resolveUploadConflictAndPath(params: {
 
   let virtualPath = initialVirtualPath;
   const initialInFlight = hasInFlightUploadPath(poolId, initialVirtualPath);
+  if (folderAtPath(poolId, initialVirtualPath)) {
+    if (conflictMode !== 'keep_both') {
+      throw new UploadConflictError(`A folder already exists at ${initialVirtualPath}`);
+    }
+    return { skipped: false, virtualPath: allocateKeepBothUploadPath(poolId, initialVirtualPath), existingActive };
+  }
 
   if (existingActive) {
     if (conflictMode === 'skip') {
@@ -171,7 +198,7 @@ export function selectOrValidateAndReserveUploadAccount(params: {
   targetAccountId?: string;
   existingActiveAccountId?: string;
   nowMs?: number;
-}): { accountId: string; releaseCapacity: () => void } {
+}): { accountId: string; releaseCapacity: CapacityRelease } {
   const now = params.nowMs ?? Date.now();
   if (params.targetAccountId) {
     const { account, release } = validateAndReserveTargetPlacement(
@@ -235,6 +262,7 @@ export async function deleteRemoteDriveFileWithFallback(
   fileId: string,
   driveFileId: string
 ): Promise<void> {
+  if (findIndexedUpload(accountId, driveFileId)) return;
   let drive: ReturnType<typeof getDriveClient>;
   try {
     drive = getDriveClient(accountId);
@@ -275,14 +303,11 @@ export function commitUploadedFileToSqlite(params: {
   jobId?: string;
   itemId?: string;
   verifiedHash?: string | null;
-  onRecordJobTransferInTx?: () => string | null;
+  onRecordJobTransferInTx?: (identity: { fileId: string; virtualPath: string; fileName: string }) => string;
   onAfterCommit?: () => void;
 }): FileRecord {
   const {
-    fileId,
     poolId,
-    virtualPath,
-    fileName,
     sizeBytes,
     mimeType,
     resolvedHash,
@@ -296,22 +321,43 @@ export function commitUploadedFileToSqlite(params: {
     onAfterCommit,
   } = params;
 
-  const parentDir = path.posix.dirname(virtualPath);
-  const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
+  let { fileId, virtualPath, fileName } = params;
 
-  sqlite.transaction(() => {
-    const oldActiveRow = sqlite
+  function indexUploadedFile() {
+    const indexed = findIndexedUpload(accountId, driveFileId);
+    if (indexed) {
+      if (indexed.pool_id !== poolId) throw new UploadConflictError('Uploaded file belongs to another pool');
+      fileId = indexed.id;
+      virtualPath = indexed.virtual_path;
+      fileName = indexed.name;
+      return;
+    }
+
+    let oldActiveRow = sqlite
       .prepare(
         'SELECT id, account_id, drive_file_id, size_bytes FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0'
       )
       .get(poolId, virtualPath) as ActiveUploadFileRow | undefined;
-
-    if (oldActiveRow && (conflictMode === 'reject' || conflictMode === 'skip')) {
-      throw new UploadConflictError(
-        `A file named "${fileName}" already exists at ${virtualPath}`
-      );
+    const otherUpload = jobId && hasInFlightUploadPath(poolId, virtualPath) &&
+      !claimInFlightUploadPathForOwner(poolId, virtualPath, jobId);
+    const folder = folderAtPath(poolId, virtualPath);
+    if (conflictMode === 'keep_both' && (oldActiveRow || folder || otherUpload)) {
+      virtualPath = allocateKeepBothUploadPath(poolId, virtualPath);
+      fileName = path.posix.basename(virtualPath);
+      oldActiveRow = undefined;
+      enqueueDriveOutbox([{
+        accountId,
+        poolId,
+        opType: 'file_rename',
+        driveFileId,
+        payload: { fileId, driveFileId, newName: fileName, newVirtualPath: virtualPath },
+      }]);
+    } else if (folder || otherUpload || (oldActiveRow && conflictMode !== 'replace')) {
+      throw new UploadConflictError(`Upload destination is already in use at ${virtualPath}`);
     }
 
+    const parentDir = path.posix.dirname(virtualPath);
+    const folderId = parentDir === '/' || parentDir === '.' ? null : formatFolderId(poolId, parentDir);
     ensureLocalParentFolders(virtualPath, poolId);
     displaceTrashedFileAtPath(poolId, virtualPath, { appendShortId: true });
 
@@ -378,10 +424,13 @@ export function commitUploadedFileToSqlite(params: {
         .prepare('UPDATE accounts SET quota_used_bytes = quota_used_bytes + ?, updated_at = unixepoch() WHERE id = ?')
         .run(sizeBytes, accountId);
     }
+  }
 
+  sqlite.transaction(() => {
+    indexUploadedFile();
     let updatedMetaJson: string | null = null;
     if (onRecordJobTransferInTx) {
-      updatedMetaJson = onRecordJobTransferInTx();
+      updatedMetaJson = onRecordJobTransferInTx({ fileId, virtualPath, fileName });
     } else if (sizeBytes > 0) {
       recordTransferSync(accountId, 'upload', sizeBytes, Date.now(), poolId);
     }
@@ -391,14 +440,14 @@ export function commitUploadedFileToSqlite(params: {
         .prepare(
           `UPDATE transfer_job_items
            SET status = 'completed',
-               dest_drive_file_id = ?,
+               virtual_path = ?, file_name = ?, dest_drive_file_id = ?,
                verified_hash = ?,
                transferred_bytes = ?,
                last_error = NULL,
                updated_at = unixepoch()
            WHERE id = ?`
         )
-        .run(driveFileId, verifiedHash ?? resolvedHash, sizeBytes, itemId);
+        .run(virtualPath, fileName, driveFileId, verifiedHash ?? resolvedHash, sizeBytes, itemId);
     }
 
     if (jobId) {
@@ -423,55 +472,9 @@ export function commitUploadedFileToSqlite(params: {
   invalidatePooledStorageOverview(poolId);
   bumpPoolRevision(poolId);
 
-  const saved = sqlite
-    .prepare(
-      `SELECT
-         id,
-         pool_id as poolId,
-         virtual_path as virtualPath,
-         name,
-         size_bytes as sizeBytes,
-         mime_type as mimeType,
-         hash,
-         account_id as accountId,
-         drive_file_id as driveFileId,
-         folder_id as folderId,
-         is_trashed as isTrashed,
-         trashed_at as trashedAt,
-         created_at as createdAt,
-         updated_at as updatedAt
-       FROM files
-       WHERE pool_id = ? AND virtual_path = ?
-       LIMIT 1`
-    )
-    .get(poolId, virtualPath) as
-    | {
-        id: string;
-        poolId: number;
-        virtualPath: string;
-        name: string;
-        sizeBytes: number;
-        mimeType: string;
-        hash: string | null;
-        accountId: string;
-        driveFileId: string;
-        folderId: string | null;
-        isTrashed: number;
-        trashedAt: number | null;
-        createdAt: number;
-        updatedAt: number;
-      }
-    | undefined;
-
+  const saved = db.select().from(files).where(eq(files.id, fileId)).get();
   if (!saved) {
     throw new Error(`Uploaded file missing from SQLite index: ${virtualPath}`);
   }
-
-  return {
-    ...saved,
-    isTrashed: Boolean(saved.isTrashed),
-    trashedAt: saved.trashedAt !== null ? new Date(saved.trashedAt * 1000) : null,
-    createdAt: new Date(saved.createdAt * 1000),
-    updatedAt: new Date(saved.updatedAt * 1000),
-  };
+  return saved;
 }

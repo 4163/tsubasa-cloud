@@ -56,38 +56,71 @@ export function isOverCeiling(quotaLimitBytes: number, quotaUsedBytes: number): 
   return quotaUsedBytes > calculateUsableLimit(quotaLimitBytes);
 }
 
-const inFlightAccountReservations = new Map<string, number>();
+const inFlightAccountReservations = new Map<string, { diskBytes: number; transferBytes: number }>();
 
 export function getInFlightAccountReservation(accountId: string): number {
-  return inFlightAccountReservations.get(accountId) ?? 0;
+  return inFlightAccountReservations.get(accountId)?.diskBytes ?? 0;
 }
 
 export function getInFlightAccountReservationsSnapshot(): Record<string, number> {
-  return Object.fromEntries(inFlightAccountReservations);
+  return Object.fromEntries(Array.from(inFlightAccountReservations, ([id, res]) => [id, res.diskBytes]));
 }
 
 export function resetInFlightAccountReservationsForTests(): void {
   inFlightAccountReservations.clear();
 }
 
-export function reserveAccountCapacity(accountId: string, bytes: number): () => void {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return () => {};
-  }
+export interface CapacityRelease {
+  (): void;
+  accountForLoggedBytes: (loggedBytes: number) => void;
+}
 
-  inFlightAccountReservations.set(accountId, (inFlightAccountReservations.get(accountId) ?? 0) + bytes);
+export function reserveAccountCapacity(accountId: string, bytes: number, loggedBytes = 0): CapacityRelease {
+  const diskBytes = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  let transferBytes = Math.max(0, diskBytes - loggedBytes);
+  const totals = inFlightAccountReservations.get(accountId) ?? { diskBytes: 0, transferBytes: 0 };
+  totals.diskBytes += diskBytes;
+  totals.transferBytes += transferBytes;
+  if (diskBytes) inFlightAccountReservations.set(accountId, totals);
+
   let released = false;
-
-  return () => {
+  function release() {
     if (released) return;
     released = true;
-    const current = inFlightAccountReservations.get(accountId) ?? 0;
-    const next = current - bytes;
-    if (next <= 0) {
+    totals.diskBytes -= diskBytes;
+    totals.transferBytes -= transferBytes;
+    if (!totals.diskBytes && inFlightAccountReservations.get(accountId) === totals) {
       inFlightAccountReservations.delete(accountId);
-    } else {
-      inFlightAccountReservations.set(accountId, next);
     }
+  }
+  release.accountForLoggedBytes = (recorded: number) => {
+    if (released) return;
+    const remaining = Math.max(0, diskBytes - recorded);
+    totals.transferBytes += remaining - transferBytes;
+    transferBytes = remaining;
+  };
+  return release;
+}
+
+export function applyInFlightReservation(
+  accountId: string,
+  rawHeadroom: number,
+  rawTransferStats: AccountTransferStats
+): { headroomBytes: number; transferStats: AccountTransferStats } {
+  const reserved = inFlightAccountReservations.get(accountId);
+  if (!reserved) {
+    return { headroomBytes: rawHeadroom, transferStats: rawTransferStats };
+  }
+
+  const headroomBytes = Math.max(0, rawHeadroom - reserved.diskBytes);
+  const remainingUploadBytes24h = Math.max(0, rawTransferStats.remainingUploadBytes24h - reserved.transferBytes);
+  return {
+    headroomBytes,
+    transferStats: {
+      ...rawTransferStats,
+      remainingUploadBytes24h,
+      isUploadRateLimited: remainingUploadBytes24h <= 0,
+    },
   };
 }
 
@@ -342,21 +375,24 @@ export function recordTransferSync(
   transferType: 'upload' | 'download',
   byteCount: number,
   timestamp = Date.now(),
-  poolId?: number
+  poolId?: number,
+  transferId?: string
 ): void {
   if (!Number.isFinite(byteCount) || byteCount <= 0) {
     return;
   }
 
-  db.insert(transferLogs)
+  const result = db.insert(transferLogs)
     .values({
-      id: randomUUID(),
+      id: transferId ?? randomUUID(),
       accountId,
       transferType,
       byteCount,
       timestamp,
     })
+    .onConflictDoNothing({ target: transferLogs.id })
     .run();
+  if (!result.changes) return;
 
   invalidatePooledStorageOverview(poolId);
 
@@ -420,9 +456,9 @@ function projectOverviewAtTime(base: BaseOverview, nowMs: number): PooledStorage
   let activeAccountsCount = 0;
 
   const projectedAccounts = base.accounts.map((acc) => {
-    const reserved = getInFlightAccountReservation(acc.id);
-    const headroomBytes = Math.max(0, acc.headroomBytes - reserved);
-    const rawStats = acc.transferStats;
+    const { headroomBytes, transferStats: rawStats } = applyInFlightReservation(
+      acc.id, acc.headroomBytes, acc.transferStats
+    );
 
     let nextResetMs = rawStats.nextResetMs;
     let fullResetMs = rawStats.fullResetMs;
@@ -435,12 +471,9 @@ function projectOverviewAtTime(base: BaseOverview, nowMs: number): PooledStorage
       fullResetMs = Math.max(0, rawStats.latestTransferTimestamp + ROLLING_WINDOW_MS - nowMs);
     }
 
-    const remainingUploadBytes24h = Math.max(0, rawStats.remainingUploadBytes24h - reserved);
-    const isUploadRateLimited = remainingUploadBytes24h <= 0;
+    const { remainingUploadBytes24h, isUploadRateLimited } = rawStats;
     const transferStats: AccountTransferStats = {
       ...rawStats,
-      remainingUploadBytes24h,
-      isUploadRateLimited,
       nextResetMs,
       fullResetMs,
     };
@@ -625,9 +658,11 @@ export async function getEmptyAccountsAcrossAllPools(
   const results: EmptyShareAccount[] = [];
   for (const acc of emptyAccounts) {
     const usableLimitBytes = calculateUsableLimit(acc.quotaLimitBytes);
-    const headroomBytes = calculateHeadroom(acc.quotaLimitBytes, acc.quotaUsedBytes);
-    const transferStats =
-      transferStatsByAccount.get(acc.id) ?? buildEmptyTransferStats(acc.id);
+    const { headroomBytes, transferStats } = applyInFlightReservation(
+      acc.id,
+      calculateHeadroom(acc.quotaLimitBytes, acc.quotaUsedBytes),
+      transferStatsByAccount.get(acc.id) ?? buildEmptyTransferStats(acc.id)
+    );
     const authorized = authorizedAccountIds ? authorizedAccountIds.has(acc.id) : false;
 
     results.push({
