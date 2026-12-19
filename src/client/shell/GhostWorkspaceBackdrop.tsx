@@ -859,6 +859,9 @@ const styles = stylex.create({
     alignItems: 'stretch',
     boxSizing: 'border-box',
     flexShrink: 0,
+    '@media (pointer: coarse)': {
+      height: layout.tableRowHeightCoarse,
+    },
     '@media (max-width: 768px)': {
       height: layout.mobileRowHeight,
     },
@@ -1006,6 +1009,10 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
     boxSizing: 'border-box',
+    '@media (pointer: coarse)': {
+      minWidth: layout.tableRowActionSizeCoarse,
+      minHeight: layout.tableRowActionSizeCoarse,
+    },
   },
 });
 

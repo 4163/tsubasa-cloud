@@ -387,71 +387,83 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
-  test('two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry', async ({
-    browser,
-  }) => {
-    const rt = requireRuntime();
-    const accA = seedAuthorizedAccount('acc-lock-a', 'lock-a@example.com', 'Lock Account A');
-    seedLocalFolder(1, '/Projects');
-    seedSyncedFile({
-      id: 'file-lock-1',
-      account: accA,
-      driveFileId: 'drv-lock-1',
-      virtualPath: '/readme.txt',
-      content: Buffer.from('live shell geometry seed'),
-      mimeType: 'text/plain',
+  for (const scenario of [
+    { name: 'fine desktop', viewport: DESKTOP_VIEWPORT, hasTouch: false, rowHeight: 36, actionSize: 26 },
+    { name: 'coarse desktop', viewport: DESKTOP_VIEWPORT, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse mobile', viewport: { width: 390, height: 844 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+  ]) {
+    test(`two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry (${scenario.name})`, async ({
+      browser,
+    }) => {
+      const rt = requireRuntime();
+      const accA = seedAuthorizedAccount('acc-lock-a', 'lock-a@example.com', 'Lock Account A');
+      seedLocalFolder(1, '/Projects');
+      seedSyncedFile({
+        id: 'file-lock-1',
+        account: accA,
+        driveFileId: 'drv-lock-1',
+        virtualPath: '/readme.txt',
+        content: Buffer.from('live shell geometry seed'),
+        mimeType: 'text/plain',
+      });
+
+      const context = await browser.newContext({ viewport: scenario.viewport, hasTouch: scenario.hasTouch });
+      let guard1: PageErrorGuard | undefined;
+      let guard2: PageErrorGuard | undefined;
+      try {
+        const page1 = await context.newPage();
+        guard1 = attachPageErrorGuards(page1);
+        await guard1.race(page1.goto(rt.server.url));
+        await waitForWorkspaceIdle(page1, { errorGuard: guard1 });
+        await expect(page1.getByText('readme.txt')).toBeVisible();
+        const liveFolderRow = page1.locator('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]');
+        await expect(liveFolderRow).toContainText('Projects');
+        const liveAction = await liveFolderRow.getByRole('button', { name: 'Share folder Projects', exact: true }).boundingBox();
+        expect(liveAction).toMatchObject({ width: scenario.actionSize, height: scenario.actionSize });
+
+        const liveGeometry = await measureShellGeometry(page1, 'live');
+
+        const page2 = await context.newPage();
+        guard2 = attachPageErrorGuards(page2);
+        await guard2.race(page2.goto(rt.server.url));
+
+        const blockedDialog = page2.locator('dialog[open]');
+        await expect(blockedDialog).toBeVisible();
+        await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
+        await expect(blockedDialog).toContainText('Another Tsubasa~ Cloud tab is already open.');
+
+        const ghostBackdrop = page2.locator('[data-theme] > div[aria-hidden="true"]');
+        await expect(ghostBackdrop).toBeVisible();
+        const ghostComputed = await ghostBackdrop.evaluate((el) => {
+          const style = getComputedStyle(el);
+          return {
+            pointerEvents: style.pointerEvents,
+            filter: style.filter,
+          };
+        });
+        expect(ghostComputed.pointerEvents).toBe('none');
+        expect(ghostComputed.filter).toContain('blur(');
+
+        const ghostGeometry = await measureShellGeometry(page2, 'ghost');
+        assertGeometryParity(ghostGeometry, liveGeometry, {
+          tolerancePx: 1,
+          requireGhostPointerEventsNone: true,
+          expectedRowHeightPx: scenario.rowHeight,
+        });
+        const ghostAction = await ghostBackdrop.locator(':scope > aside + div > header + div + div > div:nth-child(2) > div:nth-child(2) > div:last-child > span').first().boundingBox();
+        expect(ghostAction).toMatchObject({ width: scenario.actionSize, height: scenario.actionSize });
+
+        await runAxeAudit(page2);
+
+        guard1.assertNoErrors();
+        guard2.assertNoErrors();
+      } finally {
+        guard2?.dispose();
+        guard1?.dispose();
+        await context.close();
+      }
     });
-
-    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
-    let guard1: PageErrorGuard | undefined;
-    let guard2: PageErrorGuard | undefined;
-    try {
-      const page1 = await context.newPage();
-      guard1 = attachPageErrorGuards(page1);
-      await guard1.race(page1.goto(rt.server.url));
-      await waitForWorkspaceIdle(page1, { errorGuard: guard1 });
-      await expect(page1.getByText('readme.txt')).toBeVisible();
-
-      const liveGeometry = await measureShellGeometry(page1, 'live');
-
-      const page2 = await context.newPage();
-      guard2 = attachPageErrorGuards(page2);
-      await guard2.race(page2.goto(rt.server.url));
-
-      const blockedDialog = page2.locator('dialog[open]');
-      await expect(blockedDialog).toBeVisible();
-      await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
-      await expect(blockedDialog).toContainText('Another Tsubasa~ Cloud tab is already open.');
-
-      const ghostBackdrop = page2.locator('[data-theme] > div[aria-hidden="true"]');
-      await expect(ghostBackdrop).toBeVisible();
-      const ghostComputed = await ghostBackdrop.evaluate((el) => {
-        const style = getComputedStyle(el);
-        return {
-          pointerEvents: style.pointerEvents,
-          filter: style.filter,
-        };
-      });
-      expect(ghostComputed.pointerEvents).toBe('none');
-      expect(ghostComputed.filter).toContain('blur(');
-
-      const ghostGeometry = await measureShellGeometry(page2, 'ghost');
-      assertGeometryParity(ghostGeometry, liveGeometry, {
-        tolerancePx: 1,
-        requireGhostPointerEventsNone: true,
-        expectedRowHeightPx: 36,
-      });
-
-      await runAxeAudit(page2);
-
-      guard1.assertNoErrors();
-      guard2.assertNoErrors();
-    } finally {
-      guard2?.dispose();
-      guard1?.dispose();
-      await context.close();
-    }
-  });
+  }
 
   test('409 heartbeat preemption transitions active browser tab to TabBlockedModal', async ({
     browser,

@@ -45,7 +45,7 @@ export const rowStyles = stylex.create({
     userSelect: 'none',
     transition: motion.transitionFast,
     '@media (pointer: coarse)': {
-      height: '44px',
+      height: layout.tableRowHeightCoarse,
       ':has([data-row="true"]:active)': {
         backgroundColor: colors.rowHover,
         transition: motion.transitionTap,
@@ -427,8 +427,8 @@ export const rowStyles = stylex.create({
       color: colors.secondaryText,
     },
     '@media (pointer: coarse)': {
-      minWidth: '36px',
-      minHeight: '36px',
+      minWidth: layout.tableRowActionSizeCoarse,
+      minHeight: layout.tableRowActionSizeCoarse,
     },
   },
   rowBtnDanger: {

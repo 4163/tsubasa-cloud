@@ -137,6 +137,8 @@ export const layout = stylex.defineVars({
   searchMaxWidth: '520px',
   searchHeight: '36px',
   tableRowHeight: '36px',
+  tableRowHeightCoarse: '44px',
+  tableRowActionSizeCoarse: '36px',
   tableRowHeightCompact: '32px',
   tableRowHeightComfort: '38px',
   tableGridColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 124px',
