@@ -93,17 +93,6 @@ export async function extractDataTransferEntries(
     return { files: resultFiles, emptyFolders: resultEmptyFolders, basePath: normalizedBase };
   }
 
-  if (entries.length === 0 && rawFiles.length > 0) {
-    for (const f of rawFiles) {
-      const rel = (f as WebkitFile).webkitRelativePath || f.name;
-      resultFiles.push({
-        file: f,
-        virtualPath: `${cleanBase}/${rel}`.replace(/\/+/g, '/'),
-      });
-    }
-    return { files: resultFiles, emptyFolders: resultEmptyFolders, basePath: normalizedBase };
-  }
-
   async function traverse(entry: WebkitFileSystemEntry, currentFolder: string) {
     if (isFileEntry(entry)) {
       await new Promise<void>((resolve) => {
