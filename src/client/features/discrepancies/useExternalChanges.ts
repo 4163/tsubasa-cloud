@@ -79,11 +79,12 @@ export function useExternalChanges({
       setReport(null);
       return;
     }
-    if (initialAccountId && accounts.some((a) => a.id === initialAccountId)) {
-      setSelectedAccount(initialAccountId);
-    } else if (!selectedAccount || !accounts.some((a) => a.id === selectedAccount)) {
-      setSelectedAccount(accounts[0].id);
-    }
+    setSelectedAccount((previousAccount) => {
+      if (initialAccountId && accounts.some((a) => a.id === initialAccountId)) {
+        return initialAccountId;
+      }
+      return accounts.some((a) => a.id === previousAccount) ? previousAccount : accounts[0].id;
+    });
   }, [initialAccountId, accounts]);
 
   const scanAccount = useCallback(

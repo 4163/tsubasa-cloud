@@ -198,7 +198,7 @@ export function useShareWizard({
     };
   }, [isOpen, needsExpansion, selectedAccountIds, items, sourcePoolId, inspectData?.totalBytes]);
 
-  const emptyAccounts = inspectData?.emptyAccounts ?? [];
+  const emptyAccounts = useMemo(() => inspectData?.emptyAccounts ?? [], [inspectData]);
 
   const neededBytes = useMemo(() => {
     if (!inspectData) return 0;

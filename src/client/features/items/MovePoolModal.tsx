@@ -57,9 +57,10 @@ export function MovePoolModal({
   const currentPoolId = account?.poolId ?? activePoolId ?? 1;
   const candidatePools = sortedPools.filter((p) => p.id !== currentPoolId);
 
-  const [targetPoolId, setTargetPoolId] = useState<number>(() => {
-    return candidatePools[0]?.id ?? currentPoolId;
-  });
+  const [requestedTargetPoolId, setRequestedTargetPoolId] = useState<number | null>(null);
+  const selectedTargetPool =
+    candidatePools.find((pool) => pool.id === requestedTargetPoolId) ?? candidatePools[0];
+  const targetPoolId = selectedTargetPool?.id ?? currentPoolId;
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const submittingRef = useRef(false);
@@ -70,18 +71,14 @@ export function MovePoolModal({
 
   useEffect(() => {
     if (effectiveOpen) {
-      const defaultTarget = candidatePools[0]?.id ?? currentPoolId;
       submittingRef.current = false;
-      setTargetPoolId(defaultTarget);
+      setRequestedTargetPoolId(null);
       setError(null);
       setIsLoading(false);
     }
   }, [effectiveOpen, account, currentPoolId]);
 
-  const selectedTargetPool = sortedPools.find((p) => p.id === targetPoolId);
-  const canMoveToTarget = Boolean(
-    selectedTargetPool && selectedTargetPool.id !== currentPoolId
-  );
+  const canMoveToTarget = Boolean(selectedTargetPool);
 
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -140,7 +137,7 @@ export function MovePoolModal({
                   autoFocus
                   value={targetPoolId}
                   onChange={(e) => {
-                    setTargetPoolId(Number(e.target.value));
+                    setRequestedTargetPoolId(Number(e.target.value));
                     if (error) setError(null);
                   }}
                   disabled={isLoading || candidatePools.length === 0}

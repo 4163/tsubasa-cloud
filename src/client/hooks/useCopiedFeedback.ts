@@ -21,6 +21,7 @@ export function useCopiedFeedback<K extends string = string>(
   const durationMs = options?.durationMs ?? COPY_FEEDBACK_DURATION_MS;
   const [copiedKey, setCopiedKey] = useState<K | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(false);
   const onChangeRef = useRef(options?.onChange);
   onChangeRef.current = options?.onChange;
 
@@ -34,6 +35,7 @@ export function useCopiedFeedback<K extends string = string>(
 
   const markCopied = useCallback(
     (key?: K) => {
+      if (!mountedRef.current) return;
       const nextKey = (key ?? DEFAULT_COPIED_KEY) as K;
       setCopiedKey(nextKey);
       onChangeRef.current?.(nextKey);
@@ -55,7 +57,9 @@ export function useCopiedFeedback<K extends string = string>(
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current !== null) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
