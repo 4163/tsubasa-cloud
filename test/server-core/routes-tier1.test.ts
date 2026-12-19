@@ -14,11 +14,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   let fakeDrive: FakeDriveServer;
   let resetDriveRuntimeStateForTests: () => void;
   let bumpPoolRevision: (poolId?: number) => number;
-  let recordAuthCompleted: (ev: {
-    account: string;
-    poolId: number;
-    conflicts: number;
-  }) => { seq: number; account: string; poolId: number; conflicts: number };
+  let recordAuthCompleted: typeof import('../../src/server/routes/instance.js').recordAuthCompleted;
   let calculateUsableLimit: (limit: number) => number;
   let toAccountRef: (accountId: string) => string;
   let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
@@ -614,10 +610,12 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const claim1Body = (await claim1.json()) as {
         acquired: boolean;
         ownerKind: string;
+        authGeneration: string;
         lastAuthCompleted: unknown;
       };
       assert.equal(claim1Body.acquired, true);
       assert.equal(claim1Body.ownerKind, 'browser');
+      assert.ok(claim1Body.authGeneration.length > 0);
       assert.equal(claim1Body.lastAuthCompleted, null);
 
       // Browser B conflict on claim and heartbeat
@@ -650,6 +648,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       // Record auth completion #1 and verify heartbeat returns seq=1
       const ev1 = recordAuthCompleted({ account: 'acc-1', poolId: 1, conflicts: 0 });
       assert.equal(ev1.seq, 1);
+      assert.equal(ev1.authGeneration, claim1Body.authGeneration);
 
       const hbWithAuth1 = await app.request('/api/instance/heartbeat', {
         method: 'POST',
@@ -657,10 +656,9 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         body: JSON.stringify({ instanceId: 'tab-b', ownerKind: 'browser' }),
       });
       assert.equal(hbWithAuth1.status, 200);
-      assert.deepEqual(
-        ((await hbWithAuth1.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
-        { seq: 1, account: 'acc-1', poolId: 1, conflicts: 0 }
-      );
+      const firstHeartbeat = (await hbWithAuth1.json()) as typeof claim1Body;
+      assert.equal(firstHeartbeat.authGeneration, claim1Body.authGeneration);
+      assert.deepEqual(firstHeartbeat.lastAuthCompleted, ev1);
 
       // Electron preemption on claim
       const electronClaim = await app.request('/api/instance/claim', {
@@ -719,7 +717,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(electronHbPreempt.status, 200);
       assert.deepEqual(
         ((await electronHbPreempt.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
-        { seq: 2, account: 'acc-2', poolId: 2, conflicts: 3 }
+        { authGeneration: claim1Body.authGeneration, seq: 2, account: 'acc-2', poolId: 2, conflicts: 3 }
       );
 
       // TTL expiry allows a new browser to claim without release
@@ -744,10 +742,9 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         body: JSON.stringify({ instanceId: 'tab-e', ownerKind: 'browser' }),
       });
       assert.equal(postResetClaim.status, 200);
-      assert.equal(
-        ((await postResetClaim.json()) as { lastAuthCompleted: unknown }).lastAuthCompleted,
-        null
-      );
+      const resetClaim = (await postResetClaim.json()) as typeof claim1Body;
+      assert.equal(resetClaim.lastAuthCompleted, null);
+      assert.notEqual(resetClaim.authGeneration, claim1Body.authGeneration);
       assert.equal(recordAuthCompleted({ account: 'acc-3', poolId: 1, conflicts: 0 }).seq, 1);
     });
   });

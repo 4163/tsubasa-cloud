@@ -4,18 +4,18 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 (globalThis as { __DEMO_MODE__?: boolean }).__DEMO_MODE__ = false;
 
 const {
-  acceptAuthCompleted,
   createAuthCompletedCoordinator,
-  createAuthSeqTracker,
   getTabLockDebugState,
-  parseLastAuthCompleted,
   resetTabLockForTests,
   shouldTriggerVisibilityHeartbeat,
-  snapshotAuthSeq,
   subscribeAuthCompleted,
 } = await import('../../src/client/hooks/useTabLock.js');
 
 type AuthCompletedPayload = Parameters<Parameters<typeof subscribeAuthCompleted>[0]>[0];
+
+function completion(authGeneration: string, seq: number) {
+  return { authGeneration, seq, account: 'acc-linked', poolId: 2, conflicts: 0 };
+}
 
 describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
   beforeEach(() => {
@@ -194,27 +194,96 @@ describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
     assert.equal(emitted.length, 1);
   });
 
-  it('emits untagged IPC payloads without breaking monotonic seq tracking', () => {
-    const tracker = createAuthSeqTracker(7);
-    assert.equal(snapshotAuthSeq(tracker, parseLastAuthCompleted({ seq: 7, account: 'a' })), 7);
+  it('delivers legacy untagged broadcasts and IPC without moving the cursor', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleClaimResponse(completion('A', 7), 'A');
+    const legacy = { account: 'acc-legacy', poolId: 2, conflicts: 3 };
+    coordinator.handleIncomingAuthEvent(legacy);
+    coordinator.handleBroadcast(legacy);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 7);
+    assert.deepEqual(emitted, [legacy, legacy]);
+  });
 
-    const untagged = acceptAuthCompleted(tracker, {
-      account: 'acc-legacy',
-      poolId: 2,
-      conflicts: 3,
-    });
-    assert.deepEqual(untagged, { account: 'acc-legacy', poolId: 2, conflicts: 3 });
-    assert.equal(tracker.lastSeenAuthSeq, 7);
+  it('delivers each broadcast once and advances only on matching server or IPC confirmation', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleClaimResponse(completion('A', 7), 'A');
+    const first = completion('A', 8);
+    const second = completion('A', 9);
+    coordinator.handleBroadcast(completion('A', 6));
+    coordinator.handleBroadcast(first);
+    coordinator.handleBroadcast(second);
+    coordinator.handleBroadcast(first);
+    assert.deepEqual(emitted, [first, second]);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 7);
+    coordinator.handleHeartbeatResponse(first, 'A');
+    assert.equal(coordinator.getLastSeenAuthSeq(), 8);
+    coordinator.handleIncomingAuthEvent(second);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 9);
+    const third = completion('A', 10);
+    coordinator.handleHeartbeatResponse(third, 'A');
+    coordinator.handleBroadcast(third);
+    coordinator.handleBroadcast(second);
+    assert.deepEqual(emitted, [first, second, third]);
+  });
 
-    assert.equal(
-      acceptAuthCompleted(tracker, { seq: 7, account: 'acc-stale', poolId: 2, conflicts: 0 }),
-      null,
-    );
-    assert.deepEqual(
-      acceptAuthCompleted(tracker, { seq: 8, account: 'acc-next', poolId: 2, conflicts: 0 }),
-      { seq: 8, account: 'acc-next', poolId: 2, conflicts: 0 },
-    );
-    assert.equal(tracker.lastSeenAuthSeq, 8);
+  it('never lets a forged broadcast suppress a different server event', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleClaimResponse(null, 'A');
+    const forged = completion('A', Number.MAX_SAFE_INTEGER);
+    const mismatched = { ...completion('A', 1), poolId: 4 };
+    coordinator.handleBroadcast(forged);
+    coordinator.handleBroadcast(mismatched);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 0);
+    coordinator.handleHeartbeatResponse(completion('A', 1), 'A');
+    assert.deepEqual(emitted, [forged, mismatched, completion('A', 1)]);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 1);
+  });
+
+  it('accepts a lower sequence after restart and rejects late events from retired generations', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleClaimResponse(completion('A', 7), 'A');
+    coordinator.handleHeartbeatResponse(completion('B', 1), 'B');
+    coordinator.handleIncomingAuthEvent(completion('A', 8));
+    coordinator.handleBroadcast(completion('A', 9));
+    coordinator.handleHeartbeatResponse(completion('A', 10), 'A');
+    assert.equal(coordinator.getLastSeenAuthSeq(), 1);
+    coordinator.handleHeartbeatResponse(null, 'C');
+    assert.equal(coordinator.getLastSeenAuthSeq(), 0);
+    coordinator.handleHeartbeatResponse(completion('C', 1), 'C');
+    coordinator.handleBroadcast(completion('D', 1));
+    coordinator.handleIncomingAuthEvent(completion('D', 1));
+    coordinator.handleHeartbeatResponse(completion('D', 1), 'D');
+    assert.deepEqual(emitted, [completion('B', 1), completion('C', 1), completion('D', 1)]);
+  });
+
+  it('silently baselines the first valid heartbeat after a failed or malformed claim', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleClaimResponse(undefined);
+    coordinator.handleHeartbeatResponse(undefined, 'A');
+    coordinator.handleHeartbeatResponse({ seq: 1, authGeneration: 'A' }, 'A');
+    coordinator.handleHeartbeatResponse(null, '');
+    coordinator.handleHeartbeatResponse(completion('B', 1), 'A');
+    coordinator.handleHeartbeatResponse(completion('A', 7), 'A');
+    assert.deepEqual(emitted, []);
+    assert.equal(coordinator.getLastSeenAuthSeq(), 7);
+    coordinator.handleHeartbeatResponse(completion('A', 8), 'A');
+    assert.deepEqual(emitted, [completion('A', 8)]);
+  });
+
+  it('keeps pushes immediate during fallback and accepts an explicit null baseline', () => {
+    const emitted: AuthCompletedPayload[] = [];
+    const coordinator = createAuthCompletedCoordinator((payload) => emitted.push(payload));
+    coordinator.handleBroadcast(completion('A', 1));
+    assert.deepEqual(emitted, [completion('A', 1)]);
+    coordinator.handleHeartbeatResponse(null, 'A');
+    coordinator.handleHeartbeatResponse(completion('A', 1), 'A');
+    coordinator.handleHeartbeatResponse(completion('A', 2), 'A');
+    assert.deepEqual(emitted, [completion('A', 1), completion('A', 2)]);
   });
 
   it('exposes clean getTabLockDebugState and resetTabLockForTests behavior', () => {

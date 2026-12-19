@@ -217,7 +217,9 @@ export function syncOverflowTitle(
   }
 }
 
-const OAUTH_RESULT_QUERY_PARAMS = ['auth', 'account', 'poolId', 'conflicts'] as const;
+const OAUTH_RESULT_QUERY_PARAMS = [
+  'auth', 'account', 'poolId', 'conflicts', 'authGeneration', 'authSeq',
+] as const;
 
 export function stripOAuthSearchParams(): void {
   if (typeof window === 'undefined') return;

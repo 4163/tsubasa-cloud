@@ -1,11 +1,6 @@
 export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
 
-export interface DesktopAuthCompletedPayload {
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
-  seq?: number;
-}
+export type DesktopAuthCompletedPayload = Partial<AuthCompletedEvent>;
 
 export interface TsubasaDesktopBridge {
   readonly isElectron: true;
@@ -17,7 +12,8 @@ export interface TsubasaDesktopBridge {
 }
 
 export interface AuthCompletedEvent {
-  seq?: number;
+  authGeneration: string;
+  seq: number;
   account: string;
   poolId: number;
   conflicts: number;

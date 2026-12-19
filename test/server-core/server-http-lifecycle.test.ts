@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import type { AuthCompletedEvent } from '../../src/shared/desktop.js';
 import { readWriterLock } from '../../src/server/lock.js';
 import { getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
 import {
@@ -742,12 +743,12 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       assert.equal(cbRes.status, 302);
 
       const authMsg = await authCompletedPromise;
-      const authPayload = authMsg.payload as {
-        seq?: number;
-        account: string;
-        poolId: number;
-        conflicts: number;
-      };
+      const authPayload = authMsg.payload as AuthCompletedEvent;
+      assert.ok(cbRes.headers.location);
+      const redirect = new URL(cbRes.headers.location).searchParams;
+      assert.ok(authPayload.authGeneration.length > 0);
+      assert.equal(redirect.get('authGeneration'), authPayload.authGeneration);
+      assert.equal(redirect.get('authSeq'), String(authPayload.seq));
       assert.equal(authPayload.seq, 1);
       assert.equal(authPayload.account, fakeAcc.email);
       assert.equal(authPayload.poolId, 1);
@@ -759,9 +760,12 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       });
       assert.equal(claimRes.status, 200);
       const claimBody = JSON.parse(claimRes.body.toString('utf8')) as {
-        lastAuthCompleted: { seq: number; account: string; poolId: number; conflicts: number } | null;
+        authGeneration: string;
+        lastAuthCompleted: AuthCompletedEvent | null;
       };
+      assert.equal(claimBody.authGeneration, authPayload.authGeneration);
       assert.deepEqual(claimBody.lastAuthCompleted, {
+        authGeneration: authPayload.authGeneration,
         seq: 1,
         account: fakeAcc.email,
         poolId: 1,

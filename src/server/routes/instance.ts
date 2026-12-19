@@ -1,5 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
+import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import { dbFingerprint, journalMode } from '../db/index.js';
 
 const INSTANCE_LEASE_TTL_MS = 15_000;
@@ -14,21 +16,16 @@ interface ActiveInstanceLease {
 
 let activeInstanceLease: ActiveInstanceLease | null = null;
 
-export interface LastAuthCompletedSnapshot {
-  seq: number;
-  account: string;
-  poolId: number;
-  conflicts: number;
-}
-
+let authGeneration = randomUUID();
 let authCompletedSeq = 0;
-let lastAuthCompleted: LastAuthCompletedSnapshot | null = null;
+let lastAuthCompleted: AuthCompletedEvent | null = null;
 
 export function recordAuthCompleted(
-  event: Omit<LastAuthCompletedSnapshot, 'seq'>
-): LastAuthCompletedSnapshot {
+  event: Omit<AuthCompletedEvent, 'seq' | 'authGeneration'>
+): AuthCompletedEvent {
   authCompletedSeq += 1;
   lastAuthCompleted = {
+    authGeneration,
     seq: authCompletedSeq,
     account: event.account,
     poolId: event.poolId,
@@ -37,7 +34,7 @@ export function recordAuthCompleted(
   return { ...lastAuthCompleted };
 }
 
-export function getLastAuthCompletedSnapshot(): LastAuthCompletedSnapshot | null {
+export function getLastAuthCompletedSnapshot(): AuthCompletedEvent | null {
   return lastAuthCompleted ? { ...lastAuthCompleted } : null;
 }
 
@@ -70,6 +67,7 @@ export function getActiveInstanceLeaseSnapshot(now = Date.now()): ActiveInstance
 
 export function resetActiveInstanceLeaseForTests(): void {
   activeInstanceLease = null;
+  authGeneration = randomUUID();
   lastAuthCompleted = null;
   authCompletedSeq = 0;
 }
@@ -159,6 +157,7 @@ const router = new Hono()
           acquired: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          authGeneration,
           lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200
@@ -216,6 +215,7 @@ const router = new Hono()
           active: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          authGeneration,
           lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200

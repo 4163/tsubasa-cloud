@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
 import 'react';
+import type { TabLockDebugState } from './hooks/useTabLock.js';
 import type {
   DesktopAuthCompletedPayload,
   DesktopThemeChoice,
@@ -22,13 +23,7 @@ export interface TsubasaDebugMoveJobSnapshot {
   failedFiles: number;
 }
 
-export interface TsubasaDebugTabLockSnapshot {
-  status: 'checking' | 'active' | 'blocked';
-  ownerKind: 'browser' | 'electron';
-  authCompleted: DesktopAuthCompletedPayload | null;
-  started: boolean;
-  lastSeenAuthSeq: number;
-}
+export type TsubasaDebugTabLockSnapshot = TabLockDebugState;
 
 export interface TsubasaDebugState {
   pendingOpsCount: number;

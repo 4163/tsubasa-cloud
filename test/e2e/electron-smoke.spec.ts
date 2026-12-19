@@ -557,6 +557,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         .poll(() => mainPage.evaluate(() => window.__s55AuthEvents ?? []))
         .toEqual([
           {
+            authGeneration: expect.stringMatching(/.+/),
             seq: 1,
             account: seededOAuth.email,
             poolId: 1,

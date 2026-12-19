@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import type { AuthCompletedEvent, DesktopAuthCompletedPayload } from '../../shared/desktop.js';
 import { client } from '../api.js';
 import { stripOAuthSearchParams } from '../utils/workspaceHelpers.js';
 
@@ -11,25 +12,14 @@ export interface TabLockState {
   authCompleted: AuthCompletedPayload | null;
 }
 
-export interface AuthCompletedPayload {
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
-  seq?: number;
-}
+export type AuthCompletedPayload = DesktopAuthCompletedPayload;
 
-export interface TabLockDebugState {
-  status: TabLockStatus;
-  ownerKind: TabOwnerKind;
-  authCompleted: AuthCompletedPayload | null;
+export interface TabLockDebugState extends TabLockState {
   started: boolean;
   lastSeenAuthSeq: number;
 }
 
-export interface AuthSeqTracker {
-  lastSeenAuthSeq: number;
-}
-
+const MAX_PENDING_BROADCASTS = 32;
 const LOCK_NAME = 'tsubasa-active-tab-lock';
 const CHANNEL_NAME = 'tsubasa-instance-channel';
 const STORAGE_LEASE_KEY = 'tsubasa-active-instance-lock';
@@ -39,15 +29,9 @@ const LEASE_HEARTBEAT_MS = 5_000;
 const PROBE_TIMEOUT_MS = 150;
 const SINGLETON_KEY = Symbol.for('tsubasa.tabLockSingleton');
 
-interface InstanceMessage {
-  type: 'PING' | 'PONG' | 'AUTH_COMPLETED';
-  instanceId?: string;
-  ownerKind?: TabOwnerKind;
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
-  seq?: number;
-}
+type InstanceMessage =
+  | { type: 'PING' | 'PONG'; instanceId: string; ownerKind?: TabOwnerKind }
+  | ({ type: 'AUTH_COMPLETED' } & AuthCompletedPayload);
 
 interface StoredLease {
   instanceId: string;
@@ -58,77 +42,31 @@ interface StoredLease {
 interface TabLockSingleton {
   state: TabLockState;
   started: boolean;
-  authSeq: AuthSeqTracker;
+  authCoordinator: AuthCompletedCoordinator | null;
   teardown: (() => void) | null;
   listeners: Set<(next: TabLockState) => void>;
   authListeners: Set<(payload: AuthCompletedPayload) => void>;
 }
 
-function normalizeAuthSeq(raw: unknown): number | undefined {
-  return typeof raw === 'number' && Number.isInteger(raw) && raw > 0 ? raw : undefined;
+type SequencedAuth = Omit<AuthCompletedEvent, 'authGeneration'> & { authGeneration?: string };
+
+function isAuthGeneration(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 128 && value.trim().length > 0;
 }
 
-export function createAuthSeqTracker(initialSeq = 0): AuthSeqTracker {
-  return { lastSeenAuthSeq: normalizeAuthSeq(initialSeq) ?? 0 };
-}
-
-export function parseLastAuthCompleted(raw: unknown): AuthCompletedPayload | null {
+function parseSequencedAuth(raw: unknown): SequencedAuth | null {
   if (!raw || typeof raw !== 'object') return null;
-  const candidate = raw as Record<string, unknown>;
-  const seq = normalizeAuthSeq(candidate.seq);
-  if (seq === undefined) return null;
+  const { authGeneration, seq, account, poolId, conflicts } = raw as AuthCompletedPayload;
+  if (
+    (authGeneration !== undefined && !isAuthGeneration(authGeneration)) ||
+    typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq <= 0 ||
+    typeof account !== 'string' || !account.trim() ||
+    typeof poolId !== 'number' || !Number.isSafeInteger(poolId) || poolId <= 0 ||
+    typeof conflicts !== 'number' || !Number.isSafeInteger(conflicts) || conflicts < 0
+  ) return null;
 
-  const account =
-    typeof candidate.account === 'string' && candidate.account.length > 0
-      ? candidate.account
-      : undefined;
-  const poolId =
-    typeof candidate.poolId === 'number' && Number.isFinite(candidate.poolId) && candidate.poolId > 0
-      ? candidate.poolId
-      : undefined;
-  const conflicts =
-    typeof candidate.conflicts === 'number' &&
-    Number.isFinite(candidate.conflicts) &&
-    candidate.conflicts >= 0
-      ? candidate.conflicts
-      : 0;
-
-  return { seq, account, poolId, conflicts };
-}
-
-export function snapshotAuthSeq(
-  tracker: AuthSeqTracker,
-  lastAuthCompleted: AuthCompletedPayload | null
-): number {
-  const seq = normalizeAuthSeq(lastAuthCompleted?.seq);
-  if (seq !== undefined && seq > tracker.lastSeenAuthSeq) {
-    tracker.lastSeenAuthSeq = seq;
-  }
-  return tracker.lastSeenAuthSeq;
-}
-
-export function acceptAuthCompleted(
-  tracker: AuthSeqTracker,
-  payload: AuthCompletedPayload
-): AuthCompletedPayload | null {
-  const seq = normalizeAuthSeq(payload.seq);
-  if (seq !== undefined) {
-    if (seq <= tracker.lastSeenAuthSeq) {
-      return null;
-    }
-    tracker.lastSeenAuthSeq = seq;
-    return {
-      account: payload.account,
-      poolId: payload.poolId,
-      conflicts: payload.conflicts,
-      seq,
-    };
-  }
-  return {
-    account: payload.account,
-    poolId: payload.poolId,
-    conflicts: payload.conflicts,
-  };
+  const event = { seq, account, poolId, conflicts };
+  return authGeneration === undefined ? event : { ...event, authGeneration };
 }
 
 export function shouldTriggerVisibilityHeartbeat(params: {
@@ -141,8 +79,9 @@ export function shouldTriggerVisibilityHeartbeat(params: {
 
 export interface AuthCompletedCoordinator {
   getLastSeenAuthSeq(): number;
-  handleClaimResponse(rawLastAuthCompleted: unknown): number;
-  handleHeartbeatResponse(rawLastAuthCompleted: unknown): AuthCompletedPayload | null;
+  handleClaimResponse(rawLastAuthCompleted: unknown, authGeneration?: unknown): number;
+  handleHeartbeatResponse(rawLastAuthCompleted: unknown, authGeneration?: unknown): AuthCompletedPayload | null;
+  handleBroadcast(payload: AuthCompletedPayload): AuthCompletedPayload | null;
   handleIncomingAuthEvent(payload: AuthCompletedPayload): AuthCompletedPayload | null;
   handleVisibilityChange(
     params: { visibilityState: string; isUnloading: boolean; status: TabLockStatus },
@@ -151,24 +90,66 @@ export interface AuthCompletedCoordinator {
 }
 
 export function createAuthCompletedCoordinator(
-  onEmit: (payload: AuthCompletedPayload) => void,
-  tracker: AuthSeqTracker = createAuthSeqTracker()
+  onEmit: (payload: AuthCompletedPayload) => void
 ): AuthCompletedCoordinator {
-  const emitIfFresh = (payload: AuthCompletedPayload | null): AuthCompletedPayload | null => {
-    if (!payload) return null;
-    const accepted = acceptAuthCompleted(tracker, payload);
-    if (!accepted) return null;
-    onEmit(accepted);
-    return accepted;
+  let generation: string | undefined | null = null;
+  let lastSeenAuthSeq = 0;
+  const retired = new Set<string | undefined>();
+  const pending: SequencedAuth[] = [];
+
+  const emit = (payload: AuthCompletedPayload) => {
+    onEmit(payload);
+    return payload;
+  };
+
+  const wasBroadcast = (event: SequencedAuth) => pending.some((prev) =>
+    prev.authGeneration === event.authGeneration && prev.seq === event.seq &&
+    prev.account === event.account && prev.poolId === event.poolId && prev.conflicts === event.conflicts
+  );
+
+  const confirm = (raw: unknown, authGeneration: unknown, silent: boolean) => {
+    if (authGeneration !== undefined && !isAuthGeneration(authGeneration)) return null;
+    if (retired.has(authGeneration)) return null;
+    const event = parseSequencedAuth(raw);
+    if (raw !== null && (!event || event.authGeneration !== authGeneration)) return null;
+
+    const changed = generation !== authGeneration;
+    if (!changed && (!event || event.seq <= lastSeenAuthSeq)) return null;
+    const alreadyEmitted = event && wasBroadcast(event);
+    if (changed) {
+      if (generation !== null) retired.add(generation);
+      generation = authGeneration;
+    }
+    lastSeenAuthSeq = event?.seq ?? 0;
+    for (let i = pending.length - 1; i >= 0; i--) {
+      const prev = pending[i];
+      if (prev.authGeneration === generation ? prev.seq <= lastSeenAuthSeq : changed) {
+        pending.splice(i, 1);
+      }
+    }
+    return event && !silent && !alreadyEmitted ? emit(event) : null;
   };
 
   return {
-    getLastSeenAuthSeq: () => tracker.lastSeenAuthSeq,
-    handleClaimResponse: (rawLastAuthCompleted: unknown) =>
-      snapshotAuthSeq(tracker, parseLastAuthCompleted(rawLastAuthCompleted)),
-    handleHeartbeatResponse: (rawLastAuthCompleted: unknown) =>
-      emitIfFresh(parseLastAuthCompleted(rawLastAuthCompleted)),
-    handleIncomingAuthEvent: (payload: AuthCompletedPayload) => emitIfFresh(payload),
+    getLastSeenAuthSeq: () => lastSeenAuthSeq,
+    handleClaimResponse: (raw, authGeneration) => {
+      confirm(raw, authGeneration, true);
+      return lastSeenAuthSeq;
+    },
+    handleHeartbeatResponse: (raw, authGeneration) => confirm(raw, authGeneration, generation === null),
+    handleIncomingAuthEvent: (payload) => {
+      if (payload.seq === undefined && payload.authGeneration === undefined) return emit(payload);
+      return confirm(payload, payload.authGeneration, false);
+    },
+    handleBroadcast: (payload) => {
+      if (payload.seq === undefined && payload.authGeneration === undefined) return emit(payload);
+      const event = parseSequencedAuth(payload);
+      if (!event || retired.has(event.authGeneration) || wasBroadcast(event)) return null;
+      if (event.authGeneration === generation && event.seq <= lastSeenAuthSeq) return null;
+      if (pending.length === MAX_PENDING_BROADCASTS) pending.shift();
+      pending.push(event);
+      return emit(event);
+    },
     handleVisibilityChange: (params, triggerHeartbeat) => {
       if (!shouldTriggerVisibilityHeartbeat(params)) {
         return false;
@@ -246,23 +227,25 @@ function notifyAuthCompletedIfNeeded(): AuthCompletedPayload | null {
   const rawConflicts = Number(params.get('conflicts') || '0');
   const conflicts = Number.isFinite(rawConflicts) && rawConflicts > 0 ? rawConflicts : 0;
 
+  const authGeneration = params.get('authGeneration');
+  const seq = Number(params.get('authSeq'));
+  const payload: AuthCompletedPayload = { account, poolId, conflicts };
+  if (isAuthGeneration(authGeneration) && Number.isSafeInteger(seq) && seq > 0) {
+    payload.authGeneration = authGeneration;
+    payload.seq = seq;
+  }
+
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       const channel = new BroadcastChannel(CHANNEL_NAME);
-      const payload: InstanceMessage = {
-        type: 'AUTH_COMPLETED',
-        account,
-        poolId,
-        conflicts,
-      };
-      channel.postMessage(payload);
+      channel.postMessage({ type: 'AUTH_COMPLETED', ...payload } satisfies InstanceMessage);
       channel.close();
     } catch {
     }
   }
 
   stripOAuthSearchParams();
-  return { account, poolId, conflicts };
+  return payload;
 }
 
 function getSingleton(): TabLockSingleton {
@@ -272,7 +255,7 @@ function getSingleton(): TabLockSingleton {
     singleton = {
       state: { status: 'checking', ownerKind: getCurrentOwnerKind(), authCompleted: null },
       started: false,
-      authSeq: createAuthSeqTracker(),
+      authCoordinator: null,
       teardown: null,
       listeners: new Set(),
       authListeners: new Set(),
@@ -365,18 +348,12 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
     for (const listener of singleton.authListeners) {
       listener(payload);
     }
-  }, singleton.authSeq);
+  });
+  singleton.authCoordinator = authCoordinator;
 
   const subscribeDesktopAuth = () => {
     if (unsubscribeDesktopAuth || !window.tsubasaDesktop?.onAuthCompleted) return;
-    unsubscribeDesktopAuth = window.tsubasaDesktop.onAuthCompleted((payload) => {
-      authCoordinator.handleIncomingAuthEvent({
-        account: payload.account,
-        poolId: payload.poolId,
-        conflicts: payload.conflicts,
-        seq: payload.seq,
-      });
-    });
+    unsubscribeDesktopAuth = window.tsubasaDesktop.onAuthCompleted(authCoordinator.handleIncomingAuthEvent);
   };
 
   const teardownDesktopAuth = () => {
@@ -442,12 +419,8 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
           return;
         }
         if (msg.type === 'AUTH_COMPLETED') {
-          authCoordinator.handleIncomingAuthEvent({
-            account: msg.account,
-            poolId: msg.poolId,
-            conflicts: msg.conflicts,
-            seq: msg.seq,
-          });
+          const { account, poolId, conflicts, seq, authGeneration } = msg;
+          authCoordinator.handleBroadcast({ account, poolId, conflicts, seq, authGeneration });
         }
       };
       activeChannel = channel;
@@ -470,9 +443,9 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
         clearSessionInstanceId(instanceId);
         transitionToBlocked(parseOwnerKind(data?.ownerKind));
       } else if (res.ok) {
-        const data = (await res.json().catch(() => null)) as { lastAuthCompleted?: unknown } | null;
-        if (!isUnloading && singleton.state.status === 'active') {
-          authCoordinator.handleHeartbeatResponse(data?.lastAuthCompleted);
+        const data = await res.json();
+        if (!isUnloading && singleton.state.status === 'active' && data?.active === true) {
+          authCoordinator.handleHeartbeatResponse(data.lastAuthCompleted, data.authGeneration);
         }
       }
     } catch {
@@ -518,8 +491,10 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       }
 
       if (res.ok) {
-        const data = (await res.json().catch(() => null)) as { lastAuthCompleted?: unknown } | null;
-        authCoordinator.handleClaimResponse(data?.lastAuthCompleted);
+        const data = await res.json();
+        if (data?.acquired === true) {
+          authCoordinator.handleClaimResponse(data.lastAuthCompleted, data.authGeneration);
+        }
       } else {
         const status = (res as Response).status;
         console.warn(`Instance claim returned HTTP ${status}; falling back to local lock.`);
@@ -680,7 +655,7 @@ export function getTabLockDebugState(): TabLockDebugState {
     ownerKind: singleton.state.ownerKind,
     authCompleted: singleton.state.authCompleted ? { ...singleton.state.authCompleted } : null,
     started: singleton.started,
-    lastSeenAuthSeq: singleton.authSeq.lastSeenAuthSeq,
+    lastSeenAuthSeq: singleton.authCoordinator?.getLastSeenAuthSeq() ?? 0,
   };
 }
 
@@ -693,7 +668,7 @@ export function resetTabLockForTests(): void {
   singleton.listeners.clear();
   singleton.authListeners.clear();
   singleton.started = false;
-  singleton.authSeq.lastSeenAuthSeq = 0;
+  singleton.authCoordinator = null;
   singleton.state = {
     status: 'checking',
     ownerKind: getCurrentOwnerKind(),

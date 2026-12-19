@@ -407,7 +407,7 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
             ? getDefaultWebDevUrl()
             : url.origin;
       return c.redirect(
-        `${clientOrigin}/?auth=success&account=${encodeURIComponent(hydRes.accountId)}&poolId=${hydRes.poolId}&conflicts=${conflictsCount}`
+        `${clientOrigin}/?auth=success&account=${encodeURIComponent(hydRes.accountId)}&poolId=${hydRes.poolId}&conflicts=${conflictsCount}&authGeneration=${authEvent.authGeneration}&authSeq=${authEvent.seq}`
       );
     } catch (err) {
       return c.text(`Authentication failed: ${err instanceof Error ? err.message : String(err)}`, 500);

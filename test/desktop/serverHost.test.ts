@@ -639,6 +639,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
 
             const received = await raceWithTimeout(authEventPromise, 10_000, 'tsubasa-auth-completed IPC');
             assert.equal(received.seq, 1);
+            assert.ok(received.authGeneration.length > 0);
             assert.equal(received.account, email);
             assert.equal(received.poolId, 1);
             assert.equal(received.conflicts, 0);
@@ -814,7 +815,8 @@ describe('S5-2: src/electron/serverHost.ts', () => {
             body: JSON.stringify({ instanceId: 'electron-attached-1', ownerKind: 'electron' }),
           });
           assert.equal(claimRes.status, 200);
-          const claimBody = (await claimRes.json()) as { lastAuthCompleted: unknown };
+          const claimBody = (await claimRes.json()) as { authGeneration: string; lastAuthCompleted: unknown };
+          assert.ok(claimBody.authGeneration.length > 0);
           assert.equal(claimBody.lastAuthCompleted, null);
 
           const cbRes = await fetch(
@@ -834,10 +836,13 @@ describe('S5-2: src/electron/serverHost.ts', () => {
           assert.equal(hbRes.status, 200);
           const hbBody = (await hbRes.json()) as {
             active: boolean;
-            lastAuthCompleted: { seq: number; account: string; poolId: number; conflicts: number } | null;
+            authGeneration: string;
+            lastAuthCompleted: AuthCompletedEvent | null;
           };
           assert.equal(hbBody.active, true);
+          assert.equal(hbBody.authGeneration, claimBody.authGeneration);
           assert.deepEqual(hbBody.lastAuthCompleted, {
+            authGeneration: claimBody.authGeneration,
             seq: 1,
             account: email,
             poolId: 1,
