@@ -23,7 +23,9 @@ import type {
   TransportOptions,
 } from './lib/transportTypes.js';
 
-export type { CliTransport, OAuthCallbackResult, TransportOptions };
+type ProbeOnlyTransportOptions = Pick<TransportOptions, 'homeDir' | 'server' | 'local'> & {
+  skipServerProbe?: boolean;
+};
 
 interface ResolvedTransportTarget {
   paths: TsubasaPaths;
@@ -203,6 +205,28 @@ function bindWriterLockCleanup(
   return { release };
 }
 
+async function backupSqliteDatabase(
+  dbPath: string,
+  destPath: string,
+  isExplicitServer: boolean
+): Promise<void> {
+  if (isExplicitServer) {
+    throw new CliError(
+      'USAGE_ERROR',
+      'db backup cannot run against a remote --server target; run it locally on the database host.',
+      { exitCode: EXIT_CODES.USAGE }
+    );
+  }
+  const { default: Database } = await import('better-sqlite3');
+  const snapshot = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    snapshot.pragma('busy_timeout = 5000');
+    await snapshot.backup(destPath);
+  } finally {
+    snapshot.close();
+  }
+}
+
 function createHttpTransport(
   serverUrl: string,
   paths: TsubasaPaths,
@@ -245,26 +269,14 @@ function createHttpTransport(
       );
     },
     async backupDatabase(destPath: string): Promise<void> {
-      if (isExplicitServer) {
-        throw new CliError(
-          'USAGE_ERROR',
-          'db backup cannot run against a remote --server target; run it locally on the database host.',
-          { exitCode: EXIT_CODES.USAGE }
-        );
-      }
-      const { sqlite } = await import('../server/db/index.js');
-      try {
-        await sqlite.backup(destPath);
-      } finally {
-        sqlite.close();
-      }
+      await backupSqliteDatabase(paths.dbPath, destPath, isExplicitServer);
     },
     async close(): Promise<void> {},
   };
 }
 
 async function resolveTransportTarget(
-  options: Pick<TransportOptions, 'homeDir' | 'server' | 'local'>
+  options: ProbeOnlyTransportOptions
 ): Promise<ResolvedTransportTarget> {
   if (options.homeDir) {
     setTsubasaHomeOverride(options.homeDir);
@@ -284,6 +296,15 @@ async function resolveTransportTarget(
 
   if (rawExplicitServer) {
     const explicitUrl = normalizeBaseUrl(rawExplicitServer);
+    if (options.skipServerProbe) {
+      return {
+        paths,
+        dbFingerprint,
+        mode: 'http',
+        serverUrl: explicitUrl,
+        isExplicitServer: true,
+      };
+    }
     const probe = await probeHealth(explicitUrl, EXPLICIT_SERVER_TIMEOUT_MS);
     if (!probe.ok) {
       throw new CliError(
@@ -304,7 +325,7 @@ async function resolveTransportTarget(
     };
   }
 
-  if (!options.local) {
+  if (!options.local && !options.skipServerProbe) {
     const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
     if (discoveredUrl) {
       return {
@@ -327,7 +348,7 @@ async function resolveTransportTarget(
 }
 
 export async function createProbeOnlyTransport(
-  options: Pick<TransportOptions, 'homeDir' | 'server' | 'local'> = {}
+  options: ProbeOnlyTransportOptions = {}
 ): Promise<CliTransport> {
   const target = await resolveTransportTarget(options);
 
@@ -347,7 +368,9 @@ export async function createProbeOnlyTransport(
     request: unsupported,
     requestJson: unsupported,
     handleOAuthCallback: unsupported,
-    backupDatabase: unsupported,
+    async backupDatabase(destPath: string): Promise<void> {
+      await backupSqliteDatabase(target.paths.dbPath, destPath, target.isExplicitServer);
+    },
     async close(): Promise<void> {},
   };
 }
@@ -514,7 +537,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
         return { accountId: callbackRes.accountId };
       },
       async backupDatabase(destPath: string): Promise<void> {
-        await dbMod.sqlite.backup(destPath);
+        await backupSqliteDatabase(paths.dbPath, destPath, false);
       },
       async close(): Promise<void> {
         if (closed) {

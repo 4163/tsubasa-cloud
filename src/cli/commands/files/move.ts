@@ -3,6 +3,7 @@ import {
   emitSuccess,
   normalizePosixPath,
   readFlagValue,
+  readInlineFlagValue,
   readStdinLines,
   resolveBatchTargets,
   resolvePoolArg,
@@ -11,8 +12,17 @@ import {
   type PoolInfo,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
-import { formatBytes, renderTable } from '../../lib/format.js';
 import {
+  formatBytes,
+  redactPlannedTargetAccounts,
+  renderPathLimitViolationsTable,
+  renderPlannedTargetAccountsTable,
+  renderTable,
+  type PathLimitViolationEntry,
+  type PlannedTargetAccountEntry,
+} from '../../lib/format.js';
+import {
+  buildInlineJobFallback,
   renderTargetAccountSummaryTable,
   runAndWaitJob,
   type FailedJobItemEntry,
@@ -24,13 +34,6 @@ import { parseRemoteSelector } from '../../lib/selectors.js';
 
 const MOVE_CONFLICT_MODES = new Set(['reject', 'skip', 'keep_both', 'overwrite']);
 
-interface PathLimitViolation {
-  virtualPath: string;
-  byteLength: number;
-  maxBytes: number;
-  excessBytes: number;
-}
-
 interface PlanConflictEntry {
   sourcePath: string;
   destPath: string;
@@ -41,14 +44,6 @@ interface SelfNestingWarningEntry {
   sourcePath: string;
   destPath: string;
   message: string;
-}
-
-interface PlanTargetAccountEntry {
-  accountId: string;
-  filesCount: number;
-  bytesAllocated: number;
-  headroomBeforeBytes: number;
-  headroomAfterBytes: number;
 }
 
 interface CrossPoolMovePlanResponse {
@@ -63,8 +58,8 @@ interface CrossPoolMovePlanResponse {
   skippedFiles: number;
   conflicts: PlanConflictEntry[];
   selfNestingWarnings: SelfNestingWarningEntry[];
-  pathLimitViolations: PathLimitViolation[];
-  targetAccountSummary: PlanTargetAccountEntry[];
+  pathLimitViolations: PathLimitViolationEntry[];
+  targetAccountSummary: PlannedTargetAccountEntry[];
   availablePoolHeadroomBytes: number;
   availableDailyBudgetBytes: number;
   hasSufficientHeadroom: boolean;
@@ -89,7 +84,7 @@ interface SamePoolMovePlanResponse {
   totalFolders: number;
   conflicts: PlanConflictEntry[];
   selfNestingWarnings: SelfNestingWarningEntry[];
-  pathLimitViolations: PathLimitViolation[];
+  pathLimitViolations: PathLimitViolationEntry[];
   resolvedItems: Array<{
     kind: 'file' | 'folder';
     sourcePath: string;
@@ -115,7 +110,6 @@ interface CrossPoolMoveResponse {
   lastError: string | null;
   targetAccountSummary?: TargetAccountSummaryEntry[];
   failedItemDetails?: FailedJobItemEntry[];
-  failedItemsList?: FailedJobItemEntry[];
   failedItemsTotal?: number;
 }
 
@@ -125,7 +119,7 @@ function renderPlanWarningsAndErrors(
     blockedReason?: string | null;
     selfNestingWarnings?: readonly SelfNestingWarningEntry[];
     conflicts?: readonly PlanConflictEntry[];
-    pathLimitViolations?: readonly PathLimitViolation[];
+    pathLimitViolations?: readonly PathLimitViolationEntry[];
   }
 ): void {
   if (data.blockedReason) {
@@ -152,16 +146,7 @@ function renderPlanWarningsAndErrors(
   }
   if (data.pathLimitViolations && data.pathLimitViolations.length > 0) {
     lines.push('', `Path Limit Violations (${data.pathLimitViolations.length}):`);
-    lines.push(
-      renderTable(
-        data.pathLimitViolations.slice(0, 20).map((v) => ({ ...v })),
-        [
-          { key: 'virtualPath', header: 'PATH' },
-          { key: 'byteLength', header: 'BYTES', align: 'right' },
-          { key: 'excessBytes', header: 'OVER BY', align: 'right' },
-        ]
-      )
-    );
+    lines.push(renderPathLimitViolationsTable(data.pathLimitViolations));
   }
 }
 
@@ -190,7 +175,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
       continue;
     }
     if (token.startsWith('--to-pool=')) {
-      toPoolSelector = token.slice('--to-pool='.length).trim();
+      toPoolSelector = readInlineFlagValue(token, '--to-pool');
       continue;
     }
     if (token === '--wait') {
@@ -346,11 +331,10 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
         }
       );
 
-      const redactedTargets = (plan.targetAccountSummary ?? []).map((t) => ({
-        ...t,
-        accountRef: toAccountRef(t.accountId),
-        accountId: ctx.flags.showEmails ? t.accountId : maskEmail(t.accountId),
-      }));
+      const redactedTargets = redactPlannedTargetAccounts(
+        plan.targetAccountSummary,
+        ctx.flags.showEmails
+      );
       const redactedResolved = (plan.resolvedItems ?? []).map((it) => ({
         ...it,
         targetAccountRef: it.targetAccountId ? toAccountRef(it.targetAccountId) : null,
@@ -371,16 +355,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
 
       if (redactedTargets.length > 0) {
         lines.push('', 'Planned Destination Accounts:');
-        lines.push(
-          renderTable(redactedTargets, [
-            { key: 'accountRef', header: 'REF' },
-            { key: 'accountId', header: 'ACCOUNT' },
-            { key: 'filesCount', header: 'FILES', align: 'right' },
-            { key: 'bytesAllocated', header: 'BYTES', align: 'right', format: (r) => formatBytes(r.bytesAllocated) },
-            { key: 'headroomBeforeBytes', header: 'HEADROOM BEFORE', align: 'right', format: (r) => formatBytes(r.headroomBeforeBytes) },
-            { key: 'headroomAfterBytes', header: 'HEADROOM AFTER', align: 'right', format: (r) => formatBytes(r.headroomAfterBytes) },
-          ])
-        );
+        lines.push(renderPlannedTargetAccountsTable(redactedTargets));
       }
 
       if (redactedResolved.length > 0) {
@@ -442,26 +417,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
       kind: 'cross_pool_move',
       eventName: 'mv_progress',
       labelPrefix: 'mv',
-      getInlineFallback: (res) => {
-        const failedItemsCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
-        const failedItems = Array.isArray(res.failedItems)
-          ? (res.failedItems as unknown as FailedJobItemEntry[])
-          : res.failedItemDetails ?? res.failedItemsList;
-        return {
-          status: res.status,
-          totalItems: res.totalItems,
-          completedItems: res.completedItems,
-          failedItemsCount,
-          skippedItems: res.skippedItems,
-          totalBytes: res.totalBytes,
-          transferredBytes: res.transferredBytes,
-          pauseReason: res.pauseReason ?? null,
-          lastError: res.lastError,
-          targetAccountSummary: res.targetAccountSummary,
-          failedItems,
-          failedItemsTotal: res.failedItemsTotal ?? failedItemsCount,
-        };
-      },
+      getInlineFallback: buildInlineJobFallback,
       extraDetails: {
         sourcePoolId: pool.id,
         sourcePoolSlug: pool.slug,
@@ -537,11 +493,27 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
     const isSameParentRename = !isMoveIntoFolder && srcParent === destParent;
 
     if (isSameParentRename) {
+      const trimmedDestName = destBasename.trim();
+      if (
+        !trimmedDestName ||
+        trimmedDestName === '.' ||
+        trimmedDestName === '..' ||
+        trimmedDestName.includes('/') ||
+        trimmedDestName.includes('\\') ||
+        /[\x00-\x1f\x7f]/.test(trimmedDestName)
+      ) {
+        throw new CliError(
+          'VALIDATION_ERROR',
+          'Invalid name: cannot be empty, ".", "..", or contain slashes or control characters.',
+          { exitCode: EXIT_CODES.USAGE }
+        );
+      }
       if (ctx.flags.dryRun) {
-        const pathLimitViolations: PathLimitViolation[] = [];
-        const conflicts: PlanConflictEntry[] = destStat
-          ? [{ sourcePath: srcPath, destPath, existingKind: destStat.kind }]
-          : [];
+        const pathLimitViolations: PathLimitViolationEntry[] = [];
+        const conflicts: PlanConflictEntry[] =
+          destStat && srcPath !== destPath
+            ? [{ sourcePath: srcPath, destPath, existingKind: destStat.kind }]
+            : [];
         const canProceed = conflicts.length === 0 && pathLimitViolations.length === 0;
         const lines = [`[dry-run] rename ${pool.slug}:${srcPath} -> ${destPath}`];
         lines.push(`Can Proceed: ${canProceed ? 'yes' : 'no'}`);

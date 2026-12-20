@@ -1,6 +1,7 @@
 import {
   emitSuccess,
   readFlagValue,
+  readInlineFlagValue,
   resolveAccountArg,
   resolvePoolArg,
   type CliContext,
@@ -87,7 +88,7 @@ export async function handleAudit(ctx: CliContext, args: string[]): Promise<void
       continue;
     }
     if (token.startsWith('--account=')) {
-      accountSelector = token.slice('--account='.length).trim();
+      accountSelector = readInlineFlagValue(token, '--account');
       continue;
     }
     if (token.startsWith('-')) {

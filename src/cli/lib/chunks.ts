@@ -6,9 +6,7 @@ import {
 } from '../../shared/storageLimits.js';
 
 export {
-  CHUNK_ALIGNMENT_BYTES,
   DEFAULT_CHUNK_SIZE_BYTES,
-  MAX_IN_FLIGHT_RAM_BYTES,
   SMALL_UPLOAD_FAST_PATH_BYTES,
 };
 

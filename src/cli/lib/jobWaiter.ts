@@ -190,7 +190,7 @@ export function renderFailedItemsTable(
   return table;
 }
 
-export function emitLocalRunNotice(ctx: CliContext, label: string): void {
+function emitLocalRunNotice(ctx: CliContext, label: string): void {
   if (ctx.transport.mode !== 'local' || ctx.flags.quiet || ctx.flags.json) {
     return;
   }
@@ -400,12 +400,8 @@ export function classifyJobFailure(input: TerminalJobCheckInput): { code: string
   return { code: 'RUNTIME_ERROR', exitCode: EXIT_CODES.RUNTIME };
 }
 
-export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void {
-  const hasFailure =
-    input.status === 'failed' ||
-    input.status === 'cancelled' ||
-    input.status === 'paused' ||
-    input.failedItemsCount > 0;
+function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void {
+  const hasFailure = input.status !== 'completed' || input.failedItemsCount > 0;
 
   if (!hasFailure) {
     return;
@@ -481,6 +477,22 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
   });
 }
 
+export interface InlineJobResultLike {
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems?: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason?: string | null;
+  lastError?: string | null;
+  errorCode?: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItemDetails?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
+}
+
 export interface InlineJobFallback {
   status: string;
   totalItems: number;
@@ -495,6 +507,24 @@ export interface InlineJobFallback {
   targetAccountSummary?: TargetAccountSummaryEntry[];
   failedItems?: FailedJobItemEntry[];
   failedItemsTotal?: number;
+}
+
+export function buildInlineJobFallback(res: InlineJobResultLike): InlineJobFallback {
+  return {
+    status: res.status,
+    totalItems: res.totalItems,
+    completedItems: res.completedItems,
+    failedItemsCount: res.failedItems,
+    skippedItems: res.skippedItems,
+    totalBytes: res.totalBytes,
+    transferredBytes: res.transferredBytes,
+    pauseReason: res.pauseReason ?? null,
+    lastError: res.lastError ?? null,
+    errorCode: res.errorCode,
+    targetAccountSummary: res.targetAccountSummary,
+    failedItems: res.failedItemDetails,
+    failedItemsTotal: res.failedItemsTotal ?? res.failedItems,
+  };
 }
 
 export interface ResolvedJobOutcome {
@@ -613,6 +643,8 @@ export async function runAndWaitJob<TStart>(
       detail = await ctx.transport.requestJson<JobDetailResponse>(
         `/api/jobs/${encodeURIComponent(jobId)}${qs}`
       );
+      pauseReason = pauseReason ?? detail.job.pauseReason;
+      lastError = lastError ?? detail.job.lastError;
       targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
       failedItems = detail.failedItems;
       failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;

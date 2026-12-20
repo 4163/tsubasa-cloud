@@ -648,16 +648,29 @@ export async function downloadFileResumable(
   const writeStream = fs.createWriteStream(partPath, {
     flags: appendMode ? 'a' : 'w',
   });
+  let streamError: Error | null = null;
+  writeStream.on('error', (err) => {
+    streamError ??= err;
+  });
 
   try {
     if (response.body) {
       const reader = response.body.getReader();
       try {
         while (true) {
+          if (streamError) {
+            throw streamError;
+          }
           const { done, value } = await reader.read();
+          if (streamError) {
+            throw streamError;
+          }
           if (done) break;
           if (value && value.byteLength > 0) {
             await writeChunkToStream(writeStream, value);
+            if (streamError) {
+              throw streamError;
+            }
             currentBytes += value.byteLength;
             if (progressIntervalMs > 0) {
               const now = Date.now();
@@ -684,9 +697,47 @@ export async function downloadFileResumable(
       }
     }
 
+    if (streamError) {
+      throw streamError;
+    }
+
     await new Promise<void>((resolve, reject) => {
-      writeStream.once('error', reject);
-      writeStream.once('finish', resolve);
+      const cleanup = () => {
+        writeStream.off('error', onError);
+        writeStream.off('finish', onFinish);
+        writeStream.off('close', onClose);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onFinish = () => {
+        if (streamError) {
+          cleanup();
+          reject(streamError);
+        }
+      };
+      const onClose = () => {
+        cleanup();
+        if (streamError) {
+          reject(streamError);
+          return;
+        }
+        if (!writeStream.writableFinished) {
+          reject(new Error(`Write stream for '${partPath}' closed before finishing.`));
+          return;
+        }
+        resolve();
+      };
+
+      if (writeStream.closed || writeStream.destroyed) {
+        onClose();
+        return;
+      }
+
+      writeStream.once('error', onError);
+      writeStream.once('finish', onFinish);
+      writeStream.once('close', onClose);
       writeStream.end();
     });
   } catch (err) {

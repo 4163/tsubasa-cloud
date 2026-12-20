@@ -19,6 +19,7 @@ import {
 } from '../../src/cli/lib/errors.js';
 import { resolveContainedEntryPath } from '../../src/cli/lib/extensions.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
+import { toAccountRef } from '../../src/cli/lib/redact.js';
 import { parseRemoteSelector } from '../../src/cli/lib/selectors.js';
 import {
   assertJsonCliContract,
@@ -758,5 +759,224 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.equal(scopedSubCheck.stdoutJson?.parent, 'pool');
     assert.equal(scopedSubCheck.stdoutJson?.command.name, 'delete');
     assert.equal(scopedSubCheck.stdoutJson?.command.destructive, true);
+
+    const fullHelp = await runCli(['--help', '--json'], { homeDir: env.homeDir });
+    const fullHelpCheck = assertJsonCliContract<{
+      commands: Array<{
+        name: string;
+        subcommands?: Array<{ name: string; flags?: Array<{ name: string }> }>;
+      }>;
+    }>(fullHelp, { expectExitCode: 0 });
+    const findSubFlags = (cmdName: string, subName: string): string[] => {
+      const cmd = fullHelpCheck.stdoutJson?.commands.find((c) => c.name === cmdName);
+      assert.ok(cmd, `Missing command '${cmdName}' in --help --json`);
+      const sub = cmd.subcommands?.find((s) => s.name === subName);
+      assert.ok(sub, `Missing subcommand '${cmdName} ${subName}' in --help --json`);
+      return (sub.flags ?? []).map((f) => f.name);
+    };
+    assert.ok(findSubFlags('trash', 'restore').includes('--stdin'));
+    assert.ok(findSubFlags('outbox', 'drop').includes('--account'));
+    assert.ok(findSubFlags('sync', 'delta').includes('--account'));
+    assert.ok(findSubFlags('sync', 'cold').includes('--account'));
+    const importDriveFlags = findSubFlags('import', 'drive');
+    assert.ok(importDriveFlags.includes('--wait'));
+    assert.ok(importDriveFlags.includes('--clear-source-tokens'));
+    const importTokensFlags = findSubFlags('import', 'tokens');
+    assert.ok(importTokensFlags.includes('--key'));
+    assert.ok(importTokensFlags.includes('--email'));
+    assert.ok(importTokensFlags.includes('--client-id'));
+  });
+
+  it('Wave 2 regressions: upload resume guards, job metadata redaction, --format json --quiet, empty inline flags, pool selectors, and bounded int errors', async () => {
+    const acc = seedAccount('acc_w2_1', SECRET_EMAIL, 1);
+    const expectedRef = toAccountRef(SECRET_EMAIL);
+    const expectedAccountRef = toAccountRef(acc.accountId);
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
+         VALUES (2, 'Archive', 'archive', 2, 'Tsubasa_Archive', 0)`
+      )
+      .run();
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, hash, account_id, drive_file_id, is_trashed)
+         VALUES ('f_w2_alpha', 1, '/alpha.txt', 'alpha.txt', 10, 'text/plain', 'h1', ?, 'drv_w2_alpha', 0)`
+      )
+      .run(acc.accountId);
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, metadata_json)
+         VALUES ('job_stdin_up', 'upload', 'paused', 1, ?, ?),
+                ('job_local_up', 'upload', 'paused', 1, ?, ?),
+                ('job_meta_redact', 'cross_pool_move', 'completed', 1, ?, ?)`
+      )
+      .run(
+        acc.accountId,
+        JSON.stringify({ localPath: null, virtualPath: '/stdin.bin' }),
+        acc.accountId,
+        JSON.stringify({ localPath: path.join(env.homeDir, 'missing.bin'), virtualPath: '/local.bin' }),
+        acc.accountId,
+        JSON.stringify({
+          accountId: SECRET_EMAIL,
+          sourceAccountId: '',
+          targetAccountId: SECRET_EMAIL,
+          sourceEmail: SECRET_EMAIL,
+        })
+      );
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, source_account_id, target_account_id, virtual_path, file_name, size_bytes)
+         VALUES ('jitem_1', 'job_meta_redact', 'completed', ?, '', '/moved.bin', 'moved.bin', 10)`
+      )
+      .run(SECRET_EMAIL);
+
+    const server = await env.startServer();
+    try {
+      const stdinResume = await runCli(
+        ['--server', server.url, 'job', 'resume', 'job_stdin_up', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const stdinCheck = assertJsonCliContract(stdinResume, { expectExitCode: 2 });
+      assert.equal(stdinCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+      assert.match(stdinCheck.errorEnvelope?.error.message ?? '', /localPath|stdin/i);
+
+      const detachResume = await runCli(
+        ['--server', server.url, 'job', 'resume', 'job_local_up', '--detach', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const detachCheck = assertJsonCliContract(detachResume, { expectExitCode: 2 });
+      assert.equal(detachCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+      assert.match(detachCheck.errorEnvelope?.error.message ?? '', /--detach/);
+
+      const statusRedacted = await runCli(
+        ['--server', server.url, 'job', 'status', 'job_meta_redact', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const statusRedactedCheck = assertJsonCliContract<{
+        job: {
+          metadata: {
+            accountId: string;
+            accountRef: string;
+            sourceAccountId: string;
+            sourceAccountRef?: string;
+            targetAccountId: string;
+            targetAccountRef: string;
+            sourceEmail: string;
+          };
+        };
+        items: Array<{
+          sourceAccountId: string;
+          sourceAccountRef: string;
+          targetAccountId: string;
+          targetAccountRef?: string;
+        }>;
+      }>(statusRedacted, { expectExitCode: 0 });
+      assert.equal(statusRedacted.stdout.includes(SECRET_EMAIL), false);
+      const redMeta = statusRedactedCheck.stdoutJson?.job.metadata;
+      assert.ok(redMeta);
+      assert.equal(redMeta.accountRef, expectedRef);
+      assert.equal(redMeta.targetAccountRef, expectedRef);
+      assert.equal(redMeta.sourceAccountId, '');
+      assert.equal(redMeta.sourceAccountRef, undefined);
+      assert.equal(redMeta.sourceEmail.includes(SECRET_EMAIL), false);
+      const redItem = statusRedactedCheck.stdoutJson?.items[0];
+      assert.ok(redItem);
+      assert.equal(redItem.sourceAccountRef, expectedRef);
+      assert.equal(redItem.targetAccountRef, undefined);
+
+      const statusShown = await runCli(
+        ['--server', server.url, 'job', 'status', 'job_meta_redact', '--json', '--show-emails'],
+        { homeDir: env.homeDir }
+      );
+      const statusShownCheck = assertJsonCliContract<{
+        job: { metadata: { accountId: string; accountRef: string } };
+      }>(statusShown, { expectExitCode: 0 });
+      assert.equal(statusShownCheck.stdoutJson?.job.metadata.accountRef, expectedRef);
+      assert.equal(statusShownCheck.stdoutJson?.job.metadata.accountId, SECRET_EMAIL);
+
+      for (const cmdArgs of [
+        ['ls', '--format', 'json', '--quiet'],
+        ['find', 'alpha', '--format', 'json', '--quiet'],
+      ]) {
+        const res = await runCli(['--server', server.url, ...cmdArgs], { homeDir: env.homeDir });
+        assert.equal(res.exitCode, 0, `${cmdArgs.join(' ')}: ${res.stderr}`);
+        assert.equal(res.stdout.includes(SECRET_EMAIL), false);
+        const parsed = JSON.parse(res.stdout) as { items: Array<{ name: string; accountRef?: string }> };
+        assert.ok(Array.isArray(parsed.items));
+        assert.equal(parsed.items.length, 1);
+        assert.equal(parsed.items[0].name, 'alpha.txt');
+        assert.equal(parsed.items[0].accountRef, expectedAccountRef);
+      }
+
+      for (const cmdArgs of [
+        ['audit', '--remote', '--account=', '--json'],
+        ['pool', 'rebalance', '--account=', '--json'],
+        ['export', '--account=', '--json'],
+        ['export', '--path=', '--json'],
+        ['job', 'list', '--kind=', '--json'],
+        ['job', 'list', '--status=', '--json'],
+        ['job', 'status', 'job_meta_redact', '--status=', '--json'],
+      ]) {
+        const res = await runCli(['--server', server.url, ...cmdArgs], { homeDir: env.homeDir });
+        const check = assertJsonCliContract(res, { expectExitCode: 2 });
+        assert.equal(
+          check.errorEnvelope?.error.code,
+          'USAGE_ERROR',
+          `${cmdArgs.join(' ')}: expected USAGE_ERROR`
+        );
+      }
+
+      const statusPool = await runCli(
+        ['--server', server.url, '--pool', 'archive', 'status', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const statusPoolCheck = assertJsonCliContract<{ pools: Array<{ slug: string }> }>(
+        statusPool,
+        { expectExitCode: 0 }
+      );
+      assert.deepEqual(
+        statusPoolCheck.stdoutJson?.pools.map((p) => p.slug),
+        ['archive']
+      );
+
+      const reorderDry = await runCli(
+        ['--server', server.url, 'pool', 'reorder', 'archive', 'pool-1', '--dry-run', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const reorderCheck = assertJsonCliContract<{
+        dryRun: boolean;
+        order: Array<{ slug: string; sortOrder: number }>;
+      }>(reorderDry, { expectExitCode: 0 });
+      assert.equal(reorderCheck.stdoutJson?.dryRun, true);
+      assert.deepEqual(
+        reorderCheck.stdoutJson?.order.map((p) => ({ slug: p.slug, sortOrder: p.sortOrder })),
+        [
+          { slug: 'archive', sortOrder: 1 },
+          { slug: 'pool-1', sortOrder: 2 },
+        ]
+      );
+
+      const badItemsLimit = await runCli(
+        ['--server', server.url, 'job', 'status', 'job_meta_redact', '--items-limit=0', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const limitCheck = assertJsonCliContract(badItemsLimit, { expectExitCode: 2 });
+      assert.equal(limitCheck.errorEnvelope?.error.code, 'VALIDATION_ERROR');
+      assert.match(limitCheck.errorEnvelope?.error.message ?? '', /--items-limit/);
+
+      const badItemsOffset = await runCli(
+        ['--server', server.url, 'job', 'status', 'job_meta_redact', '--items-offset=-1', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const offsetCheck = assertJsonCliContract(badItemsOffset, { expectExitCode: 2 });
+      assert.equal(offsetCheck.errorEnvelope?.error.code, 'VALIDATION_ERROR');
+      assert.match(offsetCheck.errorEnvelope?.error.message ?? '', /--items-offset/);
+    } finally {
+      await server.close();
+    }
   });
 });

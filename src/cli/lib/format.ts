@@ -247,3 +247,83 @@ export function formatAccountCell(
   const label = showEmails ? accountId : maskEmail(accountId);
   return `${ref} (${label})`;
 }
+
+export interface PathLimitViolationEntry {
+  virtualPath: string;
+  byteLength: number;
+  maxBytes: number;
+  excessBytes: number;
+}
+
+export interface PlannedTargetAccountEntry {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+export interface RedactedPlannedTargetAccountEntry extends PlannedTargetAccountEntry {
+  accountRef: string;
+}
+
+export function redactPlannedTargetAccounts(
+  entries: readonly PlannedTargetAccountEntry[] | undefined,
+  showEmails: boolean
+): RedactedPlannedTargetAccountEntry[] {
+  return (entries ?? []).map((t) => ({
+    ...t,
+    accountRef: toAccountRef(t.accountId),
+    accountId: showEmails ? t.accountId : maskEmail(t.accountId),
+  }));
+}
+
+export function renderPathLimitViolationsTable(
+  violations: readonly PathLimitViolationEntry[],
+  limit = 20
+): string {
+  const shown = violations.slice(0, Math.max(0, limit));
+  const table = renderTable(
+    shown.map((v) => ({ ...v })),
+    [
+      { key: 'virtualPath', header: 'PATH' },
+      { key: 'byteLength', header: 'BYTES', align: 'right' },
+      { key: 'excessBytes', header: 'OVER BY', align: 'right' },
+    ]
+  );
+  if (violations.length > shown.length) {
+    return `${table}\nShowing ${shown.length} of ${violations.length} path limit violation(s).`;
+  }
+  return table;
+}
+
+export function renderPlannedTargetAccountsTable(
+  entries: readonly RedactedPlannedTargetAccountEntry[]
+): string {
+  return renderTable(
+    entries.map((e) => ({ ...e })),
+    [
+      { key: 'accountRef', header: 'REF' },
+      { key: 'accountId', header: 'ACCOUNT' },
+      { key: 'filesCount', header: 'FILES', align: 'right' },
+      {
+        key: 'bytesAllocated',
+        header: 'BYTES',
+        align: 'right',
+        format: (r) => formatBytes(r.bytesAllocated),
+      },
+      {
+        key: 'headroomBeforeBytes',
+        header: 'HEADROOM BEFORE',
+        align: 'right',
+        format: (r) => formatBytes(r.headroomBeforeBytes),
+      },
+      {
+        key: 'headroomAfterBytes',
+        header: 'HEADROOM AFTER',
+        align: 'right',
+        format: (r) => formatBytes(r.headroomAfterBytes),
+      },
+    ]
+  );
+}

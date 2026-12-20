@@ -1,6 +1,8 @@
 import {
   emitSuccess,
+  parseBoundedInt,
   readFlagValue,
+  readInlineFlagValue,
   requireConfirmation,
   resolveAccountArg,
   type CliContext,
@@ -58,7 +60,7 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--status=')) {
-        status = token.slice('--status='.length).trim().toLowerCase();
+        status = readInlineFlagValue(token, '--status').toLowerCase();
         continue;
       }
       if (token === '--account') {
@@ -67,28 +69,16 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--account=')) {
-        accountSelector = token.slice('--account='.length).trim();
+        accountSelector = readInlineFlagValue(token, '--account');
         continue;
       }
       if (token === '--limit') {
-        const raw = Number(readFlagValue(rest, i, '--limit'));
-        if (!Number.isInteger(raw) || raw <= 0 || raw > 1000) {
-          throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 1000.', {
-            exitCode: EXIT_CODES.USAGE,
-          });
-        }
-        limit = raw;
+        limit = parseBoundedInt(readFlagValue(rest, i, '--limit'), '--limit', { min: 1, max: 1000 });
         i += 1;
         continue;
       }
       if (token.startsWith('--limit=')) {
-        const raw = Number(token.slice('--limit='.length));
-        if (!Number.isInteger(raw) || raw <= 0 || raw > 1000) {
-          throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 1000.', {
-            exitCode: EXIT_CODES.USAGE,
-          });
-        }
-        limit = raw;
+        limit = parseBoundedInt(readInlineFlagValue(token, '--limit'), '--limit', { min: 1, max: 1000 });
         continue;
       }
       throw new CliError('USAGE_ERROR', `Unknown argument '${token}' for outbox list.`, {
@@ -158,7 +148,7 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--account=')) {
-        accountSelector = token.slice('--account='.length).trim();
+        accountSelector = readInlineFlagValue(token, '--account');
         continue;
       }
       throw new CliError('USAGE_ERROR', `Unknown argument '${token}' for outbox retry.`, {
@@ -208,7 +198,7 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--account=')) {
-        accountSelector = token.slice('--account='.length).trim();
+        accountSelector = readInlineFlagValue(token, '--account');
         continue;
       }
       if (token.startsWith('-')) {
@@ -237,9 +227,34 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
     if (ctx.flags.dryRun) {
       const listRes = await ctx.transport.requestJson<OutboxListResponse>('/api/sync/outbox?limit=1000');
       const entries = listRes.entries ?? [];
+      const counts = listRes.summary.counts;
+      const totalCount = counts.pending + counts.processing + counts.failed + counts.dead;
+      const truncated = totalCount > entries.length;
       if (entryId) {
         const match = entries.find((e) => e.id === entryId);
         if (!match) {
+          if (truncated) {
+            const warning = `Outbox has ${totalCount} entries; entry '${entryId}' was not found in the first ${entries.length} inspected rows.`;
+            if (!ctx.flags.json && !ctx.flags.quiet) {
+              ctx.stderr.write(`Warning: ${warning}\n`);
+            }
+            emitSuccess(
+              ctx,
+              {
+                dryRun: true,
+                action: 'outbox drop',
+                id: entryId,
+                found: false,
+                truncated: true,
+                totalCount,
+                inspectedCount: entries.length,
+                force,
+                warning,
+              },
+              `[dry-run] outbox entry ${entryId} not verified (truncated at ${entries.length}/${totalCount} rows)`
+            );
+            return;
+          }
           throw new CliError('NOT_FOUND', `Outbox entry '${entryId}' not found.`, {
             exitCode: EXIT_CODES.NOT_FOUND,
           });
@@ -260,20 +275,45 @@ export async function handleOutbox(ctx: CliContext, args: string[]): Promise<voi
         return;
       }
 
-      const targetStatuses = new Set(force ? ['dead', 'failed', 'pending'] : ['dead', 'failed']);
+      const targetStatuses = force ? (['dead', 'failed', 'pending'] as const) : (['dead', 'failed'] as const);
+      const statusLabel = targetStatuses.join(', ');
+      if (!account) {
+        const wouldDropCount = targetStatuses.reduce((sum, s) => sum + counts[s], 0);
+        emitSuccess(
+          ctx,
+          {
+            dryRun: true,
+            action: 'outbox drop',
+            force,
+            accountId: null,
+            wouldDropCount,
+          },
+          `[dry-run] drop ${wouldDropCount} outbox entry(s) (${statusLabel})`
+        );
+        return;
+      }
+
+      const targetStatusSet = new Set<string>(targetStatuses);
       const matching = entries.filter(
-        (e) => targetStatuses.has(e.status) && (!account || e.accountId === account.accountId)
+        (e) => targetStatusSet.has(e.status) && e.accountId === account.accountId
       );
+      const warning = truncated
+        ? `Outbox has ${totalCount} entries; --account dry-run count reflects only the first ${entries.length} inspected rows.`
+        : null;
+      if (warning && !ctx.flags.json && !ctx.flags.quiet) {
+        ctx.stderr.write(`Warning: ${warning}\n`);
+      }
       emitSuccess(
         ctx,
         {
           dryRun: true,
           action: 'outbox drop',
           force,
-          accountId: account?.accountId ?? null,
+          accountId: account.accountId,
           wouldDropCount: matching.length,
+          ...(truncated ? { truncated: true, totalCount, inspectedCount: entries.length, warning } : {}),
         },
-        `[dry-run] drop ${matching.length} outbox entry(s) (${Array.from(targetStatuses).join(', ')})`
+        `[dry-run] drop ${matching.length}${truncated ? '+' : ''} outbox entry(s) (${statusLabel})${truncated ? ' [truncated]' : ''}`
       );
       return;
     }

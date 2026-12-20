@@ -8,23 +8,24 @@ import {
   type ResolvedAccount,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
-import { formatBytes, renderTable } from '../../lib/format.js';
 import {
+  formatBytes,
+  redactPlannedTargetAccounts,
+  renderPathLimitViolationsTable,
+  renderPlannedTargetAccountsTable,
+  type PathLimitViolationEntry,
+  type PlannedTargetAccountEntry,
+  type RedactedPlannedTargetAccountEntry,
+} from '../../lib/format.js';
+import {
+  buildInlineJobFallback,
   renderTargetAccountSummaryTable,
   runAndWaitJob,
   type FailedJobItemEntry,
   type RedactedTargetAccountSummaryEntry,
   type TargetAccountSummaryEntry,
 } from '../../lib/jobWaiter.js';
-import { maskEmail, toAccountRef } from '../../lib/redact.js';
-
-interface EvacuatePlanTargetEntry {
-  accountId: string;
-  filesCount: number;
-  bytesAllocated: number;
-  headroomBeforeBytes: number;
-  headroomAfterBytes: number;
-}
+import { maskEmail } from '../../lib/redact.js';
 
 interface EvacuatePlanResponse {
   canProceed: boolean;
@@ -34,15 +35,10 @@ interface EvacuatePlanResponse {
   totalItems: number;
   totalBytes: number;
   willDisableSource: boolean;
-  targetAccountSummary: EvacuatePlanTargetEntry[];
+  targetAccountSummary: PlannedTargetAccountEntry[];
   availableDailyBudgetBytes: number;
   dailyCapPauseExpected: boolean;
-  pathLimitViolations: Array<{
-    virtualPath: string;
-    byteLength: number;
-    maxBytes: number;
-    excessBytes: number;
-  }>;
+  pathLimitViolations: PathLimitViolationEntry[];
 }
 
 interface EvacuateResponse {
@@ -95,23 +91,19 @@ interface CompletedEvacuationSummary {
 }
 
 function buildEvacuateInlineFallback(res: EvacuateResponse) {
-  const failedItemsCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
-  const failedItems = Array.isArray(res.failedItems)
-    ? (res.failedItems as unknown as FailedJobItemEntry[])
-    : res.failedItemDetails;
-  return {
+  return buildInlineJobFallback({
     status: res.status,
     totalItems: res.totalItems,
     completedItems: res.filesMoved,
-    failedItemsCount,
+    failedItems: res.failedItems,
     totalBytes: res.totalBytes,
     transferredBytes: res.bytesMoved,
-    pauseReason: res.pauseReason ?? null,
+    pauseReason: res.pauseReason,
     lastError: res.lastError,
     targetAccountSummary: res.targetAccountSummary,
-    failedItems,
-    failedItemsTotal: res.failedItemsTotal ?? failedItemsCount,
-  };
+    failedItemDetails: res.failedItemDetails,
+    failedItemsTotal: res.failedItemsTotal,
+  });
 }
 
 function renderEvacuatePlanHuman(
@@ -122,13 +114,12 @@ function renderEvacuatePlanHuman(
   actionLabel: string
 ): {
   lines: string[];
-  redactedTargets: Array<EvacuatePlanTargetEntry & { accountRef: string }>;
+  redactedTargets: RedactedPlannedTargetAccountEntry[];
 } {
-  const redactedTargets = (plan.targetAccountSummary ?? []).map((t) => ({
-    ...t,
-    accountRef: toAccountRef(t.accountId),
-    accountId: ctx.flags.showEmails ? t.accountId : maskEmail(t.accountId),
-  }));
+  const redactedTargets = redactPlannedTargetAccounts(
+    plan.targetAccountSummary,
+    ctx.flags.showEmails
+  );
 
   const lines = [
     `[dry-run] ${actionLabel} ${acc.accountRef} (${masked}) in pool ${plan.poolId}`,
@@ -143,30 +134,12 @@ function renderEvacuatePlanHuman(
 
   if (plan.pathLimitViolations && plan.pathLimitViolations.length > 0) {
     lines.push('', `Path Limit Violations (${plan.pathLimitViolations.length}):`);
-    lines.push(
-      renderTable(
-        plan.pathLimitViolations.slice(0, 20).map((v) => ({ ...v })),
-        [
-          { key: 'virtualPath', header: 'PATH' },
-          { key: 'byteLength', header: 'BYTES', align: 'right' },
-          { key: 'excessBytes', header: 'OVER BY', align: 'right' },
-        ]
-      )
-    );
+    lines.push(renderPathLimitViolationsTable(plan.pathLimitViolations));
   }
 
   if (redactedTargets.length > 0) {
     lines.push('', 'Planned Destination Accounts:');
-    lines.push(
-      renderTable(redactedTargets, [
-        { key: 'accountRef', header: 'REF' },
-        { key: 'accountId', header: 'ACCOUNT' },
-        { key: 'filesCount', header: 'FILES', align: 'right' },
-        { key: 'bytesAllocated', header: 'BYTES', align: 'right', format: (r) => formatBytes(r.bytesAllocated) },
-        { key: 'headroomBeforeBytes', header: 'HEADROOM BEFORE', align: 'right', format: (r) => formatBytes(r.headroomBeforeBytes) },
-        { key: 'headroomAfterBytes', header: 'HEADROOM AFTER', align: 'right', format: (r) => formatBytes(r.headroomAfterBytes) },
-      ])
-    );
+    lines.push(renderPlannedTargetAccountsTable(redactedTargets));
   }
 
   return { lines, redactedTargets };
@@ -503,15 +476,15 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
       const localFailedCount = typeof res.failedItems === 'number' ? res.failedItems : 0;
       const status =
         res.status ?? (localFailedCount === 0 && (res.removed || res.queued) ? 'completed' : 'failed');
-      return {
+      return buildInlineJobFallback({
         status,
         totalItems: res.filesMoved + localFailedCount,
         completedItems: res.filesMoved,
-        failedItemsCount: localFailedCount,
+        failedItems: localFailedCount,
         totalBytes: res.bytesMoved,
         transferredBytes: res.bytesMoved,
         lastError: res.lastError ?? null,
-      };
+      });
     },
     extraDetails: { accountRef: acc.accountRef, sourceAccountId: acc.accountId },
   });
@@ -527,9 +500,11 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
   }
 
   const { startResult: res, outcome } = jobResult;
-  if (res.queued && outcome.jobId) {
+  if (outcome.jobId) {
+    const removed = Boolean(res.removed || outcome.status === 'completed');
+    const actionLabel = removed ? 'Removed' : 'Updated';
     const lines = [
-      `Removed account ${acc.accountRef} (${masked}) (moved ${outcome.completedItems} file(s), ${formatBytes(outcome.transferredBytes)}).`,
+      `${actionLabel} account ${acc.accountRef} (${masked}) (moved ${outcome.completedItems} file(s), ${formatBytes(outcome.transferredBytes)}).`,
     ];
     if (outcome.targetAccountSummary.length > 0) {
       lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(outcome.targetAccountSummary));
@@ -544,7 +519,7 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
         status: outcome.status,
         filesMoved: outcome.completedItems,
         bytesMoved: outcome.transferredBytes,
-        removed: true,
+        removed,
         queued: false,
         targetAccountSummary: outcome.targetAccountSummary,
       },

@@ -4,7 +4,7 @@ import type {
 } from '../../../shared/domainTypes.js';
 import {
   emitSuccess,
-  resolvePoolArg,
+  selectPoolFromList,
   type AccountListItem,
   type CliContext,
   type PoolInfo,
@@ -37,7 +37,8 @@ export async function handleStatus(ctx: CliContext, args: string[]): Promise<voi
 
   let targetPools = poolsRes.pools ?? [];
   if (ctx.flags.pool) {
-    const selected = await resolvePoolArg(ctx);
+    const selector = ctx.flags.pool.trim() || process.env.TSUBASA_POOL?.trim() || '';
+    const selected = selectPoolFromList(targetPools, selector);
     targetPools = targetPools.filter((p) => p.id === selected.id);
   }
 

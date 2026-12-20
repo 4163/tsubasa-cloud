@@ -4,6 +4,40 @@ import { emitSuccess, type CliContext } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes } from '../lib/format.js';
 
+function resolveRealPathOrAncestor(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  const realpathFn = fs.realpathSync.native ?? fs.realpathSync;
+
+  try {
+    return realpathFn(resolved);
+  } catch {
+  }
+
+  const tailSegments: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return resolved;
+    }
+    tailSegments.unshift(path.basename(current));
+    current = parent;
+
+    try {
+      const realAncestor = realpathFn(current);
+      return path.join(realAncestor, ...tailSegments);
+    } catch {
+      continue;
+    }
+  }
+}
+
+function canonicalizePath(targetPath: string): string {
+  const canonical = path.normalize(resolveRealPathOrAncestor(targetPath));
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
 export async function handleDb(ctx: CliContext, args: string[]): Promise<void> {
   const [subcommand, ...rest] = args;
   if (subcommand !== 'backup') {
@@ -39,7 +73,7 @@ export async function handleDb(ctx: CliContext, args: string[]): Promise<void> {
   const destPath = path.resolve(process.cwd(), positionals[0]);
   const sourceDbPath = path.resolve(ctx.transport.dbPath);
 
-  if (destPath === sourceDbPath) {
+  if (canonicalizePath(destPath) === canonicalizePath(sourceDbPath)) {
     throw new CliError(
       'USAGE_ERROR',
       'Backup destination cannot be the active SQLite database file.',

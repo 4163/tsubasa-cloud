@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   emitSuccess,
   readFlagValue,
+  readInlineFlagValue,
   resolveRemoteTarget,
   type CliContext,
   type PoolInfo,
@@ -153,7 +154,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--key=')) {
-        cacheKey = token.slice('--key='.length).trim();
+        cacheKey = readInlineFlagValue(token, '--key');
         continue;
       }
       if (token === '--email') {
@@ -162,7 +163,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--email=')) {
-        email = token.slice('--email='.length).trim();
+        email = readInlineFlagValue(token, '--email');
         continue;
       }
       if (token === '--client-id') {
@@ -171,7 +172,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--client-id=')) {
-        clientId = token.slice('--client-id='.length).trim();
+        clientId = readInlineFlagValue(token, '--client-id');
         continue;
       }
       throw new CliError('USAGE_ERROR', `Unknown argument '${token}' for import tokens clear.`, {
@@ -269,7 +270,7 @@ async function runImportDriveImpl(
       continue;
     }
     if (token.startsWith('--dest=')) {
-      destRaw = token.slice('--dest='.length).trim();
+      destRaw = readInlineFlagValue(token, '--dest');
       continue;
     }
     if (token === '--source-auth') {
@@ -351,7 +352,17 @@ async function runImportDriveImpl(
     positionals.push(token);
   }
 
+  const dryRun = forceDryRun || ctx.flags.dryRun;
+
   if (clearSourceTokensFirst && positionals.length === 0 && !sourceAuthRaw) {
+    if (dryRun) {
+      emitSuccess(
+        ctx,
+        { dryRun: true, action: 'import tokens clear', cacheKey: null, email: null, clientId: null },
+        '[dry-run] clear cached source OAuth tokens'
+      );
+      return;
+    }
     const res = await ctx.transport.requestJson<{
       removedCount: number;
       deletedKeys: string[];
@@ -389,8 +400,6 @@ async function runImportDriveImpl(
       hint: 'Start the Tsubasa server for detached background jobs, or omit --detach.',
     });
   }
-
-  const dryRun = forceDryRun || ctx.flags.dryRun;
 
   if (clearSourceTokensFirst && !dryRun) {
     await ctx.transport.requestJson('/api/transfers/source-tokens', { method: 'DELETE' });

@@ -97,6 +97,40 @@ export function readFlagValue(argv: readonly string[], index: number, flagName: 
   return value;
 }
 
+export function readInlineFlagValue(token: string, flagName: string): string {
+  const value = token.slice(`${flagName}=`.length).trim();
+  if (!value) {
+    throw new CliError('USAGE_ERROR', `Flag ${flagName} requires a non-empty value.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return value;
+}
+
+export function parseBoundedInt(
+  raw: string,
+  flagName: string,
+  options: { min?: number; max?: number } = {}
+): number {
+  const min = options.min ?? 1;
+  const max = options.max;
+  const trimmed = raw.trim();
+  const isIntString = /^-?\d+$/.test(trimmed);
+  const parsed = isIntString ? Number(trimmed) : Number.NaN;
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < min ||
+    (max !== undefined && parsed > max)
+  ) {
+    const rangeText =
+      max !== undefined ? `an integer between ${min} and ${max}` : `an integer >= ${min}`;
+    throw new CliError('VALIDATION_ERROR', `Flag ${flagName} must be ${rangeText}.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return parsed;
+}
+
 export function normalizePosixPath(input: string): string {
   const trimmed = input.trim().replace(/\\/g, '/');
   if (!trimmed || trimmed === '/' || trimmed === '.') {
@@ -266,13 +300,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--pool=')) {
-      const value = token.slice('--pool='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --pool requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.pool = value;
+      flags.pool = readInlineFlagValue(token, '--pool');
       continue;
     }
 
@@ -282,13 +310,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--server=')) {
-      const value = token.slice('--server='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --server requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.server = value;
+      flags.server = readInlineFlagValue(token, '--server');
       continue;
     }
 
@@ -298,13 +320,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--home=')) {
-      const value = token.slice('--home='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --home requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.home = value;
+      flags.home = readInlineFlagValue(token, '--home');
       continue;
     }
 
@@ -371,26 +387,16 @@ export async function readStdinLines(): Promise<string[]> {
     .filter((line) => line.length > 0);
 }
 
-export async function resolvePoolArg(
-  ctx: CliContext,
-  explicitPool?: string
-): Promise<PoolInfo> {
-  const payload = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
-  const allPools = payload.pools ?? [];
-  if (allPools.length === 0) {
+export function selectPoolFromList(pools: readonly PoolInfo[], selector?: string): PoolInfo {
+  if (pools.length === 0) {
     throw new CliError('POOL_NOT_FOUND', 'No storage pools exist.', {
       exitCode: EXIT_CODES.NOT_FOUND,
     });
   }
 
-  const selector =
-    explicitPool?.trim() ||
-    ctx.flags.pool?.trim() ||
-    process.env.TSUBASA_POOL?.trim() ||
-    '';
-
-  if (!selector) {
-    const firstStandard = allPools.find((p) => !p.isSharePool);
+  const trimmed = selector?.trim() ?? '';
+  if (!trimmed) {
+    const firstStandard = pools.find((p) => !p.isSharePool);
     if (!firstStandard) {
       throw new CliError('POOL_NOT_FOUND', 'No standard storage pool is available.', {
         exitCode: EXIT_CODES.NOT_FOUND,
@@ -399,24 +405,38 @@ export async function resolvePoolArg(
     return firstStandard;
   }
 
-  if (/^\d+$/.test(selector)) {
-    const targetId = Number(selector);
-    const byId = allPools.find((p) => p.id === targetId);
+  if (/^\d+$/.test(trimmed)) {
+    const targetId = Number(trimmed);
+    const byId = pools.find((p) => p.id === targetId);
     if (byId) {
       return byId;
     }
   }
 
-  const lower = selector.toLowerCase();
-  const bySlug = allPools.find((p) => p.slug.toLowerCase() === lower);
+  const lower = trimmed.toLowerCase();
+  const bySlug = pools.find((p) => p.slug.toLowerCase() === lower);
   if (bySlug) {
     return bySlug;
   }
 
-  throw new CliError('POOL_NOT_FOUND', `Pool '${selector}' not found.`, {
+  throw new CliError('POOL_NOT_FOUND', `Pool '${trimmed}' not found.`, {
     exitCode: EXIT_CODES.NOT_FOUND,
     hint: 'Run `tsubasa pool list` to see available pool IDs and slugs.',
   });
+}
+
+export async function resolvePoolArg(
+  ctx: CliContext,
+  explicitPool?: string
+): Promise<PoolInfo> {
+  const payload = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
+  const allPools = payload.pools ?? [];
+  const selector =
+    explicitPool?.trim() ||
+    ctx.flags.pool?.trim() ||
+    process.env.TSUBASA_POOL?.trim() ||
+    '';
+  return selectPoolFromList(allPools, selector);
 }
 
 export async function fetchAccountCandidates(
@@ -449,9 +469,18 @@ export async function resolveAccountArg(
   return matched;
 }
 
-export function emitSuccess<T>(ctx: CliContext, data: T, humanText?: string): void {
+export interface EmitSuccessOptions {
+  forceJson?: boolean;
+}
+
+export function emitSuccess<T>(
+  ctx: CliContext,
+  data: T,
+  humanText?: string,
+  options?: EmitSuccessOptions
+): void {
   const redacted = redactPayload(data, { showEmails: ctx.flags.showEmails });
-  if (ctx.flags.json) {
+  if (ctx.flags.json || options?.forceJson) {
     ctx.stdout.write(`${JSON.stringify(redacted, null, 2)}\n`);
     return;
   }

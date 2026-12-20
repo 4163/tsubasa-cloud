@@ -1,7 +1,9 @@
 import {
   emitSuccess,
   formatTimestamp,
+  parseBoundedInt,
   readFlagValue,
+  readInlineFlagValue,
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
@@ -32,7 +34,7 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
       continue;
     }
     if (token.startsWith('--kind=')) {
-      kind = token.slice('--kind='.length).trim();
+      kind = readInlineFlagValue(token, '--kind');
       continue;
     }
     if (token === '--status') {
@@ -41,28 +43,16 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
       continue;
     }
     if (token.startsWith('--status=')) {
-      status = token.slice('--status='.length).trim();
+      status = readInlineFlagValue(token, '--status');
       continue;
     }
     if (token === '--limit') {
-      const parsed = Number(readFlagValue(args, i, '--limit'));
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 500.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      limit = parsed;
+      limit = parseBoundedInt(readFlagValue(args, i, '--limit'), '--limit', { max: 500 });
       i += 1;
       continue;
     }
     if (token.startsWith('--limit=')) {
-      const parsed = Number(token.slice('--limit='.length));
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 500.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      limit = parsed;
+      limit = parseBoundedInt(token.slice('--limit='.length), '--limit', { max: 500 });
       continue;
     }
     throw new CliError('USAGE_ERROR', `Unknown argument '${token}' for job list.`, {
@@ -138,51 +128,27 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
       continue;
     }
     if (token.startsWith('--status=')) {
-      itemStatus = token.slice('--status='.length).trim().toLowerCase();
+      itemStatus = readInlineFlagValue(token, '--status').toLowerCase();
       continue;
     }
     if (token === '--limit' || token === '--items-limit') {
-      const parsed = Number(readFlagValue(args, i, token));
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        throw new CliError('VALIDATION_ERROR', `Flag ${token} must be an integer between 1 and 500.`, {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      itemsLimit = parsed;
+      itemsLimit = parseBoundedInt(readFlagValue(args, i, token), token, { max: 500 });
       i += 1;
       continue;
     }
     if (token.startsWith('--limit=') || token.startsWith('--items-limit=')) {
-      const raw = token.slice(token.indexOf('=') + 1);
-      const parsed = Number(raw);
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        throw new CliError('VALIDATION_ERROR', 'Flag --limit must be an integer between 1 and 500.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      itemsLimit = parsed;
+      const flagName = token.slice(0, token.indexOf('='));
+      itemsLimit = parseBoundedInt(token.slice(flagName.length + 1), flagName, { max: 500 });
       continue;
     }
     if (token === '--offset' || token === '--items-offset') {
-      const parsed = Number(readFlagValue(args, i, token));
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        throw new CliError('VALIDATION_ERROR', `Flag ${token} must be a non-negative integer.`, {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      itemsOffset = parsed;
+      itemsOffset = parseBoundedInt(readFlagValue(args, i, token), token, { min: 0 });
       i += 1;
       continue;
     }
     if (token.startsWith('--offset=') || token.startsWith('--items-offset=')) {
-      const raw = token.slice(token.indexOf('=') + 1);
-      const parsed = Number(raw);
-      if (!Number.isInteger(parsed) || parsed < 0) {
-        throw new CliError('VALIDATION_ERROR', 'Flag --offset must be a non-negative integer.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      itemsOffset = parsed;
+      const flagName = token.slice(0, token.indexOf('='));
+      itemsOffset = parseBoundedInt(token.slice(flagName.length + 1), flagName, { min: 0 });
       continue;
     }
     if (token.startsWith('-')) {
@@ -267,62 +233,11 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     );
   }
 
-  const redactStringField = (value: unknown): unknown =>
-    typeof value === 'string' && value.length > 0 && !ctx.flags.showEmails
-      ? maskEmail(value)
-      : value;
-
-  const redactedMetadata = j.metadata
-    ? {
-        ...j.metadata,
-        ...(j.metadata.accountId !== undefined
-          ? { accountId: redactStringField(j.metadata.accountId) }
-          : {}),
-        ...(j.metadata.sourceAccountId !== undefined
-          ? {
-              sourceAccountRef:
-                typeof j.metadata.sourceAccountId === 'string'
-                  ? toAccountRef(j.metadata.sourceAccountId)
-                  : null,
-              sourceAccountId: redactStringField(j.metadata.sourceAccountId),
-            }
-          : {}),
-        ...(j.metadata.targetAccountId !== undefined
-          ? {
-              targetAccountRef:
-                typeof j.metadata.targetAccountId === 'string'
-                  ? toAccountRef(j.metadata.targetAccountId)
-                  : null,
-              targetAccountId: redactStringField(j.metadata.targetAccountId),
-            }
-          : {}),
-        ...(j.metadata.sourceEmail !== undefined
-          ? { sourceEmail: redactStringField(j.metadata.sourceEmail) }
-          : {}),
-      }
-    : null;
-
-  const redactedItems = (detail.items ?? []).map((item) => ({
-    ...item,
-    ...(typeof item.sourceAccountId === 'string'
-      ? {
-          sourceAccountRef: toAccountRef(item.sourceAccountId),
-          sourceAccountId: redactStringField(item.sourceAccountId),
-        }
-      : {}),
-    ...(typeof item.targetAccountId === 'string'
-      ? {
-          targetAccountRef: toAccountRef(item.targetAccountId),
-          targetAccountId: redactStringField(item.targetAccountId),
-        }
-      : {}),
-  }));
-
   emitSuccess(
     ctx,
     {
       ...detail,
-      items: redactedItems,
+      items: detail.items ?? [],
       itemsPagination: pagination,
       targetAccountSummary: redactedTargets,
       failedItems: redactedFailed,
@@ -330,7 +245,7 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
       job: {
         ...j,
         accountRef: j.accountId ? toAccountRef(j.accountId) : null,
-        metadata: redactedMetadata,
+        metadata: j.metadata,
       },
     },
     lines.join('\n')
@@ -394,8 +309,18 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
     return;
   }
 
-  if (detail.job.kind === 'upload' && typeof detail.job.metadata?.localPath === 'string') {
-    const resumed = await resumeLocalUploadJob(ctx, jobId);
+  if (detail.job.kind === 'upload') {
+    if (explicitDetach) {
+      throw new CliError(
+        'USAGE_ERROR',
+        'Upload resume runs locally and does not support --detach.',
+        {
+          exitCode: EXIT_CODES.USAGE,
+          hint: 'Omit --detach to resume the upload job in the foreground.',
+        }
+      );
+    }
+    const resumed = await resumeLocalUploadJob(ctx, jobId, detail.job);
     emitSuccess(ctx, resumed, `Resumed upload job ${jobId}: status=${String(resumed.status)}`);
     return;
   }

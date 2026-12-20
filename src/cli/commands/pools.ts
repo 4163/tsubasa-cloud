@@ -1,9 +1,12 @@
+import type { PooledStorageOverview } from '../../shared/domainTypes.js';
 import {
   emitSuccess,
   readFlagValue,
+  readInlineFlagValue,
   requireConfirmation,
   resolveAccountArg,
   resolvePoolArg,
+  selectPoolFromList,
   type CliContext,
   type PoolInfo,
 } from '../context.js';
@@ -11,30 +14,6 @@ import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
 import { slugifyPoolName, validatePoolSlug } from '../lib/selectors.js';
-
-interface PoolOverviewAccount {
-  id: string;
-  email: string;
-  displayName: string;
-  poolId: number;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  usableLimitBytes: number;
-  headroomBytes: number;
-  tsubasaUsedBytes: number;
-  syncState: string;
-  isDisabled: boolean;
-}
-
-interface PoolStorageOverview {
-  poolId: number;
-  totalAccounts: number;
-  totalLimitBytes: number;
-  totalUsedBytes: number;
-  totalHeadroomBytes: number;
-  totalTsubasaUsedBytes: number;
-  accounts: PoolOverviewAccount[];
-}
 
 function assertValidSlug(rawSlug: string): string {
   const checked = validatePoolSlug(rawSlug);
@@ -107,7 +86,7 @@ export async function handlePoolShow(ctx: CliContext, args: string[]): Promise<v
   }
 
   const pool = await resolvePoolArg(ctx, selector);
-  const overview = await ctx.transport.requestJson<PoolStorageOverview>(
+  const overview = await ctx.transport.requestJson<PooledStorageOverview>(
     `/api/storage/overview?poolId=${pool.id}`
   );
 
@@ -386,7 +365,7 @@ export async function handlePoolReorder(ctx: CliContext, args: string[]): Promis
     const seen = new Set<number>();
 
     for (const sel of selectors) {
-      const matched = await resolvePoolArg(ctx, sel);
+      const matched = selectPoolFromList(pools, sel);
       if (matched.isSharePool) {
         throw new CliError('SHARE_POOL_READ_ONLY', 'Share Pool cannot be reordered.', {
           exitCode: EXIT_CODES.CONFLICT,
@@ -480,7 +459,7 @@ export async function handlePoolRebalance(ctx: CliContext, args: string[]): Prom
       continue;
     }
     if (token.startsWith('--account=')) {
-      accountSelector = token.slice('--account='.length).trim();
+      accountSelector = readInlineFlagValue(token, '--account');
       continue;
     }
     if (token.startsWith('-')) {

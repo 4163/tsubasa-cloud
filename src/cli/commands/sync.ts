@@ -241,7 +241,38 @@ export async function handleSync(ctx: CliContext, args: string[]): Promise<void>
     return;
   }
 
+  const hasExplicitPoolSelector = Boolean(
+    ctx.flags.pool?.trim() || process.env.TSUBASA_POOL?.trim()
+  );
+  const initialPoolsRes = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
+  const initialPools = initialPoolsRes.pools ?? [];
+  const isColdDb = initialPools.every((p) => p.accountCount === 0);
+
   if (ctx.flags.dryRun) {
+    if (!hasExplicitPoolSelector && isColdDb) {
+      const allAccountsRes = await ctx.transport.requestJson<{ accounts: SyncAccountSummary[] }>(
+        '/api/accounts'
+      );
+      const authorizedAccounts = (allAccountsRes.accounts ?? []).filter((a) => a.authorized);
+      emitSuccess(
+        ctx,
+        {
+          dryRun: true,
+          mode: 'cold',
+          allPools: true,
+          poolId: null,
+          poolSlug: null,
+          accounts: authorizedAccounts.map((a) => ({
+            accountRef: toAccountRef(a.accountId),
+            accountId: a.accountId,
+            poolId: a.poolId,
+          })),
+        },
+        `[dry-run] sync cold for ${authorizedAccounts.length} authorized account(s) across all pools`
+      );
+      return;
+    }
+
     const pool = await resolvePoolArg(ctx);
     if (pool.isSharePool) {
       throw new CliError(
@@ -270,13 +301,6 @@ export async function handleSync(ctx: CliContext, args: string[]): Promise<void>
     );
     return;
   }
-
-  const hasExplicitPoolSelector = Boolean(
-    ctx.flags.pool?.trim() || process.env.TSUBASA_POOL?.trim()
-  );
-  const initialPoolsRes = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
-  const initialPools = initialPoolsRes.pools ?? [];
-  const isColdDb = initialPools.every((p) => p.accountCount === 0);
 
   if (!hasExplicitPoolSelector && isColdDb) {
     const allAccountsRes = await ctx.transport.requestJson<{ accounts: SyncAccountSummary[] }>(

@@ -10,6 +10,7 @@ export async function writeChunkToStream(
     const cleanup = () => {
       stream.off('drain', onDrain);
       stream.off('error', onError);
+      stream.off('close', onClose);
     };
     const onDrain = () => {
       cleanup();
@@ -19,7 +20,12 @@ export async function writeChunkToStream(
       cleanup();
       reject(err);
     };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('Writable stream closed before drain.'));
+    };
     stream.once('drain', onDrain);
     stream.once('error', onError);
+    stream.once('close', onClose);
   });
 }

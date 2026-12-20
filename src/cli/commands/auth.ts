@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import {
   emitSuccess,
-  readFlagValue,
   resolvePoolArg,
   type CliContext,
 } from '../context.js';
@@ -212,7 +211,7 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
         return;
       }
 
-      if (!code || (state && state !== expectedState)) {
+      if (!code || state !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<h1>Invalid callback parameters</h1><p>You may close this tab.</p>');
         return;
@@ -282,10 +281,12 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
   });
 }
 
-async function promptForManualCode(ctx: CliContext): Promise<string> {
+async function promptForManualCode(ctx: CliContext, signal?: AbortSignal): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: ctx.stderr });
   try {
-    const raw = (await rl.question('Paste the authorization code or full callback URL: ')).trim();
+    const raw = (
+      await rl.question('Paste the authorization code or full callback URL: ', { signal })
+    ).trim();
     if (!raw) {
       throw new CliError('USAGE_ERROR', 'Authorization code is required.', {
         exitCode: EXIT_CODES.USAGE,
@@ -310,21 +311,11 @@ async function promptForManualCode(ctx: CliContext): Promise<string> {
 async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
   let noBrowser = false;
   let credFilePath: string | null = null;
-  let explicitPool: string | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--no-browser') {
       noBrowser = true;
-      continue;
-    }
-    if (token === '--pool') {
-      explicitPool = readFlagValue(args, i, '--pool');
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('--pool=')) {
-      explicitPool = token.slice('--pool='.length);
       continue;
     }
     if (token.startsWith('-')) {
@@ -355,7 +346,7 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
   }
 
   const content = fs.readFileSync(resolvedFile, 'utf8');
-  const pool = await resolvePoolArg(ctx, explicitPool);
+  const pool = await resolvePoolArg(ctx);
 
   const imported = await ctx.transport.requestJson<{
     success: boolean;
@@ -438,11 +429,18 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     let code: string;
     if (noBrowser) {
       if (ctx.isTTY) {
-        const result = await Promise.race([
-          loopback.waitForCode().then((r) => r.code),
-          promptForManualCode(ctx),
-        ]);
-        code = result;
+        const manualPromptController = new AbortController();
+        try {
+          code = await Promise.race([
+            loopback.waitForCode().then((r) => {
+              manualPromptController.abort();
+              return r.code;
+            }),
+            promptForManualCode(ctx, manualPromptController.signal),
+          ]);
+        } finally {
+          manualPromptController.abort();
+        }
       } else {
         const result = await loopback.waitForCode();
         code = result.code;

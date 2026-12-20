@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Writable } from 'node:stream';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import { createDefaultGlobalFlags, type CliContext } from '../../src/cli/context.js';
 import { toZeroCopyUint8ArrayView } from '../../src/cli/lib/chunks.js';
-import { classifyJobFailure } from '../../src/cli/lib/jobWaiter.js';
-import { EXIT_CODES } from '../../src/cli/lib/errors.js';
+import { downloadFileResumable } from '../../src/cli/lib/downloadEngine.js';
+import { CliError, EXIT_CODES } from '../../src/cli/lib/errors.js';
+import {
+  buildInlineJobFallback,
+  classifyJobFailure,
+  runAndWaitJob,
+} from '../../src/cli/lib/jobWaiter.js';
+import { writeChunkToStream } from '../../src/cli/lib/streamWrite.js';
+import { uploadLocalCandidates } from '../../src/cli/lib/uploadEngine.js';
+import { createCliTransport } from '../../src/cli/transport.js';
 import type { StartedTsubasaServer } from '../../src/server/index.js';
 import {
   assertJsonCliContract,
@@ -1458,5 +1467,353 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     ]);
     const pathTrapContract = assertJsonCliContract(pathTrapRes, { expectExitCode: 1 });
     assert.equal(pathTrapContract.errorEnvelope?.error.code, 'RUNTIME_ERROR');
+  });
+
+  it('V3: import drive --clear-source-tokens --dry-run and plan import-drive --clear-source-tokens preserve cached tokens', async () => {
+    const resetRes = await fetch(`${server.url}/api/transfers/source-tokens`, { method: 'DELETE' });
+    assert.equal(resetRes.ok, true);
+
+    const ext = registerExternalSourceAccount('clear-dry@example.com');
+    const tokenPaths = (['drive', 'drive.readonly'] as const).map((scopeMode) =>
+      getSourceTokenPath(ext.handle.clientId, scopeMode, env.homeDir)
+    );
+    for (const tokenPath of tokenPaths) {
+      assert.equal(fs.existsSync(tokenPath), true);
+    }
+
+    const dryRunRes = await runCliHttp([
+      'import',
+      'drive',
+      '--clear-source-tokens',
+      '--dry-run',
+      '--json',
+    ]);
+    const dryRunContract = assertJsonCliContract<{ dryRun: boolean; action: string }>(dryRunRes, {
+      expectExitCode: 0,
+    });
+    assert.equal(dryRunContract.stdoutJson?.dryRun, true);
+    for (const tokenPath of tokenPaths) {
+      assert.equal(fs.existsSync(tokenPath), true, 'dry-run must not delete cached source tokens');
+    }
+
+    const planRes = await runCliHttp([
+      'plan',
+      'import-drive',
+      '--clear-source-tokens',
+      '--json',
+    ]);
+    const planContract = assertJsonCliContract<{ dryRun: boolean; action: string }>(planRes, {
+      expectExitCode: 0,
+    });
+    assert.equal(planContract.stdoutJson?.dryRun, true);
+    for (const tokenPath of tokenPaths) {
+      assert.equal(fs.existsSync(tokenPath), true, 'plan import-drive must not delete cached source tokens');
+    }
+
+    const clearRes = await runCliHttp(['import', 'drive', '--clear-source-tokens', '--json']);
+    const clearContract = assertJsonCliContract<{ removedCount: number }>(clearRes, {
+      expectExitCode: 0,
+    });
+    assert.equal(clearContract.stdoutJson?.removedCount, tokenPaths.length);
+    for (const tokenPath of tokenPaths) {
+      assert.equal(fs.existsSync(tokenPath), false);
+    }
+  });
+
+  it('V5: inline fallback non-completed job backfills pauseReason and lastError from GET /api/jobs/:id', async () => {
+    const jobId = `v5-job-${crypto.randomUUID()}`;
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs
+          (id, kind, status, pool_id, total_items, completed_items, failed_items, skipped_items, total_bytes, transferred_bytes, pause_reason, last_error)
+         VALUES (?, 'import_drive', 'paused', 1, 2, 1, 0, 0, 300, 100, 'DAILY_TRANSFER_CAP', 'Rolling 24h cap reached')`
+      )
+      .run(jobId);
+
+    const baseTransport = await createCliTransport({
+      homeDir: env.homeDir,
+      server: server.url,
+    });
+    const localModeTransport = { ...baseTransport, mode: 'local' as const };
+    const ctx: CliContext = {
+      flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+      transport: localModeTransport,
+      stdout: process.stdout,
+      stderr: process.stderr,
+      isTTY: false,
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          runAndWaitJob(ctx, {
+            wait: true,
+            start: async () => ({
+              jobId,
+              status: 'paused',
+              totalItems: 2,
+              completedItems: 1,
+              failedItems: 0,
+              totalBytes: 300,
+              transferredBytes: 100,
+              pauseReason: null,
+              lastError: null,
+            }),
+            getJobId: (res) => res.jobId,
+            kind: 'import_drive',
+            eventName: 'import_progress',
+            labelPrefix: 'import',
+            getInlineFallback: buildInlineJobFallback,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof CliError);
+          assert.equal(err.code, 'TRANSFER_QUOTA_EXCEEDED');
+          assert.equal(err.exitCode, EXIT_CODES.QUOTA);
+          assert.match(err.message, /Rolling 24h cap reached/);
+          const details = err.details as { pauseReason?: string | null; lastError?: string | null };
+          assert.equal(details.pauseReason, 'DAILY_TRANSFER_CAP');
+          assert.equal(details.lastError, 'Rolling 24h cap reached');
+          return true;
+        }
+      );
+    } finally {
+      await baseTransport.close();
+    }
+  });
+
+  it('V6: uploadLocalCandidates settles sibling workers cleanly when one candidate fails', async () => {
+    const acc = registerAccount('v6-acc', 'v6@example.com');
+    seedIndexedFile({
+      account: acc,
+      virtualPath: '/v6-existing.txt',
+      content: 'already-here',
+    });
+
+    const failingLocal = path.join(workDir, 'v6-existing.txt');
+    const siblingLocal = path.join(workDir, 'v6-sibling.txt');
+    fs.writeFileSync(failingLocal, 'new-content');
+    fs.writeFileSync(siblingLocal, 'sibling-content');
+
+    const uploadBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/upload/drive/v3/files',
+      once: true,
+    });
+
+    const transport = await createCliTransport({
+      homeDir: env.homeDir,
+      server: server.url,
+      write: true,
+    });
+    const ctx: CliContext = {
+      flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+      transport,
+      stdout: process.stdout,
+      stderr: process.stderr,
+      isTTY: false,
+    };
+
+    let settled = false;
+    const uploadPromise = uploadLocalCandidates(ctx, {
+      poolId: 1,
+      candidates: [
+        {
+          localPath: failingLocal,
+          relativePath: 'v6-existing.txt',
+          virtualPath: '/v6-existing.txt',
+          sizeBytes: fs.statSync(failingLocal).size,
+          mtimeMs: fs.statSync(failingLocal).mtimeMs,
+        },
+        {
+          localPath: siblingLocal,
+          relativePath: 'v6-sibling.txt',
+          virtualPath: '/v6-sibling.txt',
+          sizeBytes: fs.statSync(siblingLocal).size,
+          mtimeMs: fs.statSync(siblingLocal).mtimeMs,
+        },
+      ],
+      conflictMode: 'reject',
+      chunkSizeBytes: 2 * MIB,
+      concurrency: 2,
+    }).finally(() => {
+      settled = true;
+    });
+
+    try {
+      await fakeDrive.waitForBarrierHit(uploadBarrier);
+      assert.equal(settled, false, 'uploadLocalCandidates must wait for sibling worker to settle');
+    } finally {
+      fakeDrive.releaseBarrier(uploadBarrier);
+    }
+
+    try {
+      await assert.rejects(() => uploadPromise, (err: unknown) => err instanceof CliError);
+      const siblingRow = env.sqlite
+        .prepare('SELECT id FROM files WHERE virtual_path = ?')
+        .get('/v6-sibling.txt') as { id: string } | undefined;
+      assert.ok(siblingRow, 'Sibling upload must finish cleanly before rejection returns');
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it('V7: writeChunkToStream rejects on close before drain and downloadFileResumable surfaces write-stream errors', async () => {
+    const stalledStream = new Writable({
+      highWaterMark: 1,
+      write(_chunk, _encoding, _callback) {
+        return;
+      },
+    });
+    const writePromise = writeChunkToStream(stalledStream, Buffer.alloc(16, 0x41));
+    setImmediate(() => stalledStream.destroy());
+    await assert.rejects(() => writePromise, /closed before drain/i);
+
+    const acc = registerAccount('v7-acc', 'v7@example.com');
+    const payload = Buffer.from('download-stream-error-test', 'utf8');
+    const seeded = seedIndexedFile({
+      account: acc,
+      virtualPath: '/v7/error.txt',
+      content: payload,
+    });
+    const destPath = path.join(workDir, 'v7-error.txt');
+    fs.mkdirSync(`${destPath}.part`, { recursive: true });
+
+    const transport = await createCliTransport({
+      homeDir: env.homeDir,
+      server: server.url,
+    });
+    const ctx: CliContext = {
+      flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+      transport,
+      stdout: process.stdout,
+      stderr: process.stderr,
+      isTTY: false,
+    };
+
+    try {
+      const nowMs = Date.now();
+      await assert.rejects(
+        () =>
+          downloadFileResumable(
+            ctx,
+            {
+              pool: {
+                id: 1,
+                name: 'Pool 1',
+                slug: 'pool-1',
+                sortOrder: 0,
+                driveFolderName: '.tsubasa-pool-1',
+                isSharePool: false,
+                accountCount: 1,
+                fileCount: 1,
+                totalBytes: payload.byteLength,
+              },
+              file: {
+                id: seeded.fileId,
+                poolId: 1,
+                virtualPath: '/v7/error.txt',
+                name: 'error.txt',
+                sizeBytes: payload.byteLength,
+                mimeType: 'text/plain',
+                hash: seeded.hash,
+                driveFileId: seeded.driveFileId,
+                accountId: acc.accountId,
+                folderId: null,
+                isTrashed: false,
+                trashedAt: null,
+                createdAt: nowMs,
+                updatedAt: nowMs,
+              },
+              destPath,
+            },
+            0
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          return true;
+        }
+      );
+    } finally {
+      await transport.close();
+    }
+  });
+
+  it('V13: same-parent rename --dry-run to same path returns no conflict and canProceed=true', async () => {
+    const acc = registerAccount('v13-acc', 'v13@example.com');
+    seedIndexedFile({
+      account: acc,
+      virtualPath: '/docs/same.txt',
+      content: 'same-path',
+    });
+    seedIndexedFile({
+      account: acc,
+      virtualPath: '/docs/other.txt',
+      content: 'other-path',
+    });
+
+    const selfRes = await runCliHttp(['mv', '/docs/same.txt', '/docs/same.txt', '--dry-run', '--json']);
+    const selfContract = assertJsonCliContract<{
+      action: string;
+      canProceed: boolean;
+      conflicts: unknown[];
+      pathLimitViolations: unknown[];
+    }>(selfRes, { expectExitCode: 0 });
+    assert.equal(selfContract.stdoutJson?.action, 'rename');
+    assert.equal(selfContract.stdoutJson?.canProceed, true);
+    assert.deepEqual(selfContract.stdoutJson?.conflicts, []);
+    assert.deepEqual(selfContract.stdoutJson?.pathLimitViolations, []);
+
+    const conflictRes = await runCliHttp([
+      'mv',
+      '/docs/same.txt',
+      '/docs/other.txt',
+      '--dry-run',
+      '--json',
+    ]);
+    const conflictContract = assertJsonCliContract<{
+      canProceed: boolean;
+      conflicts: Array<{ destPath: string }>;
+    }>(conflictRes, { expectExitCode: 0 });
+    assert.equal(conflictContract.stdoutJson?.canProceed, false);
+    assert.equal(conflictContract.stdoutJson?.conflicts.length, 1);
+    assert.equal(conflictContract.stdoutJson?.conflicts[0]?.destPath, '/docs/other.txt');
+  });
+
+  it('V19: small stdin upload emits upload_complete NDJSON and rejects non-empty stream for --size 0', async () => {
+    registerAccount('v19-acc', 'v19@example.com');
+
+    const smallPayload = makePatternBuffer(64 * KIB, 191);
+    const smallRes = await runCliHttp(
+      [
+        'upload',
+        '-',
+        '/stdin/small-v19.bin',
+        '--size',
+        String(smallPayload.byteLength),
+        '--json',
+      ],
+      { stdin: smallPayload }
+    );
+    const smallContract = assertJsonCliContract<{
+      fastPath: boolean;
+      status: string;
+      sizeBytes: number;
+    }>(smallRes, { expectExitCode: 0 });
+    assert.equal(smallContract.stdoutJson?.fastPath, true);
+    assert.equal(smallContract.stdoutJson?.status, 'uploaded');
+    assert.equal(smallContract.stdoutJson?.sizeBytes, smallPayload.byteLength);
+    assert.equal(getEventsByName(smallContract.stderrRecords, 'upload_complete').length, 1);
+
+    const stored = env.sqlite
+      .prepare('SELECT hash FROM files WHERE virtual_path = ?')
+      .get('/stdin/small-v19.bin') as { hash: string } | undefined;
+    assert.equal(stored?.hash, md5Hex(smallPayload));
+
+    const nonEmptyZeroRes = await runCliHttp(
+      ['upload', '-', '/stdin/zero-v19.bin', '--size', '0', '--json'],
+      { stdin: Buffer.from('unexpected-bytes', 'utf8') }
+    );
+    const nonEmptyZeroContract = assertJsonCliContract(nonEmptyZeroRes, { expectExitCode: 2 });
+    assert.equal(nonEmptyZeroContract.errorEnvelope?.error.code, 'VALIDATION_ERROR');
   });
 });

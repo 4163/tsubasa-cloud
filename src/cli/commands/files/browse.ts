@@ -2,6 +2,7 @@ import {
   emitJsonl,
   emitSuccess,
   formatTimestamp,
+  parseBoundedInt,
   readFlagValue,
   resolveAccountArg,
   resolveRemoteTarget,
@@ -15,16 +16,6 @@ import {
   type FindResponse,
 } from '../../lib/remoteFiles.js';
 import { parseRemoteSelector } from '../../lib/selectors.js';
-
-function parsePositiveInt(raw: string, flag: string, max = 1000): number {
-  const parsed = Number(raw);
-  if (!Number.isInteger(parsed) || parsed <= 0 || parsed > max) {
-    throw new CliError('VALIDATION_ERROR', `Flag ${flag} must be an integer between 1 and ${max}.`, {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-  return parsed;
-}
 
 export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
   let recursive = false;
@@ -40,12 +31,12 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
       continue;
     }
     if (token === '--limit') {
-      limit = parsePositiveInt(readFlagValue(args, i, '--limit'), '--limit');
+      limit = parseBoundedInt(readFlagValue(args, i, '--limit'), '--limit', { max: 1000 });
       i += 1;
       continue;
     }
     if (token.startsWith('--limit=')) {
-      limit = parsePositiveInt(token.slice('--limit='.length), '--limit');
+      limit = parseBoundedInt(token.slice('--limit='.length), '--limit', { max: 1000 });
       continue;
     }
     if (token === '--cursor') {
@@ -146,7 +137,7 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
   };
 
   if (ctx.flags.json || format === 'json') {
-    emitSuccess(ctx, payload);
+    emitSuccess(ctx, payload, undefined, { forceJson: format === 'json' });
     return;
   }
 
@@ -292,12 +283,12 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
       continue;
     }
     if (token === '--limit') {
-      limit = parsePositiveInt(readFlagValue(args, i, '--limit'), '--limit');
+      limit = parseBoundedInt(readFlagValue(args, i, '--limit'), '--limit', { max: 1000 });
       i += 1;
       continue;
     }
     if (token.startsWith('--limit=')) {
-      limit = parsePositiveInt(token.slice('--limit='.length), '--limit');
+      limit = parseBoundedInt(token.slice('--limit='.length), '--limit', { max: 1000 });
       continue;
     }
     if (token === '--cursor') {
@@ -399,7 +390,7 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
   };
 
   if (ctx.flags.json || format === 'json') {
-    emitSuccess(ctx, payload);
+    emitSuccess(ctx, payload, undefined, { forceJson: format === 'json' });
     return;
   }
 

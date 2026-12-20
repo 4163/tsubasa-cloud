@@ -97,6 +97,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
     case 'download':
     case 'export':
     case 'plan':
+    case 'db':
       return false;
 
     case 'mkdir':
@@ -107,43 +108,52 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return true;
 
     case 'job':
-      return sub !== 'list' && sub !== 'status';
+      return sub === 'resume' || sub === 'cancel';
 
     case 'pool':
-      return sub !== 'list' && sub !== 'show';
+      return (
+        sub === 'create' ||
+        sub === 'rename' ||
+        sub === 'delete' ||
+        sub === 'reorder' ||
+        sub === 'rebalance'
+      );
 
     case 'account':
-      if (sub === 'list' || sub === 'show') {
-        return false;
-      }
       if (sub === 'quota') {
         return subArgs.includes('--refresh');
       }
-      return true;
+      return (
+        sub === 'enable' ||
+        sub === 'disable' ||
+        sub === 'evacuate' ||
+        sub === 'move-pool' ||
+        sub === 'remove'
+      );
 
     case 'trash':
-      return sub !== 'list';
+      return sub === 'restore' || sub === 'purge';
 
     case 'outbox':
-      return sub !== 'list';
+      return sub === 'retry' || sub === 'drop';
 
     case 'share':
-      return sub !== 'list';
+      return sub === 'clear';
 
     case 'sync':
-      return true;
+      return sub === 'delta' || sub === 'cold';
 
     case 'auth':
-      return sub !== 'check';
-
-    case 'db':
-      return sub !== 'backup';
+      return sub === 'add';
 
     case 'import':
-      if (sub === 'tokens' && subArgs[1] === 'list') {
-        return false;
+      if (sub === 'drive') {
+        return true;
       }
-      return true;
+      if (sub === 'tokens') {
+        return subArgs[1] === 'clear';
+      }
+      return false;
 
     default:
       return false;
@@ -261,11 +271,12 @@ async function main(): Promise<void> {
     }
 
     const transport =
-      command === 'ext'
+      command === 'ext' || command === 'db'
         ? await createProbeOnlyTransport({
             homeDir: flags.home,
             server: flags.server,
             local: flags.local,
+            skipServerProbe: command === 'db',
           })
         : await createCliTransport({
             homeDir: flags.home,

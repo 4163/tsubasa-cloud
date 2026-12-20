@@ -1,8 +1,8 @@
 import {
   RESERVED_POOL_SLUGS,
   deriveUniquePoolSlug,
-  slugifyPoolName as serverSlugifyPoolName,
-  validatePoolSlug as serverValidatePoolSlug,
+  slugifyPoolName as sharedSlugifyPoolName,
+  validatePoolSlug as sharedValidatePoolSlug,
 } from '../../shared/poolSlug.js';
 export {
   RESERVED_POOL_SLUGS,
@@ -20,7 +20,7 @@ export function validatePoolSlug(
   slug: string,
   options?: { allowReserved?: boolean; allowReservedShare?: boolean }
 ): { ok: true; slug: string } | { ok: false; error: string } {
-  const res = serverValidatePoolSlug(slug, {
+  const res = sharedValidatePoolSlug(slug, {
     allowReservedShare: options?.allowReservedShare ?? options?.allowReserved,
   });
   if (res.ok) {
@@ -36,7 +36,7 @@ export function slugifyPoolName(name: string, existingSlugs?: Iterable<string>):
   if (existingSlugs) {
     return deriveUniquePoolSlug(name, existingSlugs);
   }
-  return serverSlugifyPoolName(name);
+  return sharedSlugifyPoolName(name);
 }
 
 export function parseRemoteSelector(input: string): {

@@ -79,16 +79,18 @@ interface ChunkUploadResponse {
   file?: Record<string, unknown>;
 }
 
+export interface PreloadedUploadJob {
+  id: string;
+  kind: string;
+  status: string;
+  poolId: number | null;
+  totalBytes: number;
+  transferredBytes: number;
+  metadata: Record<string, unknown> | null;
+}
+
 interface UploadJobDetailResponse {
-  job: {
-    id: string;
-    kind: string;
-    status: string;
-    poolId: number | null;
-    totalBytes: number;
-    transferredBytes: number;
-    metadata: Record<string, unknown> | null;
-  };
+  job: PreloadedUploadJob;
 }
 
 function emitUploadProgress(
@@ -184,19 +186,25 @@ async function hashLocalFilePrefix(
   return hasher;
 }
 
-export async function uploadSmallLocalFile(
+async function uploadSmallFastPath(
   ctx: CliContext,
-  poolId: number,
-  candidate: LocalUploadCandidate,
-  conflictMode: UploadConflictPolicy
+  opts: {
+    poolId: number;
+    virtualPath: string;
+    localPath: string | null;
+    label: string;
+    sizeBytes: number;
+    conflictMode: UploadConflictPolicy;
+    createBodyStream: () => ReadableStream<Uint8Array> | null;
+  }
 ): Promise<UploadFileResult> {
-  if (conflictMode === 'skip') {
-    const existing = await statOptional(ctx, poolId, candidate.virtualPath);
+  if (opts.conflictMode === 'skip') {
+    const existing = await statOptional(ctx, opts.poolId, opts.virtualPath);
     if (existing && existing.kind === 'file') {
       return {
-        virtualPath: candidate.virtualPath,
-        localPath: candidate.localPath,
-        sizeBytes: candidate.sizeBytes,
+        virtualPath: opts.virtualPath,
+        localPath: opts.localPath,
+        sizeBytes: opts.sizeBytes,
         status: 'skipped',
         fileId: existing.item.id,
         jobId: null,
@@ -207,18 +215,14 @@ export async function uploadSmallLocalFile(
     }
   }
 
-  const effectiveConflict = conflictMode === 'skip' ? 'reject' : conflictMode;
+  const effectiveConflict = opts.conflictMode === 'skip' ? 'reject' : opts.conflictMode;
   const startedAt = Date.now();
-
-  const bodyStream =
-    candidate.sizeBytes === 0
-      ? null
-      : (Readable.toWeb(fs.createReadStream(candidate.localPath)) as ReadableStream<Uint8Array>);
+  const bodyStream = opts.createBodyStream();
 
   const params = new URLSearchParams({
-    virtualPath: candidate.virtualPath,
-    sizeBytes: String(candidate.sizeBytes),
-    poolId: String(poolId),
+    virtualPath: opts.virtualPath,
+    sizeBytes: String(opts.sizeBytes),
+    poolId: String(opts.poolId),
     conflictMode: effectiveConflict,
   });
 
@@ -241,7 +245,7 @@ export async function uploadSmallLocalFile(
   emitUploadProgress(ctx, {
     jobId: null,
     virtualPath: saved.virtualPath,
-    label: path.basename(candidate.localPath),
+    label: opts.label,
     currentBytes: saved.sizeBytes,
     totalBytes: saved.sizeBytes,
     speedBytesPerSec: saved.sizeBytes / elapsedSec,
@@ -250,7 +254,7 @@ export async function uploadSmallLocalFile(
 
   return {
     virtualPath: saved.virtualPath,
-    localPath: candidate.localPath,
+    localPath: opts.localPath,
     sizeBytes: saved.sizeBytes,
     status: 'uploaded',
     fileId: saved.id,
@@ -259,6 +263,26 @@ export async function uploadSmallLocalFile(
     accountRef: toAccountRef(saved.accountId),
     fastPath: true,
   };
+}
+
+async function uploadSmallLocalFile(
+  ctx: CliContext,
+  poolId: number,
+  candidate: LocalUploadCandidate,
+  conflictMode: UploadConflictPolicy
+): Promise<UploadFileResult> {
+  return uploadSmallFastPath(ctx, {
+    poolId,
+    virtualPath: candidate.virtualPath,
+    localPath: candidate.localPath,
+    label: path.basename(candidate.localPath),
+    sizeBytes: candidate.sizeBytes,
+    conflictMode,
+    createBodyStream: () =>
+      candidate.sizeBytes === 0
+        ? null
+        : (Readable.toWeb(fs.createReadStream(candidate.localPath)) as ReadableStream<Uint8Array>),
+  });
 }
 
 function createStdinReader(sizeBytes: number) {
@@ -419,12 +443,16 @@ async function streamUploadChunks(
 
 export async function resumeLocalUploadJob(
   ctx: CliContext,
-  jobId: string
+  jobId: string,
+  preloadedJob?: PreloadedUploadJob
 ): Promise<Record<string, unknown>> {
-  const detail = await ctx.transport.requestJson<UploadJobDetailResponse>(
-    `/api/jobs/${encodeURIComponent(jobId)}`
-  );
-  const job = detail.job;
+  const job =
+    preloadedJob ??
+    (
+      await ctx.transport.requestJson<UploadJobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}`
+      )
+    ).job;
   if (job.kind !== 'upload') {
     throw new CliError('USAGE_ERROR', `Job '${jobId}' is '${job.kind}', not an upload job.`, {
       exitCode: EXIT_CODES.USAGE,
@@ -484,7 +512,7 @@ export async function resumeLocalUploadJob(
   };
 }
 
-export async function uploadResumableLocalFile(
+async function uploadResumableLocalFile(
   ctx: CliContext,
   poolId: number,
   candidate: LocalUploadCandidate,
@@ -559,32 +587,42 @@ export async function uploadLocalCandidates(
 ): Promise<UploadFileResult[]> {
   const results: UploadFileResult[] = new Array(opts.candidates.length);
   let nextIdx = 0;
+  let firstError: unknown = null;
   const workerCount = Math.min(opts.concurrency, opts.candidates.length);
 
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (true) {
+      while (firstError === null) {
         const idx = nextIdx;
         nextIdx += 1;
         if (idx >= opts.candidates.length) {
           return;
         }
         const candidate = opts.candidates[idx];
-        if (candidate.sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
-          results[idx] = await uploadSmallLocalFile(ctx, opts.poolId, candidate, opts.conflictMode);
-        } else {
-          results[idx] = await uploadResumableLocalFile(
-            ctx,
-            opts.poolId,
-            candidate,
-            opts.conflictMode,
-            opts.chunkSizeBytes,
-            opts.progressIntervalMs
-          );
+        try {
+          if (candidate.sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
+            results[idx] = await uploadSmallLocalFile(ctx, opts.poolId, candidate, opts.conflictMode);
+          } else {
+            results[idx] = await uploadResumableLocalFile(
+              ctx,
+              opts.poolId,
+              candidate,
+              opts.conflictMode,
+              opts.chunkSizeBytes,
+              opts.progressIntervalMs
+            );
+          }
+        } catch (err) {
+          firstError ??= err ?? new Error('Upload failed.');
+          break;
         }
       }
     })
   );
+
+  if (firstError !== null) {
+    throw firstError;
+  }
 
   return results;
 }
@@ -599,57 +637,25 @@ export async function uploadFromStdin(
   progressIntervalMs?: number
 ): Promise<UploadFileResult> {
   if (sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
-    if (conflictMode === 'skip') {
-      const existing = await statOptional(ctx, poolId, virtualPath);
-      if (existing && existing.kind === 'file') {
-        return {
-          virtualPath,
-          localPath: null,
-          sizeBytes,
-          status: 'skipped',
-          fileId: existing.item.id,
-          jobId: null,
-          accountId: null,
-          accountRef: null,
-          fastPath: true,
-        };
+    try {
+      return await uploadSmallFastPath(ctx, {
+        poolId,
+        virtualPath,
+        localPath: null,
+        label: path.posix.basename(virtualPath),
+        sizeBytes,
+        conflictMode,
+        createBodyStream: () =>
+          sizeBytes === 0 && ctx.isTTY
+            ? null
+            : (Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>),
+      });
+    } catch (err) {
+      if (!ctx.isTTY) {
+        process.stdin.destroy();
       }
+      throw err;
     }
-
-    const effectiveConflict = conflictMode === 'skip' ? 'reject' : conflictMode;
-    const params = new URLSearchParams({
-      virtualPath,
-      sizeBytes: String(sizeBytes),
-      poolId: String(poolId),
-      conflictMode: effectiveConflict,
-    });
-    const bodyStream =
-      sizeBytes === 0
-        ? null
-        : (Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>);
-
-    const saved = await ctx.transport.requestJson<{
-      id: string;
-      virtualPath: string;
-      accountId: string;
-      sizeBytes: number;
-    }>(`/api/files/upload?${params.toString()}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      ...(bodyStream ? { body: bodyStream as NonNullable<RequestInit['body']>, duplex: 'half' } : {}),
-    } as RequestInit);
-
-    return {
-      virtualPath: saved.virtualPath,
-      localPath: null,
-      sizeBytes: saved.sizeBytes,
-      status: 'uploaded',
-      fileId: saved.id,
-      jobId: null,
-      accountId: saved.accountId,
-      accountRef: toAccountRef(saved.accountId),
-      fastPath: true,
-    };
   }
 
   const initRes = await ctx.transport.requestJson<InitUploadResponse>('/api/transfers/upload', {

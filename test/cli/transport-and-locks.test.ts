@@ -661,4 +661,154 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       fakeDrive.removeFault(quietFaultId);
     }
   });
+
+  it('db backup avoids creating missing DB, rejects --server with exit 2, snapshots active WAL server, and blocks self-overwrite', async () => {
+    const missingHome = allocTempHome('tsubasa-cli-db-missing-');
+    const missingPaths = resolveTsubasaPaths(missingHome);
+    const missingBackupDest = path.join(missingHome, 'backups', 'missing.db');
+
+    const missingRes = await runCli(['db', 'backup', missingBackupDest, '--json'], {
+      homeDir: missingHome,
+    });
+    const missingCheck = assertJsonCliContract(missingRes, { expectExitCode: 6 });
+    assert.equal(missingCheck.errorEnvelope?.error.code, 'NOT_FOUND');
+    assert.equal(fs.existsSync(missingPaths.dbPath), false);
+    assert.equal(fs.existsSync(missingBackupDest), false);
+
+    const dryMissingRes = await runCli(['db', 'backup', missingBackupDest, '--dry-run', '--json'], {
+      homeDir: missingHome,
+    });
+    const dryMissingCheck = assertJsonCliContract(dryMissingRes, { expectExitCode: 6 });
+    assert.equal(dryMissingCheck.errorEnvelope?.error.code, 'NOT_FOUND');
+    assert.equal(fs.existsSync(missingPaths.dbPath), false);
+    assert.equal(fs.existsSync(missingBackupDest), false);
+
+    const deadUrl = await getUnusedLoopbackUrl();
+    const deadFlagRes = await runCli(['--server', deadUrl, 'db', 'backup', missingBackupDest, '--json'], {
+      homeDir: missingHome,
+    });
+    const deadFlagCheck = assertJsonCliContract(deadFlagRes, { expectExitCode: 2 });
+    assert.equal(deadFlagCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+    assert.equal(fs.existsSync(missingPaths.dbPath), false);
+
+    const deadEnvRes = await runCli(['db', 'backup', missingBackupDest, '--json'], {
+      homeDir: missingHome,
+      apiUrl: deadUrl,
+    });
+    const deadEnvCheck = assertJsonCliContract(deadEnvRes, { expectExitCode: 2 });
+    assert.equal(deadEnvCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+    assert.equal(fs.existsSync(missingPaths.dbPath), false);
+
+    const server = await env.startServer();
+    try {
+      const mkRes = await runCli(['mkdir', '/wal-backup-check', '--json'], {
+        homeDir: env.homeDir,
+      });
+      assertJsonCliContract(mkRes, { expectExitCode: 0 });
+
+      const outDir = allocTempHome('tsubasa-cli-db-out-');
+      const activeBackupDest = path.join(outDir, 'nested', 'active.db');
+      const backupRes = await runCli(['db', 'backup', activeBackupDest, '--json'], {
+        homeDir: env.homeDir,
+      });
+      const backupCheck = assertJsonCliContract<{
+        ok: boolean;
+        sourceDbPath: string;
+        destPath: string;
+        sizeBytes: number;
+      }>(backupRes, { expectExitCode: 0 });
+      assert.equal(backupCheck.stdoutJson?.ok, true);
+      assert.ok((backupCheck.stdoutJson?.sizeBytes ?? 0) > 0);
+      assert.ok(fs.existsSync(activeBackupDest));
+
+      const verifiedDb = new Database(activeBackupDest, { readonly: true });
+      try {
+        const integrity = String(verifiedDb.pragma('integrity_check', { simple: true }));
+        assert.equal(integrity, 'ok');
+        const folderRow = verifiedDb
+          .prepare('SELECT virtual_path FROM folders WHERE virtual_path = ?')
+          .get('/wal-backup-check') as { virtual_path: string } | undefined;
+        assert.equal(folderRow?.virtual_path, '/wal-backup-check');
+      } finally {
+        verifiedDb.close();
+      }
+
+      const liveServerFlagRes = await runCli(
+        ['--server', server.url, 'db', 'backup', path.join(outDir, 'blocked.db'), '--json'],
+        { homeDir: env.homeDir }
+      );
+      const liveServerFlagCheck = assertJsonCliContract(liveServerFlagRes, { expectExitCode: 2 });
+      assert.equal(liveServerFlagCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+    } finally {
+      await server.close();
+    }
+
+    const exactSelfRes = await runCli(['db', 'backup', env.dbPath, '--json'], {
+      homeDir: env.homeDir,
+    });
+    const exactSelfCheck = assertJsonCliContract(exactSelfRes, { expectExitCode: 2 });
+    assert.equal(exactSelfCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+
+    const variantSelfPath =
+      process.platform === 'win32'
+        ? env.dbPath.toUpperCase()
+        : path.join(path.dirname(env.dbPath), '.', path.basename(env.dbPath));
+    const variantSelfRes = await runCli(['db', 'backup', variantSelfPath, '--json'], {
+      homeDir: env.homeDir,
+    });
+    const variantSelfCheck = assertJsonCliContract(variantSelfRes, { expectExitCode: 2 });
+    assert.equal(variantSelfCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+
+    const linkRoot = allocTempHome('tsubasa-cli-db-link-');
+    const linkedDataDir = path.join(linkRoot, 'data-link');
+    fs.symlinkSync(
+      path.dirname(env.dbPath),
+      linkedDataDir,
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+    const linkedDbDest = path.join(linkedDataDir, path.basename(env.dbPath));
+    const symlinkSelfRes = await runCli(['db', 'backup', linkedDbDest, '--json'], {
+      homeDir: env.homeDir,
+    });
+    const symlinkSelfCheck = assertJsonCliContract(symlinkSelfRes, { expectExitCode: 2 });
+    assert.equal(symlinkSelfCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+  });
+
+  it('missing or unknown subcommands exit 2 USAGE_ERROR under an active writer lock instead of 4 WRITER_LOCK_HELD', async () => {
+    const homeDir = allocTempHome('tsubasa-cli-usage-lock-');
+    const initRes = await runCli(['status', '--json'], { homeDir });
+    assertJsonCliContract(initRes, { expectExitCode: 0 });
+
+    const holder = await spawnExternalLockHolder(homeDir);
+    try {
+      const invalidInvocations = [
+        ['pool', 'bogus', '--json'],
+        ['trash', '--json'],
+        ['job', 'bogus', '--json'],
+        ['account', 'bogus', '--json'],
+        ['outbox', '--json'],
+        ['share', 'bogus', '--json'],
+        ['sync', '--json'],
+        ['auth', 'bogus', '--json'],
+        ['import', 'tokens', 'bogus', '--json'],
+        ['db', 'bogus', '--json'],
+      ];
+
+      for (const args of invalidInvocations) {
+        const res = await runCli(args, { homeDir });
+        const check = assertJsonCliContract(res, { expectExitCode: 2 });
+        assert.equal(
+          check.errorEnvelope?.error.code,
+          'USAGE_ERROR',
+          `Expected USAGE_ERROR for ${JSON.stringify(args)}`
+        );
+      }
+
+      const realWriteRes = await runCli(['pool', 'create', 'BlockedPool', '--json'], { homeDir });
+      const realWriteCheck = assertJsonCliContract(realWriteRes, { expectExitCode: 4 });
+      assert.equal(realWriteCheck.errorEnvelope?.error.code, 'WRITER_LOCK_HELD');
+    } finally {
+      await holder.stop();
+    }
+  });
 });
