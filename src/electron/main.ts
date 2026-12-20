@@ -48,6 +48,7 @@ let mainWindow: RimmedWindowHandle | null = null;
 let tray: Tray | null = null;
 let trayMenu: TrayMenuController | null = null;
 let serverHost: ServerHostHandle | null = null;
+let serverHostPromise: Promise<ServerHostHandle> | null = null;
 let homeDir = '';
 let currentThemeChoice: DesktopThemeChoice = 'auto';
 let isQuitting = false;
@@ -248,8 +249,21 @@ function runTeardown(requestedExitCode = 0): Promise<void> {
         }
         tray = null;
         if (serverHost) {
-          await serverHost.close();
+          const host = serverHost;
           serverHost = null;
+          await host.close();
+        } else if (serverHostPromise) {
+          const pendingHost = serverHostPromise;
+          serverHostPromise = null;
+          await pendingHost.then(
+            (host) => {
+              if (serverHost === host) {
+                serverHost = null;
+              }
+              return host.close();
+            },
+            () => {}
+          );
         }
       } catch (err) {
         console.error('Error during Electron shutdown:', err);
@@ -313,7 +327,7 @@ if (!gotSingleInstanceLock) {
       registerIpcHandlers();
       isElevatedPromise = checkIsElevatedOnWindows();
 
-      const startedHost = await startServerHost({
+      const pendingHost = startServerHost({
         isPackaged: app.isPackaged,
         homeDir,
         packageRoot: PACKAGE_ROOT,
@@ -322,9 +336,36 @@ if (!gotSingleInstanceLock) {
             mainWindow.webContents.send('tsubasa:auth-completed', payload);
           }
         },
+        onUnexpectedExit: (event) => {
+          if (isQuitting) {
+            return;
+          }
+          serverHost = null;
+          exitCode = 1;
+          isQuitting = true;
+          const detail = event.error
+            ? event.error.message
+            : `code=${String(event.code)}, signal=${String(event.signal)}`;
+          if (process.env.TSUBASA_NO_ERROR_DIALOG !== '1') {
+            dialog.showErrorBox(
+              APP_NAME,
+              `Tsubasa~ Cloud server exited unexpectedly (${detail}).`
+            );
+          }
+          void runTeardown(1);
+        },
+      });
+      serverHostPromise = pendingHost;
+      const startedHost = await pendingHost.finally(() => {
+        if (serverHostPromise === pendingHost) {
+          serverHostPromise = null;
+        }
       });
       if (isQuitting) {
-        await startedHost.close();
+        if (!teardownPromise) {
+          serverHost = startedHost;
+          await runTeardown();
+        }
         return;
       }
       serverHost = startedHost;
@@ -339,9 +380,13 @@ if (!gotSingleInstanceLock) {
       });
     })
     .catch((err) => {
+      if (isQuitting) {
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
       console.error('Fatal Electron startup error:', err);
       isQuitting = true;
+      exitCode = 1;
       if (process.env.TSUBASA_NO_ERROR_DIALOG !== '1') {
         dialog.showErrorBox(APP_NAME, `Failed to start Tsubasa~ Cloud:\n\n${message}`);
       }

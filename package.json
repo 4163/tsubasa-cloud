@@ -24,7 +24,7 @@
     "sync:demo": "node scripts/sync-demo.mjs",
     "build:server": "tsc -p tsconfig.server.json",
     "build:cli": "tsc -p tsconfig.cli.json",
-    "build:electron": "tsc -p tsconfig.electron.json && tsc -p tsconfig.electron.preload.json && node -e \"import('node:fs').then(fs => { fs.renameSync('dist/electron/preload.js', 'dist/electron/preload.cjs'); if (fs.existsSync('dist/electron/trayPreload.js')) fs.renameSync('dist/electron/trayPreload.js', 'dist/electron/trayPreload.cjs'); })\"",
+    "build:electron": "tsc -p tsconfig.electron.json && tsc -p tsconfig.electron.preload.json && node -e \"import('node:fs').then((fs) => { try { fs.renameSync('.build/electron-preload/electron/preload.js', 'dist/electron/preload.cjs'); fs.renameSync('.build/electron-preload/electron/trayPreload.js', 'dist/electron/trayPreload.cjs'); } finally { fs.rmSync('.build/electron-preload', { recursive: true, force: true }); } })\"",
     "build": "npm run typecheck && npm run build:web && npm run build:server",
     "package:win": "npm run typecheck && npm run build:web && npm run build:server && npm run build:electron && npm run build:cli && node scripts/package-win.mjs",
     "preview": "vite preview",

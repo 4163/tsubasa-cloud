@@ -202,6 +202,12 @@ body {
     return items.filter((el) => !el.disabled);
   }
 
+  function blurActive() {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+  }
+
   function applyState(state) {
     document.documentElement.dataset.theme = state.isDark ? 'dark' : 'light';
     if (autostartBtn) {
@@ -211,10 +217,14 @@ body {
       autostartBtn.setAttribute('aria-disabled', available ? 'false' : 'true');
       autostartBtn.setAttribute('aria-checked', checked ? 'true' : 'false');
     }
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
   }
+
+  window.addEventListener('blur', blurActive);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      blurActive();
+    }
+  });
 
   api.onState(applyState);
 

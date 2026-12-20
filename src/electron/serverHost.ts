@@ -1,7 +1,12 @@
 import path from 'node:path';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
 import { isProcessAlive, readWriterLock } from '../server/lock.js';
-import { computeDbFingerprint, resolveDbPath, resolveWriterLockPath } from '../server/paths.js';
+import {
+  computeDbFingerprint,
+  resolveDbPath,
+  resolveWriterLockPath,
+  setTsubasaHomeOverride,
+} from '../server/paths.js';
 import { getDefaultServerPort, getDefaultWebDevUrl, isValidPort } from '../server/ports.js';
 import {
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
@@ -69,6 +74,25 @@ export async function resolveAttachedRendererUrl(
   return staticRootUrl;
 }
 
+async function createAttachedHandle(
+  port: number,
+  serverUrl: string,
+  options: StartServerHostOptions,
+  probeTimeoutMs: number
+): Promise<ServerHostHandle> {
+  const rendererUrl = await resolveAttachedRendererUrl(serverUrl, {
+    viteDevUrl: options.viteDevUrl,
+    probeTimeoutMs,
+  });
+  return {
+    mode: 'attached',
+    port,
+    serverUrl,
+    rendererUrl,
+    close: async () => {},
+  };
+}
+
 export async function startServerHost(options: StartServerHostOptions): Promise<ServerHostHandle> {
   const preferredPort = options.preferredPort ?? getDefaultServerPort();
   const probeTimeoutMs = resolveProbeTimeoutMs(
@@ -79,17 +103,7 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
 
   const probe = await probeExistingBackend(preferredPort, expectedFingerprint, probeTimeoutMs);
   if (probe.status === 'attach') {
-    const rendererUrl = await resolveAttachedRendererUrl(probe.serverUrl, {
-      viteDevUrl: options.viteDevUrl,
-      probeTimeoutMs,
-    });
-    return {
-      mode: 'attached',
-      port: preferredPort,
-      serverUrl: probe.serverUrl,
-      rendererUrl,
-      close: async () => {},
-    };
+    return createAttachedHandle(preferredPort, probe.serverUrl, options, probeTimeoutMs);
   }
 
   const lock = readWriterLock(resolveWriterLockPath(options.homeDir));
@@ -105,17 +119,7 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
   if (isValidPort(lockPort) && lockPort !== preferredPort) {
     const lockProbe = await probeExistingBackend(lockPort, expectedFingerprint, probeTimeoutMs);
     if (lockProbe.status === 'attach') {
-      const rendererUrl = await resolveAttachedRendererUrl(lockProbe.serverUrl, {
-        viteDevUrl: options.viteDevUrl,
-        probeTimeoutMs,
-      });
-      return {
-        mode: 'attached',
-        port: lockPort,
-        serverUrl: lockProbe.serverUrl,
-        rendererUrl,
-        close: async () => {},
-      };
+      return createAttachedHandle(lockPort, lockProbe.serverUrl, options, probeTimeoutMs);
     }
     if (lockProbe.status === 'timeout' && lock && lockHolderAlive) {
       throw new Error(
@@ -128,13 +132,18 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
   const staticDir = path.join(options.packageRoot, 'dist');
 
   if (options.isPackaged) {
+    const hasEnvDbPath = Boolean(process.env.TSUBASA_DB_PATH?.trim());
+    if (hasEnvDbPath) {
+      setTsubasaHomeOverride(null);
+      process.env.TSUBASA_HOME = options.homeDir;
+    }
     const { startTsubasaServer } = await import('../server/index.js');
     const started = await startTsubasaServer({
       hostname: '127.0.0.1',
       port: bindPort,
       fallbackToEphemeralPort: true,
       staticDir,
-      homeDir: options.homeDir,
+      ...(hasEnvDbPath ? {} : { homeDir: options.homeDir }),
       registerSignalHandlers: false,
       onAuthCompleted: options.onAuthCompleted,
     });

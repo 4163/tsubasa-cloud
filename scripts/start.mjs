@@ -145,6 +145,7 @@ export function runStart(options = {}) {
   child.on('message', (msg) => {
     if (msg && typeof msg === 'object' && msg.type === 'tsubasa-server-ready' && shuttingDown) {
       sendShutdownIpc(shutdownSignal);
+      return;
     }
     if (typeof process.send === 'function') {
       try {

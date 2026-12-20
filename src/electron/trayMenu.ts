@@ -6,10 +6,8 @@ import {
   type Rectangle,
   type Tray,
 } from 'electron';
-import type { TrayMenuAction, TrayMenuState } from '../shared/desktop.js';
+import type { TrayMenuState } from '../shared/desktop.js';
 import { buildTrayMenuHtml, DARK_SURFACE, LIGHT_SURFACE } from './trayMenuTemplate.js';
-
-export type { TrayMenuAction, TrayMenuState };
 
 export interface TrayMenuOptions {
   appName: string;
@@ -162,6 +160,13 @@ export class TrayMenuController {
             'Failed to load tray menu:',
             err instanceof Error ? err.message : String(err)
           );
+        }
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+        if (this.window === win) {
+          this.window = null;
+          this.loadPromise = null;
         }
       });
 

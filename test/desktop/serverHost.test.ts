@@ -5,6 +5,7 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   probeExistingBackend,
   resolveAttachedRendererUrl,
@@ -13,6 +14,8 @@ import {
   type ServerHostExitEvent,
   type ServerHostHandle,
 } from '../../src/electron/serverHost.js';
+import { resolveProbeTimeoutMs } from '../../src/electron/serverProbe.js';
+import { shutdownSpawnedServer, startSpawnedDevServer } from '../../src/electron/spawnedServer.js';
 import type { AuthCompletedEvent } from '../../src/shared/desktop.js';
 import { acquireWriterLock, readWriterLock } from '../../src/server/lock.js';
 import {
@@ -27,6 +30,7 @@ import { createTempHomeDir, removeTempDir, withTempEnv } from '../helpers/server
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const REPO_ROOT = getPackageRootDir();
 const DIST_SERVER_ENTRY = path.join(REPO_ROOT, 'dist', 'server', 'index.js');
+const TSX_CLI = path.join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs');
 
 interface StubHttpServer {
   port: number;
@@ -865,6 +869,244 @@ describe('S5-2: src/electron/serverHost.ts', () => {
         }
         activeChildren.delete(standalone);
         assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), false);
+      }
+    });
+  });
+
+  describe('probe timeout clamping, spawned shutdown races, and packaged TSUBASA_DB_PATH parity', () => {
+    it('clamps positive fractional probe timeouts in (0, 1) to 1ms and falls back on non-positive values', () => {
+      assert.equal(resolveProbeTimeoutMs(0.5, 2_000), 1);
+      assert.equal(resolveProbeTimeoutMs(0.01, 2_000), 1);
+      assert.equal(resolveProbeTimeoutMs(1.9, 2_000), 1);
+      assert.equal(resolveProbeTimeoutMs(150.7, 2_000), 150);
+      assert.equal(resolveProbeTimeoutMs(0, 2_000), 2_000);
+      assert.equal(resolveProbeTimeoutMs(-10, 2_000), 2_000);
+      assert.equal(resolveProbeTimeoutMs(Number.NaN, 2_000), 2_000);
+      assert.equal(resolveProbeTimeoutMs(Number.POSITIVE_INFINITY, 2_000), 2_000);
+      assert.equal(resolveProbeTimeoutMs(undefined, 2_000), 2_000);
+    });
+
+    it('re-sends shutdown on late tsubasa-server-ready during pre-ready shutdown and cleans listeners', async () => {
+      const childScript = [
+        'let readySent = false;',
+        'let ignoredPreReadyShutdown = false;',
+        'process.on("message", (msg) => {',
+        '  if (msg && msg.type === "tsubasa-server-shutdown") {',
+        '    if (!readySent) {',
+        '      ignoredPreReadyShutdown = true;',
+        '      return;',
+        '    }',
+        '    process.exit(ignoredPreReadyShutdown ? 0 : 7);',
+        '  }',
+        '});',
+        'setTimeout(() => {',
+        '  readySent = true;',
+        '  process.send({ type: "tsubasa-server-ready", port: 12345, url: "http://127.0.0.1:12345" });',
+        '}, 120);',
+        'setTimeout(() => process.exit(42), 10000);',
+      ].join('\n');
+
+      const child = spawn(process.execPath, ['-e', childScript], {
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      });
+      activeChildren.add(child);
+
+      try {
+        await raceWithTimeout(
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', reject);
+          }),
+          5_000,
+          'pre-ready child spawn'
+        );
+
+        const startedAt = Date.now();
+        await raceWithTimeout(shutdownSpawnedServer(child, 5_000), 4_000, 'pre-ready shutdown');
+        const elapsedMs = Date.now() - startedAt;
+
+        assert.equal(child.exitCode, 0);
+        assert.equal(child.signalCode, null);
+        assert.equal(elapsedMs < 3_500, true, `Expected late-ready shutdown < 3500ms, got ${elapsedMs}ms`);
+        assert.equal(child.listenerCount('exit'), 0);
+        assert.equal(child.listenerCount('message'), 0);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await waitForChildExit(child, 3_000).catch(() => {});
+        }
+        activeChildren.delete(child);
+      }
+    });
+
+    it('falls back immediately to SIGTERM when IPC is not connected instead of waiting for shutdown timeout', async () => {
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000);'], {
+        stdio: 'ignore',
+      });
+      activeChildren.add(child);
+
+      try {
+        await raceWithTimeout(
+          new Promise<void>((resolve, reject) => {
+            child.once('spawn', () => resolve());
+            child.once('error', reject);
+          }),
+          5_000,
+          'disconnected child spawn'
+        );
+
+        assert.equal(child.connected, false);
+        const startedAt = Date.now();
+        await raceWithTimeout(shutdownSpawnedServer(child, 5_000), 3_000, 'disconnected child shutdown');
+        const elapsedMs = Date.now() - startedAt;
+
+        assert.equal(child.exitCode !== null || child.signalCode !== null, true);
+        assert.equal(elapsedMs < 2_500, true, `Expected immediate SIGTERM fallback < 2500ms, got ${elapsedMs}ms`);
+        assert.equal(child.listenerCount('exit'), 0);
+        assert.equal(child.listenerCount('message'), 0);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await waitForChildExit(child, 3_000).catch(() => {});
+        }
+        activeChildren.delete(child);
+      }
+    });
+
+    it('shuts down timed-out spawned servers cleanly without unhandled error events or unexpected exit callbacks', async () => {
+      const homeDir = allocTempDir('tsubasa-sh-timeout-home-');
+      const fakePkgRoot = allocTempDir('tsubasa-sh-timeout-pkg-');
+      const fakeServerDir = path.join(fakePkgRoot, 'dist', 'server');
+      fs.mkdirSync(fakeServerDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeServerDir, 'index.js'),
+        [
+          'setTimeout(() => {',
+          '  if (typeof process.disconnect === "function" && process.connected) {',
+          '    process.disconnect();',
+          '  }',
+          '}, 40);',
+          'setTimeout(() => {}, 30000);',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const unexpectedExits: ServerHostExitEvent[] = [];
+      const freePort = await allocateUnusedLoopbackPort();
+      const startedAt = Date.now();
+
+      await assert.rejects(
+        () =>
+          startSpawnedDevServer({
+            homeDir,
+            packageRoot: fakePkgRoot,
+            staticDir: path.join(fakePkgRoot, 'dist'),
+            preferredPort: freePort,
+            readyTimeoutMs: 150,
+            shutdownTimeoutMs: 5_000,
+            onUnexpectedExit: (event) => {
+              unexpectedExits.push(event);
+            },
+          }),
+        /Timed out waiting for Tsubasa server startup/
+      );
+
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(elapsedMs < 3_000, true, `Expected timed-out server shutdown < 3000ms, got ${elapsedMs}ms`);
+      assert.equal(unexpectedExits.length, 0);
+    });
+
+    it('honors TSUBASA_DB_PATH in packaged embedded mode while keeping writer.lock and .oauths under homeDir', async () => {
+      const homeDir = allocTempDir('tsubasa-sh-packaged-home-');
+      const staleHomeDir = allocTempDir('tsubasa-sh-packaged-stale-');
+      const customDbDir = allocTempDir('tsubasa-sh-packaged-db-');
+      const scriptDir = allocTempDir('tsubasa-sh-packaged-script-');
+      const customDbPath = path.join(customDbDir, 'packaged-custom.sqlite');
+      const freePort = await allocateUnusedLoopbackPort();
+
+      const serverHostUrl = pathToFileURL(path.join(REPO_ROOT, 'src', 'electron', 'serverHost.ts')).href;
+      const pathsUrl = pathToFileURL(path.join(REPO_ROOT, 'src', 'server', 'paths.ts')).href;
+      const scriptPath = path.join(scriptDir, 'verify-packaged-db-path.mts');
+
+      fs.writeFileSync(
+        scriptPath,
+        [
+          'import assert from "node:assert/strict";',
+          'import fs from "node:fs";',
+          'import path from "node:path";',
+          `import { resolveHostDbPath, startServerHost } from ${JSON.stringify(serverHostUrl)};`,
+          `import { computeDbFingerprint, resolveOAuthsDir, resolveWriterLockPath, setTsubasaHomeOverride } from ${JSON.stringify(pathsUrl)};`,
+          `const homeDir = ${JSON.stringify(homeDir)};`,
+          `const staleHomeDir = ${JSON.stringify(staleHomeDir)};`,
+          `const customDbPath = ${JSON.stringify(customDbPath)};`,
+          `const packageRoot = ${JSON.stringify(REPO_ROOT)};`,
+          `const preferredPort = ${String(freePort)};`,
+          'setTsubasaHomeOverride(staleHomeDir);',
+          'const handle = await startServerHost({',
+          '  isPackaged: true,',
+          '  homeDir,',
+          '  packageRoot,',
+          '  preferredPort,',
+          '});',
+          'try {',
+          '  assert.equal(handle.mode, "embedded");',
+          '  assert.equal(fs.existsSync(customDbPath), true);',
+          '  assert.equal(fs.existsSync(path.join(homeDir, "data", "tsubasa.db")), false);',
+          '  assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), true);',
+          '  assert.equal(resolveOAuthsDir(), path.join(path.resolve(homeDir), ".oauths"));',
+          '  const res = await fetch(`${handle.serverUrl}/api/health`);',
+          '  assert.equal(res.status, 200);',
+          '  const body = (await res.json()) as { dbFingerprint: string };',
+          '  assert.equal(body.dbFingerprint, computeDbFingerprint(resolveHostDbPath(homeDir)));',
+          '} finally {',
+          '  await handle.close();',
+          '}',
+          'assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), false);',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TSUBASA_HOME: staleHomeDir,
+        TSUBASA_DB_PATH: customDbPath,
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      };
+      delete childEnv.TSUBASA_RENDERER_URL;
+
+      const child = spawn(process.execPath, [TSX_CLI, scriptPath], {
+        cwd: REPO_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: childEnv,
+      });
+      activeChildren.add(child);
+
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      try {
+        const exitCode = await waitForChildExit(child, 20_000);
+        assert.equal(
+          exitCode,
+          0,
+          `Isolated packaged TSUBASA_DB_PATH check failed (code=${String(exitCode)}):\nstdout:\n${stdout}\nstderr:\n${stderr}`
+        );
+        assert.equal(fs.existsSync(customDbPath), true);
+        assert.equal(fs.existsSync(path.join(homeDir, 'data', 'tsubasa.db')), false);
+        assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), false);
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGKILL');
+          await waitForChildExit(child, 3_000).catch(() => {});
+        }
+        activeChildren.delete(child);
       }
     });
   });

@@ -1,6 +1,6 @@
 import { shell, type WebContents } from 'electron';
 
-export function tryParseUrl(rawUrl: string): URL | null {
+function tryParseUrl(rawUrl: string): URL | null {
   try {
     return new URL(rawUrl);
   } catch {
@@ -8,11 +8,11 @@ export function tryParseUrl(rawUrl: string): URL | null {
   }
 }
 
-export function isHttpProtocol(url: URL): boolean {
+function isHttpProtocol(url: URL): boolean {
   return url.protocol === 'http:' || url.protocol === 'https:';
 }
 
-export function isDownloadApiPath(pathname: string): boolean {
+function isDownloadApiPath(pathname: string): boolean {
   return (
     /^\/api\/files\/[^/]+\/download(?:\/|$)/.test(pathname) ||
     /^\/api\/items\/download\/[^/]+(?:\/|$)/.test(pathname)

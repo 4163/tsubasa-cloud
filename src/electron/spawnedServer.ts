@@ -30,6 +30,7 @@ interface AuthCompletedIpcMessage {
 
 const SPAWN_READY_TIMEOUT_MS = 15_000;
 const SPAWN_SHUTDOWN_TIMEOUT_MS = 5_000;
+const SPAWN_SIGKILL_GRACE_MS = 1_500;
 
 function isServerReadyMessage(msg: unknown): msg is ServerReadyIpcMessage {
   if (!msg || typeof msg !== 'object') return false;
@@ -51,42 +52,87 @@ function isAuthCompletedMessage(msg: unknown): msg is AuthCompletedIpcMessage {
   );
 }
 
-function shutdownSpawnedServer(child: ChildProcess): Promise<void> {
+function safeKillChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return;
+  }
+  try {
+    child.kill(signal);
+  } catch {
+  }
+}
+
+export function shutdownSpawnedServer(
+  child: ChildProcess,
+  shutdownTimeoutMs: number = SPAWN_SHUTDOWN_TIMEOUT_MS
+): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve();
   }
 
   return new Promise<void>((resolve) => {
     let settled = false;
+    let termSent = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const sendTermOnce = () => {
+      if (settled || termSent) {
+        return;
+      }
+      termSent = true;
+      clearTimeout(termTimer);
+      safeKillChild(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        safeKillChild(child, 'SIGKILL');
+        finish();
+      }, SPAWN_SIGKILL_GRACE_MS);
+    };
+
+    const requestGracefulShutdown = () => {
+      if (settled) {
+        return;
+      }
+      if (!child.connected) {
+        sendTermOnce();
+        return;
+      }
+      try {
+        child.send({ type: 'tsubasa-server-shutdown' }, (err) => {
+          if (err) {
+            sendTermOnce();
+          }
+        });
+      } catch {
+        sendTermOnce();
+      }
+    };
+
+    const onReadyDuringShutdown = (msg: unknown) => {
+      if (isServerReadyMessage(msg) && child.connected) {
+        requestGracefulShutdown();
+      }
+    };
+
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(termTimer);
-      clearTimeout(killTimer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      child.off('exit', finish);
+      child.off('message', onReadyDuringShutdown);
       resolve();
     };
 
-    child.once('exit', finish);
-
-    if (child.connected) {
-      try {
-        child.send({ type: 'tsubasa-server-shutdown' });
-      } catch {
-      }
-    }
-
     const termTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGTERM');
-      }
-    }, SPAWN_SHUTDOWN_TIMEOUT_MS);
+      sendTermOnce();
+    }, shutdownTimeoutMs);
 
-    const killTimer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-      }
-      finish();
-    }, SPAWN_SHUTDOWN_TIMEOUT_MS + 1500);
+    child.once('exit', finish);
+    child.on('message', onReadyDuringShutdown);
+    requestGracefulShutdown();
   });
 }
 
@@ -95,9 +141,13 @@ export async function startSpawnedDevServer(options: {
   packageRoot: string;
   staticDir: string;
   preferredPort: number;
+  readyTimeoutMs?: number;
+  shutdownTimeoutMs?: number;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
   onUnexpectedExit?: (event: ServerHostExitEvent) => void;
 }): Promise<ServerHostHandle> {
+  const readyTimeoutMs = options.readyTimeoutMs ?? SPAWN_READY_TIMEOUT_MS;
+  const shutdownTimeoutMs = options.shutdownTimeoutMs ?? SPAWN_SHUTDOWN_TIMEOUT_MS;
   const serverEntryPath = path.join(options.packageRoot, 'dist', 'server', 'index.js');
   const child = spawn('node', [serverEntryPath], {
     cwd: options.packageRoot,
@@ -153,11 +203,12 @@ export async function startSpawnedDevServer(options: {
   const close = (): Promise<void> => {
     closing = true;
     if (!closePromise) {
-      closePromise = shutdownSpawnedServer(child).finally(() => {
+      closePromise = shutdownSpawnedServer(child, shutdownTimeoutMs).finally(() => {
         if (onMessage) {
           child.off('message', onMessage);
         }
         child.off('exit', onRuntimeExit);
+        child.off('error', onRuntimeError);
       });
     }
     return closePromise;
@@ -199,17 +250,18 @@ export async function startSpawnedDevServer(options: {
     const readyTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      child.on('error', onRuntimeError);
       cleanupStartupListeners();
       void close().finally(() => {
         reject(new Error('Timed out waiting for Tsubasa server startup'));
       });
-    }, SPAWN_READY_TIMEOUT_MS);
+    }, readyTimeoutMs);
 
     onMessage = (msg: unknown) => {
       if (isServerReadyMessage(msg) && !settled) {
         settled = true;
-        cleanupStartupListeners();
         child.on('error', onRuntimeError);
+        cleanupStartupListeners();
         child.once('exit', onRuntimeExit);
         if (child.exitCode !== null || child.signalCode !== null) {
           onRuntimeExit(child.exitCode, child.signalCode);
@@ -217,7 +269,7 @@ export async function startSpawnedDevServer(options: {
         resolve(msg);
         return;
       }
-      if (isAuthCompletedMessage(msg)) {
+      if (!closing && isAuthCompletedMessage(msg)) {
         try {
           options.onAuthCompleted?.(msg.payload);
         } catch {

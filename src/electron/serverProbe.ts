@@ -28,7 +28,7 @@ export type BackendProbeResult =
 
 export function resolveProbeTimeoutMs(override: number | undefined, fallback: number): number {
   if (typeof override === 'number' && Number.isFinite(override) && override > 0) {
-    return Math.floor(override);
+    return Math.max(1, Math.floor(override));
   }
   return fallback;
 }

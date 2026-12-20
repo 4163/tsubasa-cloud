@@ -5,6 +5,7 @@ import Module from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { terminateChildTree } from '../../scripts/package-win.mjs';
 import { compareDemoDirectories } from '../../scripts/sync-demo.mjs';
@@ -408,6 +409,33 @@ describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build',
         fs.existsSync(staleTrayPreloadJs),
         false,
         'Stale dist/electron/trayPreload.js must be absent'
+      );
+
+      const preloadBuildDir = path.join(REPO_ROOT, '.build', 'electron-preload');
+      assert.equal(
+        fs.existsSync(preloadBuildDir),
+        false,
+        '.build/electron-preload must be removed after build:electron'
+      );
+
+      const sharedDesktopJs = path.join(REPO_ROOT, 'dist', 'shared', 'desktop.js');
+      assert.equal(fs.existsSync(sharedDesktopJs), true, 'Missing dist/shared/desktop.js');
+      const sharedDesktopSource = fs.readFileSync(sharedDesktopJs, 'utf8');
+      assert.doesNotMatch(
+        sharedDesktopSource,
+        /\bexports\b/,
+        `dist/shared/desktop.js must not contain CommonJS exports:\n${sharedDesktopSource}`
+      );
+      const sharedDesktopUrl = pathToFileURL(sharedDesktopJs).href;
+      const esmImportRes = await runProcess(
+        process.execPath,
+        ['--input-type=module', '-e', `await import(${JSON.stringify(sharedDesktopUrl)});`],
+        { cwd: REPO_ROOT, timeoutMs: 15_000 }
+      );
+      assert.equal(
+        esmImportRes.exitCode,
+        0,
+        `dist/shared/desktop.js failed ESM import:\n${esmImportRes.stdout}\n${esmImportRes.stderr}`
       );
 
       for (const cjsPath of [preloadCjs, trayPreloadCjs]) {

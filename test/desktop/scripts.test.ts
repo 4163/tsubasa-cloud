@@ -708,6 +708,82 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
       holder.release();
     }
   });
+
+  it('does not forward tsubasa-server-ready to parent when shutting down while still re-sending shutdown IPC', async () => {
+    const stubProject = allocTempDir('tsubasa-start-ready-shutdown-');
+    writeTree(stubProject, {
+      'dist/index.html': '<!doctype html><html><body>stub</body></html>',
+      'dist/server/index.js': [
+        'let shutdownCount = 0;',
+        "process.on('message', (msg) => {",
+        "  if (!msg || typeof msg !== 'object' || msg.type !== 'tsubasa-server-shutdown') return;",
+        '  shutdownCount += 1;',
+        '  if (shutdownCount === 1) {',
+        "    process.send?.({ type: 'tsubasa-server-ready', port: 12345, url: 'http://127.0.0.1:12345' });",
+        '    return;',
+        '  }',
+        "  process.send?.({ type: 'stub-shutdown-count', count: shutdownCount }, () => process.exit(0));",
+        '});',
+        "process.send?.({ type: 'stub-booted' });",
+        'setInterval(() => {}, 60_000);',
+      ].join('\n'),
+    });
+
+    const startModuleUrl = pathToFileURL(START_SCRIPT_PATH).href;
+    const runnerCode = [
+      `import { runStart } from ${JSON.stringify(startModuleUrl)};`,
+      `const handle = runStart({ projectRoot: ${JSON.stringify(stubProject)}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });`,
+      "process.stdin.setEncoding('utf8');",
+      "process.stdin.on('data', (chunk) => {",
+      "  if (chunk.trim() === 'SHUTDOWN') handle?.requestGracefulShutdown('SIGINT');",
+      '});',
+      'process.stdin.resume();',
+    ].join('\n');
+
+    const child = trackChild(
+      spawn(process.execPath, ['--input-type=module', '-e', runnerCode], {
+        cwd: REPO_ROOT,
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        windowsHide: true,
+      })
+    );
+
+    const messages: Array<Record<string, unknown>> = [];
+    let resolveBooted!: () => void;
+    const booted = new Promise<void>((resolve) => {
+      resolveBooted = resolve;
+    });
+    child.on('message', (msg) => {
+      if (msg && typeof msg === 'object') {
+        const rec = msg as Record<string, unknown>;
+        messages.push(rec);
+        if (rec.type === 'stub-booted') {
+          resolveBooted();
+        }
+      }
+    });
+
+    try {
+      await raceWithTimeout(booted, 5000, 'Stub server did not emit stub-booted');
+      child.stdin?.write('SHUTDOWN\n');
+      const result = await waitForChildExit(child, 5000);
+      assert.equal(
+        result.exitCode,
+        0,
+        `Expected runner exit code 0, got ${String(result.exitCode)}. stderr=${result.stderr}`
+      );
+      assert.equal(
+        messages.some((msg) => msg.type === 'tsubasa-server-ready'),
+        false,
+        `tsubasa-server-ready must not be forwarded during shutdown; got ${JSON.stringify(messages)}`
+      );
+      const countMsg = messages.find((msg) => msg.type === 'stub-shutdown-count');
+      assert.deepEqual(countMsg, { type: 'stub-shutdown-count', count: 2 });
+    } finally {
+      child.stdin?.end();
+      await terminateChildTree(child, { timeoutMs: 2000 });
+    }
+  });
 });
 
 describe('S5-3: scripts/package-win.mjs contract checks', () => {
@@ -892,6 +968,54 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
     } finally {
       await terminateChildTree(directChild, { timeoutMs: 2000 });
     }
+  });
+
+  it('coalesces repeated SIGINT and SIGTERM calls across an in-flight async restoreSqlite', async () => {
+    let resolveRestore!: () => void;
+    let restoreStarted!: () => void;
+    const restoreGate = new Promise<void>((resolve) => {
+      resolveRestore = resolve;
+    });
+    const restoreInFlight = new Promise<void>((resolve) => {
+      restoreStarted = resolve;
+    });
+
+    let getActiveChildCalls = 0;
+    let restoreCalls = 0;
+    const exitCodes: number[] = [];
+
+    const handleTerminationSignal = createSignalTerminationHandler({
+      getActiveChild: () => {
+        getActiveChildCalls += 1;
+        return null;
+      },
+      restoreSqlite: async () => {
+        restoreCalls += 1;
+        restoreStarted();
+        await restoreGate;
+      },
+      exit: (code) => {
+        exitCodes.push(code);
+      },
+    });
+
+    const firstPromise = handleTerminationSignal('SIGINT');
+    let duplicateSigint!: Promise<void>;
+    let duplicateSigterm!: Promise<void>;
+    try {
+      await raceWithTimeout(restoreInFlight, 5000, 'restoreSqlite did not start');
+      duplicateSigint = handleTerminationSignal('SIGINT');
+      duplicateSigterm = handleTerminationSignal('SIGTERM');
+      assert.equal(duplicateSigint, firstPromise);
+      assert.equal(duplicateSigterm, firstPromise);
+    } finally {
+      resolveRestore();
+    }
+
+    await Promise.all([firstPromise, duplicateSigint, duplicateSigterm]);
+    assert.equal(getActiveChildCalls, 1);
+    assert.equal(restoreCalls, 1);
+    assert.deepEqual(exitCodes, [130]);
   });
 });
 

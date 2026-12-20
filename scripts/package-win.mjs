@@ -388,8 +388,8 @@ async function main() {
     signalShutdownPromise = handleTerminationSignal('SIGTERM');
   };
 
-  process.once('SIGINT', onSigint);
-  process.once('SIGTERM', onSigterm);
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
 
   let exitCode = 0;
   const buildStartMs = Date.now();
@@ -408,12 +408,15 @@ async function main() {
       });
     });
   } finally {
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', onSigterm);
-    if (signalShutdownPromise) {
-      await signalShutdownPromise;
-    } else {
-      restoreSqlite();
+    try {
+      if (signalShutdownPromise) {
+        await signalShutdownPromise;
+      } else {
+        restoreSqlite();
+      }
+    } finally {
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
     }
   }
 
