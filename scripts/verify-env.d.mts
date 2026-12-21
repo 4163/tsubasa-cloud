@@ -121,6 +121,7 @@ export function readRunManifest(runTarget: string): {
   runJsonPath: string;
 };
 export function isPidAlive(pid: number): boolean;
+export function hasDaemonWriterLock(serverCore: unknown, daemonPid: number): boolean;
 export function runVerifyEnvUp(options?: RunVerifyEnvUpOptions): Promise<VerifyEnvRunManifest>;
 export function runVerifyEnvDoctor(
   options: RunVerifyEnvDoctorOptions

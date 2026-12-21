@@ -173,7 +173,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
 
         await loser.worker.exitPromise;
 
-        // Release winner and verify subsequent acquisition succeeds
         winner.worker.child.stdin!.write('release\n');
         assert.equal(await winner.worker.exitPromise, 0);
 
@@ -232,7 +231,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       const lockPath = resolveWriterLockPath(homeDir);
       const t0 = 1_700_000_000_000;
 
-      // Case 1: PID alive, different executable name -> stale and reaped
       writeRawLock(
         lockPath,
         JSON.stringify({
@@ -256,7 +254,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       });
       h1.release();
 
-      // Case 2: PID alive, same executable name, process started > 5s after lock startedAt -> stale and reaped
       writeRawLock(
         lockPath,
         JSON.stringify({
@@ -279,7 +276,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       });
       h2.release();
 
-      // Case 3: PID alive, same executable name, process started before lock -> live (fail closed)
       writeRawLock(
         lockPath,
         JSON.stringify({
@@ -313,7 +309,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       const baseTimeMs = 1_700_000_100_000;
       const fileMtimeMs = writeRawLock(lockPath, '{"pid":', baseTimeMs);
 
-      // Short budget (500ms < 1000ms grace) throws without deleting the partial lockfile
       const shortClock = createFakeClock(fileMtimeMs);
       assert.throws(
         () =>
@@ -329,7 +324,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       assert.equal(fs.existsSync(lockPath), true);
       assert.ok(shortClock.getSleepTotalMs() >= 500);
 
-      // Default budget (> 1000ms grace) outlasts partial grace and reaps the crashed partial lock
       const defaultClock = createFakeClock(fileMtimeMs);
       const handle = acquireWriterLock({
         lockPath,
@@ -351,7 +345,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       const recoverPath = `${lockPath}.recover`;
       const baseTimeMs = 1_700_000_200_000;
 
-      // Stale primary lock + corrupt .recover file whose mtime is right now
       writeRawLock(
         lockPath,
         JSON.stringify({
@@ -379,7 +372,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
         handle.release();
       }
 
-      // Dead-PID .recover file is cleaned immediately without waiting 5s
       writeRawLock(
         lockPath,
         JSON.stringify({
@@ -421,14 +413,12 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       const homeDir = allocTempDir('tsubasa-lock-release-');
       const lockPath = resolveWriterLockPath(homeDir);
 
-      // Case 1: lockfile becomes unreadable/partial (readWriterLock returns null)
       const h1 = acquireWriterLock({ lockPath });
       writeRawLock(lockPath, '{');
       h1.release();
       assert.equal(fs.existsSync(lockPath), true, 'release() must not unlink when readWriterLock returns null');
       fs.unlinkSync(lockPath);
 
-      // Case 2: lockfile now owned by foreign PID
       const h2 = acquireWriterLock({ lockPath });
       const foreignPayload = JSON.stringify({
         pid: process.pid + 12345,
@@ -485,15 +475,12 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
         withTempEnv({ TSUBASA_HOME: envHome, TSUBASA_DB_PATH: customDbFile }, () => {
           setTsubasaHomeOverride(overrideHome);
 
-          // 1. Explicit homeOverride arg beats setTsubasaHomeOverride, TSUBASA_HOME, and TSUBASA_DB_PATH
           assert.equal(resolveTsubasaHome(argHome), path.resolve(argHome));
           assert.equal(resolveDbPath(argHome), path.join(path.resolve(argHome), 'data', 'tsubasa.db'));
 
-          // 2. setTsubasaHomeOverride beats TSUBASA_HOME and TSUBASA_DB_PATH
           assert.equal(resolveTsubasaHome(), path.resolve(overrideHome));
           assert.equal(resolveDbPath(), path.join(path.resolve(overrideHome), 'data', 'tsubasa.db'));
 
-          // 3. Clearing explicit override lets TSUBASA_DB_PATH win for DB while TSUBASA_HOME wins for home
           setTsubasaHomeOverride(undefined);
           assert.equal(resolveTsubasaHome(), path.resolve(envHome));
           assert.equal(resolveDbPath(), path.resolve(customDbFile));
@@ -508,14 +495,12 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
           );
         });
 
-        // 4. TSUBASA_DB_PATH=':memory:' stays literal
         withTempEnv({ TSUBASA_HOME: envHome, TSUBASA_DB_PATH: ':memory:' }, () => {
           setTsubasaHomeOverride(undefined);
           assert.equal(resolveDbPath(), ':memory:');
           assert.equal(canonicalizePathForFingerprint(':memory:'), ':memory:');
         });
 
-        // 5. No override and no env falls back to package root
         withTempEnv({ TSUBASA_HOME: undefined, TSUBASA_DB_PATH: undefined }, () => {
           setTsubasaHomeOverride(undefined);
           assert.equal(resolveTsubasaHome(), getPackageRootDir());
@@ -535,7 +520,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
       const linkType = process.platform === 'win32' ? 'junction' : 'dir';
       fs.symlinkSync(realTargetDir, linkDir, linkType);
 
-      // Non-existent nested child exercises resolveRealPathOrAncestor walking up to existing ancestor
       const viaReal = path.join(realTargetDir, 'nonexistent', 'nested', 'tsubasa.db');
       const viaLink = path.join(linkDir, 'nonexistent', 'nested', 'tsubasa.db');
 

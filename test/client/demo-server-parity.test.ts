@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { IDBFactory } from 'fake-indexeddb';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -18,211 +19,8 @@ import { allocateUniquePath } from '../../src/client/demo/handlers/shared.js';
 import { ROLLING_WINDOW_MS, SAFETY_BUFFER_BYTES } from '../../src/shared/storageLimits.js';
 import { readNdjsonEvents } from '../../src/client/utils/moveProgress.js';
 import type { AccountMoveProgressEvent } from '../../src/client/types.js';
+import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
-
-interface MemoryStoreSchema {
-  keyPath: string;
-  records: Map<string, unknown>;
-  indexes: Map<string, string | string[]>;
-}
-
-function serializeKey(key: unknown): string {
-  return JSON.stringify(key);
-}
-
-function extractKey(record: unknown, keyPath: string | string[]): unknown {
-  if (!record || typeof record !== 'object') return undefined;
-  const obj = record as Record<string, unknown>;
-  if (Array.isArray(keyPath)) {
-    return keyPath.map((k) => obj[k]);
-  }
-  return obj[keyPath];
-}
-
-function createMemoryIndexedDb(): IDBFactory {
-  const databases = new Map<string, Map<string, MemoryStoreSchema>>();
-
-  function makeRequest<T>(executor: () => T): IDBRequest<T> {
-    const req = {
-      result: undefined as unknown as T,
-      error: null as DOMException | null,
-      onsuccess: null as ((this: IDBRequest<T>, ev: Event) => unknown) | null,
-      onerror: null as ((this: IDBRequest<T>, ev: Event) => unknown) | null,
-    } as unknown as IDBRequest<T>;
-
-    queueMicrotask(() => {
-      try {
-        (req as { result: T }).result = executor();
-        req.onsuccess?.call(req, new Event('success'));
-      } catch (err) {
-        (req as { error: DOMException }).error =
-          err instanceof DOMException ? err : new DOMException(String(err));
-        req.onerror?.call(req, new Event('error'));
-      }
-    });
-    return req;
-  }
-
-  function makeDatabase(name: string, stores: Map<string, MemoryStoreSchema>): IDBDatabase {
-    const db = {
-      name,
-      version: 1,
-      onversionchange: null as ((this: IDBDatabase, ev: IDBVersionChangeEvent) => unknown) | null,
-      objectStoreNames: {
-        contains: (storeName: string) => stores.has(storeName),
-      } as DOMStringList,
-      createObjectStore(storeName: string, options?: IDBObjectStoreParameters) {
-        const keyPath = typeof options?.keyPath === 'string' ? options.keyPath : 'id';
-        const schema: MemoryStoreSchema = {
-          keyPath,
-          records: new Map(),
-          indexes: new Map(),
-        };
-        stores.set(storeName, schema);
-        return {
-          createIndex(indexName: string, idxKeyPath: string | string[]) {
-            schema.indexes.set(indexName, idxKeyPath);
-            return {} as IDBIndex;
-          },
-        } as unknown as IDBObjectStore;
-      },
-      transaction(_storeNames: string | string[]) {
-        let scheduled = false;
-        let completed = false;
-        let oncompleteHandler: ((this: IDBTransaction, ev: Event) => unknown) | null = null;
-        const tx = {
-          error: null as DOMException | null,
-          get oncomplete() {
-            return oncompleteHandler;
-          },
-          set oncomplete(fn: ((this: IDBTransaction, ev: Event) => unknown) | null) {
-            oncompleteHandler = fn;
-            if (completed && fn) {
-              queueMicrotask(() => fn.call(tx, new Event('complete')));
-            }
-          },
-          onerror: null as ((this: IDBTransaction, ev: Event) => unknown) | null,
-          onabort: null as ((this: IDBTransaction, ev: Event) => unknown) | null,
-          objectStore(storeName: string) {
-            const schema = stores.get(storeName);
-            if (!schema) {
-              throw new Error(`Missing object store: ${storeName}`);
-            }
-            scheduleComplete();
-            return {
-              get(key: IDBValidKey) {
-                return makeRequest(() => {
-                  const val = schema.records.get(serializeKey(key));
-                  return val === undefined ? undefined : structuredClone(val);
-                });
-              },
-              getAll() {
-                return makeRequest(() =>
-                  Array.from(schema.records.values(), (val) => structuredClone(val))
-                );
-              },
-              put(value: unknown) {
-                const key = extractKey(value, schema.keyPath);
-                schema.records.set(serializeKey(key), structuredClone(value));
-                return makeRequest(() => key as IDBValidKey);
-              },
-              delete(key: IDBValidKey) {
-                schema.records.delete(serializeKey(key));
-                return makeRequest(() => undefined);
-              },
-              clear() {
-                schema.records.clear();
-                return makeRequest(() => undefined);
-              },
-              index(indexName: string) {
-                const idxKeyPath = schema.indexes.get(indexName);
-                if (!idxKeyPath) {
-                  throw new Error(`Missing index ${indexName} on ${storeName}`);
-                }
-                return {
-                  getAll(query?: IDBValidKey | IDBKeyRange) {
-                    return makeRequest(() => {
-                      const expected = query === undefined ? null : serializeKey(query);
-                      const matches: unknown[] = [];
-                      for (const value of schema.records.values()) {
-                        if (
-                          expected === null ||
-                          serializeKey(extractKey(value, idxKeyPath)) === expected
-                        ) {
-                          matches.push(structuredClone(value));
-                        }
-                      }
-                      return matches;
-                    });
-                  },
-                };
-              },
-            } as unknown as IDBObjectStore;
-          },
-        } as unknown as IDBTransaction;
-
-        function scheduleComplete(): void {
-          if (scheduled) return;
-          scheduled = true;
-          setImmediate(() => {
-            completed = true;
-            oncompleteHandler?.call(tx, new Event('complete'));
-          });
-        }
-
-        scheduleComplete();
-        return tx;
-      },
-      close() {
-        // no-op for in-memory shim
-      },
-    } as unknown as IDBDatabase;
-    return db;
-  }
-
-  return {
-    open(name: string) {
-      const req = {
-        result: undefined as unknown as IDBDatabase,
-        error: null as DOMException | null,
-        onupgradeneeded: null as ((this: IDBOpenDBRequest, ev: IDBVersionChangeEvent) => unknown) | null,
-        onsuccess: null as ((this: IDBOpenDBRequest, ev: Event) => unknown) | null,
-        onerror: null as ((this: IDBOpenDBRequest, ev: Event) => unknown) | null,
-      } as unknown as IDBOpenDBRequest;
-
-      queueMicrotask(() => {
-        let stores = databases.get(name);
-        const isNew = !stores;
-        if (!stores) {
-          stores = new Map();
-          databases.set(name, stores);
-        }
-        const db = makeDatabase(name, stores);
-        (req as { result: IDBDatabase }).result = db;
-        if (isNew) {
-          req.onupgradeneeded?.call(req, new Event('upgradeneeded') as IDBVersionChangeEvent);
-        }
-        req.onsuccess?.call(req, new Event('success'));
-      });
-      return req;
-    },
-    deleteDatabase(name: string) {
-      const req = {
-        result: undefined,
-        error: null as DOMException | null,
-        onsuccess: null as ((this: IDBOpenDBRequest, ev: Event) => unknown) | null,
-        onerror: null as ((this: IDBOpenDBRequest, ev: Event) => unknown) | null,
-        onblocked: null as ((this: IDBOpenDBRequest, ev: IDBVersionChangeEvent) => unknown) | null,
-      } as unknown as IDBOpenDBRequest;
-
-      queueMicrotask(() => {
-        databases.delete(name);
-        req.onsuccess?.call(req, new Event('success'));
-      });
-      return req;
-    },
-  } as unknown as IDBFactory;
-}
 
 function collectClientSourceFiles(dir: string): string[] {
   const results: string[] = [];
@@ -284,13 +82,6 @@ const DEMO_INTERCEPTED_BINARY_ROUTES = new Set([
   'GET /api/items/download/:param',
 ]);
 
-function materializeRoutePath(pattern: string): string {
-  return pattern
-    .replace('/:accountId', '/demo-acc-1')
-    .replace('/:id', '/1')
-    .replace('/:param', '/1');
-}
-
 function assertKeySuperset(
   actual: Record<string, unknown>,
   expectedKeys: readonly string[],
@@ -304,6 +95,7 @@ function assertKeySuperset(
 
 describe('S3-2 demo-vs-server route and payload parity', () => {
   let env: ServerTestEnv;
+  let fakeDrive: FakeDriveServer;
   let serverApp: ReturnType<ServerTestEnv['createApp']>;
   let demoFetch: typeof fetch;
   let previousIndexedDb: IDBFactory | undefined;
@@ -314,7 +106,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     previousIndexedDb = globalThis.indexedDB;
     previousBroadcastChannel = globalThis.BroadcastChannel;
     Object.defineProperty(globalThis, 'indexedDB', {
-      value: createMemoryIndexedDb(),
+      value: new IDBFactory(),
       configurable: true,
       writable: true,
     });
@@ -324,7 +116,8 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       writable: true,
     });
 
-    env = await createServerTestEnv();
+    fakeDrive = await startFakeDriveServer();
+    env = await createServerTestEnv({ env: { TSUBASA_DRIVE_ENDPOINT: fakeDrive.url, TSUBASA_DRIVE_RETRY_SCALE: '0.01' } });
     const driveDebugMod = await import('../../src/server/drive/debugState.js');
     resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
     assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
@@ -418,9 +211,35 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     ]).run();
   }
 
+  async function authorizeServerFixture(): Promise<void> {
+    const { authPool } = await import('../../src/server/drive/core/auth.js');
+    fakeDrive.reset();
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    fs.mkdirSync(oauthDir, { recursive: true });
+    for (const name of fs.readdirSync(oauthDir)) fs.unlinkSync(path.join(oauthDir, name));
+    for (const [id, email] of [['acc-1', 'alpha@example.com'], ['acc-2', 'beta@example.com']]) {
+      const handle = fakeDrive.addAccount({ accountId: id, email, quotaLimitBytes: 15_000_000_000 });
+      fakeDrive.seedFolder(email, { id: handle.rootFolderId, name: '_Tsubasa~ Pool main', parents: ['root'] });
+      fs.writeFileSync(path.join(oauthDir, `${id}.json`), JSON.stringify({ installed: {
+        client_id: handle.clientId, client_secret: handle.clientSecret, redirect_uris: ['http://localhost/api/auth/callback'],
+      } }));
+      fs.writeFileSync(path.join(oauthDir, `${id}.tokens.json`), JSON.stringify({
+        access_token: handle.accessToken, refresh_token: handle.refreshToken, expiry_date: Date.now() + 3_600_000,
+      }));
+      env.sqlite.prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?').run(handle.rootFolderId, id);
+      if (id === 'acc-1') {
+        for (const [driveId, name, size] of [['drv-1', 'dup.txt', 1024], ['drv-2', 'dup.txt', 2048]] as const) {
+          fakeDrive.seedFile(email, { id: driveId, name, parents: [handle.rootFolderId], content: Buffer.alloc(size) });
+        }
+      }
+    }
+    authPool.scan();
+  }
+
   after(async () => {
     resetDriveRuntimeStateForTests?.();
     await env?.cleanup();
+    await fakeDrive?.close();
     if (previousIndexedDb === undefined) {
       delete (globalThis as { indexedDB?: IDBFactory }).indexedDB;
     } else {
@@ -441,36 +260,278 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     }
   });
 
-  it('handles every non-binary /api/* route invoked by src/client without 404 Unhandled demo endpoint', async () => {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-    const clientRoot = path.join(repoRoot, 'src', 'client');
-    const routes = extractClientApiRoutes(clientRoot);
-    assert.ok(routes.length >= 35, `Expected at least 35 client API routes, found ${routes.length}`);
-
-    for (const route of routes) {
-      const key = `${route.method} ${route.pattern}`;
-      if (DEMO_INTERCEPTED_BINARY_ROUTES.has(key)) {
-        continue;
-      }
-
-      const url = materializeRoutePath(route.pattern);
-      const res = await demoFetch(url, {
-        method: route.method,
-        ...(route.method === 'POST' || route.method === 'PATCH'
-          ? {
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({}),
-            }
-          : {}),
-      });
-
-      const bodyText = await res.text();
-      assert.ok(
-        !(res.status === 404 && bodyText.includes('Unhandled demo endpoint')),
-        `Demo transport returned unhandled 404 for client route ${key} (${url}): ${bodyText}`
-      );
-    }
+  it('rejects aborted mutations without persisting writes and permits later transactions', async () => {
+    await resetDemoState();
+    const before = await loadDemoState();
+    const original = before.pools[0];
+    assert.ok(original);
+    await assert.rejects(
+      runStoreMutation(['pools'], (tx) => {
+        tx.objectStore('pools').put({ ...original, name: 'Aborted rename' });
+        tx.abort();
+      }),
+      /IndexedDB transaction (?:aborted|failed)/
+    );
+    assert.deepEqual((await loadDemoState()).pools, before.pools);
+    await runStoreMutation(['pools'], (tx) => {
+      tx.objectStore('pools').put({ ...original, name: 'Committed rename' });
+    });
+    assert.equal((await loadDemoState()).pools.find((pool) => pool.id === original.id)?.name, 'Committed rename');
   });
+
+  const pairedScenarioRoutes = new Set([
+    'GET /api/pools', 'POST /api/pools', 'PATCH /api/pools/:id', 'DELETE /api/pools/:id',
+    'GET /api/storage/overview', 'POST /api/storage/placement/batch',
+    'GET /api/folders', 'POST /api/folders', 'DELETE /api/folders', 'GET /api/files',
+    'POST /api/items/move', 'POST /api/files/:id/trash', 'POST /api/files/:id/restore',
+    'DELETE /api/files/:id/permanent', 'GET /api/trash',
+    'POST /api/share/inspect', 'POST /api/share/validate', 'GET /api/share/links',
+  ]);
+
+  interface DemoFixtureContext {
+    accountId: string;
+    fileId: string;
+    folderId: string;
+    targetFolderPath: string;
+    emptyAccountId: string;
+  }
+
+  interface RouteFixture {
+    route: string;
+    serverPath: string;
+    demoPath?: (context: DemoFixtureContext) => string;
+    serverBody?: Record<string, unknown>;
+    demoBody?: (context: DemoFixtureContext) => Record<string, unknown>;
+    status?: number;
+    exception?: { reason: string; keys: [string, ...string[]] };
+  }
+
+  const routeFixtures: RouteFixture[] = [
+    {
+      route: 'GET /api/accounts/pool',
+      serverPath: '/api/accounts/pool?poolId=1'
+    },
+    {
+      route: 'GET /api/accounts/auth-url/:id',
+      serverPath: '/api/accounts/auth-url/acc-1',
+      demoPath: ({ accountId }) => `/api/accounts/auth-url/${accountId}`
+    },
+    ...['disable', 'enable'].map((action) => ({
+      route: `POST /api/accounts/:id/${action}`,
+      serverPath: `/api/accounts/acc-1/${action}`,
+      demoPath: ({ accountId }: DemoFixtureContext) => `/api/accounts/${accountId}/${action}`
+    })),
+    {
+      route: 'POST /api/accounts/:id/pool',
+      serverPath: '/api/accounts/acc-2/pool',
+      demoPath: ({ emptyAccountId }) => `/api/accounts/${emptyAccountId}/pool`,
+      serverBody: { poolId: 1 },
+    },
+    {
+      route: 'POST /api/accounts/hydrate/:id',
+      serverPath: '/api/accounts/hydrate/acc-1',
+      demoPath: ({ accountId }) => `/api/accounts/hydrate/${accountId}`,
+      exception: {
+        reason: 'Demo hydration preserves seeded personas and returns their identity without a live Drive profile',
+        keys: ['accountId', 'email', 'poolId']
+      },
+    },
+    {
+      route: 'POST /api/accounts/oauth/import',
+      serverPath: '/api/accounts/oauth/import',
+      serverBody: {
+        filename: 'parity.json',
+        content: JSON.stringify({
+          installed: {
+            client_id: 'parity-client',
+            client_secret: 'parity-secret',
+            redirect_uris: ['http://localhost/api/auth/callback'],
+          },
+        }),
+        poolId: 1,
+      },
+      status: 201
+    },
+    {
+      route: 'DELETE /api/accounts/:id',
+      serverPath: '/api/accounts/acc-2?wait=true',
+      demoPath: ({ emptyAccountId }) => `/api/accounts/${emptyAccountId}`,
+      exception: {
+        reason: 'Demo removes an empty account synchronously without transfer job bookkeeping',
+        keys: ['sourceAccountId', 'filesMoved', 'bytesMoved', 'transfers', 'removed', 'queued', 'jobId']
+      },
+    },
+    {
+      route: 'POST /api/items/copy',
+      serverPath: '/api/items/copy',
+      serverBody: {
+        poolId: 1,
+        items: [{ kind: 'folder', id: '1:/Docs' }],
+        targetFolderPath: '/Target',
+      },
+      demoBody: ({ folderId, targetFolderPath }) => ({
+        poolId: 1,
+        items: [{ kind: 'folder', id: folderId }],
+        targetFolderPath,
+      }),
+    },
+    {
+      route: 'POST /api/items/rename',
+      serverPath: '/api/items/rename',
+      serverBody: {
+        poolId: 1, kind: 'file', id: 'srv-file-1', name: 'renamed.txt'
+      },
+      demoBody: ({ fileId }) => ({ poolId: 1, kind: 'file', id: fileId, name: 'renamed.txt' })
+    },
+    {
+      route: 'DELETE /api/trash/empty',
+      serverPath: '/api/trash/empty?poolId=1'
+    },
+    {
+      route: 'POST /api/instance/claim',
+      serverPath: '/api/instance/claim',
+      serverBody: { instanceId: 'parity-browser', ownerKind: 'browser' },
+      exception: {
+        reason: 'Demo has no OAuth callback generation or cross-process authentication event delivery',
+        keys: ['acquired', 'ownerKind', 'leaseTtlMs']
+      },
+    },
+    {
+      route: 'POST /api/instance/heartbeat',
+      serverPath: '/api/instance/heartbeat',
+      serverBody: { instanceId: 'parity-browser', ownerKind: 'browser' },
+      exception: {
+        reason: 'Demo has no OAuth callback generation or cross-process authentication event delivery',
+        keys: ['active', 'ownerKind', 'leaseTtlMs']
+      },
+    },
+    {
+      route: 'POST /api/instance/release',
+      serverPath: '/api/instance/release',
+      serverBody: { instanceId: 'parity-browser' },
+    },
+    {
+      route: 'POST /api/sync/:id',
+      serverPath: '/api/sync/acc-1',
+      demoPath: ({ accountId }) => `/api/sync/${accountId}`,
+      exception: {
+        reason: 'Demo sync returns a simulated change count without running Drive change reconciliation',
+        keys: ['accountId', 'changes']
+      },
+    },
+    {
+      route: 'POST /api/sync/all',
+      serverPath: '/api/sync/all?poolId=1'
+    },
+    {
+      route: 'POST /api/sync/rebalance/auto/:accountId',
+      serverPath: '/api/sync/rebalance/auto/acc-1',
+      demoPath: ({ accountId }) => `/api/sync/rebalance/auto/${accountId}`
+    },
+    {
+      route: 'GET /api/sync/external-changes/:accountId',
+      serverPath: '/api/sync/external-changes/acc-1',
+      demoPath: ({ accountId }) => `/api/sync/external-changes/${accountId}`
+    },
+    ...['accept', 'accept-all', 'eject-all', 'conflict', 'conflicts-batch', 'move-to-root', 'remove-missing'].map((action) => ({
+      route: `POST /api/sync/resolve/${action}`,
+      serverPath: `/api/sync/resolve/${action}`,
+      serverBody: {
+        accountId: 'share-account',
+        driveFileId: 'external-drive-file',
+        resolution: 'keep_both',
+        targetVirtualPath: '/external.txt',
+        items: [{ driveFileId: 'external-drive-file', virtualPath: '/external.txt', sizeBytes: 1 }],
+      },
+      status: 403,
+    })),
+    {
+      route: 'POST /api/pools/:id/clear-share',
+      serverPath: '/api/pools/1000000/clear-share'
+    },
+    {
+      route: 'POST /api/share/execute',
+      serverPath: '/api/share/execute',
+      serverBody: {
+        sourcePoolId: 1000000, items: [{ kind: 'file', id: 'share-file' }], selectedAccountIds: []
+      },
+      status: 403
+    },
+  ];
+
+  it('requires an explicit paired fixture or binary exception for every discovered client route', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const routes = extractClientApiRoutes(path.join(repoRoot, 'src', 'client'));
+    assert.ok(routes.length >= 35);
+    const covered = new Set([...pairedScenarioRoutes, ...routeFixtures.map((fixture) => fixture.route), 'POST /api/sync/rebalance/batch/stream', ...DEMO_INTERCEPTED_BINARY_ROUTES]);
+    assert.deepEqual(routes.map((route) => `${route.method} ${route.pattern}`).filter((route) => !covered.has(route)), []);
+    assert.equal(new Set(routeFixtures.map((fixture) => fixture.route)).size, routeFixtures.length);
+    for (const fixture of routeFixtures) assert.equal(pairedScenarioRoutes.has(fixture.route), false, fixture.route);
+  });
+
+  for (const fixture of routeFixtures) {
+    it(`checks real server parity for ${fixture.route}`, async () => {
+      await seedServerParityFixture();
+      await authorizeServerFixture();
+      await resetDemoState();
+      const state = await loadDemoState();
+      const demoFile = state.files.find((file) => file.poolId === 1 && !file.isTrashed);
+      assert.ok(demoFile);
+      const demoAccount = state.accounts.find((account) => account.id === demoFile.accountId);
+      const sourceFolder = state.folders.find((folder) => folder.id === demoFile.folderId);
+      const targetFolder = state.folders.find((folder) => folder.poolId === 1 && folder.virtualPath !== sourceFolder?.virtualPath && !folder.virtualPath.startsWith(`${sourceFolder?.virtualPath}/`));
+      assert.ok(demoAccount && sourceFolder && targetFolder);
+      const context: DemoFixtureContext = {
+        accountId: demoAccount.id,
+        fileId: demoFile.id,
+        folderId: sourceFolder.id,
+        targetFolderPath: targetFolder.virtualPath,
+        emptyAccountId: 'empty-account',
+      };
+      env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name, is_share_pool) VALUES (1000000, 'Share Pool', 'share', '_Tsubasa~ Pool share', 1)").run();
+      env.sqlite.prepare("INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, sync_state) VALUES ('share-account', 'share@example.com', 'Share', 1000000, 15000000000, 0, 'idle')").run();
+      await runStoreMutation(['pools', 'accounts'], (tx) => {
+        tx.objectStore('pools').put({ ...state.pools[0], id: 1000000, slug: 'share', isSharePool: true });
+        tx.objectStore('accounts').put({ ...demoAccount, id: 'share-account', poolId: 1000000 });
+        tx.objectStore('accounts').put({ ...demoAccount, id: 'empty-account', poolId: 1 });
+      });
+      const method = fixture.route.split(' ')[0];
+      const makeInit = (body: Record<string, unknown> | undefined): RequestInit => ({ method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) } : {}) });
+      if (fixture.route === 'POST /api/instance/heartbeat' || fixture.route === 'POST /api/instance/release') {
+        const claim = await serverApp.request('/api/instance/claim', makeInit({ instanceId: 'parity-browser', ownerKind: 'browser' }));
+        assert.equal(claim.status, 200);
+      }
+      if (fixture.route.endsWith('/enable')) {
+        const responses = await Promise.all([
+          serverApp.request('/api/accounts/acc-1/disable', makeInit(undefined)),
+          demoFetch(`/api/accounts/${context.accountId}/disable`, makeInit(undefined)),
+        ]);
+        for (const response of responses) assert.equal(response.status, 200);
+      }
+      const demoBody = fixture.demoBody?.(context) ?? fixture.serverBody;
+      const [serverResponse, demoResponse] = await Promise.all([
+        serverApp.request(fixture.serverPath, makeInit(fixture.serverBody)),
+        demoFetch(fixture.demoPath?.(context) ?? fixture.serverPath, makeInit(demoBody)),
+      ]);
+      assert.equal(serverResponse.status, fixture.status ?? 200, `server ${fixture.route}: ${await serverResponse.clone().text()}`);
+      assert.equal(demoResponse.status, serverResponse.status, `demo ${fixture.route}: ${await demoResponse.clone().text()}`);
+      const serverBody = await serverResponse.json() as Record<string, unknown>;
+      const actual = await demoResponse.json() as Record<string, unknown>;
+      if (fixture.exception) {
+        assert.ok(fixture.exception.reason.length > 0);
+        assertKeySuperset(actual, fixture.exception.keys, fixture.route);
+        assertKeySuperset(serverBody, fixture.exception.keys.filter((key) => key !== 'changes'), `server ${fixture.route}`);
+      } else {
+        assertKeySuperset(actual, Object.keys(serverBody), fixture.route);
+      }
+      if (fixture.status === 403) assert.equal(actual.code, serverBody.code, fixture.route);
+      if (fixture.route.endsWith('/disable') || fixture.route.endsWith('/enable')) {
+        const disabled = fixture.route.endsWith('/disable');
+        assert.equal((await loadDemoState()).accounts.find((account) => account.id === context.accountId)?.isDisabled, disabled);
+        assert.equal((env.sqlite.prepare('SELECT is_disabled FROM accounts WHERE id = ?').get('acc-1') as { is_disabled: number }).is_disabled, disabled ? 1 : 0);
+      }
+    });
+  }
 
   it('matches server SHARE_POOL_SLUG constant', async () => {
     const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(
@@ -483,11 +544,11 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     await seedServerParityFixture();
     await resetDemoState();
 
-    // 1. Pools GET / POST / PATCH / DELETE
     const [srvPoolsRes, demoPoolsRes] = await Promise.all([
       serverApp.request('/api/pools'),
       demoFetch('/api/pools'),
     ]);
+    assert.equal(srvPoolsRes.status, 200);
     assert.equal(demoPoolsRes.status, srvPoolsRes.status);
     const srvPools = (await srvPoolsRes.json()) as { pools: Array<Record<string, unknown>> };
     const demoPools = (await demoPoolsRes.json()) as { pools: Array<Record<string, unknown>> };
@@ -510,6 +571,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: JSON.stringify({ name: 'Parity Pool' }),
       }),
     ]);
+    assert.equal(srvCreatePoolRes.status, 201);
     assert.equal(demoCreatePoolRes.status, srvCreatePoolRes.status);
     const srvCreatedPool = (await srvCreatePoolRes.json()) as { id: number } & Record<string, unknown>;
     const demoCreatedPool = (await demoCreatePoolRes.json()) as { id: number } & Record<string, unknown>;
@@ -527,6 +589,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: JSON.stringify({ name: 'Parity Pool Renamed' }),
       }),
     ]);
+    assert.equal(srvPatchPoolRes.status, 200);
     assert.equal(demoPatchPoolRes.status, srvPatchPoolRes.status);
     assertKeySuperset(
       (await demoPatchPoolRes.json()) as Record<string, unknown>,
@@ -538,6 +601,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request(`/api/pools/${srvCreatedPool.id}`, { method: 'DELETE' }),
       demoFetch(`/api/pools/${demoCreatedPool.id}`, { method: 'DELETE' }),
     ]);
+    assert.equal(srvDeletePoolRes.status, 200);
     assert.equal(demoDeletePoolRes.status, srvDeletePoolRes.status);
     assertKeySuperset(
       (await demoDeletePoolRes.json()) as Record<string, unknown>,
@@ -545,11 +609,11 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'DELETE /api/pools/:id'
     );
 
-    // 2. Storage overview + placement batch
     const [srvStorageRes, demoStorageRes] = await Promise.all([
       serverApp.request('/api/storage/overview?poolId=1'),
       demoFetch('/api/storage/overview?poolId=1'),
     ]);
+    assert.equal(srvStorageRes.status, 200);
     assert.equal(demoStorageRes.status, srvStorageRes.status);
     const srvStorage = (await srvStorageRes.json()) as Record<string, unknown>;
     const demoStorage = (await demoStorageRes.json()) as Record<string, unknown>;
@@ -571,6 +635,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: placementPayload,
       }),
     ]);
+    assert.equal(srvPlaceRes.status, 200);
     assert.equal(demoPlaceRes.status, srvPlaceRes.status);
     assertKeySuperset(
       (await demoPlaceRes.json()) as Record<string, unknown>,
@@ -578,11 +643,11 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'POST /api/storage/placement/batch'
     );
 
-    // 3. Folders GET / POST / DELETE & Files GET
     const [srvFoldersRes, demoFoldersRes] = await Promise.all([
       serverApp.request('/api/folders?poolId=1'),
       demoFetch('/api/folders?poolId=1'),
     ]);
+    assert.equal(srvFoldersRes.status, 200);
     assert.equal(demoFoldersRes.status, srvFoldersRes.status);
     assertKeySuperset(
       (await demoFoldersRes.json()) as Record<string, unknown>,
@@ -603,6 +668,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: folderBody,
       }),
     ]);
+    assert.equal(srvCreateFolderRes.status, 201);
     assert.equal(demoCreateFolderRes.status, srvCreateFolderRes.status);
     assertKeySuperset(
       (await demoCreateFolderRes.json()) as Record<string, unknown>,
@@ -614,6 +680,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/folders?poolId=1&virtualPath=%2FParityFolder', { method: 'DELETE' }),
       demoFetch('/api/folders?poolId=1&virtualPath=%2FParityFolder', { method: 'DELETE' }),
     ]);
+    assert.equal(srvDelFolderRes.status, 200);
     assert.equal(demoDelFolderRes.status, srvDelFolderRes.status);
     assertKeySuperset(
       (await demoDelFolderRes.json()) as Record<string, unknown>,
@@ -625,18 +692,17 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/files?poolId=1&path=/'),
       demoFetch('/api/files?poolId=1&path=/'),
     ]);
+    assert.equal(srvFilesRes.status, 200);
     assert.equal(demoFilesRes.status, srvFilesRes.status);
     const srvFiles = (await srvFilesRes.json()) as { files: Array<Record<string, unknown>> };
     const demoFiles = (await demoFilesRes.json()) as { files: Array<Record<string, unknown>> };
     assertKeySuperset(demoFiles, Object.keys(srvFiles), 'GET /api/files');
 
-    // 4. Move conflict 409 parity
     const demoTargetFile = demoFiles.files.find(
       (f) => typeof f.virtualPath === 'string' && f.virtualPath.startsWith('/Documents/')
     );
     assert.ok(demoTargetFile, 'Expected seeded file under /Documents in demo pool 1');
 
-    // Create a copy of demoTargetFile in /Projects so moving it back to /Documents conflicts
     await demoFetch('/api/items/copy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -683,7 +749,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assertKeySuperset(demoConflictBody, Object.keys(srvConflictBody), 'POST /api/items/move 409');
     assert.equal(demoConflictBody.code, 'MOVE_CONFLICT');
 
-    // 5. Trash -> List -> Restore -> Permanent Purge
     const clientFileKeys = [
       'id',
       'poolId',
@@ -703,6 +768,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/files/srv-file-1/trash', { method: 'POST' }),
       demoFetch(`/api/files/${encodeURIComponent(copiedFile.id)}/trash`, { method: 'POST' }),
     ]);
+    assert.equal(srvTrashRes.status, 200);
     assert.equal(demoTrashRes.status, srvTrashRes.status);
     assertKeySuperset(
       (await srvTrashRes.json()) as Record<string, unknown>,
@@ -719,6 +785,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/trash?poolId=1'),
       demoFetch('/api/trash?poolId=1'),
     ]);
+    assert.equal(srvListTrashRes.status, 200);
     assert.equal(demoListTrashRes.status, srvListTrashRes.status);
     assertKeySuperset(
       (await demoListTrashRes.json()) as Record<string, unknown>,
@@ -730,6 +797,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/files/srv-file-1/restore', { method: 'POST' }),
       demoFetch(`/api/files/${encodeURIComponent(copiedFile.id)}/restore`, { method: 'POST' }),
     ]);
+    assert.equal(srvRestoreRes.status, 200);
     assert.equal(demoRestoreRes.status, srvRestoreRes.status);
     assertKeySuperset(
       (await srvRestoreRes.json()) as Record<string, unknown>,
@@ -742,7 +810,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'demo POST /api/files/:id/restore'
     );
 
-    // Trash again and purge permanently
     await Promise.all([
       serverApp.request('/api/files/srv-file-1/trash', { method: 'POST' }),
       demoFetch(`/api/files/${encodeURIComponent(copiedFile.id)}/trash`, { method: 'POST' }),
@@ -751,6 +818,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/files/srv-file-1/permanent', { method: 'DELETE' }),
       demoFetch(`/api/files/${encodeURIComponent(copiedFile.id)}/permanent`, { method: 'DELETE' }),
     ]);
+    assert.equal(srvPurgeRes.status, 200);
     assert.equal(demoPurgeRes.status, srvPurgeRes.status);
     assertKeySuperset(
       (await srvPurgeRes.json()) as Record<string, unknown>,
@@ -766,9 +834,9 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
 
   it('streams NDJSON rebalance events and handles share inspect/validate/execute and external changes', async () => {
     await seedServerParityFixture();
+    await authorizeServerFixture();
     await resetDemoState();
 
-    // Rebalance NDJSON stream in demo
     const demoFilesBody = (await (await demoFetch('/api/files?poolId=1&path=/')).json()) as {
       files: Array<{ id: string; accountId: string; sizeBytes: number }>;
     };
@@ -803,14 +871,28 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.match(streamRes.headers.get('content-type') ?? '', /ndjson/i);
     assert.ok(streamRes.body);
 
+    const serverStream = await serverApp.request('/api/sync/rebalance/batch/stream', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIds: ['srv-file-1'], targetAccountId: 'acc-2' }),
+    });
+    assert.equal(serverStream.status, 200);
+    assert.match(serverStream.headers.get('content-type') ?? '', /ndjson/i);
+    assert.ok(serverStream.body);
+    const serverEvents: AccountMoveProgressEvent[] = [];
+    await readNdjsonEvents(serverStream.body, (event) => serverEvents.push(event));
+    assert.deepEqual(serverEvents.map((event) => event.type), ['start', 'file_start', 'file_done', 'complete']);
     const events: AccountMoveProgressEvent[] = [];
     await readNdjsonEvents(streamRes.body, (ev) => events.push(ev));
     assert.equal(events[0]?.type, 'start');
     assert.ok(events.some((e) => e.type === 'file_start'));
     assert.ok(events.some((e) => e.type === 'file_done'));
     assert.equal(events[events.length - 1]?.type, 'complete');
+    assert.deepEqual(events.map((event) => event.type), serverEvents.map((event) => event.type));
+    for (let index = 0; index < serverEvents.length; index++) {
+      assertKeySuperset(events[index] as unknown as Record<string, unknown>, Object.keys(serverEvents[index]), `NDJSON ${serverEvents[index].type}`);
+    }
+    assert.deepEqual(events.at(-1), { type: 'complete', movedCount: 1, failedCount: 0, movedBytes: movableFile.sizeBytes });
 
-    // Share inspect / validate / execute / links (comparing inspect & validate keys against server)
     const shareItem = [{ kind: 'file' as const, id: movableFile.id }];
     const [srvInspectRes, demoInspectRes] = await Promise.all([
       serverApp.request('/api/share/inspect', {
@@ -827,6 +909,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: JSON.stringify({ sourcePoolId: 1, items: shareItem }),
       }),
     ]);
+    assert.equal(srvInspectRes.status, 200);
     assert.equal(demoInspectRes.status, srvInspectRes.status);
     const srvInspectBody = (await srvInspectRes.json()) as Record<string, unknown>;
     const inspectBody = (await demoInspectRes.json()) as {
@@ -854,6 +937,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
         body: JSON.stringify({ sourcePoolId: 1, items: shareItem, selectedAccountIds: [] }),
       }),
     ]);
+    assert.equal(srvInvalidValidateRes.status, 200);
     assert.equal(demoInvalidValidateRes.status, srvInvalidValidateRes.status);
     const srvInvalidValidateBody = (await srvInvalidValidateRes.json()) as Record<string, unknown>;
     const demoInvalidValidateBody = (await demoInvalidValidateRes.json()) as Record<string, unknown>;
@@ -896,6 +980,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverApp.request('/api/share/links'),
       demoFetch(`/api/share/links?poolId=${String(executeBody.sharePoolId)}`),
     ]);
+    assert.equal(srvLinksRes.status, 200);
     assert.equal(demoLinksRes.status, srvLinksRes.status);
     assertKeySuperset(
       (await demoLinksRes.json()) as Record<string, unknown>,
@@ -903,7 +988,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'GET /api/share/links'
     );
 
-    // External changes report shape
     const extRes = await demoFetch(
       `/api/sync/external-changes/${encodeURIComponent(targetAccount.id)}`
     );
@@ -966,7 +1050,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       });
     });
 
-    // V5: eject-all removes only classified unindexed/modified items and leaves classified conflicts intact
     const ejectRes = await demoFetch('/api/sync/resolve/eject-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -990,7 +1073,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'V5: classified conflict must survive eject-all'
     );
 
-    // V1: replacedDriveFileId mismatch must return 409 ITEM_EXISTS even when expectedTarget is omitted and never strip item
     const mismatchRes = await demoFetch('/api/sync/resolve/conflict', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1014,7 +1096,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'V1: 409 conflict mismatch must not strip discrepancy entry'
     );
 
-    // V1: valid replace_existing returns replacedDriveFileId and updates both accounts' quota
     const replaceRes = await demoFetch('/api/sync/resolve/conflict', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1049,7 +1130,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       1
     );
 
-    // V1: unindexed item no longer colliding must still enforce stale expectedTarget 409 and index on keep_both with (copy) naming
     const discNow = stateAfterReplace.discrepancies.find((d) => d.accountId === acc4.id)!;
     await runStoreMutation(['discrepancies'], (tx) => {
       tx.objectStore('discrepancies').put({
@@ -1125,7 +1205,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       Math.min(acc4After.quotaLimitBytes, acc4After.quotaUsedBytes + uncollidedBytes)
     );
 
-    // V1: batch conflict resolution validates missing account upfront and returns virtualPath on keep_both
     const missingBatchRes = await demoFetch('/api/sync/resolve/conflicts-batch', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1216,7 +1295,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const acc1Files = state.files.filter((f) => f.poolId === 1 && !f.isTrashed && f.accountId === 'demo-acc-1');
     assert.ok(acc1Files.length >= 2, 'Expected at least 2 active files on demo-acc-1');
 
-    // Concurrent prepareDemoRebalanceBatch must serialize via write lock so the second caller gets 409 ACCOUNT_BUSY
     const controllerA = new AbortController();
     const controllerB = new AbortController();
     const [resA, resB] = await Promise.all([
@@ -1243,7 +1321,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const loserBody = (await loserRes.json()) as { code?: string };
     assert.equal(loserBody.code, 'ACCOUNT_BUSY');
 
-    // Cancel the winning stream via AbortSignal and verify accounts are released for subsequent rebalances
     winnerController.abort();
     await winnerRes.body?.cancel();
     await new Promise((resolve) => setTimeout(resolve, 40));
@@ -1255,7 +1332,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     });
     assert.equal(followUpRes.status, 200, 'Account lock must be released after stream abort/cancel');
 
-    // Reset during in-flight upload must abort cleanly without writing stale data into fresh DB
     await resetDemoState();
     const uploadPromise = runDemoUpload({
       poolId: 1,
@@ -1281,7 +1357,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
   it('enforces V4 atomic folder move staging and ancestor-file collision checks across move, copy, createFolder, upload, and restore', async () => {
     await resetDemoState();
 
-    // Stage a folder move where file 1 is clean and file 2 collides with an existing destination folder
     const uploadA = await runDemoUpload({
       poolId: 1,
       virtualPath: '/StageSrc/a-clean.txt',
@@ -1335,7 +1410,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'V4: failed folder move must not leak child file to destination'
     );
 
-    // Ancestor-file collision guard across all 5 entry points
     const blockerUpload = await runDemoUpload({
       poolId: 1,
       virtualPath: '/blocker-file',
@@ -1387,7 +1461,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     });
     assert.equal(uploadUnderFileRes.ok, false);
 
-    // Trash a file in /restore-dir, remove /restore-dir, place a file at /restore-dir, then attempt restore
     const restoreSetup = await runDemoUpload({
       poolId: 1,
       virtualPath: '/restore-dir/nested.txt',
@@ -1486,7 +1559,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.equal(plan.decisionByInputIndex[2]?.accountId, 'cand-small');
     assert.equal(plan.decisionByInputIndex[2]?.sizeBytes, 1_500);
 
-    // End-to-end handleRemoveAccount with active + trashed files sharing the exact same virtualPath
     const nowIso = new Date().toISOString();
     await runStoreMutation(['files'], (tx) => {
       tx.objectStore('files').put({
@@ -1535,7 +1607,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
   it('enforces V7 copy counter numbering, upload validation, folder collision, keep_both numbering, and replace size credit', async () => {
     await resetDemoState();
 
-    // allocateUniquePath copy sequence must be base -> (copy) -> (copy 2) -> (copy 3)
     const taken = new Set<string>(['/doc.txt']);
     const firstCopy = allocateUniquePath({
       targetDir: '/',
@@ -1555,7 +1626,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     });
     assert.equal(secondCopy, '/doc (copy 2).txt');
 
-    // runDemoUpload validates path segments
     const invalidSeg = await runDemoUpload({
       poolId: 1,
       virtualPath: '/Documents/../escape.txt',
@@ -1565,7 +1635,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     });
     assert.equal(invalidSeg.ok, false);
 
-    // runDemoUpload rejects file-vs-folder collision in reject & replace modes, and uses (1) in keep_both
     const folderReject = await runDemoUpload({
       poolId: 1,
       virtualPath: '/Documents',
@@ -1598,7 +1667,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'V7: upload keep_both must start at (1) matching allocateKeepBothUploadPath'
     );
 
-    // Pre-flight replace credit: tighten demo-acc-5 so replacement only fits with replaced file credit
     const targetFile = stateAfterKeepBoth.files.find((f) => f.accountId === 'demo-acc-5' && !f.isTrashed)!;
     const acc5 = stateAfterKeepBoth.accounts.find((a) => a.id === 'demo-acc-5')!;
     const usable = acc5.quotaLimitBytes - SAFETY_BUFFER_BYTES;
@@ -1626,7 +1694,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
   it('verifies V19 shared pathHelpers, BigInt share batch collision, and V18 restore/windowStart boundaries', async () => {
     await resetDemoState();
 
-    // V19 pure helpers
     assert.equal(computeLowestCommonParentDir(['/a/b/c.txt', '/a/b/d/e.txt']), '/a/b');
     assert.equal(computeLowestCommonParentDir(['/x/1.txt', '/y/2.txt']), '/');
     assert.equal(isDescendantPath('/a/b/c', '/a'), true);
@@ -1635,7 +1702,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.deepEqual(splitFileNameExtension('.env'), { stem: '.env', ext: '' });
     assert.match(formatCompactLocalTimestamp(new Date(2026, 11, 21, 8, 5, 9, 7)), /^20261221080509007$/);
 
-    // V18 exact windowStart boundary (<= excluded, > included)
     const nowMs = 1_750_000_000_000;
     const boundaryStats = computeTransferStatsByAccount(
       ['acc-boundary'],
@@ -1659,7 +1725,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     );
     assert.equal(boundaryStats.get('acc-boundary')?.uploadedBytes24h, 3_000);
 
-    // V18 repeated .trashed- suffix stripping on restore
     const nowIso = new Date().toISOString();
     await runStoreMutation(['files'], (tx) => {
       tx.objectStore('files').put({
@@ -1685,7 +1750,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.equal(restoredMulti.virtualPath, '/Documents/report.pdf');
     assert.equal(restoredMulti.name, 'report.pdf');
 
-    // V19 BigInt share batch collision increment (> Number.MAX_SAFE_INTEGER 17-digit timestamp)
     const state = await loadDemoState();
     const targetFile = state.files.find((f) => f.poolId === 1 && !f.isTrashed)!;
     const inspectRes = await demoFetch('/api/share/inspect', {
@@ -1698,7 +1762,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const selectedAccountIds = inspectBody.emptyAccounts.slice(0, 1).map((a) => a.id);
     assert.ok(selectedAccountIds.length === 1);
 
-    // Execute two shares back-to-back and verify 17-digit BigInt-safe distinct batch folder names
     const share1Res = await demoFetch('/api/share/execute', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1712,7 +1775,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const share1 = (await share1Res.json()) as { sharePoolId: number; batchFolderName: string };
     assert.match(share1.batchFolderName, /^\d{17}$/);
 
-    // Occupy the next 200ms of timestamps in shareLinks so generateShareBatchName must increment via BigInt
     const baseMs = Date.now();
     await runStoreMutation(['shareLinks'], (tx) => {
       const store = tx.objectStore('shareLinks');

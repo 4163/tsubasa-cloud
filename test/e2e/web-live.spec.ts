@@ -176,6 +176,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
   let fakeDrive: FakeDriveServer | undefined;
   let env: ServerTestEnv | undefined;
   let server: StartedTsubasaServer | undefined;
+  let buildTsubasaAppProperties: typeof import('../../src/server/drive/core/appProperties.js').buildTsubasaAppProperties;
   let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: (() => void) | undefined;
 
@@ -289,10 +290,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       mimeType: opts.mimeType ?? 'application/octet-stream',
       parents: [opts.account.handle.rootFolderId],
       content: opts.content,
-      appProperties: {
-        tsubasa_virtual_id: opts.id,
-        tsubasa_managed: '1',
-      },
+      appProperties: buildTsubasaAppProperties({ virtualId: opts.id }),
     });
 
     rt.env.sqlite
@@ -340,10 +338,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         },
       });
 
-      const [authMod, driveDebugMod] = await Promise.all([
+      const [authMod, driveDebugMod, appPropertiesMod] = await Promise.all([
         import('../../src/server/drive/core/auth.js'),
         import('../../src/server/drive/debugState.js'),
+        import('../../src/server/drive/core/appProperties.js'),
       ]);
+      buildTsubasaAppProperties = appPropertiesMod.buildTsubasaAppProperties;
       authPool = authMod.authPool;
       resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
 
@@ -608,6 +608,9 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       try {
         await startBtn.click();
         await guard.race(rt.fakeDrive.waitForBarrierHit(barrierId, 10_000));
+        await expect
+          .poll(async () => (await fetchDebugState()).serverCore.inFlightAccountReservations['acc-upload'] ?? 0)
+          .toBeGreaterThan(0);
 
         const cancelBtn = uploadDialog.getByRole('button', { name: 'Cancel upload' });
         await expect(cancelBtn).toBeVisible();
@@ -624,18 +627,34 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           )
           .toBe(true);
 
-        await cancelBtn.click();
+        const [failedRequest] = await guard.race(Promise.all([
+          page.waitForEvent('requestfailed', {
+            predicate: (request) => request.url().includes('/api/files/upload') && request.method() === 'POST',
+            timeout: 10_000,
+          }),
+          cancelBtn.click(),
+        ]));
+        expect(failedRequest.failure()?.errorText).toContain('ERR_ABORTED');
         await expect(uploadDialog.getByText('Cancelled')).toBeVisible();
+        await expect
+          .poll(async () => {
+            const state = await fetchDebugState();
+            return {
+              reservations: Object.keys(state.serverCore.inFlightAccountReservations),
+              uploadPaths: state.drive.inFlightUploadPaths,
+            };
+          })
+          .toEqual({ reservations: [], uploadPaths: [] });
+        const cancelledRows = rt.env.sqlite
+          .prepare('SELECT id FROM files WHERE name = ?')
+          .all('xhr-live.bin');
+        expect(cancelledRows).toHaveLength(0);
 
         const retryBtn = uploadDialog.getByRole('button', { name: /Retry failed \(1\)/ });
         await expect(retryBtn).toBeVisible();
       } finally {
         rt.fakeDrive.releaseBarrier(barrierId);
       }
-
-      await expect
-        .poll(async () => Object.keys((await fetchDebugState()).serverCore.inFlightAccountReservations).length)
-        .toBe(0);
 
       const uploadResponsePromise = watchResponse(
         page,

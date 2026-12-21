@@ -394,9 +394,23 @@ describe('repository database isolation guards', () => {
   it('rejects createServerTestEnv() when cached db/index.ts points outside the new isolated homeDir', async () => {
     const otherTempDir = createTempHomeDir('tsubasa-isolated-mismatch-');
     try {
+      for (const overrides of [
+        {},
+        { TSUBASA_DB_PATH: undefined },
+        { TSUBASA_DB_PATH: path.join(otherTempDir, 'custom.db') },
+        { TSUBASA_DB_PATH: ':memory:' },
+      ]) {
+        await assert.rejects(
+          () => createServerTestEnv({ homeDir: otherTempDir, env: overrides }),
+          /SQLite dbPath .*outside isolated test home/i
+        );
+      }
       await assert.rejects(
-        () => createServerTestEnv({ homeDir: otherTempDir }),
-        /outside isolated test home/i
+        () => createServerTestEnv({
+          homeDir: otherTempDir,
+          env: { TSUBASA_DB_PATH: path.join(otherTempDir, '..', 'outside.db') },
+        }),
+        /TSUBASA_DB_PATH .*outside isolated test home/i
       );
     } finally {
       await removeTempDir(otherTempDir);

@@ -1,36 +1,24 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { expect, test, type Frame, type Page } from '@playwright/test';
-import { terminateChildTree } from '../../scripts/package-win.mjs';
 import { compareDemoDirectories, runSyncDemoCheck } from '../../scripts/sync-demo.mjs';
 import { getPackageRootDir } from '../../src/server/paths.js';
+import { runProcess, stopBuildProcesses } from '../helpers/buildProcesses.js';
+import {
+  buildSiteEnv,
+  HAS_SITE_WORKTREE,
+  SITE_ROOT,
+  SITE_VITE_BIN,
+  startSitePreview,
+  type PreviewHandle,
+} from '../helpers/sitePreview.js';
 import { createTempHomeDir, removeTempDir } from '../helpers/serverTestEnv.js';
 import { attachPageErrorGuards, type PageErrorGuard } from './helpers.js';
 
 const REPO_ROOT = getPackageRootDir();
-const SITE_ROOT = path.join(REPO_ROOT, 'site');
-const HAS_SITE_WORKTREE = fs.existsSync(path.join(SITE_ROOT, 'package.json'));
-const SITE_VITE_BIN = fs.existsSync(path.join(SITE_ROOT, 'node_modules', 'vite', 'bin', 'vite.js'))
-  ? path.join(SITE_ROOT, 'node_modules', 'vite', 'bin', 'vite.js')
-  : path.join(REPO_ROOT, 'node_modules', 'vite', 'bin', 'vite.js');
 const SYNC_DEMO_SCRIPT = path.join(REPO_ROOT, 'scripts', 'sync-demo.mjs');
 const DEMO_IFRAME_SELECTOR = 'iframe[title="Tsubasa~ Cloud interactive demo"]';
 const SITE_THEME_STORAGE_KEY = 'tsubasa-site-theme';
 const DEMO_THEME_STORAGE_KEY = 'tsubasa-demo-theme-choice';
-
-interface CommandResult {
-  exitCode: number | null;
-  signal: NodeJS.Signals | null;
-  stdout: string;
-  stderr: string;
-}
-
-interface PreviewServerHandle {
-  origin: string;
-  close(): Promise<void>;
-}
 
 interface ReadyMessageRecord {
   origin: string;
@@ -68,228 +56,8 @@ interface InstrumentedDemoWindow extends Window {
   __tsubasaThemeSyncMessages?: ThemeSyncMessageRecord[];
 }
 
-const activeChildren = new Set<ChildProcess>();
 let tempOutDir: string | null = null;
-let previewServer: PreviewServerHandle | null = null;
-
-function trackChild(child: ChildProcess): ChildProcess {
-  activeChildren.add(child);
-  child.once('exit', () => {
-    activeChildren.delete(child);
-  });
-  return child;
-}
-
-function buildSanitizedSiteEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^VITE_SITE_ORIGIN$/i.test(key)) {
-      delete env[key];
-    }
-  }
-  return env;
-}
-
-function runProcess(
-  command: string,
-  args: readonly string[],
-  options: {
-    cwd?: string;
-    env?: NodeJS.ProcessEnv;
-    timeoutMs?: number;
-  } = {}
-): Promise<CommandResult> {
-  const timeoutMs = options.timeoutMs ?? 60_000;
-  const child = trackChild(
-    spawn(command, [...args], {
-      cwd: options.cwd ?? REPO_ROOT,
-      env: options.env ?? process.env,
-      shell: false,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-  );
-
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-  child.stdout?.on('data', (chunk: Buffer | string) => {
-    stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  });
-  child.stderr?.on('data', (chunk: Buffer | string) => {
-    stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  });
-
-  return new Promise<CommandResult>((resolve, reject) => {
-    let settled = false;
-
-    const cleanup = () => {
-      clearTimeout(timer);
-      child.off('error', onError);
-      child.off('close', onClose);
-    };
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      void terminateChildTree(child, { timeoutMs: 3_000 }).finally(() => {
-        reject(
-          new Error(
-            `Command timed out after ${timeoutMs}ms: ${command} ${args.join(' ')}\nstdout:\n${Buffer.concat(stdoutChunks).toString('utf8')}\nstderr:\n${Buffer.concat(stderrChunks).toString('utf8')}`
-          )
-        );
-      });
-    }, timeoutMs);
-
-    const onError = (err: Error) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-
-    const onClose = (exitCode: number | null, signal: NodeJS.Signals | null) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve({
-        exitCode,
-        signal,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      });
-    };
-
-    child.once('error', onError);
-    child.once('close', onClose);
-  });
-}
-
-function getFreePort(): Promise<number> {
-  return new Promise<number>((resolve, reject) => {
-    const server = net.createServer();
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      if (!addr || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to allocate free loopback port.')));
-        return;
-      }
-      const { port } = addr;
-      server.close((closeErr) => {
-        if (closeErr) {
-          reject(closeErr);
-          return;
-        }
-        resolve(port);
-      });
-    });
-  });
-}
-
-async function startSitePreview(outDir: string): Promise<PreviewServerHandle> {
-  const port = await getFreePort();
-  const origin = `http://127.0.0.1:${port}`;
-  const child = trackChild(
-    spawn(
-      process.execPath,
-      [
-        SITE_VITE_BIN,
-        'preview',
-        '--outDir',
-        outDir,
-        '--host',
-        '127.0.0.1',
-        '--port',
-        String(port),
-        '--strictPort',
-      ],
-      {
-        cwd: SITE_ROOT,
-        env: buildSanitizedSiteEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-      }
-    )
-  );
-
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-  child.stdout?.on('data', (chunk: Buffer | string) => {
-    stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  });
-  child.stderr?.on('data', (chunk: Buffer | string) => {
-    stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  });
-
-  const deadlineMs = Date.now() + 15_000;
-  try {
-    await new Promise<void>((resolve, reject) => {
-      let settled = false;
-      const finish = (err?: Error) => {
-        if (settled) return;
-        settled = true;
-        child.off('error', onError);
-        child.off('exit', onExit);
-        if (err) {
-          reject(err);
-        } else {
-          resolve();
-        }
-      };
-
-      const onError = (err: Error) => finish(err);
-      const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-        finish(
-          new Error(
-            `vite preview exited early (code=${code}, signal=${signal}).\nstdout:\n${Buffer.concat(stdoutChunks).toString('utf8')}\nstderr:\n${Buffer.concat(stderrChunks).toString('utf8')}`
-          )
-        );
-      };
-
-      child.once('error', onError);
-      child.once('exit', onExit);
-
-      const poll = async () => {
-        while (!settled) {
-          if (Date.now() >= deadlineMs) {
-            finish(
-              new Error(
-                `Timed out waiting for vite preview on ${origin}/.\nstdout:\n${Buffer.concat(stdoutChunks).toString('utf8')}\nstderr:\n${Buffer.concat(stderrChunks).toString('utf8')}`
-              )
-            );
-            return;
-          }
-          try {
-            const res = await fetch(`${origin}/`, {
-              redirect: 'manual',
-              signal: AbortSignal.timeout(1_000),
-            });
-            await res.arrayBuffer();
-            if (res.status >= 200 && res.status < 500) {
-              finish();
-              return;
-            }
-          } catch {
-            await new Promise<void>((r) => setTimeout(r, 100));
-            continue;
-          }
-          await new Promise<void>((r) => setTimeout(r, 100));
-        }
-      };
-
-      void poll();
-    });
-  } catch (err) {
-    await terminateChildTree(child, { timeoutMs: 3_000 });
-    throw err;
-  }
-
-  return {
-    origin,
-    close: async () => {
-      await terminateChildTree(child, { timeoutMs: 3_000 });
-    },
-  };
-}
+let previewServer: PreviewHandle | null = null;
 
 function requirePreviewOrigin(): string {
   if (!previewServer) {
@@ -340,7 +108,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
       [SITE_VITE_BIN, 'build', '--outDir', outDir, '--emptyOutDir'],
       {
         cwd: SITE_ROOT,
-        env: buildSanitizedSiteEnv(),
+        env: buildSiteEnv(),
         timeoutMs: 90_000,
       }
     );
@@ -359,14 +127,15 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
         previewServer = null;
         await handle.close();
       }
-      for (const child of Array.from(activeChildren)) {
-        await terminateChildTree(child, { timeoutMs: 3_000 });
-      }
     } finally {
-      if (tempOutDir) {
-        const dir = tempOutDir;
-        tempOutDir = null;
-        await removeTempDir(dir);
+      try {
+        await stopBuildProcesses();
+      } finally {
+        if (tempOutDir) {
+          const dir = tempOutDir;
+          tempOutDir = null;
+          await removeTempDir(dir);
+        }
       }
     }
   });

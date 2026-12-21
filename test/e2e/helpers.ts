@@ -2,120 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import AxeBuilder from '@axe-core/playwright';
 import type { AxeResults } from 'axe-core';
-import type { ConsoleMessage, Page, Response } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { preview } from 'vite';
 import { getPackageRootDir } from '../../src/server/paths.js';
+import type { PageErrorGuard } from '../../scripts/page-error-guards.mjs';
 
-export interface PageErrorRecord {
-  kind: 'pageerror' | 'console.error' | 'http>=500';
-  message: string;
-  url?: string;
-  status?: number;
-}
-
-export interface AttachPageErrorGuardsOptions {
-  allowedConsoleErrors?: ReadonlyArray<RegExp>;
-  allowedServerErrorUrls?: ReadonlyArray<RegExp>;
-}
-
-export interface PageErrorGuard {
-  readonly errors: readonly PageErrorRecord[];
-  readonly firstError: Promise<never>;
-  race<T>(promise: Promise<T>): Promise<T>;
-  throwIfFailed(): void;
-  assertNoErrors(): void;
-  dispose(): void;
-}
-
-function formatPageErrors(errors: readonly PageErrorRecord[]): string {
-  return `Unexpected page runtime errors (${errors.length}):\n${errors
-    .map((err, idx) => `  ${idx + 1}. [${err.kind}] ${err.message}`)
-    .join('\n')}`;
-}
-
-export function attachPageErrorGuards(
-  page: Page,
-  options: AttachPageErrorGuardsOptions = {}
-): PageErrorGuard {
-  const allowedConsoleErrors = options.allowedConsoleErrors ?? [];
-  const allowedServerErrorUrls = options.allowedServerErrorUrls ?? [];
-  const errors: PageErrorRecord[] = [];
-  let rejectFirstError: ((err: Error) => void) | null = null;
-  let rejected = false;
-
-  const firstError = new Promise<never>((_resolve, reject) => {
-    rejectFirstError = reject;
-  });
-  firstError.catch(() => {});
-
-  const recordError = (entry: PageErrorRecord) => {
-    errors.push(entry);
-    if (!rejected && rejectFirstError) {
-      rejected = true;
-      rejectFirstError(new Error(formatPageErrors(errors)));
-    }
-  };
-
-  const onPageError = (err: Error) => {
-    recordError({
-      kind: 'pageerror',
-      message: err.stack || err.message || String(err),
-    });
-  };
-
-  const onConsole = (msg: ConsoleMessage) => {
-    if (msg.type() !== 'error') return;
-    const text = msg.text();
-    if (allowedConsoleErrors.some((pattern) => pattern.test(text))) {
-      return;
-    }
-    recordError({
-      kind: 'console.error',
-      message: text,
-    });
-  };
-
-  const onResponse = (res: Response) => {
-    const status = res.status();
-    if (status < 500) return;
-    const url = res.url();
-    if (allowedServerErrorUrls.some((pattern) => pattern.test(url))) {
-      return;
-    }
-    recordError({
-      kind: 'http>=500',
-      message: `HTTP ${status} ${url}`,
-      url,
-      status,
-    });
-  };
-
-  page.on('pageerror', onPageError);
-  page.on('console', onConsole);
-  page.on('response', onResponse);
-
-  const throwIfFailed = () => {
-    if (errors.length > 0) {
-      throw new Error(formatPageErrors(errors));
-    }
-  };
-
-  return {
-    errors,
-    firstError,
-    async race<T>(promise: Promise<T>): Promise<T> {
-      throwIfFailed();
-      return Promise.race([promise, firstError]);
-    },
-    throwIfFailed,
-    assertNoErrors: throwIfFailed,
-    dispose() {
-      page.off('pageerror', onPageError);
-      page.off('console', onConsole);
-      page.off('response', onResponse);
-    },
-  };
-}
+export { attachPageErrorGuards, type PageErrorGuard } from '../../scripts/page-error-guards.mjs';
 
 export interface WaitForWorkspaceIdleOptions {
   timeoutMs?: number;

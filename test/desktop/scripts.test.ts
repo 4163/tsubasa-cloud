@@ -37,11 +37,13 @@ import {
   assertIsolatedRunDir,
   buildIsolatedVerifyEnv,
   computeVerifyDbFingerprint,
+  hasDaemonWriterLock,
   isPidAlive as isVerifyPidAlive,
   parseVerifyEnvArgs,
   readRunManifest,
   runVerifyEnvDoctor,
   runVerifyEnvDown,
+  runVerifyEnvUp,
   type VerifyEnvRunManifest,
 } from '../../scripts/verify-env.mjs';
 import { acquireWriterLock } from '../../src/server/lock.js';
@@ -1375,6 +1377,56 @@ describe('U3-V: scripts/verify-env.mjs contract checks', () => {
     assert.match(badErr.error, /Unknown subcommand/i);
   });
 
+  it('rejects existing runs before writing and cleans a failed fresh startup', async () => {
+    const parent = allocTempDir('tsubasa-verify-existing-');
+    const sentinel = path.join(parent, 'daemon-config.json');
+    fs.writeFileSync(sentinel, 'keep');
+    await assert.rejects(runVerifyEnvUp({ runDir: parent, timeoutMs: 0 }), { code: 'EEXIST' });
+    assert.deepEqual(fs.readdirSync(parent), ['daemon-config.json']);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep');
+    const fresh = path.join(parent, 'fresh');
+    await assert.rejects(runVerifyEnvUp({ runDir: fresh, timeoutMs: 0 }), /Timed out/);
+    assert.equal(fs.existsSync(fresh), false);
+    assert.equal(fs.readFileSync(sentinel, 'utf8'), 'keep');
+  });
+
+  it('requires a numeric writer lock held by the daemon', () => {
+    for (const writerLock of [undefined, null, {}, { pid: '12' }, { pid: 13 }]) {
+      assert.equal(hasDaemonWriterLock({ writerLock }, 12), false);
+    }
+    assert.equal(hasDaemonWriterLock({ writerLock: { pid: 12 } }, 12), true);
+  });
+
+  it('leaves copied runs, mismatched paths and unrelated PIDs untouched', async () => {
+    const copy = allocTempDir('tsubasa-verify-copy-');
+    const runDir = path.join(copy, 'owned');
+    const manifest = await runVerifyEnvUp({ runDir, accounts: 0, serveStatic: false });
+    const runTarget = manifest.runJsonPath;
+    const original = JSON.stringify(manifest);
+    try {
+      fs.writeFileSync(path.join(copy, 'run.json'), original);
+      await assert.rejects(runVerifyEnvDown({ runTarget: copy }), /runDir does not match/);
+      for (const key of ['runJsonPath', 'homeDir', 'userDataDir', 'dbPath', 'writerLockPath', 'oauthsDir']) {
+        fs.writeFileSync(runTarget, JSON.stringify({ ...manifest, [key]: copy }));
+        await assert.rejects(runVerifyEnvDown({ runTarget }), new RegExp(`${key} does not match`));
+      }
+      const pids = { daemon: process.pid, server: process.pid, fakeDrive: process.pid };
+      fs.writeFileSync(runTarget, JSON.stringify({ ...manifest, pids }));
+      await assert.rejects(runVerifyEnvDown({ runTarget }), /shutdown authentication/);
+      fs.writeFileSync(runTarget, JSON.stringify({
+        ...manifest,
+        control: { ...manifest.control, shutdownToken: 'wrong' },
+      }));
+      await assert.rejects(runVerifyEnvDown({ runTarget }), /shutdown authentication/);
+      assert.equal(isVerifyPidAlive(manifest.pids.daemon), true);
+      assert.equal(fs.existsSync(manifest.writerLockPath), true);
+    } finally {
+      fs.writeFileSync(runTarget, original);
+      await runVerifyEnvDown({ runTarget });
+    }
+    assert.equal(fs.readFileSync(path.join(copy, 'run.json'), 'utf8'), original);
+  });
+
   it('runs up -> doctor -> down -> idempotent down cleanly without touching repo data/tsubasa.db', async () => {
     const repoDbPath = path.join(REPO_ROOT, 'data', 'tsubasa.db');
     const repoWalPath = `${repoDbPath}-wal`;
@@ -1506,7 +1558,12 @@ describe('U3-V: scripts/verify-env.mjs contract checks', () => {
       'down must not delete a directory whose run.json is corrupt'
     );
 
+    let targets: unknown[] = [];
     const foreignServer = http.createServer((req, res) => {
+      if (req.url === '/json/list') {
+        res.end(JSON.stringify(targets));
+        return;
+      }
       if (req.url === '/api/health') {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(
@@ -1596,6 +1653,16 @@ describe('U3-V: scripts/verify-env.mjs contract checks', () => {
       assert.equal(deadPidResult.ok, false);
       assert.equal(deadPidResult.checks.pidsAlive, false);
       assert.ok(deadPidResult.errors.some((line) => /not alive/i.test(line)));
+      const runTarget = mismatchManifest.runJsonPath;
+      await assert.rejects(runVerifyEnvDown({ runTarget }), /Cannot verify live daemon/);
+      assert.equal(fs.existsSync(runTarget), true);
+      fs.writeFileSync(runTarget, JSON.stringify(mismatchManifest));
+      await assert.rejects(runVerifyEnvDown({ runTarget }), /shutdown authentication/);
+      for (targets of [[], [{ type: 'page', url: 'https://example.org/' }]]) {
+        const result = await runVerifyEnvDoctor({ runTarget, cdpPort: addr.port });
+        assert.equal(result.checks.cdpOk, false);
+        assert.ok(result.errors.some((line) => line.includes('No CDP page')));
+      }
     } finally {
       await new Promise<void>((resolve) => foreignServer.close(() => resolve()));
     }

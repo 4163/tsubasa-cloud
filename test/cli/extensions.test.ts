@@ -12,11 +12,13 @@ import {
 } from '../../src/cli/lib/extensions.js';
 import { CliError, EXIT_CODES } from '../../src/cli/lib/errors.js';
 import { acquireWriterLock } from '../../src/server/lock.js';
+import { isProcessAlive } from '../../src/server/processProbe.js';
 import {
   COMPILED_CLI_PATH,
   assertJsonCliContract,
   runCli,
   spawnCli,
+  withCliTimeout,
 } from '../helpers/cliTestRunner.js';
 import {
   createServerTestEnv,
@@ -74,6 +76,26 @@ async function waitForFile(filePath: string, timeoutMs = 10_000): Promise<void> 
     await new Promise<void>((resolve) => setTimeout(resolve, 25));
   }
   throw new Error(`Timed out waiting for file: ${filePath}`);
+}
+
+async function stopSignalExtension(pidFile: string, waitForClose: () => Promise<unknown>): Promise<void> {
+  try {
+    try {
+      fs.writeFileSync(`${pidFile}.stop`, '');
+    } finally {
+      await waitForClose();
+    }
+  } finally {
+    if (fs.existsSync(pidFile)) {
+      const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+      assert.ok(Number.isSafeInteger(pid) && pid > 0);
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline && isProcessAlive(pid)) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(isProcessAlive(pid), false, `Extension ${pid} did not stop`);
+    }
+  }
 }
 
 function emptyPathEnvOverrides(): Record<string, string | undefined> {
@@ -220,7 +242,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     fs.writeFileSync(outsideExistingFile, 'console.log("escaped");\n', 'utf8');
     const outsideMissingFile = path.join(outsideDir, 'dangling-target.mjs');
 
-    // Valid fixture
     writeExtensionFixture(
       homeDir,
       'good-node',
@@ -233,7 +254,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       { relativePath: 'index.mjs', content: 'process.stdout.write("ok");\n' },
     );
 
-    // 1. ../ path escape
     writeExtensionFixture(homeDir, 'escape-rel', {
       name: 'escape-rel',
       description: 'Relative path escape',
@@ -241,7 +261,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       runtime: 'node',
     });
 
-    // 2. External symlink (existing target)
     const extSymlinkDir = writeExtensionFixture(homeDir, 'escape-symlink', {
       name: 'escape-symlink',
       description: 'External symlink escape',
@@ -253,7 +272,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       path.join(extSymlinkDir, 'link.mjs'),
     );
     if (!createdFileSymlink) {
-      // Fallback for Windows hosts without SeCreateSymbolicLinkPrivilege: directory junction escape.
       fs.symlinkSync(outsideDir, path.join(extSymlinkDir, 'linked'), 'junction');
       fs.writeFileSync(
         path.join(extSymlinkDir, 'manifest.json'),
@@ -267,7 +285,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       );
     }
 
-    // 3. Dangling external symlink (Bug #7)
     const danglingDir = writeExtensionFixture(homeDir, 'dangling-symlink', {
       name: 'dangling-symlink',
       description: 'Dangling external symlink',
@@ -292,7 +309,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       );
     }
 
-    // 4. Reserved name `list` (Bug #6)
     writeExtensionFixture(
       homeDir,
       'list',
@@ -305,7 +321,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       { relativePath: 'index.mjs', content: 'process.stdout.write("should never run");\n' },
     );
 
-    // 5. Missing entry file (Bug #7)
     writeExtensionFixture(homeDir, 'missing-entry', {
       name: 'missing-entry',
       description: 'Entry file missing on disk',
@@ -313,7 +328,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       runtime: 'node',
     });
 
-    // 6. Directory entry (Bug #7)
     const dirEntryExt = writeExtensionFixture(homeDir, 'dir-entry', {
       name: 'dir-entry',
       description: 'Entry points to a directory',
@@ -322,7 +336,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     });
     fs.mkdirSync(path.join(dirEntryExt, 'subdir'), { recursive: true });
 
-    // 7. Future minSchemaVersion
     writeExtensionFixture(
       homeDir,
       'future-schema',
@@ -336,7 +349,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       { relativePath: 'index.mjs', content: 'process.stdout.write("future");\n' },
     );
 
-    // Direct API checks for Bug #6 & Windows drive-prefix containment
     assert.equal(validateExtensionName('list').ok, false);
     assert.throws(
       () => loadExtension(homeDir, 'list'),
@@ -352,7 +364,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       assert.equal(danglingCheck.ok, false);
     }
 
-    // Subprocess `tsubasa ext list --json` still works despite `extensions/list/` existing
     const listRes = await runCli(['ext', 'list', '--json'], { homeDir });
     const { stdoutJson } = assertJsonCliContract(listRes, { expectExitCode: 0 });
     const listObj = asRecord(stdoutJson, 'ext list payload');
@@ -389,7 +400,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.match(invalidByName.get('missing-entry') ?? '', /does not exist/i);
     assert.match(invalidByName.get('dangling-symlink') ?? '', /symlink/i);
 
-    // Direct discoverExtensions parity
     const discovered = discoverExtensions(homeDir, 1);
     assert.deepEqual(
       discovered.extensions.map((ext) => ext.manifest.name),
@@ -397,7 +407,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     );
     assert.equal(discovered.invalid.length, expectedInvalid.length);
 
-    // Attempting to execute each invalid extension exits 2 (VALIDATION_ERROR)
     for (const invalidName of [
       'escape-rel',
       'escape-symlink',
@@ -411,7 +420,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       assert.equal(errorEnvelope?.error.code, 'VALIDATION_ERROR', `for ${invalidName}`);
     }
 
-    // Missing extension exits 6 (NOT_FOUND)
     const notFoundRes = await runCli(['--json', 'ext', 'no-such-ext'], { homeDir });
     const { errorEnvelope: nfEnvelope } = assertJsonCliContract(notFoundRes, {
       expectExitCode: EXIT_CODES.NOT_FOUND,
@@ -439,15 +447,12 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       },
     );
 
-    // process.execPath (`node --version`) exits 0 with `vXX.Y.Z` (not `Python 3.`), proving Bug #8
-    // rejects status-0 non-Python-3 interpreters on every OS (including Windows).
     const rejectedProbe = probePythonInterpreter({
       TSUBASA_PYTHON: process.execPath,
       PATH: '',
     });
     assert.equal(rejectedProbe, null);
 
-    // On POSIX, also verify an explicit fake Python 2.7 script is rejected.
     if (process.platform !== 'win32') {
       const fakePy2 = path.join(homeDir, 'fake-python2');
       fs.writeFileSync(fakePy2, '#!/bin/sh\necho "Python 2.7.18" >&2\nexit 0\n', 'utf8');
@@ -521,7 +526,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
   it('executes exec runtime fixture and reports structured spawn error details on unexecutable entry (Bug #9)', async () => {
     const homeDir = allocTempDir('tsubasa-ext-exec-');
 
-    // Working native exec fixture
     const okDir = writeExtensionFixture(homeDir, 'exec-ok', {
       name: 'exec-ok',
       description: 'Native executable fixture',
@@ -545,7 +549,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.equal(okRes.exitCode, 0, `stderr: ${okRes.stderr}`);
     assert.match(okRes.stdout, /EXEC_FIXTURE_OK/);
 
-    // Failing exec fixture -> structured spawn error details (Bug #9)
     const badDir = writeExtensionFixture(
       homeDir,
       'exec-bad',
@@ -632,7 +635,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       },
     );
 
-    // Auto-discovery against running Split 1 server -> HTTP mode with TSUBASA_API_URL set
     const httpRes = await runCli(['ext', 'catalog-callback'], {
       homeDir: serverEnv.homeDir,
     });
@@ -652,7 +654,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.ok(recordTypes.includes('folders'));
     assert.ok((httpOut.folderPaths as string[]).includes('/ext-callback-dir'));
 
-    // Explicit --local against the same homeDir -> local mode with TSUBASA_API_URL unset
     const localRes = await runCli(['--local', 'ext', 'catalog-callback'], {
       homeDir: serverEnv.homeDir,
     });
@@ -702,41 +703,53 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
         relativePath: 'wait.mjs',
         content: [
           'import fs from "node:fs";',
-          'const readyFile = process.argv[2];',
-          'if (readyFile) fs.writeFileSync(readyFile, String(process.pid), "utf8");',
-          'process.stdout.write("READY\\n");',
-          'setInterval(() => {}, 10_000);',
+          'const pidFile = process.argv[2];',
+          'fs.writeFileSync(pidFile + ".tmp", String(process.pid), "utf8");',
+          'fs.renameSync(pidFile + ".tmp", pidFile);',
+          'const stop = () => { if (!fs.existsSync(pidFile) || fs.existsSync(pidFile + ".stop")) process.exit(1); };',
+          'stop();',
+          'setInterval(stop, 25);',
+          'setTimeout(() => process.exit(2), 25_000);',
+          'process.stdout.write(process.argv[3] === "stall" ? "STARTING\\n" : "READY\\n");',
         ].join('\n'),
       },
     );
 
-    if (process.platform !== 'win32') {
-      for (const [signal, expectedCode] of [
-        ['SIGINT', 130],
-        ['SIGTERM', 143],
-      ] as const) {
-        const proc = spawnCli(['ext', 'sig-ext'], { homeDir });
-        await proc.waitForOutput('stdout', 'READY', 10_000);
-        proc.kill(signal);
-        const result = await proc.waitForExit(10_000);
-        assert.equal(result.exitCode, expectedCode, `expected ${expectedCode} on ${signal}`);
-      }
-    } else {
-      // On Windows, external child.kill('SIGINT'|'SIGTERM') invokes TerminateProcess immediately
-      // without firing JS signal handlers in the CLI process; exercise runExtension's live
-      // SIGINT/SIGTERM forwarding directly against a real child process.
-      const loaded = loadExtension(homeDir, 'sig-ext', 1);
-      for (const [signal, expectedCode] of [
-        ['SIGINT', 130],
-        ['SIGTERM', 143],
-      ] as const) {
-        const readyFile = path.join(homeDir, `ready-${signal}.txt`);
+    const stalledPidFile = path.join(homeDir, 'stalled.pid');
+    const stalled = spawnCli(['ext', 'sig-ext', stalledPidFile, 'stall'], { homeDir });
+    try {
+      await stalled.waitForOutput('stdout', 'STARTING');
+      await assert.rejects(stalled.waitForOutput('stdout', 'READY', 50), /Timed out/);
+    } finally {
+      await stopSignalExtension(stalledPidFile, () => stalled.waitForExit(3_000));
+    }
+    assert.equal((await stalled.waitForExit()).exitCode, 1);
+    const stalledPid = Number(fs.readFileSync(stalledPidFile, 'utf8'));
+    assert.equal(isProcessAlive(stalledPid), false);
+
+    for (const [signal, expectedCode] of [
+      ['SIGINT', 130],
+      ['SIGTERM', 143],
+    ] as const) {
+      const pidFile = path.join(homeDir, `${signal}.pid`);
+      if (process.platform !== 'win32') {
+        const proc = spawnCli(['ext', 'sig-ext', pidFile], { homeDir });
+        try {
+          await proc.waitForOutput('stdout', 'READY', 10_000);
+          assert.ok(proc.kill(signal));
+          const result = await withCliTimeout(proc.waitForExit(), 10_000, `CLI ignored ${signal}`);
+          assert.equal(result.exitCode, expectedCode, `expected ${expectedCode} on ${signal}`);
+        } finally {
+          await stopSignalExtension(pidFile, () => proc.waitForExit(3_000));
+        }
+      } else {
+        const loaded = loadExtension(homeDir, 'sig-ext', 1);
         const beforeSigInt = process.listenerCount('SIGINT');
         const beforeSigTerm = process.listenerCount('SIGTERM');
 
         const runPromise = runExtension({
           extension: loaded,
-          args: [readyFile],
+          args: [pidFile],
           cwd: homeDir,
           envOptions: {
             cliBin: COMPILED_CLI_PATH,
@@ -746,14 +759,21 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
           },
         });
 
-        await waitForFile(readyFile, 10_000);
-        process.emit(signal, signal);
-        const exitCode = await runPromise;
-
-        assert.equal(exitCode, expectedCode, `expected ${expectedCode} on ${signal}`);
+        try {
+          await Promise.race([
+            waitForFile(pidFile, 10_000),
+            runPromise.then((code) => assert.fail(`Extension exited before readiness with code ${code}`)),
+          ]);
+          process.emit(signal, signal);
+          const exitCode = await withCliTimeout(runPromise, 10_000, `Extension ignored ${signal}`);
+          assert.equal(exitCode, expectedCode, `expected ${expectedCode} on ${signal}`);
+        } finally {
+          await stopSignalExtension(pidFile, () => withCliTimeout(runPromise, 3_000, 'Extension did not stop'));
+        }
         assert.equal(process.listenerCount('SIGINT'), beforeSigInt);
         assert.equal(process.listenerCount('SIGTERM'), beforeSigTerm);
       }
+      assert.ok(fs.existsSync(pidFile));
     }
   });
 });

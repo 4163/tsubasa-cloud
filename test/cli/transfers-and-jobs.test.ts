@@ -346,7 +346,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(sliceView.byteLength, 32);
     assert.equal(sliceView[0], 16);
 
-    // Mutating the Buffer updates the view in place, confirming zero copy.
     slice[0] = 0xfe;
     assert.equal(sliceView[0], 0xfe);
   });
@@ -354,7 +353,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   it('uploads fast path (<= 5 MiB) vs chunked resumable path (> 5 MiB) with progress NDJSON control', async () => {
     registerAccount('u-acc-1', 'upload1@example.com');
 
-    // 1. Fast path (<= 5 MiB)
     const smallBuf = makePatternBuffer(128 * KIB, 11);
     const smallLocal = path.join(workDir, 'small.bin');
     fs.writeFileSync(smallLocal, smallBuf);
@@ -392,7 +390,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(md5Hex(fakeSmall.content), md5Hex(smallBuf));
     assert.equal(storedSmall.hash, md5Hex(smallBuf));
 
-    // 2. Chunked resumable path (> 5 MiB) with --progress-interval 1ms
     fakeDrive.clearRequests();
     const largeBuf = makePatternBuffer(5 * MIB + 512 * KIB, 23);
     const largeLocal = path.join(workDir, 'large.bin');
@@ -442,7 +439,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(fakeLarge.content.byteLength, largeBuf.byteLength);
     assert.equal(md5Hex(fakeLarge.content), md5Hex(largeBuf));
 
-    // 3. --progress-interval 0 suppresses intermediate upload_progress events
     const quietIntervalRes = await runCliHttp([
       'upload',
       largeLocal,
@@ -465,7 +461,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     const localFile = path.join(workDir, 'recover.bin');
     fs.writeFileSync(localFile, payload);
 
-    // Let chunk 1 succeed, then intercept chunk 2 and expire the Fake Drive session with 410.
     const barrier1 = fakeDrive.addBarrier({
       method: 'PUT',
       pathPrefix: '/upload/drive/v3/files',
@@ -489,7 +484,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
         );
       }),
     ]);
-    // Register second one-shot barrier for chunk 2 before releasing chunk 1.
     const barrier2 = fakeDrive.addBarrier({
       method: 'PUT',
       pathPrefix: '/upload/drive/v3/files',
@@ -530,7 +524,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(md5Hex(remoteFile.content), md5Hex(payload));
     assert.equal(storedRow.hash, md5Hex(payload));
 
-    // Part 2: Non-zero offset resume via `tsubasa job resume` rehashes prefix MD5 locally and finishes cleanly.
     const resumePayload = makePatternBuffer(5 * MIB + 512 * KIB, 53);
     const resumeFile = path.join(workDir, 'partial-resume.bin');
     fs.writeFileSync(resumeFile, resumePayload);
@@ -553,7 +546,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     const initBody = (await initHttp.json()) as { jobId: string };
     assert.ok(initBody.jobId);
 
-    // Upload only chunk 0 (0 .. 2MiB - 1) so the job rests at offset 2 MiB.
     const chunk0 = resumePayload.subarray(0, 2 * MIB);
     const chunk0Http = await fetch(
       `${server.url}/api/transfers/${encodeURIComponent(initBody.jobId)}/chunk`,
@@ -694,7 +686,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   it('Bug #10: stdin upload supports --size match, short stream error, and fail-fast overflow', async () => {
     registerAccount('u-stdin-1', 'stdin@example.com');
 
-    // 1. Exact --size match (chunked > 5 MiB)
     const exactBuf = makePatternBuffer(5 * MIB + 512 * KIB, 83);
     const okRes = await runCliHttp(
       [
@@ -724,7 +715,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.ok(storedExact);
     assert.equal(storedExact.hash, md5Hex(exactBuf));
 
-    // 2. Short stream (< --size) exits 2 (VALIDATION_ERROR)
     const shortBuf = makePatternBuffer(5 * MIB + 256 * KIB, 89);
     const shortRes = await runCliHttp(
       [
@@ -742,7 +732,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     const shortContract = assertJsonCliContract(shortRes, { expectExitCode: 2 });
     assert.equal(shortContract.errorEnvelope?.error.code, 'VALIDATION_ERROR');
 
-    // 3. Overflow fail-fast: stream offers up to 128 MiB; CLI must reject as soon as bytes exceed --size
     const declaredOverflowSize = 5 * MIB + 256 * KIB;
     const chunkStep = 256 * KIB;
     const maxStreamBytes = 128 * MIB;
@@ -786,7 +775,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   it('Bug #12: download HTTP 206 resume validates Content-Range start before appending to .part', async () => {
     const acc = registerAccount('d-206-1', 'dl206@example.com');
 
-    // 1. Valid 206 resume from .part + .part.meta.json
     const payload = makePatternBuffer(256 * KIB, 101);
     const seeded = seedIndexedFile({
       account: acc,
@@ -833,7 +821,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       'Expected Range header starting at .part offset'
     );
 
-    // 2. Mismatched Content-Range start on HTTP 206 must fail without appending to .part
     const asciiBody = makeAsciiPattern(4096);
     const noHashSeeded = seedIndexedFile({
       account: acc,
@@ -887,7 +874,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     );
     assert.equal(fs.existsSync(badDest), false);
 
-    // 3. Missing Content-Range on HTTP 206 must also fail without touching .part
     fakeDrive.addFault({
       method: 'GET',
       pathPrefix: `/drive/v3/files/${noHashSeeded.driveFileId}`,
@@ -911,7 +897,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   it('handles HTTP 200 truncate-to-0 fallback, 0-byte no-Range download, and corrupt .part MD5 auto-recovery', async () => {
     const acc = registerAccount('d-edge-1', 'dledge@example.com');
 
-    // 1. HTTP 200 fallback truncates stale .part to 0 before writing full body
     const fullAscii = makeAsciiPattern(8192);
     const seeded200 = seedIndexedFile({
       account: acc,
@@ -951,7 +936,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(contract200.stdoutJson?.hashVerified, true);
     assert.equal(fs.readFileSync(dest200, 'utf8'), fullAscii);
 
-    // 2. 0-byte file skips Range header
     fakeDrive.clearRequests();
     seedIndexedFile({
       account: acc,
@@ -970,7 +954,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       .some((r) => typeof r.headers.range === 'string');
     assert.equal(anyRangeReq, false, '0-byte download must never send a Range header');
 
-    // 3. Corrupt full-size .part fails MD5 check and auto-recovers by redownloading from 0
     const goodPayload = makePatternBuffer(128 * KIB, 131);
     const seededCorrupt = seedIndexedFile({
       account: acc,
@@ -1016,7 +999,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       content: 'quarter-2',
     });
 
-    // 1a. Existing directory target -> <existingDir>/reports/...
     const existingDir = path.join(workDir, 'existing-target');
     fs.mkdirSync(existingDir, { recursive: true });
     const dirRes = await runCliHttp(['download', '/reports', existingDir, '--json']);
@@ -1028,19 +1010,16 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     );
     assert.equal(fs.existsSync(path.join(existingDir, 'q1.txt')), false);
 
-    // 1b. Trailing-slash path target -> <slashTarget>/reports/...
     const slashTarget = path.join(workDir, 'slash-target');
     const slashRes = await runCliHttp(['download', '/reports', `${slashTarget}/`, '--json']);
     assertJsonCliContract(slashRes, { expectExitCode: 0 });
     assert.equal(fs.readFileSync(path.join(slashTarget, 'reports', 'q1.txt'), 'utf8'), 'quarter-1');
 
-    // 1c. Non-existent target without trailing slash -> <renamedTarget>/q1.txt
     const renamedTarget = path.join(workDir, 'renamed-reports');
     const renamedRes = await runCliHttp(['download', '/reports', renamedTarget, '--json']);
     assertJsonCliContract(renamedRes, { expectExitCode: 0 });
     assert.equal(fs.readFileSync(path.join(renamedTarget, 'q1.txt'), 'utf8'), 'quarter-1');
 
-    // 2. Stdout (-) binary streaming and verification (non-UTF-8 bytes intact)
     const binaryPayload = makePatternBuffer(96 * KIB, 211);
     binaryPayload[0] = 0x00;
     binaryPayload[1] = 0x80;
@@ -1056,12 +1035,10 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(stdoutRes.exitCode, 0, `stderr:\n${stdoutRes.stderr}`);
     assert.ok(stdoutRes.stdoutBuffer.equals(binaryPayload), 'stdout binary bytes must match exactly');
 
-    // Combining stdout '-' with --json exits 2 (USAGE_ERROR)
     const badStdoutJson = await runCliHttp(['download', '/binary/raw.bin', '-', '--json']);
     const badStdoutContract = assertJsonCliContract(badStdoutJson, { expectExitCode: 2 });
     assert.equal(badStdoutContract.errorEnvelope?.error.code, 'USAGE_ERROR');
 
-    // 3. --progress-interval 0 suppresses intermediate download_progress/verify_progress events
     const bigDownloadBuf = makePatternBuffer(2 * MIB, 223);
     seedIndexedFile({
       account: acc,
@@ -1086,7 +1063,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(getEventsByName(zeroIntervalContract.stderrRecords, 'verify_progress').length, 0);
     assert.equal(getEventsByName(zeroIntervalContract.stderrRecords, 'verify_complete').length, 1);
 
-    // Default progress interval still emits valid NDJSON lifecycle events
     const defaultIntervalDest = path.join(workDir, 'events-default.bin');
     const defaultIntervalRes = await runCliHttp([
       'download',
@@ -1118,7 +1094,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       content: 'evacuate-before-pool-switch',
     });
 
-    // Hold evacuation copy behind a Fake Drive barrier so HTTP jobWaiter emits at least one poll event.
     const copyBarrier = fakeDrive.addBarrier({
       method: 'POST',
       pathPrefix: `/drive/v3/files/${seededMove.driveFileId}/copy`,
@@ -1143,7 +1118,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
         );
       }),
     ]);
-    // Give HTTP polling a short beat to observe the running job before releasing.
     await new Promise((resolve) => setTimeout(resolve, 150));
     fakeDrive.releaseBarrier(copyBarrier);
 
@@ -1179,8 +1153,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       .get('/docs/move-me.txt') as { accountId: string };
     assert.equal(movedFile.accountId, dst.accountId);
 
-    // Failure parity: when evacuation fails with an upstream 503 error, move-pool exits 5 (UPSTREAM_ERROR)
-    // with structured jobWaiter failedItems and scrubbed emails (not hardcoded RUNTIME_ERROR exit 1).
     const failSrc = registerAccount('mp-fail-src', 'fail-source@example.com', { poolId: 1 });
     const seededFail = seedIndexedFile({
       account: failSrc,
@@ -1223,7 +1195,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   });
 
   it('jobWaiter exits 4 on cancelled job and exit 3 on paused DAILY_TRANSFER_CAP job', async () => {
-    // 1. Cancelled job -> exit 4 (CONFLICT)
     const src = registerAccount('jw-cancel-src', 'cancel-src@example.com', { poolId: 1 });
     registerAccount('jw-cancel-dst', 'cancel-dst@example.com', { poolId: 1 });
     const seededCancel = seedIndexedFile({
@@ -1266,9 +1237,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     const cancelledContract = assertJsonCliContract(cancelledRes, { expectExitCode: 4 });
     assert.equal(cancelledContract.errorEnvelope?.error.code, 'CONFLICT');
 
-    // 2. Paused job (DAILY_TRANSFER_CAP) -> exit 3 (TRANSFER_QUOTA_EXCEEDED)
     const capDst = registerAccount('jw-cap-dst', 'cap-dst@example.com', { poolId: 1 });
-    // Disable other pool-1 accounts so import_drive targets capDst deterministically.
     env.sqlite
       .prepare('UPDATE accounts SET is_disabled = 1 WHERE id != ?')
       .run(capDst.accountId);
@@ -1291,7 +1260,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       sizeBytes: 200,
     });
 
-    // Leave 150 B of the 750 GiB rolling 24h cap so first.bin succeeds and second.bin pauses.
     env.sqlite
       .prepare(
         `INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
@@ -1323,7 +1291,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
   });
 
   it('Bug #15: classifyJobFailure ignores file paths containing google/drive/quota and preserves structured error codes', async () => {
-    // 1. Direct unit checks for path-safe classification
     const quotaPathRes = classifyJobFailure({
       jobId: 'job-1',
       kind: 'account_evacuate',
@@ -1372,7 +1339,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     });
     assert.deepEqual(googleDriveNameRes, { code: 'RUNTIME_ERROR', exitCode: EXIT_CODES.RUNTIME });
 
-    // Real structured codes and error phrases still map to their intended exit codes
     assert.deepEqual(
       classifyJobFailure({
         jobId: 'job-3',
@@ -1431,7 +1397,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       { code: 'CONFLICT', exitCode: EXIT_CODES.CONFLICT }
     );
 
-    // 2. End-to-end subprocess check: generic failure on /quota/google_drive_backup.zip stays exit 1
     const src = registerAccount('cls-src', 'cls-src@example.com', { poolId: 1 });
     registerAccount('cls-dst', 'cls-dst@example.com', { poolId: 1 });
     env.sqlite
@@ -1447,7 +1412,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       content: 'path-name-trap-payload',
     });
 
-    // Inject a generic non-upstream 400 error mentioning the file path containing google/drive/quota.
     fakeDrive.addFault({
       method: 'POST',
       pathPrefix: `/drive/v3/files/${seededPathTrap.driveFileId}/copy`,

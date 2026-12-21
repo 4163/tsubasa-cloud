@@ -424,7 +424,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     assert.deepEqual(binEntry.data, binaryPayload);
     assert.equal(binEntry.crc32, crc32(binaryPayload) >>> 0);
     assert.notEqual(binEntry.generalPurposeBitFlag & 0x0008, 0, 'non-empty file must use data descriptor');
-    // Verify the 16-byte Data Descriptor immediately after stored file bytes.
     const binDdOffset = binEntry.localFileHeader.fileDataStart + binaryPayload.byteLength;
     assert.equal(archiveBuf.readUInt32LE(binDdOffset), 0x08074b50);
     assert.equal(archiveBuf.readUInt32LE(binDdOffset + 4), binEntry.crc32);
@@ -442,7 +441,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     assert.equal(emptyEntry.crc32, 0);
     assert.equal(emptyEntry.generalPurposeBitFlag & 0x0008, 0, '0-byte file must not emit data descriptor');
 
-    // Empty file should never hit Fake Drive media endpoint.
     const mediaReqs = fakeDrive.getRequests({ method: 'GET', pathPrefix: '/drive/v3/files/' });
     assert.equal(
       mediaReqs.some((r) => r.path === `/drive/v3/files/${remoteEmpty.id}`),
@@ -494,11 +492,9 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     seedBoth('f-dir-upper', '/Docs/item.txt', payloads.upperDirFile);
     seedBoth('f-dir-lower', '/docs/item.txt', payloads.lowerDirFile);
 
-    // Single Windows-reserved file should sanitize the archive filename itself.
     const singleTicket = await createDownloadArchiveTicket(1, [{ kind: 'file', id: conId }]);
     assert.equal(singleTicket.filename, 'CON_.txt.zip');
 
-    // Multi-item selection covering all collisions and reserved names.
     const multiSummary = await createDownloadArchiveTicket(1, [
       { kind: 'file', id: 'f-con' },
       { kind: 'file', id: 'f-con-u' },
@@ -570,7 +566,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     assert.equal(eSmallBefore.needsLocalZip64, false);
     assert.equal(eSmallBefore.cdExtraSize, 0);
 
-    // Exact 0xFFFFFFFF size must trigger ZIP64 size fields while offset is still < 0xFFFFFFFF.
     assert.equal(eBoundary.needsLocalZip64, true);
     assert.equal(eBoundary.cdNeedsUncomp64, true);
     assert.equal(eBoundary.cdNeedsComp64, true);
@@ -578,7 +573,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     assert.equal(eBoundary.cdExtraSize, 20);
     assert.equal(eBoundary.dataDescriptorSize, 24);
 
-    // Second large entry starts past 4 GiB, so uncomp + comp + offset are all 64-bit.
     assert.equal(eHuge.needsLocalZip64, true);
     assert.equal(eHuge.cdNeedsUncomp64, true);
     assert.equal(eHuge.cdNeedsComp64, true);
@@ -586,7 +580,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     assert.equal(eHuge.cdExtraSize, 28);
     assert.equal(eHuge.dataDescriptorSize, 24);
 
-    // Entries after >4 GiB need ONLY 64-bit relative offset in Central Directory.
     assert.equal(eDirAfter.needsLocalZip64, false);
     assert.equal(eDirAfter.cdNeedsUncomp64, false);
     assert.equal(eDirAfter.cdNeedsComp64, false);
@@ -664,7 +657,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
       assert.equal(cd.byteLength, entry.cdHeaderSize);
       assert.equal(cd.readUInt32LE(0), 0x02014b50);
 
-      // Verify APPNOTE 4.5.3 strict ZIP64 extra field order: uncomp, comp, localHeaderOffset.
       if (entry.cdExtraSize > 0) {
         const extraStart = 46 + entry.nameBuf.byteLength;
         assert.equal(cd.readUInt16LE(extraStart), 0x0001);
@@ -698,18 +690,15 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
 
     const endRecords = buildEndRecords(plan);
     assert.equal(endRecords.byteLength, 56 + 20 + 22);
-    // ZIP64 EOCD
     assert.equal(endRecords.readUInt32LE(0), 0x06064b50);
     assert.equal(endRecords.readBigUInt64LE(4), 44n);
     assert.equal(endRecords.readBigUInt64LE(24), BigInt(entries.length));
     assert.equal(endRecords.readBigUInt64LE(32), BigInt(entries.length));
     assert.equal(endRecords.readBigUInt64LE(40), plan.centralDirSize);
     assert.equal(endRecords.readBigUInt64LE(48), plan.centralDirOffset);
-    // ZIP64 EOCD Locator
     assert.equal(endRecords.readUInt32LE(56), 0x07064b50);
     assert.equal(endRecords.readBigUInt64LE(64), plan.centralDirOffset + plan.centralDirSize);
     assert.equal(endRecords.readUInt32LE(72), 1);
-    // Standard EOCD
     assert.equal(endRecords.readUInt32LE(76), 0x06054b50);
     assert.equal(endRecords.readUInt32LE(92), UINT32_MAX);
 
@@ -717,7 +706,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     cursor += BigInt(endRecords.byteLength);
     assert.equal(cursor, plan.contentLengthBigInt, 'total emitted bytes must equal Content-Length');
 
-    // Feed the sparse >9 GiB virtual archive into real yauzl to prove spec compliance end-to-end.
     const reader = new SparseArchiveReader(segments);
     const zipfile = await yauzl.fromRandomAccessReaderPromise(reader, plan.contentLength, {
       autoClose: false,
@@ -776,7 +764,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     const archiveBuf = await collectWebStream(stream);
     assert.equal(archiveBuf.byteLength, plan.contentLength);
 
-    // Standard EOCD sits at the last 22 bytes with 0xFFFF entry count sentinels.
     const eocdOffset = archiveBuf.byteLength - 22;
     assert.equal(archiveBuf.readUInt32LE(eocdOffset), 0x06054b50);
     assert.equal(archiveBuf.readUInt16LE(eocdOffset + 8), UINT16_MAX);
@@ -791,7 +778,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
   });
 
   it('aborts cleanly on mid-stream size drift (both underflow and overflow) without emitting corrupt EOCD', async () => {
-    // 1. Direct createStreamingZip underflow & overflow checks
     const plan = calculateZipLayout([{ kind: 'file', zipPath: 'drift.bin', sizeBytes: 100 }]);
 
     const underflowStream = createStreamingZip(plan, async () => {
@@ -832,7 +818,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     );
     assert.equal(overflowUpstreamCancelled, true, 'overflow abort must cancel upstream reader');
 
-    // 2. End-to-end Fake Drive archive download where remote size drifts after ticket creation
     const acc = registerAccount('acc-zip-drift', 'zip-drift@example.com');
     const remoteFile = fakeDrive.seedFile(acc.email, {
       name: 'mutable.bin',
@@ -851,14 +836,12 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     const ticket = getDownloadArchiveTicket(summary.ticket);
     assert.ok(ticket);
 
-    // Mutate remote file to fewer bytes after ticket was planned
     fakeDrive.mutateFile(acc.email, remoteFile.id, { content: Buffer.alloc(64, 0x55) });
     await assert.rejects(
       () => collectWebStream(openDownloadArchiveStream(ticket)),
       /ended early: expected 100 bytes, received 64/
     );
 
-    // Mutate remote file to more bytes after ticket was planned
     fakeDrive.mutateFile(acc.email, remoteFile.id, { content: Buffer.alloc(150, 0x55) });
     await assert.rejects(
       () => collectWebStream(openDownloadArchiveStream(ticket)),
@@ -910,7 +893,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
       sizeBytes: payloadC.byteLength,
     });
 
-    // Inject one-shot 403 rateLimitExceeded on file A and 403 userRateLimitExceeded on file B.
     fakeDrive.addFault({
       method: 'GET',
       pathPrefix: `/drive/v3/files/${remoteA.id}`,
@@ -959,7 +941,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
       retryEvents.some((e) => e.status === 403 && e.reason === 'userRateLimitExceeded' && e.willRetry === true)
     );
 
-    // Now inject a non-rate-limit 403 (forbidden) on file C and prove it fails fast with zero retries.
     fakeDrive.clearFaults();
     fakeDrive.clearRequests();
     fakeDrive.addFault({
@@ -1013,7 +994,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     process.env.TSUBASA_DRIVE_RETRY_SCALE = '1';
 
     try {
-      // Sub-case A: external AbortSignal aborts while withDriveRetry is sleeping for 30s Retry-After.
       fakeDrive.addFault({
         method: 'GET',
         pathPrefix: `/drive/v3/files/${remoteFile.id}`,
@@ -1056,7 +1036,6 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
         'no retry attempt may fire after AbortSignal aborts'
       );
 
-      // Sub-case B: reader.cancel() cancels while withDriveRetry is sleeping for 30s Retry-After.
       fakeDrive.clearFaults();
       fakeDrive.clearRequests();
       const priorErrorCount = getDriveDebugState().recentDriveErrors.length;
@@ -1074,11 +1053,9 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
       const streamB = openDownloadArchiveStream(ticket);
       const readerB = streamB.getReader();
 
-      // Drain local file header chunk so pull() starts openDriveEntryStream().
       const firstChunk = await readerB.read();
       assert.equal(firstChunk.done, false);
 
-      // Kick off the next read so pull() invokes openDriveEntryStream() -> 429 + 30s Retry-After.
       const pendingReadB = readerB.read();
 
       await waitForCondition(

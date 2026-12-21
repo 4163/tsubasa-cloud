@@ -12,6 +12,7 @@ import {
   parseNdjsonLines,
   REPO_ROOT_DIR,
   runCli,
+  trackCliProcess,
 } from '../helpers/cliTestRunner.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
 import {
@@ -141,6 +142,32 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     }
   });
 
+  it('rejects JSON error envelopes with a missing, blank, or non-string code', () => {
+    for (const code of [undefined, '', '   ', 17, null]) {
+      const stderr = JSON.stringify({ ok: false, error: { code, exitCode: 1 } });
+      assert.throws(
+        () => assertJsonCliContract({ exitCode: 1, stdout: '', stderr }),
+        /Mismatched JSON error envelope/
+      );
+    }
+  });
+
+  it('reaps a stalled process on timeout after a successful signal', async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      cwd: allocTempHome(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const proc = trackCliProcess(child);
+    try {
+      await assert.rejects(proc.waitForOutput('stdout', 'never', 100), /Timed out/);
+      assert.ok(child.kill(0));
+      await assert.rejects(proc.waitForExit(100), /timed out/);
+      assert.ok(child.exitCode !== null || child.signalCode !== null);
+    } finally {
+      await proc.terminate();
+    }
+  });
+
   it('S4-1: strips inherited TSUBASA_*/PORT env vars, initializes fresh --local DB cleanly, and enforces strict --json contract', async () => {
     const freshHome = allocTempHome('tsubasa-cli-fresh-');
 
@@ -207,7 +234,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       assert.equal(httpJson?.transport.mode, 'http');
       assert.equal(httpJson?.transport.serverUrl, server.url);
 
-      // Different homeDir pointing PORT at env's server must reject mismatched dbFingerprint and fall back to local.
       const otherHome = allocTempHome('tsubasa-cli-mismatch-');
       const localRes = await runCli(['status', '--json'], {
         homeDir: otherHome,
@@ -297,7 +323,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     const homeDir = allocTempHome('tsubasa-cli-locks-');
     const paths = resolveTsubasaPaths(homeDir);
 
-    // 1. Live non-server lock holder blocks schema-init read (migrationLock) and write command with WRITER_LOCK_HELD (exit 4).
     const holder = await spawnExternalLockHolder(homeDir);
     try {
       const schemaInitRes = await runCli(['status', '--json'], { homeDir });
@@ -313,7 +338,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       await holder.stop();
     }
 
-    // 2. Stale lock (dead PID + old timestamp) is automatically reaped on write.
     fs.mkdirSync(path.dirname(paths.writerLockPath), { recursive: true });
     fs.writeFileSync(
       paths.writerLockPath,
@@ -330,7 +354,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     assertJsonCliContract(recoveredRes, { expectExitCode: 0 });
     assert.equal(fs.existsSync(paths.writerLockPath), false);
 
-    // 3. TOCTOU re-probe: server fails first /api/health probe, holds writer.lock, then responds healthy on re-probe.
     const toctouHome = allocTempHome('tsubasa-cli-toctou-');
     const toctouPaths = resolveTsubasaPaths(toctouHome);
     const expectedFingerprint = computeDbFingerprint(toctouPaths.dbPath);
@@ -457,49 +480,22 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
         }
       );
 
-      let stderr = '';
-      child.stderr?.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-
+      const proc = trackCliProcess(child);
       try {
-        await new Promise<void>((resolve, reject) => {
-          child.stdout?.on('data', (chunk: Buffer) => {
-            if (chunk.toString('utf8').includes('LOCK_HELD')) {
-              resolve();
-            }
-          });
-          child.once('error', reject);
-          child.once('close', (code) => {
-            reject(new Error(`Signal helper exited early (code=${code}): ${stderr}`));
-          });
-        });
-
-        assert.ok(readWriterLock(lockPath), `Expected writer.lock to exist before ${signal}`);
-
-        const exitPromise = new Promise<{ code: number | null; sig: NodeJS.Signals | null }>(
-          (resolve) => {
-            child.once('close', (code, sig) => resolve({ code, sig }));
-          }
-        );
+        await proc.waitForOutput('stdout', 'LOCK_HELD');
+        assert.equal(readWriterLock(lockPath)?.pid, child.pid, `Expected writer.lock before ${signal}`);
 
         if (process.platform === 'win32') {
-          child.stdin?.write('EMIT_SIGNAL\n');
+          child.stdin.write('EMIT_SIGNAL\n');
         } else {
-          child.kill(signal);
+          assert.ok(proc.kill(signal));
         }
 
-        const { code } = await exitPromise;
-        assert.equal(code, expectedCode, `Expected exit code ${expectedCode} on ${signal}; stderr=${stderr}`);
-        assert.equal(
-          fs.existsSync(lockPath),
-          false,
-          `writer.lock must be removed after ${signal}`
-        );
+        const { exitCode, stderr } = await proc.waitForExit(10_000);
+        assert.equal(exitCode, expectedCode, `Expected exit code ${expectedCode} on ${signal}; stderr=${stderr}`);
+        assert.equal(fs.existsSync(lockPath), false, `writer.lock must be removed after ${signal}`);
       } finally {
-        if (child.exitCode === null && !child.killed) {
-          child.kill('SIGKILL');
-        }
+        await proc.terminate();
       }
     }
   });
@@ -508,7 +504,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     const outboxHome = allocTempHome('tsubasa-cli-outbox-');
     const paths = resolveTsubasaPaths(outboxHome);
 
-    // Initialize DB via CLI so schema matches CURRENT_SCHEMA_VERSION cleanly.
     const initRes = await runCli(['status', '--json'], { homeDir: outboxHome });
     assertJsonCliContract(initRes, { expectExitCode: 0 });
 
@@ -586,7 +581,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       db.close();
     }
 
-    // 1. Default --local write waits for outbox drain and pushes trash to Fake Drive.
     const drainRes = await runCli(['--local', 'rm', '/alpha.txt', '--json'], {
       homeDir: outboxHome,
       driveEndpoint: fakeDrive.url,
@@ -596,7 +590,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     assert.equal(drainCheck.stderrRecords.length, 0);
     assert.equal(fakeDrive.getFile(fileA.id)?.trashed, true);
 
-    // 2. --no-wait-outbox exits without draining the new row.
     const noWaitRes = await runCli(['--local', '--no-wait-outbox', 'rm', '/beta.txt', '--json'], {
       homeDir: outboxHome,
       driveEndpoint: fakeDrive.url,
@@ -605,7 +598,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
     assertJsonCliContract(noWaitRes, { expectExitCode: 0 });
     assert.equal(fakeDrive.getFile(fileB.id)?.trashed, false);
 
-    // Clear beta's pending row so subsequent dead-row assertions isolate gamma/delta cleanly.
     const dbClean = new Database(paths.dbPath);
     try {
       dbClean.prepare('DELETE FROM drive_outbox').run();
@@ -613,7 +605,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       dbClean.close();
     }
 
-    // 3. Permanent Fake Drive 400 error sends outbox row to `dead` -> structured NDJSON warning under --json.
     const faultId = fakeDrive.addFault({
       method: 'PATCH',
       pathPrefix: `/drive/v3/files/${fileC.id}`,
@@ -641,7 +632,6 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       fakeDrive.removeFault(faultId);
     }
 
-    // 4. Same dead-row condition under --quiet emits zero stderr output.
     const quietFaultId = fakeDrive.addFault({
       method: 'PATCH',
       pathPrefix: `/drive/v3/files/${fileD.id}`,

@@ -216,7 +216,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     });
     seedLocalFolder(1, '/dst-dir');
 
-    // Stop worker so moveItems enqueues without auto-draining before we simulate a retry backoff.
     stopOutboxWorker();
     await moveItems([{ id: 'file-move-1', type: 'file' }], '/dst-dir', 1, 'reject');
 
@@ -233,7 +232,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
 
     markOutboxFailedWithFutureBackoff(moveRow.id);
 
-    // Enqueue folder ops targeting the source folder with trailing slashes and unnormalized paths.
     const [pruneId, renameId, unrelatedId] = insertOutboxEntries([
       {
         accountId: acc.accountId,
@@ -315,7 +313,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     );
     markOutboxFailedWithFutureBackoff(trashRow.id);
 
-    // Also insert a legacy file_trash row with no virtualPath/sourceFolder to test SQLite fallback.
     const [legacyTrashId, pruneDocsId, renameLegacyParentId] = insertOutboxEntries([
       {
         accountId: acc.accountId,
@@ -436,7 +433,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
   it('Finding #2: folder_rename_account and folder_move_account tolerate 404/410 on one item and complete remaining folders + duplicate cleanup', async () => {
     const acc = registerAccount('acc-f2-folder', 'f2-folder@example.com');
 
-    // Seed duplicate "alpha" folders: two non-empty, one empty duplicate.
     const alpha1 = fakeDrive.seedFolder(acc.email, {
       name: 'alpha',
       parents: [acc.rootFolderId],
@@ -485,7 +481,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
 
     fakeDrive.clearFaults();
 
-    // Now test folder_move_account with a 410 on one of two non-empty duplicate folders + an empty duplicate.
     const src1 = fakeDrive.seedFolder(acc.email, {
       name: 'src',
       parents: [acc.rootFolderId],
@@ -616,38 +611,32 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
       appProperties: { tsubasa_managed: 'true' },
     });
 
-    // 1. file_move retry when file is already in targetFolder
     const movedFile = fakeDrive.seedFile(acc.email, {
       name: 'already-moved.txt',
       parents: [targetFolder.id],
       content: 'abc',
     });
-    // 2. file_move retry when file has multi-parents [targetFolder, staleFolder]
     const multiParentFile = fakeDrive.seedFile(acc.email, {
       name: 'multi.txt',
       parents: [targetFolder.id, staleFolder.id],
       content: 'def',
     });
-    // 3. file_restore retry when trashed file is already in targetFolder
     const restoreFile = fakeDrive.seedFile(acc.email, {
       name: 'restored.txt',
       parents: [targetFolder.id],
       trashed: true,
       content: 'ghi',
     });
-    // 4a. folder_move_account retry when folder has multi-parent [staleFolder, targetFolder]
     const movedFolder = fakeDrive.seedFolder(acc.email, {
       name: 'nested',
       parents: [staleFolder.id, targetFolder.id],
       appProperties: { tsubasa_managed: 'true' },
     });
-    // 4b. folder_move_account retry when folder is already single-parented under targetFolder
     const sameParentFolder = fakeDrive.seedFolder(acc.email, {
       name: 'already-there',
       parents: [targetFolder.id],
       appProperties: { tsubasa_managed: 'true' },
     });
-    // 5. folder_merge_account retry where one file already moved to targetFolder
     const mergeSrcFolder = fakeDrive.seedFolder(acc.email, {
       name: 'merge-src',
       parents: [acc.rootFolderId],
@@ -805,7 +794,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
   });
 
   it('Finding #4: HTTP 401 and OAuth invalid_grant mark account sync error for both drive_outbox and pending_drive_sync', async () => {
-    // 1. HTTP 401 on drive_outbox
     const acc401 = registerAccount('acc-401', 'auth401@example.com');
     const file401 = fakeDrive.seedFile(acc401.email, {
       name: 'secret.txt',
@@ -845,7 +833,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.equal(accRow401.sync_state, 'error');
     assert.match(getDriveDebugState().lastSyncErrors[acc401.accountId]?.message ?? '', /401|Invalid Credentials/);
 
-    // 2. OAuth invalid_grant on drive_outbox (expired access token + revoked refresh token)
     const accGrant = registerAccount('acc-grant', 'grant@example.com', {
       expiredAccessToken: true,
     });
@@ -881,7 +868,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.equal(accRowGrant.sync_state, 'error');
     assert.match(getDriveDebugState().lastSyncErrors[accGrant.accountId]?.message ?? '', /invalid_grant/);
 
-    // 3. HTTP 401 on pending_drive_sync
     const accPds = registerAccount('acc-pds-401', 'pds401@example.com');
     const filePds = fakeDrive.seedFile(accPds.email, {
       name: 'stamp.txt',
@@ -933,7 +919,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
       content: 'flaky',
     });
 
-    // 1. Re-failing into backoff rejects promptly.
     fakeDrive.addFault({
       method: 'PATCH',
       pathPrefix: `/drive/v3/files/${remoteFile.id}`,
@@ -964,7 +949,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     );
     assert.ok(Date.now() - t0 < 5_000, 'drainOutboxForAccount must reject promptly on backoff instead of hanging');
 
-    // 2. workerStopped === true before call rejects immediately.
     stopOutboxWorker();
     const t1 = Date.now();
     await assert.rejects(
@@ -973,7 +957,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     );
     assert.ok(Date.now() - t1 < 500, 'drainOutboxForAccount must reject immediately when workerStopped is true');
 
-    // 3. stopOutboxWorker() called mid-drain wakes and rejects immediately.
     fakeDrive.clearFaults();
     startOutboxWorker();
     const barrierId = fakeDrive.addBarrier({
@@ -991,7 +974,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.ok(Date.now() - t2 < 500, 'stopOutboxWorker must wake active drainOutboxForAccount immediately');
 
     fakeDrive.releaseBarrier(barrierId);
-    // Let the released HTTP request finish before beforeEach/after closes SQLite.
     const settleDeadline = Date.now() + 2_000;
     while (
       getDriveDebugState().outbox.activeAccountDrains.includes(acc.accountId) &&
@@ -1028,8 +1010,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
       virtualPath: '/old-exhausted.txt',
     });
 
-    // Seed a pre-existing exhausted row to verify getPendingDriveSyncDriveIds includes all rows
-    // and scoped minId drains ignore pre-existing exhausted rows while still draining active ones.
     env.sqlite
       .prepare(
         `INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at)
@@ -1054,7 +1034,6 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
       ['gone-remote-id', liveFile.id, 'old-exhausted-id'].sort()
     );
 
-    // drive_outbox is completely empty; drainOutbox must still process pending_drive_sync.
     const scopedRes = await drainOutbox({ minId, timeoutMs: 5_000 });
     assert.equal(scopedRes.drained, true);
     assert.equal(scopedRes.remaining, 0);
@@ -1064,10 +1043,8 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.equal(fakeDrive.getFile(liveFile.id)?.appProperties.tsubasa_managed, 'true');
     assert.equal(fakeDrive.getFile(liveFile.id)?.appProperties.tsubasa_virtual_id, 'f-stamp');
 
-    // Both active rows (stamped + 404 cleaned up) are gone; only old exhausted row remains.
     assert.deepEqual(Array.from(getPendingDriveSyncDriveIds(acc.accountId)), ['old-exhausted-id']);
 
-    // Unscoped drainOutbox reports the exhausted pending_drive_sync row in dead.
     const unscopedRes = await drainOutbox({ timeoutMs: 5_000 });
     assert.equal(unscopedRes.drained, true);
     assert.equal(unscopedRes.remaining, 0);

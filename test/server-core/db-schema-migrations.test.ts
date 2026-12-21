@@ -76,7 +76,6 @@ function normalizeExpectedDefault(col: ReturnType<typeof getTableConfig>['column
       })
       .join('')
       .trim();
-    // SQLite PRAGMA table_info strips the outer syntactic parens from DEFAULT (expr).
     return chunks.startsWith('(') && chunks.endsWith(')') ? chunks.slice(1, -1).trim() : chunks;
   }
   if (typeof col.default === 'boolean') {
@@ -140,7 +139,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       );
       assert.equal(Number(env.sqlite.pragma('foreign_keys', { simple: true })), 1);
       assert.equal(Number(env.sqlite.pragma('busy_timeout', { simple: true })), 5000);
-      // SQLite synchronous NORMAL maps to integer 1.
       assert.equal(Number(env.sqlite.pragma('synchronous', { simple: true })), 1);
       assert.equal(
         Number(env.sqlite.pragma('user_version', { simple: true })),
@@ -217,7 +215,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
           );
         }
 
-        // Foreign keys parity
         const liveFks = (env.sqlite.pragma(`foreign_key_list(${config.name})`) as PragmaForeignKeyRow[])
           .map((fk) => ({
             from: fk.from,
@@ -243,7 +240,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
 
         assert.deepEqual(liveFks, expectedFks, `Foreign key mismatch on table ${config.name}`);
 
-        // Indexes parity (explicit named indexes + inline column UNIQUE constraints)
         const liveIndexList = env.sqlite.pragma(`index_list(${config.name})`) as PragmaIndexListRow[];
         const liveIndexesByName = new Map<string, { unique: boolean; columns: string[] }>();
         const liveUniqueAutoColumns = new Set<string>();
@@ -465,7 +461,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
     });
 
     it('rewrites legacy low-ID Share Pool into reserved ID 1_000_000 across all referencing tables', () => {
-      // Seed full schema at v5 with a legacy Share Pool at id = 2
       env.sqlite.pragma('user_version = 5');
       env.sqlite
         .prepare(
@@ -621,7 +616,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
                   (1000000, 'Share Pool', 'old-share', 0, '_Tsubasa~ Share Pool', 1)`
         )
         .run();
-      // Recreate unique index before migration to prove migration drops/rebuilds it around swaps.
       env.sqlite.exec('CREATE UNIQUE INDEX pools_slug_idx ON pools(slug);');
 
       initMod.initializeDatabase();
@@ -647,7 +641,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       assert.equal(byId.get(3)?.sortOrder, 3);
       assert.equal(byId.get(4)?.sortOrder, 4);
 
-      // Idempotent re-run leaves everything untouched
       initMod.initializeDatabase();
       const afterRerun = env.sqlite
         .prepare('SELECT id, slug, sort_order as sortOrder, is_share_pool as isSharePool FROM pools ORDER BY id')
@@ -746,7 +739,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         )
         .run();
 
-      // share_links: batch-shared conflicts, batch-unique migrates
       env.sqlite
         .prepare(
           `INSERT INTO share_links (id, pool_id, batch_folder_name, account_id, drive_folder_id, web_view_link)
@@ -756,7 +748,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         )
         .run();
 
-      // pending_drive_sync: drv-dup conflicts, drv-only-old migrates
       env.sqlite
         .prepare(
           `INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id)
@@ -766,7 +757,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         )
         .run();
 
-      // transfer_jobs, transfer_job_items, transfer_job_shares
       env.sqlite
         .prepare(
           `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id)
@@ -849,7 +839,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         )
         .run();
 
-      // Seed an orphaned FK row under foreign_keys = OFF, then re-enable FKs to verify rollback
       env.sqlite.pragma('foreign_keys = OFF');
       try {
         env.sqlite
@@ -880,7 +869,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         'ghost-old'
       );
 
-      // Clean no-op when neither account nor any child rows exist
       dbMod.renameAccountInDb('never-existed-old', 'never-existed-new');
       assert.equal(dbMod.getPoolRevision(1), revBefore);
     });

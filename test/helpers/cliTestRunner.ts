@@ -55,6 +55,7 @@ export interface SpawnedCliProcess {
   ): Promise<string>;
   kill(signal?: NodeJS.Signals): boolean;
   waitForExit(timeoutMs?: number): Promise<CliRunResult>;
+  terminate(): Promise<void>;
 }
 
 export interface JsonCliContractResult<T = Record<string, unknown>> {
@@ -163,7 +164,6 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
   const env = buildIsolatedCliEnv(options);
   const stdinMode = options.stdin ?? 'ignore';
   const cwd = options.cwd ?? homeDir;
-  const startedAt = Date.now();
 
   const child = spawn(command, argv, {
     cwd,
@@ -172,6 +172,25 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
     stdio: [stdinMode, 'pipe', 'pipe'],
   });
 
+  return trackCliProcess(child);
+}
+
+export async function withCliTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function trackCliProcess(child: ChildProcess): SpawnedCliProcess {
+  const startedAt = Date.now();
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
   const outputListeners = new Set<() => void>();
@@ -298,33 +317,23 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
     });
   };
 
-  const waitForExit = (timeoutMs = DEFAULT_TIMEOUT_MS): Promise<CliRunResult> => {
-    if (settledResult) {
-      return Promise.resolve(settledResult);
+  const terminate = async (): Promise<void> => {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
     }
-    return new Promise<CliRunResult>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (!child.killed) {
-          child.kill('SIGKILL');
-        }
-        reject(
-          new Error(
-            `CLI process timed out after ${timeoutMs}ms (args=${JSON.stringify(args)}).\nstdout:\n${getStdout()}\nstderr:\n${getStderr()}`
-          )
-        );
-      }, timeoutMs);
+    await withCliTimeout(exitPromise, 3_000, `CLI process ${child.pid} did not close after termination`);
+  };
 
-      exitPromise.then(
-        (res) => {
-          clearTimeout(timer);
-          resolve(res);
-        },
-        (err) => {
-          clearTimeout(timer);
-          reject(err);
-        }
+  const waitForExit = async (timeoutMs = DEFAULT_TIMEOUT_MS): Promise<CliRunResult> => {
+    try {
+      return await withCliTimeout(exitPromise, timeoutMs, `CLI process timed out after ${timeoutMs}ms`);
+    } catch (err) {
+      await terminate();
+      throw new Error(
+        `${String(err)} (args=${JSON.stringify(child.spawnargs)}).\nstdout:\n${getStdout()}\nstderr:\n${getStderr()}`,
+        { cause: err }
       );
-    });
+    }
   };
 
   return {
@@ -337,6 +346,7 @@ export function spawnCli(args: readonly string[], options: CliSpawnOptions): Spa
     waitForOutput,
     kill: (signal?: NodeJS.Signals) => child.kill(signal),
     waitForExit,
+    terminate,
   };
 }
 
@@ -440,6 +450,8 @@ export function assertJsonCliContract<T = Record<string, unknown>>(
     last.ok !== false ||
     !last.error ||
     typeof last.error !== 'object' ||
+    typeof last.error.code !== 'string' ||
+    !last.error.code.trim() ||
     last.error.exitCode !== result.exitCode
   ) {
     throw new Error(

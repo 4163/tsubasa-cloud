@@ -232,11 +232,9 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       assert.deepEqual(httpDoc.accounts, localDoc.accounts);
       assert.deepEqual(httpDoc.folders, localDoc.folders);
 
-      // Default export scrubs raw emails everywhere.
       assert.equal(httpJsonRes.stdout.includes(SECRET_EMAIL), false);
       assert.equal(localJsonRes.stdout.includes(SECRET_EMAIL), false);
 
-      // --show-emails exposes the raw email.
       const showEmailsRes = await runCli(
         ['--server', server.url, '--show-emails', 'export', '--entity', 'accounts', '--format', 'json'],
         { homeDir: env.homeDir }
@@ -244,7 +242,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       assert.equal(showEmailsRes.exitCode, 0, showEmailsRes.stderr);
       assert.ok(showEmailsRes.stdout.includes(SECRET_EMAIL));
 
-      // JSONL parity across HTTP and --local.
+      const exportStartedAt = Date.now();
       const httpJsonlRes = await runCli(
         ['--server', server.url, 'export', '--format', 'jsonl'],
         { homeDir: env.homeDir }
@@ -255,12 +253,16 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       );
       assert.equal(httpJsonlRes.exitCode, 0, httpJsonlRes.stderr);
       assert.equal(localJsonlRes.exitCode, 0, localJsonlRes.stderr);
-      const httpLines = parseNdjsonLines<Record<string, unknown>>(httpJsonlRes.stdout);
-      const localLines = parseNdjsonLines<Record<string, unknown>>(localJsonlRes.stdout);
-      assert.equal(httpLines.length, localLines.length);
-      assert.equal(httpJsonlRes.stdout.includes(SECRET_EMAIL), false);
+      function comparableExport(stdout: string) {
+        const [first, ...rows] = parseNdjsonLines(stdout);
+        assert.equal(first._type, 'meta');
+        const { exportedAt, ...meta } = first;
+        assert.ok(typeof exportedAt === 'number' && exportedAt >= exportStartedAt && exportedAt <= Date.now());
+        assert.equal(stdout.includes(SECRET_EMAIL), false);
+        return [meta, ...rows];
+      }
+      assert.deepEqual(comparableExport(httpJsonlRes.stdout), comparableExport(localJsonlRes.stdout));
 
-      // --fields preserves _type on JSONL and null-fills missing keys.
       const fieldsRes = await runCli(
         [
           '--server',
@@ -284,30 +286,17 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       assert.equal(projected[1].sizeBytes, 128);
       assert.equal(projected[1].nonExistentColumn, null);
 
-      // RFC 4180 CSV escaping for commas and double quotes.
-      const csvRes = await runCli(
-        [
-          '--server',
-          server.url,
-          'export',
-          '--entity',
-          'files',
-          '--format',
-          'csv',
-          '--fields',
-          'virtualPath,name,sizeBytes',
-        ],
-        { homeDir: env.homeDir }
-      );
-      assert.equal(csvRes.exitCode, 0, csvRes.stderr);
-      const csvLines = csvRes.stdout.trim().split(/\r?\n/);
-      assert.equal(csvLines[0], 'virtualPath,name,sizeBytes');
+      const csvArgs = ['export', '--entity', 'files', '--format', 'csv', '--fields', 'virtualPath,name,sizeBytes'];
+      const httpCsv = await runCli(['--server', server.url, ...csvArgs], { homeDir: env.homeDir });
+      const localCsv = await runCli(['--local', ...csvArgs], { homeDir: env.homeDir });
+      assert.equal(httpCsv.exitCode, 0, httpCsv.stderr);
+      assert.equal(localCsv.exitCode, 0, localCsv.stderr);
+      assert.equal(httpCsv.stdout, localCsv.stdout);
       assert.equal(
-        csvLines[1],
-        `"/Docs/quote, ""comma"".txt","quote, ""comma"".txt",128`
+        httpCsv.stdout,
+        'virtualPath,name,sizeBytes\n"/Docs/quote, ""comma"".txt","quote, ""comma"".txt",128\n'
       );
 
-      // --trashed exclude / include / only.
       const trashedInclude = await runCli(
         ['--server', server.url, 'export', '--entity', 'files', '--trashed', 'include', '--format', 'json'],
         { homeDir: env.homeDir }
@@ -344,7 +333,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       trashed: true,
     });
 
-    // Empty pool for `pool delete`, plus Share Pool for `share clear`.
     env.sqlite
       .prepare(
         `INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
@@ -353,7 +341,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       )
       .run();
 
-    // Active file for `rm --permanent`.
     env.sqlite
       .prepare(
         `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
@@ -361,7 +348,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       )
       .run(accKeep.accountId, permDriveFile.id);
 
-    // Trashed file for `trash purge`.
     env.sqlite
       .prepare(
         `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed, trashed_at)
@@ -369,7 +355,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       )
       .run(accKeep.accountId, trashedDriveFile.id);
 
-    // Dead outbox row for `outbox drop`.
     env.sqlite
       .prepare(
         `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, drive_file_id, payload_json, status, attempts, last_error)
@@ -389,7 +374,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       ];
 
       for (const tc of destructiveCases) {
-        // 1. Without --yes in non-TTY -> exit 2 CONFIRMATION_REQUIRED.
         const blocked = await runCli(
           ['--server', server.url, '--json', ...tc.baseArgs],
           { homeDir: env.homeDir, stdin: 'ignore' }
@@ -401,7 +385,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
           `${tc.label}: expected CONFIRMATION_REQUIRED without --yes`
         );
 
-        // 2. With --dry-run (no --yes) -> exit 0, dryRun === true.
         const dryRun = await runCli(
           ['--server', server.url, '--json', '--dry-run', ...tc.baseArgs],
           { homeDir: env.homeDir, stdin: 'ignore' }
@@ -409,7 +392,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         const dryCheck = assertJsonCliContract<{ dryRun?: boolean }>(dryRun, { expectExitCode: 0 });
         assert.equal(dryCheck.stdoutJson?.dryRun, true, `${tc.label}: expected dryRun: true`);
 
-        // 3. With --yes -> exit 0, executes.
         const confirmed = await runCli(
           ['--server', server.url, '--json', '--yes', ...tc.baseArgs],
           { homeDir: env.homeDir, stdin: 'ignore' }
@@ -417,7 +399,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         assertJsonCliContract(confirmed, { expectExitCode: 0 });
       }
 
-      // Verify all mutations actually committed in SQLite.
       const remainingPerm = env.sqlite.prepare(`SELECT COUNT(*) AS c FROM files WHERE id = 'f_perm'`).get() as { c: number };
       const remainingTrash = env.sqlite.prepare(`SELECT COUNT(*) AS c FROM files WHERE id = 'f_trash'`).get() as { c: number };
       const remainingPool = env.sqlite.prepare(`SELECT COUNT(*) AS c FROM pools WHERE slug = 'empty-pool'`).get() as { c: number };
@@ -435,7 +416,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
   });
 
   it('Bug #5 & exit-code 0..6 live matrix: HTTP 429/507/502/503/504 without body code never emit RUNTIME_ERROR', async () => {
-    // 1. Unit parity check across defaultErrorCodeForHttpStatus, buildCliErrorFromHttpResponse, and throwHttpError.
     const statusMatrix: Array<{ status: number; code: string; exitCode: number }> = [
       { status: 400, code: 'VALIDATION_ERROR', exitCode: EXIT_CODES.USAGE },
       { status: 422, code: 'VALIDATION_ERROR', exitCode: EXIT_CODES.USAGE },
@@ -473,7 +453,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       );
     }
 
-    // 2. Live CLI subprocess exit-code 0..6 matrix (including stub HTTP 429/507/502/503/504/500).
     let nextStubStatus = 500;
     const stubServer = http.createServer((req, res) => {
       if (req.url === '/api/health') {
@@ -511,7 +490,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       await new Promise<void>((resolve) => stubServer.close(() => resolve()));
     }
 
-    // Complete 0..6 matrix against real Tsubasa server: 0 (ok), 2 (usage), 4 (Share Pool conflict), 5 (unreachable), 6 (not found).
     env.sqlite
       .prepare(
         `INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
@@ -542,7 +520,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
   });
 
   it('Bug #16: redacts raw emails across stdout, stderr, human text, error envelopes, outbox drop warnings, and keeps auth add stderr clean', async () => {
-    // 1. Direct emitSuccess humanText redaction check.
     const captureEmit = (showEmails: boolean): string => {
       const chunks: Buffer[] = [];
       const out = new PassThrough();
@@ -563,7 +540,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.ok(maskedHuman.includes('@'));
     assert.ok(captureEmit(true).includes(SECRET_EMAIL));
 
-    // 2. Live CLI redaction across account list, outbox list, error output, and outbox drop warning.
     const acc = seedAccount('acc_redact_1', SECRET_EMAIL, 1);
     env.sqlite
       .prepare(
@@ -586,7 +562,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         assert.equal(res.stderr.includes(SECRET_EMAIL), false, `stderr leaked email on ${cmdArgs.join(' ')}`);
       }
 
-      // Error message containing raw email must scrub it in both human and JSON modes.
       const errJson = await runCli(
         ['--server', server.url, 'stat', `/missing/${SECRET_EMAIL}`, '--json'],
         { homeDir: env.homeDir }
@@ -601,7 +576,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       assert.equal(errHuman.exitCode, 6);
       assert.equal(errHuman.stderr.includes(SECRET_EMAIL), false);
 
-      // Bug #16: `auth add <cred.json> --no-browser` under --json and --quiet must not emit plain-text stderr.
       fakeDrive.registerOAuthClient({
         clientId: 'cli-auth-add-client-id.apps.googleusercontent.com',
         clientSecret: 'cli-auth-add-secret',
@@ -642,7 +616,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       await server.close();
     }
 
-    // 3. Bug #16: `outbox drop` warning containing raw email scrubs it in human mode and stays silent under --quiet.
     const warnStub = http.createServer((req, res) => {
       if (req.url === '/api/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -709,7 +682,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     const driveAbs = resolveContainedEntryPath(dummyExtDir, 'C:\\foo.js');
     assert.equal(driveAbs.ok, false);
 
-    // Live CLI check: `archive:/missing.txt` resolves as remote pool selector -> POOL_NOT_FOUND (exit 6).
     const remoteRes = await runCli(['--local', 'stat', 'archive:/missing.txt', '--json'], {
       homeDir: env.homeDir,
     });

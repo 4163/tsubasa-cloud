@@ -159,7 +159,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const app = env.createApp({ enableHttpLogger: false });
 
-      // GET /api/files?mode=dir with trailing slash, backslash, repeated slashes, and ..
       for (const rawPath of ['/docs/', 'docs\\', '//docs///', '/docs/./sub/..', '../../docs/']) {
         const res = await app.request(`/api/files?mode=dir&path=${encodeURIComponent(rawPath)}`);
         assert.equal(res.status, 200, `dir failed for ${rawPath}`);
@@ -191,7 +190,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const rootFound = (await rootFindRes.json()) as { items: Array<{ virtualPath: string }> };
       assert.deepEqual(rootFound.items.map((item) => item.virtualPath), ['/docs']);
 
-      // GET /api/items/stat with trailing slashes and traversal clamping
       for (const rawPath of ['/docs/sub/notes.md/', 'docs\\sub\\notes.md', '../../docs/sub/./notes.md/']) {
         const res = await app.request(`/api/items/stat?path=${encodeURIComponent(rawPath)}`);
         assert.equal(res.status, 200, `stat failed for ${rawPath}`);
@@ -206,7 +204,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(folderStatBody.kind, 'folder');
       assert.equal(folderStatBody.item.virtualPath, '/docs/sub');
 
-      // GET /api/items/find with ** glob across path separators, *, ?, and afterPath pagination
       const globDeepRes = await app.request(
         `/api/items/find?path=${encodeURIComponent('/docs/')}&glob=${encodeURIComponent('/docs/**/*.md')}`
       );
@@ -241,7 +238,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['/docs/empty.txt']
       );
 
-      // Pagination via afterPath
       const page1Res = await app.request('/api/items/find?path=/docs&limit=2');
       assert.equal(page1Res.status, 200);
       const page1 = (await page1Res.json()) as {
@@ -261,7 +257,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.ok(page2.items.length >= 1);
       assert.ok(page2.items.every((item) => item.virtualPath > page1.nextCursor!));
 
-      // POST /api/folders with trailing slash & transactional duplicate/file collision checks
       const createFolderRes = await app.request('/api/folders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -287,7 +282,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(fileCollisionRes.status, 409);
       assert.equal(((await fileCollisionRes.json()) as { code: string }).code, 'ITEM_EXISTS');
 
-      // GET /api/export?path=/docs/ normalizes trailing slash
       const exportRes = await app.request(`/api/export?path=${encodeURIComponent('/docs/')}&include=files`);
       assert.equal(exportRes.status, 200);
       const exportBody = (await exportRes.json()) as {
@@ -297,7 +291,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(exportBody.filters.path, '/docs');
       assert.equal(exportBody.files.length, 3);
 
-      // Zero-byte download fast path with trailing slash & repeated slash
       const zeroRes = await app.request(
         `/api/files/${encodeURIComponent('//docs/empty.txt/')}/download`
       );
@@ -618,7 +611,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.ok(claim1Body.authGeneration.length > 0);
       assert.equal(claim1Body.lastAuthCompleted, null);
 
-      // Browser B conflict on claim and heartbeat
       const conflictClaim = await app.request('/api/instance/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -633,7 +625,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(conflictHb.status, 409);
 
-      // replaceInstanceId allows tab-b to take over tab-a
       const replaceRes = await app.request('/api/instance/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -645,7 +636,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(replaceRes.status, 200);
 
-      // Record auth completion #1 and verify heartbeat returns seq=1
       const ev1 = recordAuthCompleted({ account: 'acc-1', poolId: 1, conflicts: 0 });
       assert.equal(ev1.seq, 1);
       assert.equal(ev1.authGeneration, claim1Body.authGeneration);
@@ -660,7 +650,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(firstHeartbeat.authGeneration, claim1Body.authGeneration);
       assert.deepEqual(firstHeartbeat.lastAuthCompleted, ev1);
 
-      // Electron preemption on claim
       const electronClaim = await app.request('/api/instance/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -674,7 +663,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(electronClaimBody.ownerKind, 'electron');
       assert.equal(electronClaimBody.lastAuthCompleted.seq, 1);
 
-      // Browser cannot heartbeat while electron holds lease
       const blockedBrowserHb = await app.request('/api/instance/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -683,7 +671,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(blockedBrowserHb.status, 409);
       assert.equal(((await blockedBrowserHb.json()) as { ownerKind: string }).ownerKind, 'electron');
 
-      // Release ownership check: wrong ID fails, owner ID succeeds
       const wrongRelease = await app.request('/api/instance/release', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -698,7 +685,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(((await rightRelease.json()) as { released: boolean }).released, true);
 
-      // Browser claims, then electron preempts via heartbeat
       const browserAgain = await app.request('/api/instance/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -720,7 +706,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         { authGeneration: claim1Body.authGeneration, seq: 2, account: 'acc-2', poolId: 2, conflicts: 3 }
       );
 
-      // TTL expiry allows a new browser to claim without release
       const realNow = Date.now;
       Date.now = () => realNow() + 20_000;
       try {
@@ -734,7 +719,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         Date.now = realNow;
       }
 
-      // resetServerCoreStateForTests resets lease and monotonic seq cleanly
       env.resetServerCoreStateForTests();
       const postResetClaim = await app.request('/api/instance/claim', {
         method: 'POST',
@@ -753,12 +737,10 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
     it('validates slugs, deduplicates auto slugs, enforces reorder completeness, LAST_POOL, and POOL_NOT_EMPTY', async () => {
       const app = env.createApp({ enableHttpLogger: false });
 
-      // Cannot delete the only standard pool
       const lastPoolRes = await app.request('/api/pools/1', { method: 'DELETE' });
       assert.equal(lastPoolRes.status, 409);
       assert.equal(((await lastPoolRes.json()) as { code: string }).code, 'LAST_POOL');
 
-      // Invalid/reserved slugs rejected
       for (const badSlug of ['share', '123', 'Bad Slug!']) {
         const badRes = await app.request('/api/pools', {
           method: 'POST',
@@ -768,7 +750,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         assert.equal(badRes.status, 400, `Expected 400 for slug '${badSlug}'`);
       }
 
-      // Create two pools with same name -> unique auto-derived slugs
       const p2Res = await app.request('/api/pools', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -787,7 +768,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const p3 = (await p3Res.json()) as { id: number; slug: string };
       assert.notEqual(p3.slug, p2.slug);
 
-      // Duplicate explicit slug -> 409
       const dupSlugRes = await app.request('/api/pools', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -795,7 +775,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(dupSlugRes.status, 409);
 
-      // GET /api/pools lists all pools
       const listPoolsRes = await app.request('/api/pools');
       assert.equal(listPoolsRes.status, 200);
       const listedPools = (await listPoolsRes.json()) as {
@@ -806,7 +785,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         [1, p2.id, p3.id]
       );
 
-      // PATCH /api/pools/:id renames and updates slug, and rejects conflicting slug with 409
       const patchOkRes = await app.request(`/api/pools/${p2.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
@@ -825,7 +803,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(patchConflictRes.status, 409);
       assert.equal(((await patchConflictRes.json()) as { code: string }).code, 'ITEM_EXISTS');
 
-      // Reorder requires every standard pool
       const incompleteReorder = await app.request('/api/pools/reorder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -845,13 +822,11 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         [p3.id, p2.id, 1]
       );
 
-      // POOL_NOT_EMPTY when account exists in p2
       seedAccount('acc-p2', 'p2@example.com', p2.id);
       const nonEmptyRes = await app.request(`/api/pools/${p2.id}`, { method: 'DELETE' });
       assert.equal(nonEmptyRes.status, 409);
       assert.equal(((await nonEmptyRes.json()) as { code: string }).code, 'POOL_NOT_EMPTY');
 
-      // Delete empty p3 (with a folder inside) succeeds atomically and bumps revision
       seedFolder(p3.id, '/empty-dir', null);
       const beforeRev = env.buildDebugState().serverCore.poolRevisions[p3.id] ?? 0;
       const delRes = await app.request(`/api/pools/${p3.id}`, { method: 'DELETE' });
@@ -901,7 +876,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       );
 
       await fakeDrive.waitForBarrierHit(barrierId, 5000);
-      // Delete the account from SQLite while /drive/v3/about is paused
       env.sqlite.prepare('DELETE FROM accounts WHERE id = ?').run(imported.accountId!);
       fakeDrive.releaseBarrier(barrierId);
 
@@ -957,7 +931,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const app = env.createApp({ enableHttpLogger: false });
 
-      // Check all 3 presets and JSON vs JSONL parity
       const expectedPresetEntities: Record<string, string[]> = {
         minimal: ['pools', 'accounts', 'folders', 'files'],
         standard: ['pools', 'accounts', 'folders', 'files'],
@@ -993,7 +966,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         }
       }
 
-      // Stable acc_<8hex> ref and SCRUB_TEXT_KEYS scrubbing
       const fullRedactedRes = await app.request('/api/export?preset=full');
       const fullRedacted = (await fullRedactedRes.json()) as {
         accounts: Array<{ accountRef: string; email?: string }>;
@@ -1008,13 +980,11 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(fullRedacted.outbox[0].lastError.includes('secret.user@example.com'), false);
       assert.equal(fullRedacted.transferJobs[0].lastError.includes('secret.user@example.com'), false);
 
-      // showEmails=true preserves raw emails
       const unredactedRes = await app.request('/api/export?preset=full&showEmails=true');
       assert.equal(unredactedRes.status, 200);
       const unredactedText = await unredactedRes.text();
       assert.equal(unredactedText.includes('secret.user@example.com'), true);
 
-      // trashed=only filter
       const trashedOnlyRes = await app.request('/api/export?include=files&trashed=only');
       const trashedOnly = (await trashedOnlyRes.json()) as { files: Array<{ id: string }> };
       assert.deepEqual(
@@ -1022,7 +992,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['exp-file-trash']
       );
 
-      // AmbiguousAccountSelectorError masks candidate emails and exposes acc_<8hex> refs
       seedAccount('amb-1', 'alice.one@example.com', 1);
       seedAccount('amb-2', 'alice.two@example.com', 1);
       const ambigRes = await app.request('/api/export?account=alice');
@@ -1095,9 +1064,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
     it('aligns isOverCeiling boundary, preserves driftBytes including trash, and manages outbox & jobs', async () => {
       const usableLimit = calculateUsableLimit(QUOTA_15GB);
-      // Account 1: exactly at usableLimit -> NOT over ceiling; has active + trashed files
       seedAccount('acc-ok', 'ok@example.com', 1, QUOTA_15GB, usableLimit);
-      // Account 2: usableLimit + 1 -> over ceiling
       seedAccount('acc-over', 'over@example.com', 1, QUOTA_15GB, usableLimit + 1);
 
       seedFile({ id: 'f-act', virtualPath: '/a.bin', sizeBytes: 300, accountId: 'acc-ok', isTrashed: false });
@@ -1120,7 +1087,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const app = env.createApp({ enableHttpLogger: false });
 
-      // Audit local
       const auditRes = await app.request('/api/sync/audit/local?poolId=1');
       assert.equal(auditRes.status, 200);
       const audit = (await auditRes.json()) as {
@@ -1146,7 +1112,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['acc-over']
       );
 
-      // Outbox listing & filtering
       const outboxRes = await app.request('/api/sync/outbox?status=dead');
       assert.equal(outboxRes.status, 200);
       const outboxBody = (await outboxRes.json()) as { entries: Array<{ id: string }> };
@@ -1155,7 +1120,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['ob-dead']
       );
 
-      // Deleting pending outbox entry without force -> 409; with force -> 200 + warning
       const delNoForce = await app.request('/api/sync/outbox/ob-pend', { method: 'DELETE' });
       assert.equal(delNoForce.status, 409);
 
@@ -1165,12 +1129,10 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(delForceBody.deleted, true);
       assert.ok(delForceBody.warning);
 
-      // Bulk delete clears dead
       const bulkDel = await app.request('/api/sync/outbox', { method: 'DELETE' });
       assert.equal(bulkDel.status, 200);
       assert.equal(((await bulkDel.json()) as { deletedCount: number }).deletedCount, 1);
 
-      // Jobs list & detail
       const jobsRes = await app.request('/api/jobs');
       assert.equal(jobsRes.status, 200);
       const jobsBody = (await jobsRes.json()) as { jobs: Array<{ id: string; kind: string }> };

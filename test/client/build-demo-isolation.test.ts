@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   DEMO_BACKDROP_NOOP_VIRTUAL_ID,
@@ -19,39 +20,18 @@ import {
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const VITE_BIN = path.join(ROOT_DIR, 'node_modules', 'vite', 'bin', 'vite.js');
 
-function ensureStandardBuildAssets(): string[] {
-  const assetsDir = path.join(ROOT_DIR, 'dist', 'assets');
-  const readJsFiles = () =>
-    fs.existsSync(assetsDir)
-      ? fs
-          .readdirSync(assetsDir)
-          .filter((name) => name.endsWith('.js'))
-          .sort()
-      : [];
+let buildRoot: string;
+let standardOutput: string;
+let demoOutput: string;
 
-  let jsFiles = readJsFiles();
-  if (jsFiles.length === 0) {
-    const env = { ...process.env };
-    delete env.TSUBASA_DEBUG;
-    execFileSync(process.execPath, [VITE_BIN, 'build'], {
-      cwd: ROOT_DIR,
-      env,
-      stdio: 'pipe',
-    });
-    jsFiles = readJsFiles();
-  }
-  return jsFiles.map((name) => path.join(assetsDir, name));
+function ensureStandardBuildAssets(): string[] {
+  const assetsDir = path.join(standardOutput, 'assets');
+  return fs.readdirSync(assetsDir).filter((name) => name.endsWith('.js')).sort()
+    .map((name) => path.join(assetsDir, name));
 }
 
 function ensureDemoBuildHtml(): string {
-  const demoHtmlPath = path.join(ROOT_DIR, 'dist', 'demo', 'index.html');
-  if (!fs.existsSync(demoHtmlPath)) {
-    execFileSync(process.execPath, [VITE_BIN, 'build', '--mode', 'demo'], {
-      cwd: ROOT_DIR,
-      stdio: 'pipe',
-    });
-  }
-  return fs.readFileSync(demoHtmlPath, 'utf8');
+  return fs.readFileSync(path.join(demoOutput, 'index.html'), 'utf8');
 }
 
 function extractBlockTokenColor(source: string, blockMarker: string, tokenName: string): string {
@@ -66,6 +46,24 @@ function extractBlockTokenColor(source: string, blockMarker: string, tokenName: 
 }
 
 describe('S3-1 build and demo isolation', () => {
+  before(() => {
+    buildRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tsubasa-build-isolation-'));
+    standardOutput = path.join(buildRoot, 'standard');
+    demoOutput = path.join(buildRoot, 'demo');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'TSUBASA_DEBUG'));
+    try {
+      execFileSync(process.execPath, [VITE_BIN, 'build', '--outDir', standardOutput], { cwd: ROOT_DIR, env, stdio: 'pipe' });
+      execFileSync(process.execPath, [VITE_BIN, 'build', '--mode', 'demo', '--outDir', demoOutput], { cwd: ROOT_DIR, env, stdio: 'pipe' });
+    } catch (error) {
+      fs.rmSync(buildRoot, { recursive: true, force: true });
+      throw error;
+    }
+  });
+
+  after(() => {
+    if (buildRoot) fs.rmSync(buildRoot, { recursive: true, force: true });
+  });
+
   const clientApiImporter = path.join(ROOT_DIR, 'src', 'client', 'api.ts');
   const clientShellImporter = path.join(ROOT_DIR, 'src', 'client', 'shell', 'App.tsx');
   const clientFeatureImporter = path.join(
@@ -244,7 +242,7 @@ describe('S3-1 build and demo isolation', () => {
 
   it('retains every FORBIDDEN_STANDARD_BUILD_MARKERS entry in dist/demo/assets/*.js', () => {
     ensureDemoBuildHtml();
-    const demoAssetsDir = path.join(ROOT_DIR, 'dist', 'demo', 'assets');
+    const demoAssetsDir = path.join(demoOutput, 'assets');
     const demoAssets = fs
       .readdirSync(demoAssetsDir)
       .filter((name) => name.endsWith('.js'))
@@ -351,7 +349,7 @@ describe('S3-1 build and demo isolation', () => {
     );
 
     ensureDemoBuildHtml();
-    const demoAssetsDir = path.join(ROOT_DIR, 'dist', 'demo', 'assets');
+    const demoAssetsDir = path.join(demoOutput, 'assets');
     const demoAssets = fs.readdirSync(demoAssetsDir).filter((name) => name.endsWith('.js')).sort();
     assert.ok(demoAssets.length > 0, 'Expected JS assets in dist/demo/assets/');
     assert.equal(

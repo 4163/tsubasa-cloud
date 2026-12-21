@@ -622,9 +622,10 @@ function tokenizeDriveQuery(input: string): QueryToken[] {
           i++;
         }
       }
-      if (i < input.length && input[i] === quote) {
-        i++;
+      if (input[i] !== quote) {
+        throw new Error('Unterminated string in Drive query');
       }
+      i++;
       tokens.push({ type: 'string', value: out });
       continue;
     }
@@ -634,11 +635,10 @@ function tokenizeDriveQuery(input: string): QueryToken[] {
       word += input[i];
       i++;
     }
-    if (word.length > 0) {
-      tokens.push({ type: 'ident', value: word });
-    } else {
-      i++;
+    if (!word) {
+      throw new Error(`Unexpected character '${ch}' in Drive query`);
     }
+    tokens.push({ type: 'ident', value: word });
   }
 
   return tokens;
@@ -651,6 +651,14 @@ function parseDriveQuery(raw: string): QueryNode | null {
 
   const peek = (): QueryToken | undefined => tokens[pos];
   const consume = (): QueryToken => tokens[pos++];
+
+  function expect(type: QueryToken['type'], value?: string): string {
+    const token = consume();
+    if (token?.type !== type || (value !== undefined && token.value.toLowerCase() !== value)) {
+      throw new Error(`Expected ${value ?? type} in Drive query: ${raw}`);
+    }
+    return token.value;
+  }
 
   function parseOr(): QueryNode {
     let left = parseAnd();
@@ -688,79 +696,59 @@ function parseDriveQuery(raw: string): QueryNode | null {
     if (tok.type === 'lparen') {
       consume();
       const inner = parseOr();
-      if (peek()?.type === 'rparen') {
-        consume();
-      }
+      expect('rparen');
       return inner;
     }
 
     if (tok.type === 'string') {
       const value = consume().value;
-      const inTok = consume();
-      if (!inTok || inTok.value.toLowerCase() !== 'in') {
-        throw new Error(`Expected 'in' after string literal in Drive query: ${raw}`);
+      expect('ident', 'in');
+      const field = expect('ident');
+      if (!['parents', 'owners', 'readers', 'writers'].includes(field)) {
+        throw new Error(`Unsupported collection '${field}' in Drive query`);
       }
-      const fieldTok = consume();
-      if (!fieldTok) {
-        throw new Error(`Expected collection field after 'in' in Drive query: ${raw}`);
-      }
-      return { kind: 'in', value, field: fieldTok.value };
+      return { kind: 'in', value, field };
     }
 
     if (tok.type === 'ident') {
       const field = consume().value;
-      const opTok = consume();
-      if (!opTok) {
-        throw new Error(`Expected operator after field '${field}' in Drive query: ${raw}`);
+      if (field === 'appProperties') {
+        expect('ident', 'has');
+        expect('lbrace');
+        expect('ident', 'key');
+        expect('op', '=');
+        const key = expect('string');
+        expect('ident', 'and');
+        expect('ident', 'value');
+        expect('op', '=');
+        const value = expect('string');
+        expect('rbrace');
+        return { kind: 'has', field, key, value };
       }
 
-      if (opTok.type === 'ident' && opTok.value.toLowerCase() === 'has') {
-        if (peek()?.type === 'lbrace') {
-          consume();
-        }
-        let propKey = '';
-        let propVal = '';
-        while (peek() && peek()!.type !== 'rbrace') {
-          const kTok = consume();
-          if (kTok.type === 'ident' && kTok.value.toLowerCase() === 'and') {
-            continue;
-          }
-          if (peek()?.type === 'op' && peek()!.value === '=') {
-            consume();
-            const vTok = consume();
-            if (kTok.value === 'key') {
-              propKey = vTok?.value ?? '';
-            } else if (kTok.value === 'value') {
-              propVal = vTok?.value ?? '';
-            }
-          }
-        }
-        if (peek()?.type === 'rbrace') {
-          consume();
-        }
-        return { kind: 'has', field, key: propKey, value: propVal };
+      if (field !== 'name' && field !== 'mimeType' && field !== 'trashed') {
+        throw new Error(`Unsupported field '${field}' in Drive query`);
       }
-
-      const opLower = opTok.value.toLowerCase();
-      if (opLower !== '=' && opLower !== '!=' && opLower !== 'contains') {
-        throw new Error(`Unsupported operator '${opTok.value}' in Drive query: ${raw}`);
+      if (field !== 'trashed' && peek()?.type === 'ident') {
+        expect('ident', 'contains');
+        return { kind: 'compare', field, op: 'contains', value: expect('string') };
       }
-      const valTok = consume();
-      if (!valTok) {
-        throw new Error(`Expected value after '${opTok.value}' in Drive query: ${raw}`);
+      const op = expect('op');
+      if (op !== '=' && op !== '!=') throw new Error(`Unsupported operator '${op}' in Drive query`);
+      if (field !== 'trashed') {
+        return { kind: 'compare', field, op, value: expect('string') };
       }
-      let value: string | boolean = valTok.value;
-      if (valTok.type === 'ident') {
-        if (valTok.value.toLowerCase() === 'true') value = true;
-        else if (valTok.value.toLowerCase() === 'false') value = false;
-      }
-      return { kind: 'compare', field, op: opLower, value };
+      const value = expect('ident').toLowerCase();
+      if (value !== 'true' && value !== 'false') throw new Error('Expected a boolean for trashed');
+      return { kind: 'compare', field, op, value: value === 'true' };
     }
 
     throw new Error(`Unexpected token '${tok.value}' in Drive query: ${raw}`);
   }
 
-  return parseOr();
+  const query = parseOr();
+  if (peek()) throw new Error(`Unexpected trailing tokens in Drive query: ${raw}`);
+  return query;
 }
 
 function evaluateDriveQuery(
@@ -2344,7 +2332,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       const contentRange =
         typeof req.headers['content-range'] === 'string' ? req.headers['content-range'].trim() : '';
 
-      // Status probe: Content-Range: bytes */total (or bytes */*)
       const probeMatch = /^bytes\s+\*\/(\d+|\*)$/i.exec(contentRange);
       if (probeMatch) {
         await readRequestBody(req);
@@ -2474,7 +2461,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     const pathname = reqUrl.pathname;
     const fieldsParam = reqUrl.searchParams.get('fields');
 
-    // 1. about.get
     if (pathname === '/drive/v3/about' && method === 'GET') {
       const used = computeQuotaUsed(account);
       const aboutData: Record<string, unknown> = {
@@ -2496,7 +2482,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       return;
     }
 
-    // 2. changes.getStartPageToken
     if (pathname === '/drive/v3/changes/startPageToken' && method === 'GET') {
       sendJson(res, 200, {
         kind: 'drive#startPageToken',
@@ -2505,7 +2490,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       return;
     }
 
-    // 3. changes.list
     if (pathname === '/drive/v3/changes' && method === 'GET') {
       const rawPageToken = reqUrl.searchParams.get('pageToken');
       const tokenNum = rawPageToken ? Number(rawPageToken) : NaN;
@@ -2544,7 +2528,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       return;
     }
 
-    // 4. files.list & 5. files.create
     if (pathname === '/drive/v3/files') {
       if (method === 'GET') {
         const q = reqUrl.searchParams.get('q') ?? '';
@@ -2606,7 +2589,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       }
     }
 
-    // 6. files.copy
     const copyMatch = /^\/drive\/v3\/files\/([^/]+)\/copy$/.exec(pathname);
     if (copyMatch && method === 'POST') {
       const sourceId = decodeURIComponent(copyMatch[1]);
@@ -2656,7 +2638,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       return;
     }
 
-    // 7, 8, 9. permissions.{list,create,delete}
     const permCollectionMatch = /^\/drive\/v3\/files\/([^/]+)\/permissions$/.exec(pathname);
     if (permCollectionMatch) {
       const targetId = decodeURIComponent(permCollectionMatch[1]);
@@ -2771,7 +2752,6 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       return;
     }
 
-    // 10, 11, 12. files.{get,update,delete} + ?alt=media download
     const fileMatch = /^\/drive\/v3\/files\/([^/]+)$/.exec(pathname);
     if (fileMatch) {
       const rawFileId = decodeURIComponent(fileMatch[1]);

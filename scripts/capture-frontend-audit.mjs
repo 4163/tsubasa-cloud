@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
+import { attachPageErrorGuards } from './page-error-guards.mjs';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), '..');
@@ -238,7 +239,6 @@ async function launchChromium() {
 export async function runCapture(options) {
   const staticHost = options.url ? null : await startStaticServer(options.distDir);
   const targetUrl = options.url ?? staticHost.url;
-  const errors = [];
   const writtenFiles = [];
 
   let browser = null;
@@ -246,25 +246,17 @@ export async function runCapture(options) {
     browser = await launchChromium();
     for (const [breakpoint, viewport] of Object.entries(VIEWPORTS)) {
       const context = await browser.newContext({ viewport });
+      let guard;
       try {
         const page = await context.newPage();
-
-        page.on('pageerror', (err) => {
-          errors.push(`[${breakpoint}] pageerror: ${err.message}`);
-        });
-        page.on('console', (msg) => {
-          if (msg.type() === 'error') {
-            errors.push(`[${breakpoint}] console.error: ${msg.text()}`);
-          }
-        });
-
-        await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-        await waitForWorkspaceIdle(page);
+        guard = attachPageErrorGuards(page);
+        await guard.race(page.goto(targetUrl, { waitUntil: 'domcontentloaded' }));
+        await guard.race(waitForWorkspaceIdle(page));
 
         for (const theme of THEMES) {
-          await applyTheme(page, theme);
+          await guard.race(applyTheme(page, theme));
           for (const surface of options.surfaces) {
-            await prepareSurface(page, breakpoint, surface.name);
+            await guard.race(prepareSurface(page, breakpoint, surface.name));
             const outputPath = buildCapturePath({
               outDir: options.outDir,
               surface: surface.name,
@@ -272,27 +264,27 @@ export async function runCapture(options) {
               breakpoint,
               theme,
             });
+            const png = await guard.race(page.screenshot({ animations: 'disabled' }));
+            guard.assertNoErrors();
             fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-            await page.screenshot({ path: outputPath, animations: 'disabled' });
+            fs.writeFileSync(outputPath, png);
             writtenFiles.push(outputPath);
-            await cleanupSurface(page, breakpoint, surface.name);
+            await guard.race(cleanupSurface(page, breakpoint, surface.name));
           }
         }
       } finally {
+        guard?.dispose();
         await context.close();
       }
     }
   } finally {
-    if (browser) {
-      await browser.close();
+    try {
+      await browser?.close();
+    } finally {
+      if (staticHost) {
+        await new Promise((resolve) => staticHost.server.close(resolve));
+      }
     }
-    if (staticHost) {
-      await new Promise((resolve) => staticHost.server.close(resolve));
-    }
-  }
-
-  if (errors.length > 0) {
-    throw new Error(`Frontend audit capture encountered runtime errors:\n${errors.join('\n')}`);
   }
 
   return writtenFiles;

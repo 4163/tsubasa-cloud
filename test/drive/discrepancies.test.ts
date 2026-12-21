@@ -238,7 +238,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     const { poolRootId: poolRoot1 } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
     const { poolRootId: poolRoot2 } = registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
 
-    // Clean indexed baseline file (must not appear in any discrepancy bucket)
     const cleanBody = 'clean-baseline';
     const cleanFile = fakeDrive.seedFile('acc-1', {
       id: 'drv-clean',
@@ -256,7 +255,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       hash: md5Hex(cleanBody),
     });
 
-    // Bucket 1: overCeiling
     fakeDrive.seedFile('acc-1', {
       id: 'drv-huge',
       name: 'huge.bin',
@@ -265,7 +263,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       sizeBytes: MAX_SINGLE_FILE_BYTES + 1,
     });
 
-    // Bucket 2a: indexed conflicts (cross-account active occupant, exact duplicate vs differing content)
     const sharedExactBody = 'identical-bytes';
     const acc2Exact = fakeDrive.seedFile('acc-2', {
       id: 'drv-acc2-exact',
@@ -311,9 +308,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       content: 'version-b-longer',
     });
 
-    // Bucket 3 & 4 + Bucket 2b (unindexed siblings): tie-breaking rule 1 (discrepancyType: modified beats unindexed)
-    // Put the indexed file at a different original path so it is classified as 'modified' at /tie-type.txt
-    // while another unindexed sibling also sits at /tie-type.txt with a newer modifiedTime.
     const tieModified = fakeDrive.seedFile('acc-1', {
       id: 'drv-tie-type-mod',
       name: 'tie-type.txt',
@@ -337,7 +331,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       modifiedTime: '2026-03-01T00:00:00.000Z',
     });
 
-    // Tie-breaking rule 2 (modifiedTime: newer wins)
     fakeDrive.seedFile('acc-1', {
       id: 'drv-tie-time-old',
       name: 'tie-time.txt',
@@ -353,7 +346,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       modifiedTime: '2026-02-15T00:00:00.000Z',
     });
 
-    // Tie-breaking rule 3 (driveFileId: lexicographically smaller wins on identical modifiedTime)
     const sameTs = '2026-02-20T12:00:00.000Z';
     fakeDrive.seedFile('acc-1', {
       id: 'drv-tie-id-b',
@@ -370,7 +362,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       modifiedTime: sameTs,
     });
 
-    // Standalone modified file (hash drift at same path)
     const standaloneMod = fakeDrive.seedFile('acc-1', {
       id: 'drv-mod-solo',
       name: 'solo-mod.txt',
@@ -386,7 +377,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       hash: md5Hex('original-byte'),
     });
 
-    // Bucket 5: missingRemote (404 deleted, trashed remotely, and moved outside pool to Drive root)
     seedLocalFile({
       id: 'f-miss-404',
       accountId: 'acc-1',
@@ -749,7 +739,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       /500|Injected step-2 Drive failure/i
     );
 
-    // Active file must remain untrashed on Drive with intact appProperties and active in SQLite.
     const activeAfterFail = getFakeFile(activeDrive.id);
     assert.ok(activeAfterFail);
     assert.equal(activeAfterFail.trashed, false);
@@ -775,7 +764,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     ).cnt;
     assert.equal(pendingCount, 0);
 
-    // Clearing the fault allows replace_existing to converge cleanly.
     fakeDrive.removeFault(faultId);
     const resolved = await resolvePathConflict('acc-1', incomingDrive.id, 'replace_existing', '/doc.txt');
     assert.equal(resolved.resolution, 'replace_existing');
@@ -844,7 +832,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
 
     await fakeDrive.waitForBarrierHit(barrierId);
 
-    // Concurrent writer replaces /race.txt in SQLite before resolvePathConflict commits.
     env.sqlite.prepare('DELETE FROM files WHERE id = ?').run('file-old');
     seedLocalFile({
       id: 'file-concurrent',
@@ -858,7 +845,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
 
     await assert.rejects(() => resolvePromise, ItemConflictError);
 
-    // Zero PATCH mutations may have reached Google Drive.
     const patchRequests = fakeDrive.getRequests({ method: 'PATCH' });
     assert.equal(patchRequests.length, 0);
     assert.equal(getFakeFile(oldActive.id)?.trashed, false);
@@ -946,7 +932,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       sizeBytes: 4,
     });
 
-    // Part A: single keep_both Drive 500 rolls back SQLite and leaves Drive untouched.
     const singleConflict = fakeDrive.seedFile('acc-1', {
       id: 'drv-single-kb',
       name: 'note.txt',
@@ -973,7 +958,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     );
     fakeDrive.removeFault(singleFault);
 
-    // Part B: single keep_both concurrent insertion while GET is paused skips the taken copy path inside immediate tx.
     const getBarrier = fakeDrive.addBarrier({
       method: 'GET',
       pathPrefix: `/drive/v3/files/${singleConflict.id}`,
@@ -1003,7 +987,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     assert.equal(getFakeFile(singleConflict.id)?.name, 'note (copy 2).txt');
     assert.equal(getFakeFile(singleConflict.id)?.appProperties.tsubasa_managed, 'true');
 
-    // Part C: batch keep_both with Drive fault on item 2 and concurrent racer inserting /batch (copy).txt mid-GET.
     const batch1 = fakeDrive.seedFile('acc-1', {
       id: 'drv-b1',
       name: 'batch.txt',
@@ -1059,7 +1042,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     );
     await fakeDrive.waitForBarrierHit(batchGetBarrier);
 
-    // Concurrent writer takes /batch (copy).txt while batch metadata GET is in flight.
     const batchRacer = fakeDrive.seedFile('acc-1', {
       id: 'drv-batch-racer',
       name: 'batch (copy).txt',
@@ -1087,7 +1069,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     assert.equal(batchRes.results[2].success, true);
     assert.equal(batchRes.results[2].virtualPath, '/batch (copy 4).txt');
 
-    // Failed item batch2 must not be renamed/stamped on Drive or left indexed in SQLite.
     assert.equal(getFakeFile(batch2.id)?.name, 'batch.txt');
     assert.equal(getFakeFile(batch2.id)?.appProperties.tsubasa_managed, undefined);
     assert.equal(
@@ -1126,7 +1107,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       [{ id: sibConflict.id, source: 'unindexed' }]
     );
 
-    // Expire the 30s discrepancy cache before resolving without replacedDriveFileId.
     const cacheEntry = discrepancyCache.get('acc-1');
     assert.ok(cacheEntry);
     cacheEntry.expiresAt = Date.now() - 1;
@@ -1162,7 +1142,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       [movedFile.id]
     );
 
-    // User externally moves the file from subA to subB on Drive before clicking Eject.
     fakeDrive.mutateFile('acc-1', movedFile.id, {
       removeParents: [subA.id],
       addParents: [subB.id],
@@ -1201,7 +1180,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       hash: md5Hex(baseBody),
     });
 
-    // Seed a file that exists locally and will be moved into a brand-new subfolder mid-scan.
     const movedBody = 'relocated-mid-scan';
     const movedDrive = fakeDrive.seedFile('acc-1', {
       id: 'drv-moved-mid-scan',
@@ -1219,7 +1197,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       hash: md5Hex(movedBody),
     });
 
-    // Seed an accepted file still in pending_drive_sync (must never be flagged missingRemote).
     seedLocalFile({
       id: 'f-pending-sync',
       accountId: 'acc-1',
@@ -1234,7 +1211,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       )
       .run('acc-1', 'drv-pending-sync', '/pending.txt', 'f-pending-sync', Date.now() + 60_000);
 
-    // Pause scanAccountDiscrepancies after resolveRemoteFolderTree finishes, right before listing files.
     const listBarrier = fakeDrive.addBarrier({
       method: 'GET',
       pathPrefix: '/drive/v3/files',
@@ -1247,7 +1223,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     const scanPromise = scanAccountDiscrepancies('acc-1', true);
     await fakeDrive.waitForBarrierHit(listBarrier);
 
-    // Concurrently upload a file into a brand-new mirrored folder not in validFolderIds.
     const uploadPayload = Buffer.from('concurrent-upload-bytes', 'utf8');
     const uploaded = await executeStreamingUpload(
       {
@@ -1260,7 +1235,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     );
     assert.equal(uploaded.virtualPath, '/fresh-dir/concurrent.txt');
 
-    // Move relocated.txt into that newly created folder so the root folder listing misses it.
     const freshFolder = fakeDrive
       .getState()
       .files.find((f) => f.name === 'fresh-dir' && f.mimeType === 'application/vnd.google-apps.folder');
@@ -1281,7 +1255,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   it('retries failed pending_drive_sync stamps via drainOutbox and cleans up 404 rows immediately', async () => {
     const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
 
-    // Part A: transient 500 during acceptExternalFile background stamp -> retried by drainOutbox.
     const retryFile = fakeDrive.seedFile('acc-1', {
       id: 'drv-retry-stamp',
       name: 'retry.txt',
@@ -1328,7 +1301,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     assert.equal(getFakeFile(retryFile.id)?.appProperties.tsubasa_managed, 'true');
     assert.equal(getFakeFile(retryFile.id)?.appProperties.tsubasa_virtual_id, accepted.id);
 
-    // Part B1: 404 during immediate stampAcceptedAppProperties deletes pending_drive_sync right away.
     const goneFastId = 'drv-gone-fast';
     fakeDrive.addFault({
       method: 'PATCH',
@@ -1351,7 +1323,6 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       return row === undefined && !pendingAppPropertyDriveIds.has(goneFastId);
     });
 
-    // Part B2: 404 during drainOutbox deletes persisted pending_drive_sync row cleanly.
     const goneDrainId = 'drv-gone-drain';
     seedLocalFile({
       id: 'f-gone-drain',

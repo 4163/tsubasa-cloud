@@ -235,7 +235,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   it('verifies small multipart (<= 5 MiB) and streaming/chunked (> 5 MiB) uploads with real MD5 and cleans up remote files on mismatch', async () => {
     const acc = registerAccount('acc-verify', 'verify@example.com');
 
-    // 1. Small multipart (<= 5 MiB) happy path
     const smallPayload = makePatternBuffer(128 * 1024, 3);
     const smallMd5 = md5Hex(smallPayload);
     const smallSaved = await executeVerifiedSmallUpload(
@@ -252,7 +251,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(smallSaved.hash, smallMd5);
     assert.equal(fakeDrive.getFile(smallSaved.driveFileId)?.content.equals(smallPayload), true);
 
-    // 2. Small multipart with remote MD5 mismatch -> throws UploadIntegrityError and deletes remote file
     const badSmallPayload = makePatternBuffer(32 * 1024, 5);
     fakeDrive.addFault({
       method: 'POST',
@@ -278,7 +276,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'mismatched multipart upload must be deleted from Drive'
     );
 
-    // 3. Streaming resumable (> 5 MiB) happy path + remote mismatch cleanup
     const largePayload = makePatternBuffer(5 * MIB + 64 * 1024, 9);
     const largeMd5 = md5Hex(largePayload);
     const largeSaved = await executeStreamingUpload(
@@ -317,7 +314,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'mismatched streaming upload must be deleted from Drive'
     );
 
-    // 4. Chunked resumable (> 5 MiB) across multiple aligned chunks + remote MD5 mismatch cleanup
     const chunkedPayload = makePatternBuffer(5 * MIB + KIB_256, 13);
     const chunkedMd5 = md5Hex(chunkedPayload);
     const chunkSize = 2 * MIB;
@@ -352,7 +348,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     const payload = makePatternBuffer(3 * KIB_256, 21);
     const expectedMd5 = md5Hex(payload);
 
-    // Case A: 308 without Range header on chunk 0 -> must report offsetBytes = 0
     const initA = await initChunkedResumableUpload({
       virtualPath: '/f12/missing-range.bin',
       sizeBytes: payload.byteLength,
@@ -383,7 +378,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       .get(initA.jobId) as { tb: number };
     assert.equal(dbOffsetA.tb, 0);
 
-    // Retry from byte 0 through completion -> must verify exact MD5 cleanly
     let off = 0;
     let doneA;
     while (off < payload.byteLength) {
@@ -399,7 +393,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(doneA?.file?.hash, expectedMd5);
     assert.equal(fakeDrive.getFile(doneA!.file!.driveFileId)?.content.equals(payload), true);
 
-    // Case B: 308 with partial Range (sent 512 KiB, Drive confirmed only first 256 KiB)
     const initB = await initChunkedResumableUpload({
       virtualPath: '/f12/partial-range.bin',
       sizeBytes: payload.byteLength,
@@ -409,7 +402,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(initB.skipped, false);
 
-    // First send 256 KiB normally so Fake Drive really has [0..262143] buffered, then inject partial 308 on a 512 KiB PUT
     fakeDrive.addFault({
       method: 'PUT',
       pathPrefix: '/upload/drive/v3/files',
@@ -442,7 +434,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     const payload = makePatternBuffer(3 * KIB_256, 37);
     const expectedMd5 = md5Hex(payload);
 
-    // Deliberately omit expectedMd5 and localMd5Header so completion relies purely on server incremental MD5
     const init = await initChunkedResumableUpload({
       virtualPath: '/f13/retry-md5.bin',
       sizeBytes: payload.byteLength,
@@ -452,7 +443,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(init.skipped, false);
 
-    // Chunk 0 succeeds cleanly
     const c0 = await uploadResumableChunk({
       jobId: init.jobId,
       contentRangeHeader: `bytes 0-${KIB_256 - 1}/${payload.byteLength}`,
@@ -460,7 +450,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(c0.offsetBytes, KIB_256);
 
-    // Chunk 1 streams 64 KiB through TransformStream, then drops with a simulated socket error
     const failingChunk1Stream = partialFailStream(
       payload.subarray(KIB_256, KIB_256 + 64 * 1024),
       Object.assign(new Error('Simulated mid-chunk ECONNRESET'), { code: 'ECONNRESET' })
@@ -473,7 +462,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       })
     );
 
-    // Also test a Fake Drive beforeHeaders socket drop on chunk 1 retry
     fakeDrive.addFault({
       method: 'PUT',
       pathPrefix: '/upload/drive/v3/files',
@@ -488,7 +476,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       })
     );
 
-    // Now retry chunk 1 cleanly and send final chunk 2 -> must NOT fail MD5 or delete valid Drive file
     const c1 = await uploadResumableChunk({
       jobId: init.jobId,
       contentRangeHeader: `bytes ${KIB_256}-${2 * KIB_256 - 1}/${payload.byteLength}`,
@@ -546,7 +533,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       once: true,
     });
 
-    // Job 1 acquires 20 MiB and blocks inside Fake Drive PUT (leaving 12 MiB free in the 32 MiB budget)
     const p1 = uploadResumableChunk({
       jobId: job1.jobId,
       contentRangeHeader: `bytes 0-${chunk1Bytes - 1}/${chunk1Bytes}`,
@@ -555,7 +541,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     await fakeDrive.waitForBarrierHit(barrier1);
     assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, chunk1Bytes);
 
-    // Job 2 requests 16 MiB (20 + 16 > 32) -> blocks as head waiter
     const ac2 = new AbortController();
     const p2 = uploadResumableChunk({
       jobId: job2.jobId,
@@ -563,11 +548,9 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       bodyStream: bufferToStream(Buffer.alloc(chunk2Bytes, 2), MIB),
       signal: ac2.signal,
     });
-    // Yield microtasks so serializeJobChunk enters acquireChunkMemoryBudget
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 1);
 
-    // Job 3 requests 256 KiB (20 + 0.25 <= 32, but queued behind head waiter Job 2)
     const p3 = uploadResumableChunk({
       jobId: job3.jobId,
       contentRangeHeader: `bytes 0-${chunk3Bytes - 1}/${chunk3Bytes}`,
@@ -576,7 +559,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     await new Promise((r) => setTimeout(r, 10));
     assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 2);
 
-    // Abort head waiter Job 2 -> Job 3 MUST unblock immediately even while Job 1 stays paused at barrier1
     ac2.abort(new Error('head waiter cancelled'));
     await assert.rejects(p2, /head waiter cancelled/);
 
@@ -589,7 +571,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(res3.completed, true);
     assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 0);
 
-    // Release Job 1 and confirm clean teardown
     fakeDrive.releaseBarrier(barrier1);
     const res1 = await p1;
     assert.equal(res1.completed, true);
@@ -600,7 +581,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     const acc = registerAccount('acc-f15a', 'f15a@example.com');
     const payload = makePatternBuffer(2 * KIB_256, 41);
 
-    // Scenario 1: concurrent probe + cancel during chunk 0 PUT
     const init1 = await initChunkedResumableUpload({
       virtualPath: '/f15a/cancel-after-chunk0.bin',
       sizeBytes: payload.byteLength,
@@ -625,12 +605,10 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     await fakeDrive.waitForBarrierHit(barrierChunk0);
 
-    // Queue probe and cancel while chunk 0 is mid-flight
     const probePromise = probeOrResumeUploadJob(init1.jobId);
     const cancelPromise = cancelUploadJob(init1.jobId);
     await new Promise((r) => setTimeout(r, 25));
 
-    // Neither probe nor DELETE may hit Fake Drive until chunk 0 finishes
     const reqsWhileBlocked = fakeDrive
       .getRequests({ pathPrefix: '/upload/drive/v3/files' })
       .filter((r) => r.query.upload_id === uploadId1);
@@ -642,7 +620,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(probeRes.offsetBytes, KIB_256);
     assert.equal(cancelRes.status, 'cancelled');
 
-    // Subsequent chunk after cancel must be rejected
     await assert.rejects(
       uploadResumableChunk({
         jobId: init1.jobId,
@@ -652,7 +629,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       (err: unknown) => err instanceof UploadJobStateError
     );
 
-    // Scenario 2: cancel racing with final chunk PUT -> final chunk commits cleanly without status corruption
     const init2 = await initChunkedResumableUpload({
       virtualPath: '/f15a/final-chunk-race.bin',
       sizeBytes: KIB_256,
@@ -695,7 +671,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     const payload = makePatternBuffer(2 * KIB_256, 53);
     const expectedMd5 = md5Hex(payload);
 
-    // 1. 410 expiry -> UploadSessionExpiredError -> probe restarts from byte 0 -> succeeds
     const initExpire = await initChunkedResumableUpload({
       virtualPath: '/f15b/expired.bin',
       sizeBytes: payload.byteLength,
@@ -743,7 +718,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(completedAfterRestart.completed, true);
     assert.equal(completedAfterRestart.file?.hash, expectedMd5);
 
-    // 2. 200 OK probe with remote size mismatch -> deletes remote file and marks job failed
     const initSizeBad = await initChunkedResumableUpload({
       virtualPath: '/f15b/probe-size-bad.bin',
       sizeBytes: KIB_256,
@@ -754,7 +728,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(initSizeBad.skipped, false);
     const uploadIdSizeBad = getJobSessionUploadId(initSizeBad.jobId);
 
-    // Directly complete the Fake Drive upload session out-of-band so the probe receives HTTP 200 OK
     const directRes = await fetch(
       `${fakeDrive.url}/upload/drive/v3/files?uploadType=resumable&upload_id=${encodeURIComponent(uploadIdSizeBad)}`,
       {
@@ -787,7 +760,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       .get(initSizeBad.jobId) as { status: string };
     assert.equal(sizeBadJob.status, 'failed');
 
-    // 3. 200 OK probe with remote MD5 mismatch -> deletes remote file and marks job failed
     const initMd5Bad = await initChunkedResumableUpload({
       virtualPath: '/f15b/probe-md5-bad.bin',
       sizeBytes: KIB_256,
@@ -980,7 +952,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(init.skipped, false);
 
-    // Chunk 0 succeeds (256 KiB logged)
     const c0 = await uploadResumableChunk({
       jobId: init.jobId,
       contentRangeHeader: `bytes 0-${KIB_256 - 1}/${payload.byteLength}`,
@@ -988,7 +959,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(c0.offsetBytes, KIB_256);
 
-    // Chunk 1 fails after streaming 64 KiB through TransformStream
     const failingStream = partialFailStream(
       payload.subarray(KIB_256, KIB_256 + 64 * 1024),
       new Error('network drop mid-chunk')
@@ -1002,7 +972,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     );
     assert.equal(sumUploadTransferLogs(acc.accountId), KIB_256 + 64 * 1024);
 
-    // Simulate process restart: wipe all in-memory upload maps while preserving SQLite
     resetResumableUploadStateForTests();
 
     const probe = await probeOrResumeUploadJob(init.jobId);
@@ -1028,7 +997,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     const acc = registerAccount('acc-f15de', 'f15de@example.com');
     const payload = makePatternBuffer(64 * 1024, 71);
 
-    // 1. Shared inFlightUploadPaths: transfer.ts -> resumableUpload.ts
     const barrierTransfer = fakeDrive.addBarrier({
       method: 'POST',
       pathPrefix: '/upload/drive/v3/files',
@@ -1073,7 +1041,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       (err: unknown) => err instanceof UploadConflictError
     );
 
-    // keep_both from resumableUpload.ts sees the in-flight transfer.ts path and allocates "(1)"
     const keepBothInit = await initChunkedResumableUpload({
       virtualPath: '/shared/clash.bin',
       sizeBytes: KIB_256,
@@ -1084,7 +1051,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(keepBothInit.skipped, false);
     assert.equal(keepBothInit.virtualPath, '/shared/clash (1).bin');
 
-    // Reverse direction: transfer.ts sees resumableUpload.ts's in-flight path
     await assert.rejects(
       executeStreamingUpload(
         {
@@ -1102,7 +1068,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     await transferPromise;
     await cancelUploadJob(keepBothInit.jobId);
 
-    // 2. Transactional conflictMode === 'reject': file inserted mid-upload prevents overwrite & deletes orphan remote file
     const barrierReject = fakeDrive.addBarrier({
       method: 'POST',
       pathPrefix: '/upload/drive/v3/files',
@@ -1121,7 +1086,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     );
     await fakeDrive.waitForBarrierHit(barrierReject);
 
-    // Simulate a concurrent sync/move/restore creating /race/atomic.bin before the upload commits
     const existingRemote = fakeDrive.seedFile(acc.email, {
       name: 'atomic.bin',
       parents: [acc.rootFolderId],
@@ -1152,7 +1116,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       .get(existingRemote.id) as { cnt: number };
     assert.equal(outboxDeletes.cnt, 0, 'existing active file must never be queued for deletion');
 
-    // 3. Zero orphan Drive file on transfer.ts streaming (> 5 MiB) mismatch (post-200-OK size mismatch and early-EOF)
     const sizeMismatchPayload = makePatternBuffer(5 * MIB + 64 * 1024, 81);
     const remoteBeforeSizeMismatch = getRemoteNonFolderFiles().length;
     fakeDrive.addFault({
@@ -1200,7 +1163,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'truncated streaming upload must leave zero orphan files on Drive'
     );
 
-    // Also verify transactional conflictMode === 'reject' on chunked upload deletes orphan remote file
     const chunkedRejectInit = await initChunkedResumableUpload({
       virtualPath: '/race/chunked-reject.bin',
       sizeBytes: KIB_256,
@@ -1238,7 +1200,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   });
 
   it('Finding #19 (upload): atomic capacity reservation prevents concurrent uploads from overshooting headroom or 24h cap', async () => {
-    // 1. Headroom boundary: 6 MiB usable headroom above 512 MiB reserve; two concurrent 4 MiB uploads
     const accHeadroom = registerAccount('acc-f19-headroom', 'f19-headroom@example.com', {
       quotaLimitBytes: QUOTA_15GB,
       quotaUsedBytes: QUOTA_15GB - RESERVE_512MB - 6 * MIB,
@@ -1278,12 +1239,10 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'account quota_used_bytes must never breach the 512 MiB reserve ceiling'
     );
 
-    // 2. 24h transfer cap boundary: 6 MiB remaining in rolling 24h window; two concurrent 4 MiB chunked inits
     const accCap = registerAccount('acc-f19-24h', 'f19-24h@example.com', {
       quotaLimitBytes: QUOTA_15GB,
       quotaUsedBytes: 0,
     });
-    // Mark first account disabled so only accCap is eligible
     env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(accHeadroom.accountId);
     env.sqlite
       .prepare(
@@ -1330,14 +1289,12 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       )
       .run(content.byteLength, md5Hex(content), acc.accountId, remote.id);
 
-    // 1. Full 200 download
     const full = await getStreamingDownload('dl-file-1', 1);
     assert.equal(full.status, 200);
     assert.equal(full.contentLength, content.byteLength);
     assert.equal(full.contentRange, undefined);
     assert.equal((await readStreamBytes(full.stream)).toString('utf8'), content.toString('utf8'));
 
-    // 2. Single-range 206 downloads (explicit, open-ended, suffix)
     const r1 = await getStreamingDownload('dl-file-1', 1, { rangeHeader: 'bytes=4-9' });
     assert.equal(r1.status, 206);
     assert.equal(r1.contentRange, `bytes 4-9/${content.byteLength}`);
@@ -1349,7 +1306,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(r2.contentLength, 5);
     assert.equal((await readStreamBytes(r2.stream)).toString('utf8'), 'vwxyz');
 
-    // 3. Unsatisfiable range -> 416 without retrying
     fakeDrive.clearRequests();
     await assert.rejects(
       getStreamingDownload('dl-file-1', 1, { rangeHeader: 'bytes=999-1000' }),
@@ -1361,7 +1317,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'HTTP 416 must not be retried'
     );
 
-    // 4. Multi-range header -> falls back to clean HTTP 200 full body (never mis-framed multipart/byteranges)
     const multi = await getStreamingDownload('dl-file-1', 1, { rangeHeader: 'bytes=0-3, 6-9' });
     assert.equal(multi.status, 200);
     assert.equal(multi.contentRange, undefined);
@@ -1370,7 +1325,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(multiBody, content.toString('utf8'));
     assert.ok(!multiBody.includes('multipart/byteranges'));
 
-    // Also verify end-to-end through the HTTP download route
     const app = env.createApp();
     const routeRes = await app.request('/api/files/dl-file-1/download', {
       headers: { Range: 'bytes=0-3, 6-9' },
@@ -1379,7 +1333,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(routeRes.headers.get('content-type'), 'text/plain');
     assert.equal(await routeRes.text(), content.toString('utf8'));
 
-    // 5. Transient retry on 503, 429, 403 rateLimitExceeded, and socket drop before headers
     fakeDrive.clearRequests();
     fakeDrive.addFault({
       method: 'GET',
@@ -1419,7 +1372,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'download must retry 503, 429, 403 rateLimitExceeded, and socket drop before succeeding'
     );
 
-    // 6. Non-rate-limit 403 fails fast without retrying
     fakeDrive.clearRequests();
     fakeDrive.addFault({
       method: 'GET',
@@ -1439,7 +1391,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'non-rate-limit 403 must not be retried'
     );
 
-    // 7. AbortSignal cancels retry backoff immediately
     fakeDrive.addFault({
       method: 'GET',
       pathPrefix: `/drive/v3/files/${remote.id}`,

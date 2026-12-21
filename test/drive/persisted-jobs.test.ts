@@ -191,6 +191,50 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     await fakeDrive?.close();
   });
 
+  async function runAtCopyBarrier<Job, Value>(driveFileId: string, options: {
+    start: () => Promise<{ jobId: string | null }>;
+    resume: (jobId: string, wait: boolean) => Promise<Job>;
+    cancel: (jobId: string) => Promise<unknown>;
+    whilePaused: (jobId: string) => Value | Promise<Value>;
+  }) {
+    const barrier = fakeDrive.addBarrier({
+      method: 'POST', pathPrefix: `/drive/v3/files/${driveFileId}/copy`, once: true,
+    });
+    let worker: Promise<Job> | undefined;
+    let value: Value;
+    try {
+      const { jobId } = await options.start();
+      assert.ok(jobId);
+      worker = options.resume(jobId, true);
+      try {
+        await Promise.race([
+          fakeDrive.waitForBarrierHit(barrier, 5_000),
+          worker.then(() => assert.fail(`Job ${jobId} ended before reaching the copy barrier`)),
+        ]);
+        value = await options.whilePaused(jobId);
+      } catch (error) {
+        await options.cancel(jobId);
+        throw error;
+      }
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      if (worker) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            worker,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error('Copy worker did not settle')), 5_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+    return { outcome: await worker, value };
+  }
+
   function createPool(id: number, name: string, slug: string): void {
     env.sqlite
       .prepare(
@@ -425,9 +469,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     return { driveFileId: remote.id, hash, sizeBytes };
   }
 
-  // =========================================================================
-  // 1. accountEvacuate
-  // =========================================================================
 
   it('accountEvacuate: evacuates files, enforces removeAfterEvacuate drain guard, and removes cleanly once drained', async () => {
     const src = registerAccount('evac-src', 'evac-src@example.com');
@@ -440,7 +481,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'evacuate me safely',
     });
 
-    // Inject persistent 403 on source DELETE so the durable file_delete outbox entry cannot drain yet.
     stopOutboxWorker();
     const faultId = fakeDrive.addFault({
       method: 'DELETE',
@@ -460,7 +500,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(failedRemoveRes.removed, false);
     assert.match(failedRemoveRes.lastError ?? '', /drive_outbox/i);
 
-    // File moved to dst in SQLite, durable file_delete outbox row exists, and src account was NOT cascaded away.
     const movedRow = env.sqlite
       .prepare('SELECT account_id, drive_file_id FROM files WHERE id = ?')
       .get('evac-file-1') as { account_id: string; drive_file_id: string };
@@ -481,7 +520,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.ok(srcStillExists, 'removeAfterEvacuate must refuse to delete account while outbox has pending source delete');
     assert.ok(fakeDrive.getFile(seeded.driveFileId), 'source file still on Drive while delete fault active');
 
-    // Clear fault, start outbox worker, and resume evacuation: outbox drains, source file deletes, account removes.
     fakeDrive.removeFault(faultId);
     startOutboxWorker();
     const drained = await drainOutbox({ timeoutMs: 5_000 });
@@ -518,7 +556,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'payload-two',
     });
 
-    // Simulate pre-commit copies already landed on dst Drive before crash.
     const dstSubfolder = fakeDrive.seedFolder(dst.email, {
       name: 'a',
       parents: [dst.tsubasaRootFolderId],
@@ -537,7 +574,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'pre-file-2' },
     });
 
-    // Seed an orphaned running evacuation job: item1 persisted dest_drive_file_id, item2 crashed before persisting dest_drive_file_id (attempts=1).
     env.sqlite.prepare(`INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
       VALUES (?, ?, 'upload', ?, ?)`).run(`job-copy:${dst.accountId}:${preCopy1.id}`, dst.accountId, f1.sizeBytes, Date.now());
     const jobId = 'evac-crash-job-1';
@@ -611,7 +647,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const src = registerAccount('evac-cancel-src', 'evac-cancel-src@example.com');
     const dst = registerAccount('evac-cancel-dst', 'evac-cancel-dst@example.com');
 
-    // Make file1 larger so ORDER BY size_bytes DESC schedules file1 first.
     const f1 = seedManagedFile({
       id: 'cancel-f1',
       account: src,
@@ -625,44 +660,27 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'B'.repeat(50),
     });
 
-    const barrierId = fakeDrive.addBarrier({
-      method: 'POST',
-      pathPrefix: `/drive/v3/files/${f1.driveFileId}/copy`,
-      once: true,
+    const { outcome } = await runAtCopyBarrier(f1.driveFileId, {
+      start: () => startAccountEvacuation(src.accountId, { wait: false }),
+      resume: resumeAccountEvacuationJob,
+      cancel: cancelAccountEvacuationJob,
+      whilePaused: async (jobId) => {
+        const rootBeforeCancel = fakeDrive.getFile(src.tsubasaRootFolderId);
+        assert.ok(
+          rootBeforeCancel?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
+          'folder-level temp share must exist before cancel'
+        );
+        await cancelAccountEvacuationJob(jobId);
+        const rootDuringCancel = fakeDrive.getFile(src.tsubasaRootFolderId);
+        assert.ok(
+          rootDuringCancel?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
+          'Finding #20: cancel must not revoke temp folder share while an active worker is copying'
+        );
+      },
     });
+    assert.equal(outcome.status, 'cancelled');
+    assert.ok(outcome.jobId);
 
-    const started = await startAccountEvacuation(src.accountId, { wait: false });
-    assert.ok(started.jobId);
-
-    await fakeDrive.waitForBarrierHit(barrierId, 5_000);
-
-    // Temp folder share should now be active on src's Tsubasa root folder.
-    const rootBeforeCancel = fakeDrive.getFile(src.tsubasaRootFolderId);
-    assert.ok(
-      rootBeforeCancel?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
-      'folder-level temp share must exist before cancel'
-    );
-
-    // Cancel while f1 copy is actively paused at the barrier.
-    await cancelAccountEvacuationJob(started.jobId);
-
-    // CRITICAL: share must NOT be revoked while the active worker is still in flight!
-    const rootDuringCancel = fakeDrive.getFile(src.tsubasaRootFolderId);
-    assert.ok(
-      rootDuringCancel?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
-      'Finding #20: cancel must not revoke temp folder share while an active worker is copying'
-    );
-
-    fakeDrive.releaseBarrier(barrierId);
-
-    await waitUntil(() => {
-      const row = env.sqlite
-        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
-        .get(started.jobId!) as { status: string } | undefined;
-      return row?.status === 'cancelled';
-    });
-
-    // After active worker unwinds, share must be revoked both on Drive and in SQLite.
     const rootAfterUnwind = fakeDrive.getFile(src.tsubasaRootFolderId);
     assert.equal(
       rootAfterUnwind?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
@@ -671,7 +689,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
     const unrevoked = env.sqlite
       .prepare('SELECT COUNT(*) as cnt FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
-      .get(started.jobId) as { cnt: number };
+      .get(outcome.jobId) as { cnt: number };
     assert.equal(unrevoked.cnt, 0);
   });
 
@@ -679,8 +697,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const src = registerAccount('evac-cap-src', 'evac-cap-src@example.com', {
       quotaLimitBytes: QUOTA_15GB,
     });
-    // Target has 1 GiB quota -> usable ceiling is 512 MiB (1 GiB - 512 MiB reserve).
-    // Two 300 MiB files together need 600 MiB > 512 MiB usable, so only ONE may fit.
     const dst = registerAccount('evac-cap-dst', 'evac-cap-dst@example.com', {
       quotaLimitBytes: 1 * GIB,
       quotaUsedBytes: 0,
@@ -701,7 +717,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       sizeOverride: 300 * MIB,
     });
 
-    // Seed job directly (bypassing planner which would reject upfront) to exercise concurrent worker TOCTOU guard.
     const jobId = 'evac-cap-race-job';
     env.sqlite
       .prepare(
@@ -722,7 +737,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       )
       .run(jobId, src.accountId, dst.accountId, f1.driveFileId, 300 * MIB, f1.hash, jobId, src.accountId, dst.accountId, f2.driveFileId, 300 * MIB, f2.hash);
 
-    // Override Fake Drive file size metadata to match declared sizeOverride on copy responses.
     const res = await resumeAccountEvacuationJob(jobId, true);
     assert.equal(res.filesMoved, 1, 'exactly 1 file fits within 512 MiB usable headroom');
     assert.equal(res.failedItems, 1, 'second concurrent worker must be blocked by atomic capacity reservation');
@@ -734,9 +748,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(dstAcc.quota_used_bytes, 300 * MIB, 'target account must never breach 512 MiB reserve');
   });
 
-  // =========================================================================
-  // 2. crossPoolMove
-  // =========================================================================
 
   it('crossPoolMove: conflict modes reject/skip/keep_both/overwrite, same-batch duplicate finalDestPath, and empty folder pruning', async () => {
     createPool(2, 'Archive', 'archive');
@@ -773,7 +784,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     });
     seedLocalFolder(1, '/tree/empty-sub');
 
-    // 1. reject: throws MoveConflictError on existing dest + same-batch collision (canOverwrite=false for batch dup)
     await assert.rejects(
       () =>
         startCrossPoolMove({
@@ -795,7 +805,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       }
     );
 
-    // 2. skip: skips colliding files
     const skipRes = await startCrossPoolMove({
       sourcePoolId: 1,
       destPoolId: 2,
@@ -808,8 +817,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(skipRes.skippedItems, 1);
     assert.equal(skipRes.completedItems, 0);
 
-    // 3. planCrossPoolMove under overwrite with same-batch duplicate finalDestPath:
-    // first overwrites pre-existing dest, second disambiguates to keep_both (no duplicate finalDestPath rows!).
     const overwritePlan = await planCrossPoolMove({
       sourcePoolId: 1,
       destPoolId: 2,
@@ -845,7 +852,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     ).map((r) => r.virtual_path);
     assert.deepEqual(movedPathsInPool2, ['/dest/dup (1).txt', '/dest/dup.txt']);
 
-    // 4. Folder move with empty subfolder ensured in dest and empty source folders pruned
     const folderMoveRes = await startCrossPoolMove({
       sourcePoolId: 1,
       destPoolId: 2,
@@ -937,25 +943,22 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const winner = seedManagedFile({
       id: 'winner', account: dst, poolId: 2, virtualPath: '/old.txt', content: 'existing',
     });
-    const barrier = fakeDrive.addBarrier({
-      method: 'POST', pathPrefix: `/drive/v3/files/${source.driveFileId}/copy`, once: true,
-    });
     const fault = fakeDrive.addFault({
       method: 'DELETE', pathPrefix: '/drive/v3/files/', account: dst.email, status: 403, reason: 'forbidden',
     });
     stopOutboxWorker();
     try {
-      const moving = startCrossPoolMove({
-        sourcePoolId: 1, destPoolId: 2, items: [{ kind: 'file', id: 'stale' }],
-        destDir: '/', conflictMode: 'overwrite', wait: true,
+      const { outcome: result } = await runAtCopyBarrier(source.driveFileId, {
+        start: () => startCrossPoolMove({
+          sourcePoolId: 1, destPoolId: 2, items: [{ kind: 'file', id: 'stale' }],
+          destDir: '/', conflictMode: 'overwrite', wait: false,
+        }),
+        resume: resumeCrossPoolMoveJob,
+        cancel: cancelCrossPoolMoveJob,
+        whilePaused: () => {
+          env.sqlite.prepare("UPDATE files SET virtual_path = '/new.txt', name = 'new.txt' WHERE id = 'stale'").run();
+        },
       });
-      try {
-        await fakeDrive.waitForBarrierHit(barrier, 5_000);
-        env.sqlite.prepare("UPDATE files SET virtual_path = '/new.txt', name = 'new.txt' WHERE id = 'stale'").run();
-      } finally {
-        fakeDrive.releaseBarrier(barrier);
-      }
-      const result = await moving;
       assert.equal(result.status, 'failed');
       assert.match(result.lastError ?? '', /source file changed/i);
       assert.deepEqual(env.sqlite.prepare('SELECT virtual_path, drive_file_id FROM files ORDER BY pool_id').all(), [
@@ -996,41 +999,30 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       poolId: 1,
     });
 
-    // Mid-flight conflict guard under conflictMode='skip':
-    // Pause at copy barrier, insert a conflicting file at /dest/race.txt in pool 2 before commit.
-    const copyBarrier = fakeDrive.addBarrier({
-      method: 'POST',
-      pathPrefix: `/drive/v3/files/${f1.driveFileId}/copy`,
-      once: true,
+    const { outcome: skipOutcome, value: concurrentExisting } = await runAtCopyBarrier(f1.driveFileId, {
+      start: () => startCrossPoolMove({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'cpm-race-1' }],
+        destDir: '/dest',
+        conflictMode: 'skip',
+        wait: false,
+      }),
+      resume: resumeCrossPoolMoveJob,
+      cancel: cancelCrossPoolMoveJob,
+      whilePaused: () => seedManagedFile({
+        id: 'cpm-concurrent-winner',
+        account: dst,
+        virtualPath: '/dest/race.txt',
+        content: 'concurrently-created',
+        poolId: 2,
+      }),
     });
-
-    const movePromise = startCrossPoolMove({
-      sourcePoolId: 1,
-      destPoolId: 2,
-      items: [{ kind: 'file', id: 'cpm-race-1' }],
-      destDir: '/dest',
-      conflictMode: 'skip',
-      wait: true,
-    });
-
-    await fakeDrive.waitForBarrierHit(copyBarrier, 5_000);
-
-    const concurrentExisting = seedManagedFile({
-      id: 'cpm-concurrent-winner',
-      account: dst,
-      virtualPath: '/dest/race.txt',
-      content: 'concurrently-created',
-      poolId: 2,
-    });
-
-    fakeDrive.releaseBarrier(copyBarrier);
-    const skipOutcome = await movePromise;
     assert.equal(skipOutcome.status, 'completed');
     assert.equal(skipOutcome.skippedItems, 1);
     assert.deepEqual(env.sqlite.prepare('SELECT byte_count FROM transfer_logs WHERE account_id = ?')
       .all(dst.accountId), [{ byte_count: f1.sizeBytes }]);
 
-    // Concurrently created file must NOT be overwritten, and source file stays intact in pool 1!
     const destRow = env.sqlite
       .prepare('SELECT id, drive_file_id FROM files WHERE pool_id = 2 AND virtual_path = ?')
       .get('/dest/race.txt') as { id: string; drive_file_id: string };
@@ -1038,7 +1030,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(destRow.drive_file_id, concurrentExisting.driveFileId);
     assert.ok(fakeDrive.getFile(f1.driveFileId), 'source file must remain untouched when skipped');
 
-    // Post-commit source-delete crash recovery + active-worker cancel share safety
     const f2 = seedManagedFile({
       id: 'cpm-post-2',
       account: src,
@@ -1075,7 +1066,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(drained.drained, true);
     assert.equal(fakeDrive.getFile(f2.driveFileId), undefined);
 
-    // Active-worker cancel share safety on crossPoolMove
     const f3 = seedManagedFile({
       id: 'cpm-cancel-3',
       account: src,
@@ -1090,37 +1080,31 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'c4-data',
       poolId: 1,
     });
-    const cancelBarrier = fakeDrive.addBarrier({
-      method: 'POST',
-      pathPrefix: `/drive/v3/files/${f3.driveFileId}/copy`,
-      once: true,
+    const { outcome } = await runAtCopyBarrier(f3.driveFileId, {
+      start: () => startCrossPoolMove({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [
+          { kind: 'file', id: 'cpm-cancel-3' },
+          { kind: 'file', id: 'cpm-cancel-4' },
+        ],
+        destDir: '/cancel-dest',
+        conflictMode: 'reject',
+        wait: false,
+      }),
+      resume: resumeCrossPoolMoveJob,
+      cancel: cancelCrossPoolMoveJob,
+      whilePaused: async (jobId) => {
+        await cancelCrossPoolMoveJob(jobId);
+        assert.ok(
+          fakeDrive
+            .getFile(src.tsubasaRootFolderId)
+            ?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
+          'Finding #20: crossPoolMove cancel must keep folder share active until in-flight worker unwinds'
+        );
+      },
     });
-    const startedCancel = await startCrossPoolMove({
-      sourcePoolId: 1,
-      destPoolId: 2,
-      items: [
-        { kind: 'file', id: 'cpm-cancel-3' },
-        { kind: 'file', id: 'cpm-cancel-4' },
-      ],
-      destDir: '/cancel-dest',
-      conflictMode: 'reject',
-      wait: false,
-    });
-    await fakeDrive.waitForBarrierHit(cancelBarrier, 5_000);
-    await cancelCrossPoolMoveJob(startedCancel.jobId);
-    assert.ok(
-      fakeDrive
-        .getFile(src.tsubasaRootFolderId)
-        ?.permissions.some((p) => p.type === 'user' && p.emailAddress === dst.email),
-      'Finding #20: crossPoolMove cancel must keep folder share active until in-flight worker unwinds'
-    );
-    fakeDrive.releaseBarrier(cancelBarrier);
-    await waitUntil(() => {
-      const row = env.sqlite
-        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
-        .get(startedCancel.jobId) as { status: string } | undefined;
-      return row?.status === 'cancelled';
-    });
+    assert.equal(outcome.status, 'cancelled');
     assert.equal(
       fakeDrive
         .getFile(src.tsubasaRootFolderId)
@@ -1129,15 +1113,11 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
   });
 
-  // =========================================================================
-  // 3. importDrive
-  // =========================================================================
 
   it('importDrive: folder copy, My Drive root-split strategy, and 403 writersCanShare=false stream fallback', async () => {
     const dst = registerAccount('imp-dst', 'imp-dst@example.com', { poolId: 1 });
     const ext = registerExternalSourceAccount('external-src@example.com');
 
-    // Seed My Drive root: a loose root file AND a top-level subfolder with a nested file.
     fakeDrive.seedFile(ext.handle.email, {
       name: 'loose-root.txt',
       parents: [ext.handle.rootFolderId],
@@ -1153,7 +1133,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'subfolder-copy-bytes',
     });
 
-    // 1. My Drive root-split: loose file streams, subfolder copies with folder share (and revokes share afterward).
     fakeDrive.clearRequests();
     const rootRes = await startImportDrive({
       folderIdOrUrl: 'root',
@@ -1186,7 +1165,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       { virtual_path: '/imported-root/loose-root.txt', transfer_mode: 'stream' },
     ]);
 
-    // External folder share on subFolder must be revoked after completion.
     assert.equal(
       fakeDrive
         .getFile(subFolder.id)
@@ -1195,7 +1173,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       'external folder share must be revoked on import completion'
     );
 
-    // 2. Folder copy mode with 403 writersCanShare=false -> automatic stream fallback!
     const lockedFolder = fakeDrive.seedFolder(ext.handle.email, {
       name: 'shared-readonly',
       parents: [ext.handle.rootFolderId],
@@ -1257,7 +1234,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       sizeBytes: 200,
     });
 
-    // Leave exactly 150 bytes of daily 750 GB upload quota remaining so a-first.bin (100B) succeeds and b-second.bin (200B) pauses!
     env.sqlite
       .prepare(
         `INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
@@ -1281,13 +1257,11 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(pausedRes.pauseReason, 'DAILY_TRANSFER_CAP');
     assert.equal(pausedRes.completedItems, 1);
 
-    // Expire the 24h rolling log and resume: b-second.bin completes without re-copying a-first.bin!
     env.sqlite.prepare('DELETE FROM transfer_logs WHERE id = ?').run('cap-seed');
     const resumed = await resumeImportDriveJob(pausedRes.jobId, true);
     assert.equal(resumed.status, 'completed');
     assert.equal(resumed.completedItems, 2);
 
-    // Finding #20: stream mode upload error after pipeThrough locks sourceRes.body settles cleanly (no locked-stream throw).
     const streamFolder = fakeDrive.seedFolder(ext.handle.email, {
       name: 'stream-err',
       parents: [ext.handle.rootFolderId],
@@ -1323,7 +1297,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(streamFailRes.failedItems, 1);
     assert.match(streamFailRes.lastError ?? '', /Target Drive streaming upload failed \(500\)/);
 
-    // Finding #20: non-interactive share revocation on cancelImportDriveJob (paused/not-in-process job).
     const extPerm = fakeDrive.grantPermission(ext.handle.email, srcFolder.id, {
       type: 'user',
       role: 'reader',
@@ -1371,9 +1344,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
   });
 
-  // =========================================================================
-  // 4. rebalance, share, crossAccountCopy, upload startup recovery, ops, trash
-  // =========================================================================
 
   it('rebalance: Finding #17/#19 verifies copy MD5/size, cleans up corrupt copies, reserves capacity atomically, and commits durable source delete', async () => {
     const src = registerAccount('reb-src', 'reb-src@example.com');
@@ -1386,7 +1356,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'rebalance-integrity-check',
     });
 
-    // 1. Corrupt MD5 from Drive copy -> must fail, delete corrupt target copy, leave source intact!
     fakeDrive.mutateFile(src.email, f1.driveFileId, {
       md5Checksum: '00000000000000000000000000000000',
     });
@@ -1410,7 +1379,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       src.accountId
     );
 
-    // 2. Atomic capacity reservation: prepareRebalanceBatch holds in-flight capacity so concurrent placement sees it.
     const bigFile = seedManagedFile({
       id: 'reb-big',
       account: src,
@@ -1420,10 +1388,8 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     });
     const prepared = await prepareRebalanceBatch(['reb-big'], dst.accountId);
     try {
-      // dst has 512 MiB usable, 400 MiB is reserved by prepared rebalance -> a concurrent 200 MiB placement on dst must not fit!
       assert.throws(
         () => {
-          // Only dst is eligible if we disable src temporarily
           env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(src.accountId);
           selectAndReservePlacementForFile({ virtualPath: '/other.bin', sizeBytes: 200 * MIB }, Date.now(), 1);
         },
@@ -1434,7 +1400,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       prepared.release();
     }
 
-    // 3. Post-commit source-delete crash recovery (Finding #17) on rebalance
     stopOutboxWorker();
     const deleteFault = fakeDrive.addFault({
       method: 'DELETE',
@@ -1470,7 +1435,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'jpeg-bytes-here',
     });
 
-    // Inject failure on creating public anyone:reader permission (which runs AFTER SQLite commit).
     const permFault = fakeDrive.addFault({
       method: 'POST',
       pathRegex: '^/drive/v3/files/[^/]+/permissions(?:\\?|$)',
@@ -1491,7 +1455,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
     fakeDrive.removeFault(permFault);
 
-    // Zero leaked public permissions or batch folders on donor Drive!
     const donorFiles = fakeDrive
       .getState()
       .files.filter(
@@ -1509,7 +1472,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       .filter((p) => p.type === 'anyone');
     assert.equal(anyonePerms.length, 0, 'zero leaked anyone:reader permissions after rollback');
 
-    // SQLite share_links and Share Pool files must be rolled back!
     const sharePoolId = ensureSharePoolExistsInDb();
     assert.equal(
       (env.sqlite.prepare('SELECT COUNT(*) as cnt FROM files WHERE pool_id = ?').get(sharePoolId) as { cnt: number }).cnt,
@@ -1520,13 +1482,11 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       0
     );
 
-    // Donor account must be reverted back to Pool 1 instead of stranded in Share Pool!
     const donorAcc = env.sqlite
       .prepare('SELECT pool_id FROM accounts WHERE id = ?')
       .get(emptyPool1Acc.accountId) as { pool_id: number };
     assert.equal(donorAcc.pool_id, 1, 'switched account must revert to its original pool on share rollback');
 
-    // Pre-commit copy integrity failure must never call permissions.create(anyone:reader) at all!
     fakeDrive.clearRequests();
     const f1Row = env.sqlite
       .prepare('SELECT drive_file_id, hash FROM files WHERE id = ?')
@@ -1566,7 +1526,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const dst = registerAccount('pre-cpm-dst', 'pre-cpm-dst@example.com', { poolId: 2 });
     const ext = registerExternalSourceAccount('pre-imp-ext@example.com');
 
-    // 1. crossPoolMove pre-commit crash resume (dest_drive_file_id already persisted before crash)
     const srcFile = seedManagedFile({
       id: 'cpm-pre-f1',
       account: src,
@@ -1616,7 +1575,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       preCopied.id
     );
 
-    // 2. importDrive pre-commit crash resume + mid-flight keep_both conflict guard
     const extFolder = fakeDrive.seedFolder(ext.handle.email, {
       name: 'imp-pre',
       parents: [ext.handle.rootFolderId],
@@ -1633,7 +1591,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'imp-pre-virtual-id' },
     });
 
-    // Concurrently occupy /item.txt in pool 2 so keep_both must allocate /item (1).txt instead of overwriting!
     seedManagedFile({
       id: 'imp-concurrent-occupier',
       account: dst,
@@ -1708,7 +1665,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const accB = registerAccount('rec-b', 'rec-b@example.com');
     const ext = registerExternalSourceAccount('rec-ext@example.com');
 
-    // 1. crossAccountCopy temp permission leak recovery
     const f1 = seedManagedFile({
       id: 'rec-copy-f1',
       account: accA,
@@ -1741,7 +1697,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       'permission still on Fake Drive before recovery'
     );
 
-    // 2. Seed an orphaned running kind='upload' job with 256 KiB already uploaded
     const totalBytes = 6 * MIB;
     const chunkBytes = 256 * 1024;
     const initRes = await initChunkedResumableUpload({
@@ -1767,7 +1722,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     });
     assert.equal(chunkRes.offsetBytes, chunkBytes);
 
-    // 3. Seed an unrevoked internal share AND an unrevoked external share on a running job
     const internalPerm = fakeDrive.grantPermission(accA.email, accA.tsubasaRootFolderId, {
       type: 'user',
       role: 'reader',
@@ -1818,13 +1772,11 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
         externalPerm.id
       );
 
-    // Run startup recovery!
     const recovery = await recoverOrphanedTransferJobsOnStartup();
     assert.equal(recovery.recoveredJobs, 2, 'must recover both kind=upload and kind=import_drive running jobs');
     assert.equal(recovery.revokedShares, 3, 'must revoke internal share + external share + leaked crossAccountCopy temp perm');
     assert.equal(recovery.failedShareRevocations, 0);
 
-    // Verify kind='upload' job is paused and PRESERVED transferred_bytes & drive_session_uri
     const recoveredUploadJob = env.sqlite
       .prepare('SELECT status, pause_reason, transferred_bytes FROM transfer_jobs WHERE id = ?')
       .get(initRes.jobId) as { status: string; pause_reason: string; transferred_bytes: number };
@@ -1832,14 +1784,12 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(recoveredUploadJob.pause_reason, 'SERVER_RESTART_RECOVERY');
     assert.equal(recoveredUploadJob.transferred_bytes, chunkBytes, 'upload recovery must preserve transferred_bytes');
 
-    // Verify probeOrResumeUploadJob and cancelUploadJob still work cleanly on recovered upload job!
     const probed = await probeOrResumeUploadJob(initRes.jobId);
     assert.equal(probed.status, 'running');
     assert.equal(probed.offsetBytes, chunkBytes);
     const cancelled = await cancelUploadJob(initRes.jobId);
     assert.equal(cancelled.status, 'cancelled');
 
-    // Verify all 3 permissions were revoked on Fake Drive
     assert.equal(listPendingTempPermissions().length, 0);
     assert.equal(fakeDrive.getFile(f1.driveFileId)?.permissions.some((p) => p.emailAddress === accB.email), false);
     assert.equal(
@@ -2001,7 +1951,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   it('operations* & trash: Finding #19/#20 concurrent operationsMove/operationsCopy/renameItem TOCTOU, copy MD5 check, double-displaced .trashed-* restore, and file-vs-folder collision', async () => {
     const acc = registerAccount('ops-acc', 'ops-acc@example.com');
 
-    // 1. Concurrent moveItems TOCTOU under reject/keep_both
     seedManagedFile({ id: 'mv-a', account: acc, virtualPath: '/dirA/same.txt', content: 'from-A' });
     seedManagedFile({ id: 'mv-b', account: acc, virtualPath: '/dirB/same.txt', content: 'from-B' });
     seedLocalFolder(1, '/mv-dest');
@@ -2018,7 +1967,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(rejectedErrors.length, 1);
     assert.ok(rejectedErrors[0] instanceof MoveConflictError, 'loser must receive MoveConflictError, not SQLITE_CONSTRAINT');
 
-    // 2. Concurrent copyItems TOCTOU: both succeed with distinct copy names and zero remote orphans
     const copySrc = seedManagedFile({
       id: 'cp-src',
       account: acc,
@@ -2035,7 +1983,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(cp2[0].success, true);
     assert.notEqual(cp1[0].destPath, cp2[0].destPath, 'concurrent copies must produce distinct virtual paths');
 
-    // copyItems MD5 verification cleans up corrupt Drive copy
     fakeDrive.mutateFile(acc.email, copySrc.driveFileId, {
       md5Checksum: 'ffffffffffffffffffffffffffffffff',
     });
@@ -2046,7 +1993,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(corruptCopyRes[0].success, false);
     assert.match(corruptCopyRes[0].error ?? '', /verification failed/i);
 
-    // 3. Concurrent renameItem TOCTOU
     seedManagedFile({ id: 'ren-1', account: acc, virtualPath: '/ren/one.txt', content: '1' });
     seedManagedFile({ id: 'ren-2', account: acc, virtualPath: '/ren/two.txt', content: '2' });
     const [ren1, ren2] = await Promise.allSettled([
@@ -2057,7 +2003,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const renReject = [ren1, ren2].find((r): r is PromiseRejectedResult => r.status === 'rejected');
     assert.ok(renReject?.reason instanceof ItemConflictError);
 
-    // 4. trash.ts: double-displaced .trashed-* suffix stripping
     seedManagedFile({
       id: 'tr-double',
       account: acc,
@@ -2073,7 +2018,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
     assert.equal(restoredDouble.name, 'memo.txt');
 
-    // 5. trash.ts: file-vs-folder collision at target path allocates (restored) name instead of colliding
     seedLocalFolder(1, '/collide/entry');
     seedManagedFile({
       id: 'tr-folder-collide',
@@ -2089,7 +2033,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       'restoreFile must avoid colliding with an existing folder at target path'
     );
 
-    // 6. trash.ts: parent directory occupied by an active file throws ItemConflictError
     seedManagedFile({
       id: 'active-parent-blocker',
       account: acc,
@@ -2103,7 +2046,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       content: 'child',
       isTrashed: true,
     });
-    // Remove /blocked-parent folder row that seedManagedFile created for child.txt so only active file exists at /blocked-parent
     env.sqlite.prepare('DELETE FROM folders WHERE pool_id = 1 AND virtual_path = ?').run('/blocked-parent');
 
     await assert.rejects(

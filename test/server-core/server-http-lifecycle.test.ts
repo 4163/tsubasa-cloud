@@ -64,6 +64,49 @@ function rawHttpRequest(
   });
 }
 
+async function* readNdjson(
+  url: string,
+  options: { method?: string; body?: string; timeoutMs?: number } = {}
+): AsyncGenerator<Record<string, unknown>> {
+  const req = http.request(url, {
+    method: options.method ?? 'GET',
+    headers: {
+      'Accept-Encoding': 'gzip',
+      ...(options.body && { 'Content-Type': 'application/json' }),
+    },
+    signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
+  });
+  let response: http.IncomingMessage | undefined;
+  try {
+    response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      req.once('response', resolve);
+      req.on('error', reject);
+      req.once('close', () => reject(new Error('Request closed before NDJSON response')));
+      req.end(options.body);
+    });
+    assert.equal(response.statusCode, 200, `Unexpected HTTP status ${response.statusCode}`);
+    assert.equal(response.headers['content-type'], 'application/x-ndjson; charset=utf-8', 'Expected NDJSON');
+    assert.equal(response.headers['content-encoding'], undefined);
+    let pending = '';
+    let received = false;
+    for await (const chunk of response.setEncoding('utf8')) {
+      pending += chunk;
+      let end: number;
+      while ((end = pending.indexOf('\n')) >= 0) {
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        received = true;
+        yield JSON.parse(line) as Record<string, unknown>;
+      }
+    }
+    assert.ok(received, 'Response ended before the first NDJSON line');
+    assert.equal(pending, '', 'Incomplete NDJSON line');
+  } finally {
+    response?.destroy();
+    req.destroy();
+  }
+}
+
 describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and server lifecycle', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
@@ -353,7 +396,74 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       }
     });
 
-    it('streams /api/export?format=jsonl without gzip buffering and preserves Range 200/206/416 and ticket GET/HEAD headers under Accept-Encoding: gzip', async () => {
+    it('rejects error statuses, non-NDJSON responses and streams that end without a line', async () => {
+      const server = await env.startServer();
+      try {
+        const url = `${server.url}/api/export?format=jsonl`;
+        await assert.rejects(readNdjson(`${url}&pool=missing`).next(), /Unexpected HTTP status 404/);
+        await assert.rejects(readNdjson(`${server.url}/api/health`).next(), /Expected NDJSON/);
+        await assert.rejects(readNdjson(url, { method: 'HEAD' }).next(), /ended before the first NDJSON line/);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('rejects a dropped connection and times out while waiting for NDJSON headers', async () => {
+      const pathPrefix = '/drive/v3/files';
+      const url = `${fakeDrive.url}${pathPrefix}`;
+      fakeDrive.addFault({ pathPrefix, abortSocket: 'beforeHeaders', once: true });
+      await assert.rejects(readNdjson(url).next(), { code: 'ECONNRESET' });
+
+      const barrier = fakeDrive.addBarrier({ pathPrefix });
+      const fallback = setTimeout(() => fakeDrive.releaseBarrier(barrier), 5_000);
+      try {
+        await Promise.all([
+          fakeDrive.waitForBarrierHit(barrier),
+          assert.rejects(readNdjson(url, { timeoutMs: 500 }).next(), { code: 'ABORT_ERR' }),
+        ]);
+      } finally {
+        clearTimeout(fallback);
+        fakeDrive.releaseBarrier(barrier);
+      }
+    });
+
+    it('streams JSONL metadata under gzip while the export still holds its WAL snapshot', async () => {
+      const count = 4096;
+      env.sqlite.prepare(
+        `WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i < ?)
+         INSERT INTO folders (id, pool_id, virtual_path, name)
+         SELECT '1:/' || i, 1, '/' || i, ? FROM rows`
+      ).run(count, 'x'.repeat(2048));
+
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        let lines = 0;
+        for await (const record of readNdjson(`${server.url}/api/export?format=jsonl&include=folders`)) {
+          if (lines === 0) {
+            assert.equal(record._type, 'meta');
+            env.sqlite.prepare(
+              "INSERT INTO folders (id, pool_id, virtual_path, name) VALUES ('1:/later', 1, '/later', 'later')"
+            ).run();
+            const [checkpoint] = env.sqlite.pragma('wal_checkpoint(PASSIVE)') as {
+              log: number; checkpointed: number;
+            }[];
+            assert.ok(checkpoint.checkpointed < checkpoint.log, 'Export snapshot closed before metadata arrived');
+          } else {
+            assert.equal(record._type, 'folders');
+            assert.notEqual(record.id, '1:/later');
+          }
+          lines++;
+        }
+        assert.equal(lines, count + 1);
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('preserves Range 200/206/416 and ticket GET/HEAD headers under Accept-Encoding: gzip', async () => {
       const { id: accId, fakeAcc } = await seedAuthorizedAccount('dl-acc', 'dl@example.com');
       const payload = Buffer.from('0123456789ABCDEF');
       const remoteFile = fakeDrive.seedFile(fakeAcc.email, {
@@ -372,17 +482,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
 
       const server = await env.startServer({ enableCompress: true });
       try {
-        // 1. /api/export?format=jsonl must bypass gzip
-        const jsonlRes = await rawHttpRequest(server.url, '/api/export?format=jsonl', {
-          headers: { 'Accept-Encoding': 'gzip' },
-        });
-        assert.equal(jsonlRes.status, 200);
-        assert.equal(jsonlRes.headers['content-encoding'], undefined);
-        const lines = jsonlRes.body.toString('utf8').trim().split('\n');
-        assert.ok(lines.length >= 2);
-        assert.equal((JSON.parse(lines[0]) as { _type: string })._type, 'meta');
-
-        // 2. 0-byte download -> 200, Content-Length: 0, no gzip
         const zeroRes = await rawHttpRequest(server.url, '/api/files/file-zero/download', {
           headers: { 'Accept-Encoding': 'gzip' },
         });
@@ -391,7 +490,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(zeroRes.headers['content-length'], '0');
         assert.equal(zeroRes.body.byteLength, 0);
 
-        // 3. Full 200 binary download
         const fullRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
           headers: { 'Accept-Encoding': 'gzip' },
         });
@@ -400,7 +498,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(fullRes.headers['content-length'], String(payload.byteLength));
         assert.deepEqual(fullRes.body, payload);
 
-        // 4. Partial 206 Range download
         const rangeRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
           headers: { 'Accept-Encoding': 'gzip', Range: 'bytes=2-5' },
         });
@@ -410,13 +507,11 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(rangeRes.headers['content-length'], '4');
         assert.equal(rangeRes.body.toString('utf8'), '2345');
 
-        // 5. Unsatisfiable 416 Range download
         const badRangeRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
           headers: { 'Accept-Encoding': 'gzip', Range: 'bytes=500-600' },
         });
         assert.equal(badRangeRes.status, 416);
 
-        // 6. Download archive ticket HEAD and GET under Accept-Encoding: gzip
         const ticketRes = await rawHttpRequest(server.url, '/api/items/download', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -447,7 +542,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(zipRes.headers['content-encoding'], undefined);
         assert.equal(zipRes.headers['content-length'], String(ticketBody.contentLength));
         assert.equal(zipRes.body.byteLength, ticketBody.contentLength);
-        // ZIP local file header magic PK\x03\x04
         assert.equal(zipRes.body.subarray(0, 4).toString('hex'), '504b0304');
       } finally {
         await server.close();
@@ -477,85 +571,24 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         )
         .run(srcId, f1.id, srcId, f2.id);
 
-      // Pause the cross-account permission/copy call so we can verify incremental chunk arrival before completion
-      const barrierId = fakeDrive.addBarrier({
-        method: 'POST',
-        pathPrefix: '/drive/v3/files/',
-        once: true,
-      });
-
       const server = await env.startServer({ enableCompress: true });
       try {
-        const parsed = new URL(server.url);
-        let firstChunkReceived = false;
-        let firstEventType = '';
-        let responseEncoding: string | undefined;
-
-        await new Promise<void>((resolve, reject) => {
-          const req = http.request(
-            {
-              hostname: parsed.hostname,
-              port: Number(parsed.port),
-              path: '/api/sync/rebalance/batch/stream',
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'Accept-Encoding': 'gzip',
-              },
-            },
-            (res) => {
-              responseEncoding = res.headers['content-encoding'];
-              let buf = '';
-              res.on('data', (chunk: Buffer) => {
-                buf += chunk.toString('utf8');
-                if (!firstChunkReceived && buf.includes('\n')) {
-                  firstChunkReceived = true;
-                  const firstLine = buf.split('\n')[0];
-                  firstEventType = (JSON.parse(firstLine) as { type: string }).type;
-                  // Disconnect client mid-stream while barrier is still held
-                  req.destroy();
-                  res.destroy();
-                  resolve();
-                }
-              });
-              res.on('error', () => resolve());
-            }
-          );
-          req.on('error', (err) => {
-            if (firstChunkReceived) {
-              resolve();
-            } else {
-              reject(err);
-            }
+        const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix: '/drive/v3/files/' });
+        try {
+          const stream = readNdjson(`${server.url}/api/sync/rebalance/batch/stream`, {
+            method: 'POST',
+            body: JSON.stringify({ fileIds: ['rf-1', 'rf-2'], targetAccountId: dstId }),
           });
-          req.write(JSON.stringify({ fileIds: ['rf-1', 'rf-2'], targetAccountId: dstId }));
-          req.end();
-        });
-
-        assert.equal(responseEncoding, undefined, 'rebalance stream must not be gzip-encoded');
-        assert.equal(firstChunkReceived, true, 'first NDJSON event must arrive incrementally before stream ends');
-        assert.equal(firstEventType, 'start');
-
-        // Release barrier so the in-flight Drive call settles and abort teardown finishes
-        fakeDrive.releaseBarrier(barrierId);
-
-        // Wait briefly for rebalance active account reservations to be released
-        const deadline = Date.now() + 3000;
-        let activeAccounts: string[] = ['pending'];
-        while (Date.now() < deadline) {
-          const dbgRes = await rawHttpRequest(server.url, '/api/debug/state');
-          const dbg = JSON.parse(dbgRes.body.toString('utf8')) as {
-            drive: { activeRebalanceAccounts: string[] };
-          };
-          activeAccounts = dbg.drive.activeRebalanceAccounts;
-          if (activeAccounts.length === 0) {
+          for await (const event of stream) {
+            assert.equal(event.type, 'start');
+            await fakeDrive.waitForBarrierHit(barrier, 5_000);
             break;
           }
-          await new Promise<void>((r) => setTimeout(r, 25));
+        } finally {
+          fakeDrive.releaseBarrier(barrier);
+          await waitForIdle(() => env.buildDebugState().drive.activeRebalanceAccounts);
         }
-        assert.deepEqual(activeAccounts, [], 'activeRebalanceAccounts must be released after client abort');
       } finally {
-        fakeDrive.releaseAllBarriers();
         await server.close();
       }
     });
@@ -594,13 +627,11 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(headAsset.body.byteLength, 0);
         assert.equal(headAsset.headers['content-length'], String(Buffer.byteLength('console.log("ok");')));
 
-        // Raw ../ and /%2e%2e/ are normalized by WHATWG URL before routing (never leak parent files)
         for (const normalizedTraversal of ['/../secret.txt', '/%2e%2e/secret.txt']) {
           const res = await rawHttpRequest(server.url, normalizedTraversal);
           assert.equal(res.body.toString('utf8').includes('TOP_SECRET'), false);
         }
 
-        // Encoded slash, backslash, and null byte reach attachStaticFrontend and must return 404/400
         for (const attackPath of ['/%2e%2e%2fsecret.txt', '/%5c..%5csecret.txt', '/assets/%00.js']) {
           const res = await rawHttpRequest(server.url, attackPath);
           assert.ok(res.status === 404 || res.status === 400, `Expected 404/400 for ${attackPath}, got ${res.status}`);
@@ -734,7 +765,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       assert.ok(Number(ready.port) > 0);
       assert.ok(fs.existsSync(resolveWriterLockPath(childHome)));
 
-      // Trigger OAuth callback and verify tsubasa-auth-completed IPC + /api/instance/claim lastAuthCompleted
       const authCompletedPromise = waitForIpc('tsubasa-auth-completed');
       const cbRes = await rawHttpRequest(
         childUrl,
@@ -772,7 +802,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         conflicts: 0,
       });
 
-      // Shutdown via IPC and verify clean exit + writer.lock removed
       const exitPromise = new Promise<number | null>((resolve) => {
         child.once('exit', (code) => resolve(code));
       });

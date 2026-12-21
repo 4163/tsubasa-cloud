@@ -38,14 +38,14 @@ Optional flags:
 
 - `--accounts <0..10>` sets how many authorized fixture accounts are seeded in Fake Drive, `$RUN_DIR/home/.oauths/`, and Pool 1 (default `2`).
 - `--serve-static` forces serving `dist/` (fails if `dist/index.html` is missing). By default `up` serves `dist/` when present. Pass `--no-serve-static` for API-only or CLI-only runs.
-- `--run-dir <path>` uses an explicit temp directory outside the repository root.
+- `--run-dir <path>` creates a new directory outside the repository. Its parent must exist. An existing path is rejected, even if empty.
 
 What `up` guarantees before returning JSON on stdout:
 
 - Strips inherited `TSUBASA_*`, `PORT`, `ELECTRON_RUN_AS_NODE`, and `NODE_OPTIONS`.
 - Sets `TSUBASA_HOME=$RUN_DIR/home`, `TSUBASA_ELECTRON_USER_DATA=$RUN_DIR/userdata`, `TSUBASA_NO_ERROR_DIALOG=1`, `TSUBASA_DEBUG=1`, `TSUBASA_DRIVE_RETRY_SCALE=0.01`, and `TSUBASA_DRIVE_ENDPOINT=<fakeDriveUrl>`.
 - Starts loopback Fake Drive + OAuth on `127.0.0.1:0` and a detached Tsubasa server on `127.0.0.1:0` with `skipBackgroundStartup: true`.
-- Verifies `GET /api/health` returns `service === "tsubasa-backend"` with matching `dbFingerprint`, and `GET /api/debug/state` reports `serverCore.sqlite.userVersion === CURRENT_SCHEMA_VERSION` and a non-null `writerLock`.
+- Verifies `GET /api/health` returns `service === "tsubasa-backend"` with matching `dbFingerprint`, and `GET /api/debug/state` reports `serverCore.sqlite.userVersion === CURRENT_SCHEMA_VERSION` and a writer lock held by the new daemon.
 - Writes exact PIDs, ports, URLs, paths, and seeded accounts to `$RUN_DIR/run.json`.
 
 For CLI or extension drives, compile the CLI once first:
@@ -79,7 +79,7 @@ node scripts/verify-env.mjs doctor --run <path-to-run.json-or-runDir>
 Optional flags:
 
 - `--expected-pools <n>` overrides the expected pool count check (default from `run.json`, `1` on a fresh DB).
-- `--cdp-port <port>` verifies an Electron CDP target responds on `http://127.0.0.1:<port>/json/list`.
+- `--cdp-port <port>` finds the renderer for this run's server origin over CDP and checks `window.tsubasaDesktop.isElectron === true`.
 
 `doctor` confirms every recorded PID in `run.json` is alive, `/api/health` `dbFingerprint` matches `$RUN_DIR/home/data/tsubasa.db`, `/api/debug/state` reports zero leaked `inFlightAccountReservations`, `/api/pools` matches the expected count, and Fake Drive `/_control/state` responds. If `doctor` exits non-zero, stop immediately and do not drive that port.
 
@@ -112,8 +112,8 @@ node scripts/verify-env.mjs down --run <path-to-run.json-or-runDir>
 
 What `down` does:
 
-- Sends authenticated `POST <control.shutdownUrl>` to close the server, SQLite, and Fake Drive gracefully.
-- Falls back to terminating ONLY the exact PIDs recorded in `run.json` (on Windows `taskkill /PID <pid> /T /F`, never killing by process name such as `node.exe` or `electron.exe`).
+- Checks the manifest paths against the selected directory and authenticates the live daemon before cleanup. A stale or copied manifest fails without deleting the directory.
+- Sends an authenticated shutdown request. The daemon closes the server, SQLite and Fake Drive, and forces its own exit if shutdown stalls.
 - Removes `$RUN_DIR`, confirms `data/tsubasa.writer.lock` is gone, and leaves `.agents/verification-evidence/` untouched.
 - Succeeds idempotently if `$RUN_DIR` is already removed, while refusing to delete directories with missing or corrupt `run.json`.
 

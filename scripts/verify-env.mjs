@@ -1,4 +1,4 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -12,7 +12,6 @@ const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
 const TSX_LOADER_PATH = path.join(PROJECT_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
 const DIST_DIR = path.join(PROJECT_ROOT, 'dist');
 const DIST_INDEX_PATH = path.join(DIST_DIR, 'index.html');
-const VERIFICATION_EVIDENCE_DIR = path.join(PROJECT_ROOT, '.agents', 'verification-evidence');
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const RETRYABLE_RM_CODES = new Set(['EBUSY', 'EPERM', 'ENOTEMPTY']);
 const DEFAULT_READY_TIMEOUT_MS = 25_000;
@@ -331,13 +330,41 @@ export function readRunManifest(runTarget) {
   ) {
     throw new Error(`Run manifest ${runJsonPath} is missing server/fakeDrive URLs`);
   }
-  assertIsolatedRunDir(parsed.runDir);
-  assertIsolatedRunDir(parsed.homeDir);
-  return {
-    manifest: parsed,
-    runDir: parsed.runDir || runDir,
-    runJsonPath,
+  const root = canonicalizeVerifyPath(assertIsolatedRunDir(runDir));
+  const home = path.join(root, 'home');
+  const paths = {
+    runDir: root,
+    runJsonPath: path.join(root, 'run.json'),
+    homeDir: home,
+    userDataDir: path.join(root, 'userdata'),
+    dbPath: path.join(home, 'data', 'tsubasa.db'),
+    writerLockPath: path.join(home, 'data', 'tsubasa.writer.lock'),
+    oauthsDir: path.join(home, '.oauths'),
   };
+  if (canonicalizeVerifyPath(runJsonPath) !== paths.runJsonPath) {
+    throw new Error('Expected run.json in the selected run directory');
+  }
+  for (const [name, expected] of Object.entries(paths)) {
+    const value = parsed[name];
+    if (typeof value !== 'string' || !path.isAbsolute(value) || canonicalizeVerifyPath(value) !== expected) {
+      throw new Error(`Run manifest ${name} does not match ${expected}`);
+    }
+  }
+  if (parsed.dbFingerprint !== computeVerifyDbFingerprint(paths.dbPath)) {
+    throw new Error(`Run manifest dbFingerprint does not match ${paths.dbPath}`);
+  }
+  const { daemon, server, fakeDrive } = parsed.pids;
+  if (!Number.isSafeInteger(daemon) || daemon <= 0 || server !== daemon || fakeDrive !== daemon ||
+      Object.keys(parsed.pids).length !== 3) {
+    throw new Error('Expected a single daemon PID for the server and Fake Drive');
+  }
+  for (const name of ['server', 'fakeDrive', 'control']) {
+    const port = parsed.ports?.[name];
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || parsed.urls[name] !== `http://127.0.0.1:${port}`) {
+      throw new Error(`Invalid loopback URL for ${name}`);
+    }
+  }
+  return { manifest: parsed, runDir, runJsonPath };
 }
 
 export function isPidAlive(pid) {
@@ -352,17 +379,8 @@ export function isPidAlive(pid) {
   }
 }
 
-function collectRecordedPids(pidsRecord) {
-  const set = new Set();
-  if (!pidsRecord || typeof pidsRecord !== 'object') {
-    return [];
-  }
-  for (const value of Object.values(pidsRecord)) {
-    if (typeof value === 'number' && Number.isInteger(value) && value > 0) {
-      set.add(value);
-    }
-  }
-  return Array.from(set);
+export function hasDaemonWriterLock(serverCore, daemonPid) {
+  return Number.isSafeInteger(daemonPid) && daemonPid > 0 && serverCore?.writerLock?.pid === daemonPid;
 }
 
 function sleep(ms) {
@@ -380,6 +398,7 @@ async function fetchJsonWithTimeout(url, options = {}) {
       method: options.method ?? 'GET',
       headers: options.headers,
       body: options.body,
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await res.text();
@@ -395,11 +414,22 @@ async function fetchJsonWithTimeout(url, options = {}) {
   }
 }
 
-async function removeDirWithRetry(dirPath) {
+function runDirectoryId(runDir) {
+  const stat = fs.lstatSync(runDir, { bigint: true });
+  if (!stat.isDirectory()) {
+    throw new Error(`Expected a run directory at ${runDir}`);
+  }
+  return `${stat.dev}:${stat.ino}`;
+}
+
+async function removeDirWithRetry(dirPath, directoryId) {
   const resolved = assertIsolatedRunDir(dirPath);
   const maxAttempts = 10;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
+      if (runDirectoryId(resolved) !== directoryId) {
+        throw new Error(`Run directory changed during teardown: ${resolved}`);
+      }
       await fs.promises.rm(resolved, { recursive: true, force: true });
       return;
     } catch (err) {
@@ -412,48 +442,20 @@ async function removeDirWithRetry(dirPath) {
   }
 }
 
-async function waitForPidsExit(pids, timeoutMs) {
+async function waitForDaemonExit(pid, timeoutMs) {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const alive = pids.filter((pid) => isPidAlive(pid));
-    if (alive.length === 0) {
-      return [];
+  while (isPidAlive(pid)) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for daemon ${pid} to exit`);
     }
     await sleep(50);
   }
-  return pids.filter((pid) => isPidAlive(pid));
 }
 
-function killExactPid(pid, platform = process.platform) {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) {
-    return;
-  }
-  if (!isPidAlive(pid)) {
-    return;
-  }
-  if (platform === 'win32') {
-    spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    return;
-  }
-  try {
-    process.kill(pid, 'SIGTERM');
-  } catch {
-    return;
-  }
-}
-
-function forceKillExactPidPosix(pid) {
-  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid || !isPidAlive(pid)) {
-    return;
-  }
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    return;
-  }
+function shutdownProof(token, directoryId, fingerprint, pid, direction, nonce) {
+  return crypto.createHmac('sha256', token)
+    .update(JSON.stringify([directoryId, fingerprint, pid, direction, nonce]))
+    .digest('hex');
 }
 
 function atomicWriteJson(filePath, data) {
@@ -462,21 +464,27 @@ function atomicWriteJson(filePath, data) {
   fs.renameSync(tmpPath, filePath);
 }
 
-function createControlServer(shutdownToken, onShutdown) {
+function createControlServer(shutdownToken, directoryId, fingerprint, onShutdown) {
   return new Promise((resolve, reject) => {
     let shutdownTriggered = false;
     const server = http.createServer((req, res) => {
       if (req.method === 'POST' && req.url === '/shutdown') {
         const authHeader = req.headers.authorization ?? '';
-        if (authHeader !== `Bearer ${shutdownToken}`) {
+        const nonce = req.headers['x-verify-nonce'];
+        const proof = shutdownProof(shutdownToken, directoryId, fingerprint, process.pid, 'request', nonce);
+        if (!nonce || authHeader !== `Bearer ${proof}`) {
           res.writeHead(403, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'Forbidden' }));
           return;
         }
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify({
+          ok: true,
+          proof: shutdownProof(shutdownToken, directoryId, fingerprint, process.pid, 'response', nonce),
+        }));
         if (!shutdownTriggered) {
           shutdownTriggered = true;
+          setTimeout(() => process.exit(1), 3000).unref();
           setImmediate(() => {
             void onShutdown();
           });
@@ -651,7 +659,7 @@ async function runDaemon(configPath) {
     const poolCountRow = env.sqlite.prepare('SELECT COUNT(*) as count FROM pools').get();
     const expectedPoolCount = Number(poolCountRow?.count ?? 1);
 
-    control = await createControlServer(config.shutdownToken, gracefulShutdown);
+    control = await createControlServer(config.shutdownToken, runDirectoryId(runDir), env.dbFingerprint, gracefulShutdown);
 
     const manifest = {
       version: RUN_MANIFEST_VERSION,
@@ -747,9 +755,34 @@ export async function runVerifyEnvUp(options = {}) {
     throw new Error(`tsx loader not found at ${TSX_LOADER_PATH}`);
   }
 
-  const runDir = options.runDir
-    ? assertIsolatedRunDir(options.runDir)
-    : fs.mkdtempSync(path.join(os.tmpdir(), 'tsubasa-verify-'));
+  let runDir;
+  if (options.runDir != null) {
+    runDir = assertIsolatedRunDir(options.runDir);
+    fs.mkdirSync(runDir, { mode: 0o700 });
+  } else {
+    runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsubasa-verify-'));
+  }
+  const directoryId = runDirectoryId(runDir);
+  let child;
+  try {
+    child = spawnVerifyDaemon(runDir, accountCount, staticDir);
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    child.unref();
+    return await waitForVerifyDaemon(runDir, child.pid, timeoutMs);
+  } catch (err) {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await waitForDaemonExit(child.pid, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    }
+    await removeDirWithRetry(runDir, directoryId);
+    throw err;
+  }
+}
+
+function spawnVerifyDaemon(runDir, accountCount, staticDir) {
   const homeDir = path.join(runDir, 'home');
   const userDataDir = path.join(runDir, 'userdata');
   fs.mkdirSync(path.join(homeDir, '.oauths'), { recursive: true });
@@ -758,9 +791,6 @@ export async function runVerifyEnvUp(options = {}) {
 
   const shutdownToken = crypto.randomBytes(24).toString('hex');
   const configPath = path.join(runDir, 'daemon-config.json');
-  const runJsonPath = path.join(runDir, 'run.json');
-  const errorJsonPath = path.join(runDir, 'daemon-error.json');
-  const logPath = path.join(runDir, 'daemon.log');
 
   atomicWriteJson(configPath, {
     runDir,
@@ -772,11 +802,9 @@ export async function runVerifyEnvUp(options = {}) {
   });
 
   const env = buildIsolatedVerifyEnv(runDir);
-  const logFd = fs.openSync(logPath, 'a');
-  let daemonPid = 0;
-
+  const logFd = fs.openSync(path.join(runDir, 'daemon.log'), 'a');
   try {
-    const child = spawn(
+    return spawn(
       process.execPath,
       ['--import', pathToFileURL(TSX_LOADER_PATH).href, SCRIPT_PATH, '--daemon', '--config', configPath],
       {
@@ -787,84 +815,111 @@ export async function runVerifyEnvUp(options = {}) {
         windowsHide: true,
       }
     );
-    daemonPid = child.pid ?? 0;
-    child.unref();
   } finally {
     fs.closeSync(logFd);
   }
+}
 
-  if (daemonPid <= 0) {
-    await removeDirWithRetry(runDir);
-    throw new Error('Failed to spawn verify-env daemon process');
-  }
-
+async function waitForVerifyDaemon(runDir, daemonPid, timeoutMs) {
+  const runJsonPath = path.join(runDir, 'run.json');
+  const errorJsonPath = path.join(runDir, 'daemon-error.json');
+  const logPath = path.join(runDir, 'daemon.log');
   const deadline = Date.now() + timeoutMs;
   let manifest = null;
 
+  while (Date.now() < deadline) {
+    if (fs.existsSync(errorJsonPath)) {
+      const errPayload = JSON.parse(fs.readFileSync(errorJsonPath, 'utf8'));
+      throw new Error(`verify-env daemon failed during startup: ${errPayload.error ?? 'unknown error'}`);
+    }
+    if (fs.existsSync(runJsonPath)) {
+      manifest = readRunManifest(runJsonPath).manifest;
+      break;
+    }
+    if (!isPidAlive(daemonPid)) {
+      const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim() : '';
+      throw new Error(
+        `verify-env daemon (pid ${daemonPid}) exited before writing run.json.${logText ? ` log:\n${logText}` : ''}`
+      );
+    }
+    await sleep(50);
+  }
+
+  if (!manifest) {
+    throw new Error(`Timed out after ${timeoutMs}ms waiting for verify-env daemon to start`);
+  }
+
+  const expectedFingerprint = manifest.dbFingerprint;
+  const health = await fetchJsonWithTimeout(`${manifest.urls.server}/api/health`);
+  if (
+    health.status !== 200 ||
+    health.json?.service !== 'tsubasa-backend' ||
+    health.json?.dbFingerprint !== expectedFingerprint
+  ) {
+    throw new Error(
+      `Ready check /api/health failed: status=${health.status}, service=${String(health.json?.service)}, fingerprintMatch=${String(health.json?.dbFingerprint === expectedFingerprint)}`
+    );
+  }
+
+  const debug = await fetchJsonWithTimeout(`${manifest.urls.server}/api/debug/state`);
+  if (
+    debug.status !== 200 ||
+    debug.json?.serverCore?.sqlite?.userVersion !== manifest.expectedSchemaVersion ||
+    manifest.pids.daemon !== daemonPid ||
+    !hasDaemonWriterLock(debug.json?.serverCore, daemonPid)
+  ) {
+    throw new Error(
+      `Ready check /api/debug/state failed: status=${debug.status}, userVersion=${String(debug.json?.serverCore?.sqlite?.userVersion)}, writerLockPid=${String(debug.json?.serverCore?.writerLock?.pid)}, daemonPid=${daemonPid}`
+    );
+  }
+
+  return manifest;
+}
+
+async function verifyElectronPage(port, serverUrl) {
+  const deadline = Date.now() + DEFAULT_HTTP_TIMEOUT_MS;
+  const endpoint = `127.0.0.1:${port}`;
+  const targets = await fetchJsonWithTimeout(`http://${endpoint}/json/list`);
+  if (!targets.ok || !Array.isArray(targets.json)) {
+    throw new Error(`Invalid CDP target list (status ${targets.status})`);
+  }
+  const page = targets.json.find((target) =>
+    target?.type === 'page' && URL.canParse(target.url) && new URL(target.url).origin === serverUrl
+  );
+  if (!page || !page.webSocketDebuggerUrl?.startsWith(`ws://${endpoint}/devtools/page/`)) {
+    throw new Error(`No CDP page for ${serverUrl}`);
+  }
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
+  let timer;
   try {
-    while (Date.now() < deadline) {
-      if (fs.existsSync(errorJsonPath)) {
-        const errPayload = JSON.parse(fs.readFileSync(errorJsonPath, 'utf8'));
-        throw new Error(`verify-env daemon failed during startup: ${errPayload.error ?? 'unknown error'}`);
-      }
-      if (fs.existsSync(runJsonPath)) {
-        manifest = readRunManifest(runJsonPath).manifest;
-        break;
-      }
-      if (!isPidAlive(daemonPid)) {
-        const logText = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').trim() : '';
-        throw new Error(
-          `verify-env daemon (pid ${daemonPid}) exited before writing run.json.${logText ? ` log:\n${logText}` : ''}`
-        );
-      }
-      await sleep(50);
-    }
-
-    if (!manifest) {
-      throw new Error(`Timed out after ${timeoutMs}ms waiting for verify-env daemon to start`);
-    }
-
-    const expectedFingerprint = computeVerifyDbFingerprint(path.join(homeDir, 'data', 'tsubasa.db'));
-    const health = await fetchJsonWithTimeout(`${manifest.urls.server}/api/health`);
-    if (
-      health.status !== 200 ||
-      health.json?.service !== 'tsubasa-backend' ||
-      health.json?.dbFingerprint !== expectedFingerprint
-    ) {
-      throw new Error(
-        `Ready check /api/health failed: status=${health.status}, service=${String(health.json?.service)}, fingerprintMatch=${String(health.json?.dbFingerprint === expectedFingerprint)}`
-      );
-    }
-
-    const debug = await fetchJsonWithTimeout(`${manifest.urls.server}/api/debug/state`);
-    if (
-      debug.status !== 200 ||
-      debug.json?.serverCore?.sqlite?.userVersion !== manifest.expectedSchemaVersion ||
-      debug.json?.serverCore?.writerLock === null
-    ) {
-      throw new Error(
-        `Ready check /api/debug/state failed: status=${debug.status}, userVersion=${String(debug.json?.serverCore?.sqlite?.userVersion)}, writerLockPresent=${String(debug.json?.serverCore?.writerLock !== null)}`
-      );
-    }
-
-    return manifest;
-  } catch (err) {
-    if (manifest) {
-      try {
-        await runVerifyEnvDown({ runTarget: runJsonPath });
-      } catch {
-        killExactPid(daemonPid);
-      }
-    } else {
-      killExactPid(daemonPid);
-      await waitForPidsExit([daemonPid], DEFAULT_SHUTDOWN_TIMEOUT_MS);
-      try {
-        await removeDirWithRetry(runDir);
-      } catch {
-        manifest = null;
-      }
-    }
-    throw err;
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('Electron bridge check timed out')), deadline - Date.now());
+      socket.onerror = () => reject(new Error('CDP connection failed'));
+      socket.onclose = () => reject(new Error('CDP connection closed before bridge check'));
+      socket.onopen = () => socket.send(JSON.stringify({
+        id: 1,
+        method: 'Runtime.evaluate',
+        params: {
+          expression: `location.origin === ${JSON.stringify(serverUrl)} && window.tsubasaDesktop?.isElectron === true`,
+          returnByValue: true,
+        },
+      }));
+      socket.onmessage = (event) => {
+        try {
+          const response = JSON.parse(event.data);
+          if (response.id !== 1) return;
+          if (response.result?.result?.value !== true) {
+            throw new Error(`Missing Electron bridge on ${serverUrl}`);
+          }
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      };
+    });
+  } finally {
+    clearTimeout(timer);
+    socket.close();
   }
 }
 
@@ -897,26 +952,13 @@ export async function runVerifyEnvDoctor(options) {
   }
 
   const { manifest, runJsonPath } = loaded;
-  const recordedPids = collectRecordedPids(manifest.pids);
-  if (recordedPids.length === 0) {
-    errors.push('Run manifest contains no valid recorded PIDs');
-  } else {
-    const deadPids = recordedPids.filter((pid) => !isPidAlive(pid));
-    if (deadPids.length > 0) {
-      errors.push(`Recorded PID(s) are not alive: ${deadPids.join(', ')}`);
-    } else {
-      checks.pidsAlive = true;
-    }
+  const daemonPid = manifest.pids.daemon;
+  checks.pidsAlive = isPidAlive(daemonPid);
+  if (!checks.pidsAlive) {
+    errors.push(`Recorded daemon PID is not alive: ${daemonPid}`);
   }
 
-  const expectedDbPath = path.join(manifest.homeDir, 'data', 'tsubasa.db');
-  const expectedFingerprint = computeVerifyDbFingerprint(expectedDbPath);
-  if (manifest.dbFingerprint !== expectedFingerprint) {
-    errors.push(
-      `Manifest dbFingerprint (${manifest.dbFingerprint}) does not match ${expectedDbPath} (${expectedFingerprint})`
-    );
-  }
-
+  const expectedFingerprint = manifest.dbFingerprint;
   try {
     const health = await fetchJsonWithTimeout(`${manifest.urls.server}/api/health`);
     if (health.status !== 200 || health.json?.service !== 'tsubasa-backend') {
@@ -947,10 +989,7 @@ export async function runVerifyEnvDoctor(options) {
       const serverCore = debug.json.serverCore;
       const schemaOk = serverCore.sqlite?.userVersion === manifest.expectedSchemaVersion;
       const lockPid = serverCore.writerLock?.pid;
-      const lockOk =
-        serverCore.writerLock !== null &&
-        typeof lockPid === 'number' &&
-        recordedPids.includes(lockPid);
+      const lockOk = hasDaemonWriterLock(serverCore, daemonPid);
       if (!schemaOk) {
         errors.push(
           `SQLite userVersion mismatch: got ${String(serverCore.sqlite?.userVersion)}, expected ${String(manifest.expectedSchemaVersion)}`
@@ -958,7 +997,7 @@ export async function runVerifyEnvDoctor(options) {
       }
       if (!lockOk) {
         errors.push(
-          `Writer lock missing or held by unexpected PID: lockPid=${String(lockPid)}, expected one of [${recordedPids.join(', ')}]`
+          `Writer lock missing or held by unexpected PID: lockPid=${String(lockPid)}, expected ${daemonPid}`
         );
       }
       if (schemaOk && lockOk) {
@@ -1018,15 +1057,11 @@ export async function runVerifyEnvDoctor(options) {
 
   if (options.cdpPort) {
     try {
-      const cdpRes = await fetchJsonWithTimeout(`http://127.0.0.1:${options.cdpPort}/json/list`);
-      if (cdpRes.status !== 200 || !Array.isArray(cdpRes.json)) {
-        errors.push(`Electron CDP endpoint failed on port ${options.cdpPort}: status=${cdpRes.status}`);
-      } else {
-        checks.cdpOk = true;
-      }
+      await verifyElectronPage(options.cdpPort, manifest.urls.server);
+      checks.cdpOk = true;
     } catch (err) {
       errors.push(
-        `Failed to reach Electron CDP on port ${options.cdpPort}: ${err instanceof Error ? err.message : String(err)}`
+        `Electron CDP check failed on port ${options.cdpPort}: ${err instanceof Error ? err.message : String(err)}`
       );
     }
   }
@@ -1055,59 +1090,31 @@ export async function runVerifyEnvDown(options) {
     };
   }
 
+  const directoryId = runDirectoryId(runDir);
   const { manifest } = readRunManifest(runJsonPath);
-  const safeRunDir = assertIsolatedRunDir(manifest.runDir);
-  if (isPathInsideOrEqual(safeRunDir, VERIFICATION_EVIDENCE_DIR)) {
-    throw new Error(`Refusing to delete verification evidence directory: ${safeRunDir}`);
+  const { daemon } = manifest.pids;
+  const { shutdownToken, shutdownUrl } = manifest.control ?? {};
+  if (!isPidAlive(daemon) || !shutdownToken || shutdownUrl !== `${manifest.urls.control}/shutdown`) {
+    throw new Error('Cannot verify live daemon for shutdown');
   }
 
-  const recordedPids = collectRecordedPids(manifest.pids);
-  const initiallyAlive = recordedPids.filter((pid) => isPidAlive(pid));
-
-  let gracefulShutdownDelivered = false;
-  if (initiallyAlive.length > 0 && manifest.control?.shutdownUrl && manifest.control?.shutdownToken) {
-    try {
-      const res = await fetchJsonWithTimeout(manifest.control.shutdownUrl, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${manifest.control.shutdownToken}`,
-        },
-        timeoutMs: 3000,
-      });
-      gracefulShutdownDelivered = res.ok;
-    } catch {
-      gracefulShutdownDelivered = false;
-    }
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const proof = (direction) => shutdownProof(shutdownToken, directoryId, manifest.dbFingerprint, daemon, direction, nonce);
+  const res = await fetchJsonWithTimeout(shutdownUrl, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${proof('request')}`,
+      'x-verify-nonce': nonce,
+    },
+    timeoutMs,
+  });
+  if (!res.ok || res.json?.ok !== true || res.json.proof !== proof('response')) {
+    throw new Error('Daemon failed shutdown authentication');
   }
+  await waitForDaemonExit(daemon, timeoutMs);
+  await removeDirWithRetry(runDir, directoryId);
 
-  let stillAlive = gracefulShutdownDelivered
-    ? await waitForPidsExit(initiallyAlive, Math.min(timeoutMs, 3000))
-    : initiallyAlive.filter((pid) => isPidAlive(pid));
-
-  if (stillAlive.length > 0) {
-    for (const pid of stillAlive) {
-      killExactPid(pid);
-    }
-    stillAlive = await waitForPidsExit(stillAlive, timeoutMs);
-  }
-
-  if (stillAlive.length > 0 && process.platform !== 'win32') {
-    for (const pid of stillAlive) {
-      forceKillExactPidPosix(pid);
-    }
-    stillAlive = await waitForPidsExit(stillAlive, 2000);
-  }
-
-  if (stillAlive.length > 0) {
-    throw new Error(`Failed to terminate recorded PID(s): ${stillAlive.join(', ')}`);
-  }
-
-  await removeDirWithRetry(safeRunDir);
-
-  const writerLockPath =
-    typeof manifest.writerLockPath === 'string' && manifest.writerLockPath
-      ? manifest.writerLockPath
-      : path.join(manifest.homeDir, 'data', 'tsubasa.writer.lock');
+  const { writerLockPath } = manifest;
   const writerLockExists = fs.existsSync(writerLockPath);
   if (writerLockExists) {
     throw new Error(`Writer lock still exists after teardown: ${writerLockPath}`);
@@ -1116,9 +1123,9 @@ export async function runVerifyEnvDown(options) {
   return {
     ok: true,
     alreadyCleaned: false,
-    runDir: safeRunDir,
-    stoppedPids: initiallyAlive,
-    removedRunDir: !fs.existsSync(safeRunDir),
+    runDir,
+    stoppedPids: [daemon],
+    removedRunDir: !fs.existsSync(runDir),
     writerLockExists: false,
   };
 }

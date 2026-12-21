@@ -1,4 +1,8 @@
+import { once } from 'node:events';
+import fs from 'node:fs';
+import http from 'node:http';
 import { expect, test, type Browser, type Page } from '@playwright/test';
+import { runCapture, DEFAULT_SURFACES } from '../../scripts/capture-frontend-audit.mjs';
 import {
   applyTheme,
   assertGeometryParity,
@@ -71,6 +75,28 @@ test.afterAll(async () => {
 });
 
 test.describe('Mode A (Demo) Playwright E2E', () => {
+  test('frontend audit rejects HTTP 503 before writing screenshots', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(503).end('Unavailable');
+    });
+    const outDir = test.info().outputPath('failed-audit');
+    try {
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Missing audit server port');
+      await expect(runCapture({
+        url: `http://127.0.0.1:${address.port}`,
+        outDir,
+        distDir: '',
+        surfaces: DEFAULT_SURFACES,
+      })).rejects.toThrow(/HTTP 503/);
+      expect(fs.existsSync(outDir)).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   test('virtualized FileTable keeps flat DOM row count and enforces 36px/44px/64px row heights', async ({
     browser,
   }) => {

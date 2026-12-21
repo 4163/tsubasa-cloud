@@ -146,13 +146,11 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(quota.calculateHeadroom(limit, usableLimit - 1024), 1024);
       assert.equal(quota.calculateHeadroom(limit, usableLimit + 1024), 0);
 
-      // Exact boundary checks for isOverCeiling
       assert.equal(quota.isOverCeiling(limit, usableLimit), false);
       assert.equal(quota.isOverCeiling(limit, usableLimit + 1), true);
       assert.equal(quota.isOverCeiling(limit, limit), true);
       assert.equal(quota.isOverCeiling(0, 0), false);
 
-      // Single-file ceiling boundary
       assert.doesNotThrow(() => placement.assertValidFileSize(quota.MAX_SINGLE_FILE_BYTES));
       assert.throws(
         () => placement.assertValidFileSize(quota.MAX_SINGLE_FILE_BYTES + 1),
@@ -172,7 +170,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(byId.get('acc-over-by-1')?.isOverCeiling, true);
       assert.equal(byId.get('acc-at-limit')?.isOverCeiling, true);
 
-      // 0-byte upload succeeds at exact usableLimit, but rejects at usableLimit + 1 and limit
       const zeroByteOk = await placement.validateTargetPlacement('acc-at-usable', 0, BASE_NOW_MS, 1);
       assert.equal(zeroByteOk.id, 'acc-at-usable');
 
@@ -199,13 +196,11 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       const oldestTs = BASE_NOW_MS;
       const latestTs = BASE_NOW_MS + 10_000;
 
-      // Two uploads at identical oldestTs + one later upload + one download at oldestTs
       quota.recordTransferSync('acc-1', 'upload', 100 * MIB, oldestTs, 1);
       quota.recordTransferSync('acc-1', 'upload', 50 * MIB, oldestTs, 1);
       quota.recordTransferSync('acc-1', 'upload', 200 * MIB, latestTs, 1);
       quota.recordTransferSync('acc-1', 'download', 75 * MIB, oldestTs, 1);
 
-      // 1ms before oldestTs expires: all 3 uploads and the download are active
       const beforeExpiryMs = oldestTs + quota.ROLLING_WINDOW_MS - 1;
       const statsBefore = await quota.getAccountTransferStats('acc-1', beforeExpiryMs);
       assert.equal(statsBefore.uploadedBytes24h, 350 * MIB);
@@ -216,7 +211,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(statsBefore.nextResetMs, 1);
       assert.equal(statsBefore.fullResetMs, 10_001);
 
-      // Exact boundary oldestTs + ROLLING_WINDOW_MS: oldestTs rows have expired
       const exactExpiryMs = oldestTs + quota.ROLLING_WINDOW_MS;
       const statsExact = await quota.getAccountTransferStats('acc-1', exactExpiryMs);
       assert.equal(statsExact.uploadedBytes24h, 200 * MIB);
@@ -227,14 +221,12 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(statsExact.nextResetMs, 10_000);
       assert.equal(statsExact.fullResetMs, 10_000);
 
-      // 1ms after oldestTs expiry: countdown decrements by 1ms
       const afterExpiryMs = exactExpiryMs + 1;
       const statsAfter = await quota.getAccountTransferStats('acc-1', afterExpiryMs);
       assert.equal(statsAfter.uploadedBytes24h, 200 * MIB);
       assert.equal(statsAfter.nextResetMs, 9_999);
       assert.equal(statsAfter.fullResetMs, 9_999);
 
-      // Exact expiry of latestTs: rolling window is completely clear
       const allExpired = await quota.getAccountTransferStats('acc-1', latestTs + quota.ROLLING_WINDOW_MS);
       assert.equal(allExpired.uploadedBytes24h, 0);
       assert.equal(allExpired.remainingUploadBytes24h, quota.DAILY_UPLOAD_LIMIT_BYTES);
@@ -266,7 +258,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       const t0 = BASE_NOW_MS;
       quota.recordTransferSync('acc-1', 'upload', 100 * MIB, t0, 1);
 
-      // Populate cache at t1
       const t1 = t0 + 1_000;
       const overview1 = await quota.getPooledStorageOverview(1, t1);
       assert.equal(overview1.accounts[0].transferStats.nextResetMs, quota.ROLLING_WINDOW_MS - 1_000);
@@ -276,14 +267,12 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(cacheBefore.length, 1);
       assert.equal(cacheBefore[0].cachedAtMs, t1);
 
-      // Advance 5s inside the 30s TTL: cache stays warm (same cachedAtMs), countdowns advance by 5s
       const t2 = t1 + 5_000;
       const overview2 = await quota.getPooledStorageOverview(1, t2);
       assert.equal(overview2.accounts[0].transferStats.nextResetMs, quota.ROLLING_WINDOW_MS - 6_000);
       assert.equal(overview2.accounts[0].transferStats.fullResetMs, quota.ROLLING_WINDOW_MS - 6_000);
       assert.equal(quota.getOverviewCacheDebugSnapshot()[0].cachedAtMs, t1);
 
-      // Active in-flight reservation reflects immediately on warm cache hit
       const baseHeadroom = overview2.accounts[0].headroomBytes;
       const baseRemaining24h = overview2.accounts[0].transferStats.remainingUploadBytes24h;
       const release = placement.reserveAccountCapacity('acc-1', 500 * MIB);
@@ -307,7 +296,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(overviewAfterRelease.accounts[0].headroomBytes, baseHeadroom);
       assert.equal(overviewAfterRelease.accounts[0].transferStats.remainingUploadBytes24h, baseRemaining24h);
 
-      // recordTransferSync invalidates cache immediately
       quota.recordTransferSync('acc-1', 'upload', 250 * MIB, t2, 1);
       assert.equal(quota.getOverviewCacheDebugSnapshot().length, 0);
 
@@ -316,7 +304,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(overview3.accounts[0].transferStats.nextResetMs, quota.ROLLING_WINDOW_MS - 6_000);
       assert.equal(overview3.accounts[0].transferStats.fullResetMs, quota.ROLLING_WINDOW_MS);
 
-      // Cache expires cleanly at exact earliestExpiryMs
       const overviewAtExpiry = await quota.getPooledStorageOverview(1, t0 + quota.ROLLING_WINDOW_MS);
       assert.equal(overviewAtExpiry.accounts[0].transferStats.uploadedBytes24h, 250 * MIB);
       assert.equal(overviewAtExpiry.accounts[0].transferStats.nextResetMs, 6_000);
@@ -358,7 +345,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
         systemFilesCount: 2,
         systemBytesTotal: 16 * MIB,
       });
-      // Active files total: 4 + 12 + 20 + 10 = 46 MiB (excludes 50 + 30 MiB trashed)
       assert.equal(overview.totalTsubasaUsedBytes, 46 * MIB);
       assert.equal(overview.accounts[0].tsubasaUsedBytes, 46 * MIB);
     });
@@ -367,11 +353,9 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
   describe('placement: affinity, branch splitting, best-fit, deterministic ties, and atomic reservations', () => {
     it('walks ancestor affinity up to top-level folder and stops before root /', async () => {
       env.reset();
-      // acc-big has 10 GiB headroom; acc-tight has 4 GiB headroom (best-fit for small files)
       seedAccount({ id: 'acc-big', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 4.5 * GIB });
       seedAccount({ id: 'acc-tight', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 10.5 * GIB });
 
-      // Existing file under /projects/alpha lives on acc-big
       seedFile({
         id: 'f-existing',
         virtualPath: '/projects/alpha/design.pdf',
@@ -379,7 +363,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
         accountId: 'acc-big',
       });
 
-      // Nested descendant inherits ancestor affinity -> picks acc-big despite acc-tight being tighter best-fit
       const nestedDecision = await placement.selectPlacementForFile(
         { virtualPath: '/projects/alpha/sub/deep/spec.pdf', sizeBytes: 100 * MIB },
         undefined,
@@ -390,7 +373,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(nestedDecision.accountId, 'acc-big');
       assert.equal(nestedDecision.reason, 'folder_affinity');
 
-      // Root-level file and unrelated top-level folder stop before '/' -> fall back to best-fit (acc-tight)
       const rootDecision = await placement.selectPlacementForFile(
         { virtualPath: '/top-level.bin', sizeBytes: 100 * MIB },
         undefined,
@@ -414,11 +396,9 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
 
     it('keeps fitting branches cohesive and splits oversized branches at subfolder boundaries', async () => {
       env.reset();
-      // acc-a: 3 GiB headroom, acc-b: 5 GiB headroom
       seedAccount({ id: 'acc-a', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 11.5 * GIB });
       seedAccount({ id: 'acc-b', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 9.5 * GIB });
 
-      // Total under /archive is 6 GiB (> 5 GiB max account), so /archive splits into /archive/part1 (2.5 GiB) and /archive/part2 (3.5 GiB)
       const plan = await placement.planBatchPlacement(
         [
           { virtualPath: '/archive/part1/a.bin', sizeBytes: 1.5 * GIB },
@@ -434,17 +414,14 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(plan.totalBytes, 6 * GIB);
 
       const byPath = new Map(plan.decisions.map((d) => [d.virtualPath, d]));
-      // part1 (2.5 GiB) best-fits acc-a (3 GiB headroom) as a cohesive branch
       assert.equal(byPath.get('/archive/part1/a.bin')?.accountId, 'acc-a');
       assert.equal(byPath.get('/archive/part1/b.bin')?.accountId, 'acc-a');
-      // part2 (3.5 GiB) fits acc-b (5 GiB headroom) as a cohesive branch
       assert.equal(byPath.get('/archive/part2/c.bin')?.accountId, 'acc-b');
       assert.equal(byPath.get('/archive/part2/d.bin')?.accountId, 'acc-b');
     });
 
     it('breaks equal-headroom and equal-affinity ties deterministically by account ID ascending', async () => {
       env.reset();
-      // Insert in non-alphabetical order
       seedAccount({ id: 'acc-c', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 5 * GIB });
       seedAccount({ id: 'acc-a', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 5 * GIB });
       seedAccount({ id: 'acc-b', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 5 * GIB });
@@ -455,7 +432,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
         ['acc-a', 'acc-b', 'acc-c']
       );
 
-      // Even if candidates are passed unsorted into simulateBatchPlacement, best-fit tie breaks by id ascending
       const reversed = [...eligible].reverse();
       const simPlan = await placement.simulateBatchPlacement(
         [{ virtualPath: '/tie/file.bin', sizeBytes: 100 * MIB }],
@@ -463,7 +439,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       );
       assert.equal(simPlan.decisions[0].accountId, 'acc-a');
 
-      // Equal affinity file count (2 files each on acc-c and acc-b under /shared) -> deterministic acc-b
       seedFile({ id: 's1', virtualPath: '/shared/c1.txt', sizeBytes: 100, accountId: 'acc-c' });
       seedFile({ id: 's2', virtualPath: '/shared/c2.txt', sizeBytes: 100, accountId: 'acc-c' });
       seedFile({ id: 's3', virtualPath: '/shared/b1.txt', sizeBytes: 100, accountId: 'acc-b' });
@@ -523,10 +498,8 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
 
     it('prevents concurrent overshoot of 512 MiB reserve and 750 GiB daily cap with atomic reservation', async () => {
       env.reset();
-      // Single account with exactly 1 GiB headroom above 512 MiB reserve
       seedAccount({ id: 'acc-1', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 13.5 * GIB });
 
-      // Two concurrent 700 MiB uploads cannot both reserve against 1 GiB headroom
       const results = await Promise.allSettled([
         Promise.resolve().then(() =>
           placement.selectAndReservePlacementForFile({ virtualPath: '/concurrent/1.bin', sizeBytes: 700 * MIB }, BASE_NOW_MS, 1)
@@ -543,13 +516,11 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.ok(failed[0].reason instanceof placement.InsufficientStorageError);
       assert.equal(placement.getInFlightAccountReservationsSnapshot()['acc-1'], 700 * MIB);
 
-      // Releasing twice is idempotent and does not corrupt subsequent reservations
       const firstRelease = succeeded[0].value.release;
       firstRelease();
       firstRelease();
       assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), {});
 
-      // Now test 750 GiB 24h cap concurrency via validateAndReserveTargetPlacement
       env.reset();
       seedAccount({ id: 'acc-cap', quotaLimitBytes: 1000 * GIB, quotaUsedBytes: 0 });
       quota.recordTransferSync('acc-cap', 'upload', quota.DAILY_UPLOAD_LIMIT_BYTES - 1 * GIB, BASE_NOW_MS, 1);
@@ -602,12 +573,10 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
 
     it('handles conflict policies, partial-failure diagnostics, accurate replacedBytes, and duplicate paths', async () => {
       env.reset();
-      // acc-1: 2 GiB headroom
       seedAccount({ id: 'acc-1', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 12.5 * GIB });
       seedFile({ id: 'ex-1', virtualPath: '/docs/a.bin', sizeBytes: 500 * MIB, accountId: 'acc-1' });
       seedFile({ id: 'ex-2', virtualPath: '/docs/b.bin', sizeBytes: 1 * GIB, accountId: 'acc-1' });
 
-      // 1. reject / skip / replace / keep_both against existing files
       const policyPlan = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -624,7 +593,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(policyPlan.items[0].status, 'conflict');
       assert.equal(policyPlan.items[1].status, 'skip');
 
-      // 2. Partial failure: replace item A succeeds (replaces 500 MiB), replace item B fails reject_headroom (must NOT count its 1 GiB existing size!)
       const partialPlan = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -644,7 +612,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(partialPlan.replacedBytes, 500 * MIB);
       assert.equal(partialPlan.netStorageDeltaBytes, 1 * GIB - 500 * MIB);
 
-      // 3. reject_quota_24h diagnostic when headroom is sufficient but 750 GiB 24h cap is reached
       quota.recordTransferSync('acc-1', 'upload', quota.DAILY_UPLOAD_LIMIT_BYTES - 100 * MIB, BASE_NOW_MS, 1);
       const quotaPlan = await uploadPlan.planDryRunUpload(
         1,
@@ -661,7 +628,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       seedAccount({ id: 'acc-1', quotaLimitBytes: 15 * GIB, quotaUsedBytes: 1 * GIB });
       seedFile({ id: 'ex-1', virtualPath: '/dup/file.bin', sizeBytes: 300 * MIB, accountId: 'acc-1' });
 
-      // Duplicate new path under defaultConflict: 'reject' -> second is conflict
       const dupReject = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -676,7 +642,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(dupReject.items[0].status, 'ok');
       assert.equal(dupReject.items[1].status, 'conflict');
 
-      // Duplicate new path under 'skip' -> second is skipped
       const dupSkip = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -691,7 +656,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(dupSkip.items[0].status, 'ok');
       assert.equal(dupSkip.items[1].status, 'skip');
 
-      // Duplicate path under 'keep_both' with distinct sizes -> exact size pairing per item
       const dupKeepBoth = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -718,9 +682,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
         500 * MIB
       );
 
-      // Duplicate 'replace' against existing 300 MiB DB file:
-      // first replaces 300 MiB DB file (with 100 MiB), second replaces first's 100 MiB (with 200 MiB)
-      // net delta = final 200 MiB - initial 300 MiB = -100 MiB
       const dupReplace = await uploadPlan.planDryRunUpload(
         1,
         [
@@ -744,7 +705,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       seedFolder({ id: '1:/docs', virtualPath: '/docs', name: 'docs' });
       seedFile({ id: 'f-1', virtualPath: '/docs/a.txt', sizeBytes: 1024, accountId: 'acc-1' });
 
-      // Path filter with trailing slash and backslashes normalizes to '/docs' and includes folder + file
       const filtered = await exportMod.buildCanonicalExport({ path: ' \\docs\\ ' });
       assert.equal((filtered.filters as { path: string }).path, '/docs');
       assert.equal((filtered.folders as Array<{ virtualPath: string }>).length, 1);
@@ -752,14 +712,12 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal((filtered.files as Array<{ virtualPath: string }>).length, 1);
       assert.equal((filtered.files as Array<{ virtualPath: string }>)[0].virtualPath, '/docs/a.txt');
 
-      // Snapshot isolation across yields in iterateExportJsonl
       const gen = exportMod.iterateExportJsonl({ preset: 'full' });
       const first = await gen.next();
       assert.equal(first.done, false);
       const meta = JSON.parse(first.value) as { _type: string };
       assert.equal(meta._type, 'meta');
 
-      // Perform a concurrent write on main sqlite connection while export generator is mid-stream
       seedFolder({ id: '1:/late', virtualPath: '/late', name: 'late' });
       seedFile({ id: 'f-late', virtualPath: '/late/new.txt', sizeBytes: 2048, accountId: 'acc-1' });
 
@@ -773,13 +731,11 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.deepEqual(exportedFolders, ['/docs']);
       assert.deepEqual(exportedFiles, ['/docs/a.txt']);
 
-      // Early cancellation closes snapshot connection cleanly (no locked handle on Windows)
       const cancelledGen = exportMod.iterateExportJsonl({ preset: 'full' });
       const cancelledFirst = await cancelledGen.next();
       assert.equal(cancelledFirst.done, false);
       await cancelledGen.return(undefined);
 
-      // A subsequent canonical export sees the post-write state cleanly
       const afterExport = await exportMod.buildCanonicalExport({});
       assert.equal((afterExport.files as unknown[]).length, 2);
     });

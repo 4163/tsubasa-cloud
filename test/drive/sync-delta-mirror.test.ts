@@ -259,7 +259,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       },
       recordChange: false,
     });
-    // Unstamped external file must NOT be auto-indexed by cold sync (matches delta sync).
     fakeDrive.seedFile(handle.email, {
       name: 'unreviewed.txt',
       parents: [docsFolder.id],
@@ -267,7 +266,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       mimeType: 'text/plain',
       recordChange: false,
     });
-    // Accepted-but-not-yet-stamped file tracked in pending_drive_sync must survive cold pruning.
     const acceptedUnstamped = fakeDrive.seedFile(handle.email, {
       name: 'accepted.txt',
       parents: [docsFolder.id],
@@ -296,7 +294,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
 
     const preCrawlToken = fakeDrive.getState().accounts[0].startPageToken;
 
-    // Pause cold sync on scanOrphanStampedFiles (after getStartPageToken and resolveRemoteFolderTree).
     const barrierId = fakeDrive.addBarrier({
       method: 'GET',
       pathPrefix: '/drive/v3/files',
@@ -307,7 +304,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const coldPromise = runColdReconciliation('acc-cold');
     await fakeDrive.waitForBarrierHit(barrierId);
 
-    // Mutate Drive mid-crawl: add a new stamped file and edit report.txt after startPageToken was captured.
     const midCrawlFile = fakeDrive.seedFile(handle.email, {
       name: 'mid-crawl.txt',
       parents: [docsFolder.id],
@@ -339,7 +335,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     );
     assert.ok(!filesAfterCold.some((f) => f.virtual_path === '/docs/unreviewed.txt'));
 
-    // Next delta sync must replay mid-crawl mutations starting from preCrawlToken.
     const deltaReport = await runIncrementalSync('acc-cold');
     assert.ok(deltaReport.filesUpdated >= 2);
     const filesAfterDelta = listLocalFiles('acc-cold');
@@ -351,7 +346,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.equal(updatedReportRow?.size_bytes, Buffer.byteLength('v2-updated-during-crawl'));
     assert.ok(filesAfterDelta.some((f) => f.drive_file_id === midCrawlFile.id));
 
-    // Verify atomic applySync() + accounts.sync_state/last_sync_token commit on failure.
     const tokenBeforeCrash = getAccountSyncState('acc-cold').last_sync_token;
     const rollbackFolder = fakeDrive.seedFolder(handle.email, {
       name: 'rollback', parents: [docsFolder.id], appProperties: { tsubasa_managed: 'true' },
@@ -393,7 +387,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       'failed account commit must roll back all file inserts in the same transaction'
     );
 
-    // Also verify delta sync rolls back file mutations atomically if the account update fails.
     env.sqlite
       .prepare("UPDATE accounts SET sync_state = 'idle' WHERE id = 'acc-cold'")
       .run();
@@ -465,7 +458,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       ['/base/initial.txt', '/recovered/after-410.txt']
     );
 
-    // Follow-up incremental sync using the refreshed token succeeds without 410.
     const followUp = await runIncrementalSync('acc-410');
     assert.equal(followUp.changesProcessed, 0);
     assert.equal(getAccountSyncState('acc-410').sync_state, 'idle');
@@ -475,7 +467,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const acc1 = registerPoolAccount('acc-f1', 'f1@example.com');
     const acc2 = registerPoolAccount('acc-f2', 'f2@example.com');
 
-    // Account 1 folders and files
     const projectsFolder = fakeDrive.seedFolder(acc1.handle.email, {
       name: 'projects',
       parents: [acc1.poolRootId],
@@ -509,7 +500,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       appProperties: { tsubasa_managed: 'true' },
     });
 
-    // Account 2 also shares /shared so /shared must NOT be deleted when acc1 renames its copy
     const sharedAcc2 = fakeDrive.seedFolder(acc2.handle.email, {
       name: 'shared',
       parents: [acc2.poolRootId],
@@ -525,7 +515,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     await runColdReconciliation('acc-f1');
     await runColdReconciliation('acc-f2');
 
-    // Part A: Warm mirror cache rename (Drive emits only folder changes, no child file events).
     fakeDrive.mutateFile(acc1.handle.email, projectsFolder.id, { name: 'archive' });
     fakeDrive.mutateFile(acc1.handle.email, sharedAcc1.id, { name: 'acc1-only' });
     fakeDrive.mutateFile(acc1.handle.email, emptyFolder.id, { name: 'empty-new' });
@@ -556,8 +545,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.ok(!foldersWarm.includes('/projects/nested'));
     assert.ok(!foldersWarm.includes('/empty-old'));
 
-    // Part B: Empty managed-folder rename with zero file updates still removes old folder and
-    // invalidates discrepancyCache and poolRevision.
     seedCachedDiscrepancyReport('acc-f1');
     const revBeforeEmptyRename = getPoolRevision(1);
     fakeDrive.mutateFile(acc1.handle.email, emptyFolder.id, { name: 'empty-final' });
@@ -570,7 +557,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.ok(listLocalFolderPaths(1).includes('/empty-final'));
     assert.ok(!listLocalFolderPaths(1).includes('/empty-new'));
 
-    // Part C: Cold mirror cache external move (simulating server restart via clearRemoteFolderCache).
     clearRemoteFolderCache(acc1.poolRootId);
     const vaultFolder = fakeDrive.seedFolder(acc1.handle.email, {
       name: 'vault',
@@ -592,8 +578,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.ok(!foldersCold.includes('/archive'));
     assert.ok(!foldersCold.includes('/archive/nested'));
 
-    // Cold-cache move of a nested child folder must prune only the moved child and preserve
-    // its surviving empty managed parent folder (even when moving into a newly created folder).
     const survivingParent = fakeDrive.seedFolder(acc1.handle.email, {
       name: 'surviving-parent',
       parents: [acc1.poolRootId],
@@ -635,7 +619,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.ok(!foldersAfterNestedMove.includes('/surviving-parent/child'));
     assert.ok(foldersAfterNestedMove.includes('/dest-root/child'));
 
-    // Part D: External managed-folder trash and move-outside-pool clean up descendants and old folder rows.
     const trashableFolder = fakeDrive.seedFolder(acc1.handle.email, {
       name: 'to-trash',
       parents: [acc1.poolRootId],
@@ -906,7 +889,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const tokenBeforeChanges = getAccountSyncState('acc-outbox-sync').last_sync_token;
     assert.ok(tokenBeforeChanges);
 
-    // Enqueue a pending local file_rename outbox op while keeping the worker paused.
     stopOutboxWorker();
     env.sqlite
       .prepare("UPDATE files SET name = 'renamed.txt', virtual_path = '/notes/renamed.txt' WHERE id = 'vid-target'")
@@ -926,11 +908,9 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       },
     ]);
 
-    // Meanwhile, external Drive user trashes target.txt and edits sibling.txt.
     fakeDrive.mutateFile(handle.email, targetFile.id, { trashed: true });
     fakeDrive.mutateFile(handle.email, siblingFile.id, { content: 'sibling-v2-longer' });
 
-    // Delta sync #1 runs while targetFile is suppressed by pending outbox.
     const suppressedSync = await runIncrementalSync('acc-outbox-sync');
     assert.equal(
       suppressedSync.newToken,
@@ -939,7 +919,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     );
     assert.equal(getAccountSyncState('acc-outbox-sync').last_sync_token, tokenBeforeChanges);
 
-    // Unrelated sibling.txt must still sync immediately; targetFile stays unsynced while suppressed.
     const midFiles = listLocalFiles('acc-outbox-sync');
     assert.equal(
       midFiles.find((f) => f.drive_file_id === siblingFile.id)?.size_bytes,
@@ -947,13 +926,11 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     );
     assert.equal(midFiles.find((f) => f.drive_file_id === targetFile.id)?.is_trashed, 0);
 
-    // Drain outbox so file_rename executes on Drive and leaves the outbox queue.
     startOutboxWorker();
     const drainResult = await drainOutbox({ timeoutMs: 5_000 });
     assert.equal(drainResult.drained, true);
     stopOutboxWorker();
 
-    // Delta sync #2 replays from the held-back token, observes the external trash, and advances token.
     const replaySync = await runIncrementalSync('acc-outbox-sync');
     assert.notEqual(replaySync.newToken, tokenBeforeChanges);
     assert.equal(getAccountSyncState('acc-outbox-sync').last_sync_token, replaySync.newToken);
@@ -962,7 +939,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const targetRow = finalFiles.find((f) => f.drive_file_id === targetFile.id);
     assert.equal(targetRow?.is_trashed, 1, 'external trash on suppressed file must not be dropped');
 
-    // Also verify a concurrent external content edit on a suppressed file replays cleanly.
     const tokenBeforeContentEdit = getAccountSyncState('acc-outbox-sync').last_sync_token;
     stopOutboxWorker();
     env.sqlite
@@ -1015,7 +991,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       content: 'old-bytes',
       appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'vid-old' },
     });
-    // True outside-pool orphan stamped file in My Drive root must still have appProperties cleared.
     const trueOrphan = fakeDrive.seedFile(handle.email, {
       name: 'escaped.txt',
       parents: ['root'],
@@ -1025,7 +1000,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
         tsubasa_virtual_id: 'vid-orphan',
       },
     });
-    // Also register a pendingAppPropertyDriveIds entry outside validFolderIds to verify guard.
     const pendingStampFile = fakeDrive.seedFile(handle.email, {
       name: 'pending-stamp.txt',
       parents: ['root'],
@@ -1047,8 +1021,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const coldPromise = runColdReconciliation('acc-barrier');
     await fakeDrive.waitForBarrierHit(barrierId);
 
-    // While paused right before scanOrphanStampedFiles (after resolveRemoteFolderTree already
-    // captured validFolderIds without /fresh-dir), perform a real upload into /fresh-dir/new.txt.
     const uploadBytes = Buffer.from('uploaded-concurrently-during-cold-sync', 'utf8');
     const uploadStream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -1071,7 +1043,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     await coldPromise;
     pendingAppPropertyDriveIds.delete(pendingStampFile.id);
 
-    // Concurrent upload's Drive appProperties and SQLite row must remain completely intact.
     const remoteUploaded = fakeDrive.getFile(uploaded.driveFileId);
     assert.ok(remoteUploaded);
     assert.equal(remoteUploaded.appProperties.tsubasa_managed, 'true');
@@ -1083,7 +1054,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       'concurrently uploaded file must not be pruned by cold sync'
     );
 
-    // Pending-stamp file was excluded from orphan clearing; true outside-pool orphan was stripped.
     assert.equal(fakeDrive.getFile(pendingStampFile.id)?.appProperties.tsubasa_managed, 'true');
     assert.equal(fakeDrive.getFile(trueOrphan.id)?.appProperties.tsubasa_managed, undefined);
 
@@ -1098,7 +1068,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const { handle, poolRootId } = registerPoolAccount('acc-mirror', 'mirror@example.com');
     const drive = getDriveClient('acc-mirror');
 
-    // Part A: Overwriting a cached path removes the old reverse-index entry so evicting oldId is a no-op.
     setCachedRemoteFolder(poolRootId, '/projects', 'old_folder_id');
     setCachedRemoteFolder(poolRootId, '/projects/sub', 'sub_folder_id');
     setCachedRemoteFolder(poolRootId, '/projects', 'new_folder_id');
@@ -1112,8 +1081,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.equal(getCachedVirtualPathByDriveId(poolRootId, 'new_folder_id'), '/projects');
     assert.equal(getCachedVirtualPathByDriveId(poolRootId, 'sub_folder_id'), '/projects/sub');
 
-    // Part B: Generation bump while ensureRemoteFolderHierarchy is in flight must serialize
-    // subsequent callers instead of creating duplicate remote folders.
     clearRemoteFolderCache(poolRootId);
     const listBarrierId = fakeDrive.addBarrier({
       method: 'GET',
@@ -1125,7 +1092,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     const callerA = ensureRemoteFolderHierarchy(drive, poolRootId, '/projects/alpha');
     await fakeDrive.waitForBarrierHit(listBarrierId);
 
-    // Bump cache generation mid-flight, then launch concurrent callers for the same hierarchy.
     clearRemoteFolderCache(poolRootId);
     const callerB = ensureRemoteFolderHierarchy(drive, poolRootId, '/projects/alpha');
     const callerC = ensureRemoteFolderHierarchy(drive, poolRootId, '/projects/alpha');

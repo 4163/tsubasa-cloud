@@ -148,18 +148,15 @@ describe('FakeDriveServer protocol and control API', () => {
       const aliceDrive = createDriveClient(aliceAuth);
       const bobDrive = createDriveClient(bobAuth);
 
-      // 1. about.get
       const aboutRes = await aliceDrive.about.get({ fields: 'user,storageQuota' });
       assert.equal(aboutRes.data.user?.emailAddress, 'alice@example.com');
       assert.equal(aboutRes.data.storageQuota?.limit, String(1024 * 1024 * 100));
       assert.equal(aboutRes.data.storageQuota?.usage, '0');
 
-      // 2. changes.getStartPageToken
       const startTokenRes = await aliceDrive.changes.getStartPageToken({});
       const startToken = startTokenRes.data.startPageToken!;
       assert.equal(startToken, '1');
 
-      // 3. files.create (folder under 'root' + subfolder with quote in name)
       const poolRootRes = await aliceDrive.files.create({
         requestBody: {
           name: '_Tsubasa~ Pool 1',
@@ -183,11 +180,9 @@ describe('FakeDriveServer protocol and control API', () => {
       });
       const subFolderId = subFolderRes.data.id!;
 
-      // 4. files.get ('root' alias + folder)
       const rootGetRes = await aliceDrive.files.get({ fileId: 'root', fields: 'id, name' });
       assert.equal(rootGetRes.data.id, alice.rootFolderId);
 
-      // Seed files for query & ACL checks
       const f1 = fakeDrive.seedFile(alice.email, {
         name: 'report.txt',
         parents: [subFolderId],
@@ -203,7 +198,6 @@ describe('FakeDriveServer protocol and control API', () => {
         trashed: true,
       });
 
-      // 5. files.list with Tsubasa query patterns & pagination
       const rootSearch = await aliceDrive.files.list({
         q: "mimeType = 'application/vnd.google-apps.folder' and name contains '_Tsubasa~ Pool ' and 'root' in parents and trashed = false",
         fields: 'files(id, name)',
@@ -240,6 +234,26 @@ describe('FakeDriveServer protocol and control API', () => {
         [f1.id]
       );
 
+      for (const q of [
+        'trashed = false @',
+        "trashed = false name = 'draft.txt'",
+        'trashed = false)',
+        '(trashed = false',
+        "name = 'unfinished",
+        "appProperties has { key='tsubasa_managed' and value='true'",
+        "appProperties has { key='tsubasa_managed' value='true' }",
+        "appProperties has key='tsubasa_managed' and value='true' }",
+        "'root' in )",
+        'trashed = maybe',
+        'unknown = false',
+      ]) {
+        await assert.rejects(
+          () => aliceDrive.files.list({ q }),
+          (err: { status?: number }) => err.status === 400,
+          q
+        );
+      }
+
       const page1 = await aliceDrive.files.list({
         q: `('${poolRootId}' in parents or '${subFolderId}' in parents) and mimeType != 'application/vnd.google-apps.folder'`,
         pageSize: 1,
@@ -256,7 +270,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(page2.data.files?.length, 1);
       assert.equal(page2.data.nextPageToken, undefined);
 
-      // 6. files.update (rename, move parents, clear appProperty via null)
       const updatedRes = await aliceDrive.files.update({
         fileId: f1.id,
         addParents: poolRootId,
@@ -271,7 +284,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.deepEqual(updatedRes.data.parents, [poolRootId]);
       assert.equal(updatedRes.data.appProperties?.tsubasa_virtual_id, undefined);
 
-      // Per-account isolation: Bob cannot see or copy Alice's private file
       const bobListBefore = await bobDrive.files.list({ fields: 'files(id)' });
       assert.deepEqual(bobListBefore.data.files, []);
       await assert.rejects(
@@ -279,7 +291,6 @@ describe('FakeDriveServer protocol and control API', () => {
         (err: { status?: number }) => err.status === 404
       );
 
-      // 7, 8, 9. permissions.{create, list, delete} + inherited folder ACL + writersCanShare=false 403
       const folderPermRes = await aliceDrive.permissions.create({
         fileId: poolRootId,
         requestBody: { type: 'user', role: 'reader', emailAddress: bob.email },
@@ -293,7 +304,6 @@ describe('FakeDriveServer protocol and control API', () => {
       });
       assert.ok(listPermsRes.data.permissions?.some((p) => p.id === folderPermId));
 
-      // 10. files.copy succeeds cross-account via inherited folder reader permission
       const bobCopyRes = await bobDrive.files.copy({
         fileId: f1.id,
         requestBody: { name: 'bob-copy.txt', parents: ['root'] },
@@ -303,7 +313,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(bobCopyRes.data.size, '11');
       assert.equal(bobCopyRes.data.md5Checksum, md5Hex('hello world'));
 
-      // writersCanShare=false blocks non-owner writer from creating permissions (403)
       const lockedFile = fakeDrive.seedFile(alice.email, {
         name: 'locked.txt',
         content: 'locked',
@@ -319,21 +328,18 @@ describe('FakeDriveServer protocol and control API', () => {
         (err: { status?: number }) => err.status === 403
       );
 
-      // Revoke folder permission -> Bob can no longer copy Alice's file
       await aliceDrive.permissions.delete({ fileId: poolRootId, permissionId: folderPermId });
       await assert.rejects(
         () => bobDrive.files.copy({ fileId: f1.id, requestBody: { name: 'after-revoke.txt' } }),
         (err: { status?: number }) => err.status === 404
       );
 
-      // 11. files.delete
       await aliceDrive.files.delete({ fileId: f2.id });
       await assert.rejects(
         () => aliceDrive.files.get({ fileId: f2.id }),
         (err: { status?: number }) => err.status === 404
       );
 
-      // 12. changes.list monotonic tokens + 410 expiry
       const changesRes = await aliceDrive.changes.list({
         pageToken: startToken,
         pageSize: 100,
@@ -360,7 +366,6 @@ describe('FakeDriveServer protocol and control API', () => {
     const alice = fakeDrive.addAccount({ email: 'alice@example.com' });
 
     await withTempEnv({ TSUBASA_DRIVE_ENDPOINT: fakeDrive.url }, async () => {
-      // Multipart upload with binary bytes
       const binaryPayload = Buffer.from([0x00, 0x01, 0xfe, 0xff, 0x0d, 0x0a, 0x42, 0x99]);
       const mp = buildMultipartBody(
         { name: 'bin.dat', parents: ['root'], appProperties: { tsubasa_managed: 'true' } },
@@ -384,7 +389,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(mpJson.md5Checksum, md5Hex(binaryPayload));
       assert.deepEqual(fakeDrive.getFile(mpJson.id)?.content, binaryPayload);
 
-      // Resumable upload: init -> probe 0 bytes (308 missing Range) -> chunk 1 (308 partial Range) -> probe -> chunk 2 (200 real MD5)
       const fullPayload = Buffer.alloc(1024);
       for (let i = 0; i < fullPayload.length; i++) fullPayload[i] = i % 251;
 
@@ -405,7 +409,6 @@ describe('FakeDriveServer protocol and control API', () => {
       const location = initRes.headers.get('Location')!;
       assert.ok(location.startsWith(`${fakeDrive.url}/upload/drive/v3/files?`));
 
-      // Probe at 0 bytes -> 308 with missing Range header
       const probe0 = await fetch(location, {
         method: 'PUT',
         headers: {
@@ -417,7 +420,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(probe0.status, 308);
       assert.equal(probe0.headers.get('Range'), null);
 
-      // Chunk 1: bytes 0-511/1024 -> 308 with partial Range
       const chunk1Res = await fetch(location, {
         method: 'PUT',
         headers: {
@@ -430,7 +432,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(chunk1Res.status, 308);
       assert.equal(chunk1Res.headers.get('Range'), 'bytes=0-511');
 
-      // Probe mid-upload -> 308 with partial Range
       const probeMid = await fetch(location, {
         method: 'PUT',
         headers: {
@@ -442,7 +443,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(probeMid.status, 308);
       assert.equal(probeMid.headers.get('Range'), 'bytes=0-511');
 
-      // Fault-injected 308 with empty headers {} and with full Range
       fakeDrive.addFault({
         method: 'PUT',
         pathPrefix: '/upload/drive/v3/files',
@@ -479,7 +479,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(injectedFull308.status, 308);
       assert.equal(injectedFull308.headers.get('Range'), `bytes=0-${fullPayload.byteLength - 1}`);
 
-      // Final chunk: bytes 512-1023/1024 -> 200 with real MD5 and size
       const chunk2Res = await fetch(location, {
         method: 'PUT',
         headers: {
@@ -494,7 +493,6 @@ describe('FakeDriveServer protocol and control API', () => {
       assert.equal(doneJson.size, String(fullPayload.byteLength));
       assert.equal(doneJson.md5Checksum, md5Hex(fullPayload));
 
-      // Probe after completion returns 200 with completed file metadata
       const probeDone = await fetch(location, {
         method: 'PUT',
         headers: {
@@ -507,7 +505,6 @@ describe('FakeDriveServer protocol and control API', () => {
       const probeDoneJson = (await probeDone.json()) as { id: string };
       assert.equal(probeDoneJson.id, doneJson.id);
 
-      // Session cancel via DELETE -> subsequent PUT returns 410
       const cancelInit = await fetch(buildDriveUploadFilesUrl('resumable', 'id'), {
         method: 'POST',
         headers: {
@@ -528,7 +525,6 @@ describe('FakeDriveServer protocol and control API', () => {
       });
       assert.equal(afterCancel.status, 410);
 
-      // Programmatic session expiry -> 404/410
       const expInit = await fetch(buildDriveUploadFilesUrl('resumable', 'id'), {
         method: 'POST',
         headers: {
@@ -599,7 +595,6 @@ describe('FakeDriveServer protocol and control API', () => {
   });
 
   it('supports /_control/* faults (Retry-After, socket abort, MD5/size corruption), barriers, and external mutations', async () => {
-    // Seed account via /_control/accounts
     const accRes = await fetch(`${fakeDrive.url}/_control/accounts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -610,7 +605,6 @@ describe('FakeDriveServer protocol and control API', () => {
       account: { email: string; accessToken: string };
     };
 
-    // External mutation via /_control/mutate
     const seedRes = await fetch(`${fakeDrive.url}/_control/mutate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -624,7 +618,6 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(seedRes.status, 200);
     const { file: seeded } = (await seedRes.json()) as { file: { id: string } };
 
-    // Fault injection: 429 + Retry-After
     const fault429Res = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -644,7 +637,6 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(res429.status, 429);
     assert.equal(res429.headers.get('Retry-After'), '3');
 
-    // Fault injection: mid-stream socket abort on download
     const faultAbortRes = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -664,7 +656,6 @@ describe('FakeDriveServer protocol and control API', () => {
       await r.arrayBuffer();
     });
 
-    // Fault injection: remote MD5 & size corruption on multipart upload
     const faultCorruptRes = await fetch(`${fakeDrive.url}/_control/faults`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -694,7 +685,6 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(corruptJson.md5Checksum, 'deadbeefdeadbeefdeadbeefdeadbeef');
     assert.equal(corruptJson.size, '9999');
 
-    // Barriers via /_control/barriers
     const barrierCreate = await fetch(`${fakeDrive.url}/_control/barriers`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -726,7 +716,6 @@ describe('FakeDriveServer protocol and control API', () => {
     assert.equal(heldRes.status, 200);
     assert.equal(finished, true);
 
-    // State and requests inspection + reset via /_control/*
     const stateRes = await fetch(`${fakeDrive.url}/_control/state`);
     assert.equal(stateRes.status, 200);
     const state = (await stateRes.json()) as { accounts: unknown[]; files: unknown[] };
@@ -946,7 +935,6 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
     assert.equal(retryEvents[1].reason, 'rateLimitExceeded');
     assert.equal(retryEvents[1].willRetry, true);
 
-    // AbortSignal must cancel retry sleep immediately even with scale=1 and a 10s delay
     await withTempEnv({ TSUBASA_DRIVE_RETRY_SCALE: '1' }, async () => {
       const controller = new AbortController();
       let attempts = 0;

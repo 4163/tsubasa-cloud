@@ -163,21 +163,17 @@ export async function createServerTestEnv(
   const homeDir = options.homeDir ? path.resolve(options.homeDir) : createTempHomeDir();
   assertIsolatedPath(homeDir, null, repoRoot, 'test homeDir');
 
-  const callerPassedDbPath =
-    options.env !== undefined && Object.prototype.hasOwnProperty.call(options.env, 'TSUBASA_DB_PATH');
-  if (callerPassedDbPath && options.env?.TSUBASA_DB_PATH) {
-    assertIsolatedPath(options.env.TSUBASA_DB_PATH, null, repoRoot, 'TSUBASA_DB_PATH');
+  const requestedDbPath = options.env?.TSUBASA_DB_PATH?.trim();
+  if (requestedDbPath) {
+    assertIsolatedPath(requestedDbPath, homeDir, repoRoot, 'TSUBASA_DB_PATH');
   }
 
   fs.mkdirSync(homeDir, { recursive: true });
 
   const envOverrides: Record<string, string | undefined> = {
     TSUBASA_HOME: homeDir,
+    TSUBASA_DB_PATH: undefined,
   };
-
-  if (!callerPassedDbPath) {
-    envOverrides.TSUBASA_DB_PATH = undefined;
-  }
 
   if (options.debug === true) {
     envOverrides.TSUBASA_DEBUG = '1';
@@ -206,12 +202,7 @@ export async function createServerTestEnv(
       import('../../src/server/index.js'),
       import('../../src/server/routes/debug.js'),
     ]);
-    assertIsolatedPath(
-      dbModule.dbPath,
-      callerPassedDbPath ? null : homeDir,
-      repoRoot,
-      'SQLite dbPath'
-    );
+    assertIsolatedPath(dbModule.dbPath, homeDir, repoRoot, 'SQLite dbPath');
     initModule.initializeDatabase();
   } catch (err) {
     setTsubasaHomeOverride(undefined);
@@ -258,12 +249,7 @@ export async function createServerTestEnv(
   }
 
   function truncateTables(): void {
-    assertIsolatedPath(
-      dbPath,
-      callerPassedDbPath ? null : homeDir,
-      repoRoot,
-      'SQLite dbPath'
-    );
+    assertIsolatedPath(dbPath, homeDir, repoRoot, 'SQLite dbPath');
     const fkWasEnabled = Boolean(sqlite.pragma('foreign_keys', { simple: true }));
     sqlite.pragma('foreign_keys = OFF');
     try {
