@@ -1,24 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, radius } from '../tokens.stylex';
-import { SITE_THEME_SYNC_MESSAGE_TYPE, type SiteTheme, subscribeSiteThemeToggle } from '../theme';
+import { colors, radius, themeRootColors } from '../tokens.stylex';
+import {
+  resolveStoredTheme,
+  SITE_THEME_SYNC_MESSAGE_TYPE,
+  type SiteTheme,
+  subscribeSiteThemeToggle,
+} from '../theme';
 import { siteUrl } from '../url';
 
 const DEMO_THEME_STORAGE_KEY = 'tsubasa-demo-theme-choice';
 const DEMO_READY_MESSAGE_TYPE = 'tsubasa:demo-ready';
+const SITE_THEME_APPLIED_MESSAGE_TYPE = 'tsubasa:site-theme-applied';
 const READY_FALLBACK_MS = 250;
-
-function resolveInitialDemoTheme(): SiteTheme {
-  try {
-    const stored = localStorage.getItem(DEMO_THEME_STORAGE_KEY);
-    if (stored === 'light' || stored === 'dark') return stored;
-  } catch {
-  }
-  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
-  return 'light';
-}
 
 const styles = stylex.create({
   frame: {
@@ -44,10 +38,10 @@ const styles = stylex.create({
     },
   },
   canvasLight: {
-    backgroundColor: '#f7faf5',
+    backgroundColor: themeRootColors.light.surface,
   },
   canvasDark: {
-    backgroundColor: '#12211d',
+    backgroundColor: themeRootColors.dark.surface,
   },
   iframe: {
     position: 'absolute',
@@ -75,21 +69,34 @@ export function DemoWindow() {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const fallbackTimerRef = useRef<number | null>(null);
   const pendingThemeSyncRef = useRef<SiteTheme | null>(null);
+  const awaitingThemeAckRef = useRef<SiteTheme | null>(null);
   const isReadyRef = useRef(false);
   const hasDemoSignaledReadyRef = useRef(false);
-  const [demoTheme, setDemoTheme] = useState<SiteTheme>(() => resolveInitialDemoTheme());
+  const [demoTheme, setDemoTheme] = useState<SiteTheme>(() =>
+    resolveStoredTheme(DEMO_THEME_STORAGE_KEY),
+  );
   const [isReady, setIsReady] = useState(false);
   const canvasStyle = demoTheme === 'dark' ? styles.canvasDark : styles.canvasLight;
   const frameProps = stylex.props(styles.frame, canvasStyle);
 
-  const revealIframe = () => {
+  const clearFallbackTimer = () => {
     if (fallbackTimerRef.current !== null) {
       window.clearTimeout(fallbackTimerRef.current);
       fallbackTimerRef.current = null;
     }
+  };
+
+  const revealIframe = () => {
+    clearFallbackTimer();
+    awaitingThemeAckRef.current = null;
     if (isReadyRef.current) return;
     isReadyRef.current = true;
     setIsReady(true);
+  };
+
+  const ensureFallbackTimer = () => {
+    if (isReadyRef.current || fallbackTimerRef.current !== null) return;
+    fallbackTimerRef.current = window.setTimeout(revealIframe, READY_FALLBACK_MS);
   };
 
   useEffect(() => {
@@ -97,16 +104,30 @@ export function DemoWindow() {
       if (event.origin !== window.location.origin) return;
       const targetWindow = iframeRef.current?.contentWindow;
       if (!targetWindow || event.source !== targetWindow) return;
-      const data = event.data as { type?: unknown } | null;
-      if (!data || data.type !== DEMO_READY_MESSAGE_TYPE) return;
+      const data = event.data as { type?: unknown; theme?: unknown } | null;
+      if (!data) return;
+
+      if (data.type === SITE_THEME_APPLIED_MESSAGE_TYPE) {
+        if (awaitingThemeAckRef.current !== null && data.theme === awaitingThemeAckRef.current) {
+          awaitingThemeAckRef.current = null;
+          revealIframe();
+        }
+        return;
+      }
+
+      if (data.type !== DEMO_READY_MESSAGE_TYPE) return;
 
       hasDemoSignaledReadyRef.current = true;
-      if (pendingThemeSyncRef.current) {
+      const pendingTheme = pendingThemeSyncRef.current;
+      if (pendingTheme !== null) {
+        awaitingThemeAckRef.current = pendingTheme;
+        pendingThemeSyncRef.current = null;
         targetWindow.postMessage(
-          { type: SITE_THEME_SYNC_MESSAGE_TYPE, theme: pendingThemeSyncRef.current },
+          { type: SITE_THEME_SYNC_MESSAGE_TYPE, theme: pendingTheme },
           window.location.origin,
         );
-        pendingThemeSyncRef.current = null;
+        ensureFallbackTimer();
+        return;
       }
       revealIframe();
     };
@@ -117,6 +138,8 @@ export function DemoWindow() {
       const targetWindow = iframeRef.current?.contentWindow;
       if (!hasDemoSignaledReadyRef.current) {
         pendingThemeSyncRef.current = theme;
+      } else if (!isReadyRef.current && awaitingThemeAckRef.current !== null) {
+        awaitingThemeAckRef.current = theme;
       }
       if (!targetWindow) return;
       targetWindow.postMessage(
@@ -128,16 +151,12 @@ export function DemoWindow() {
     return () => {
       window.removeEventListener('message', onMessage);
       unsubscribeTheme();
-      if (fallbackTimerRef.current !== null) {
-        window.clearTimeout(fallbackTimerRef.current);
-        fallbackTimerRef.current = null;
-      }
+      clearFallbackTimer();
     };
   }, []);
 
   const handleIframeLoad = () => {
-    if (isReadyRef.current || fallbackTimerRef.current !== null) return;
-    fallbackTimerRef.current = window.setTimeout(revealIframe, READY_FALLBACK_MS);
+    ensureFallbackTimer();
   };
 
   return (

@@ -16,21 +16,25 @@ export interface TransitionEventLike {
 
 export interface ThemeTransitionOptions {
   fallback?: () => void;
-  onReady?: () => void;
+  onReady?: () => Animation | void;
 }
 
 export interface ThemeTransitionRunner {
   run: (mode: ThemeTransitionMode, commit: () => void, options?: ThemeTransitionOptions) => void;
+  cancel: () => boolean;
 }
 
 const RADIAL_TRANSITION_CLASS = 'theme-transitioning';
 const SYNC_TRANSITION_CLASS = 'theme-sync-transitioning';
 
+type ViewTransitionLike = {
+  ready?: Promise<void>;
+  finished?: Promise<void>;
+  skipTransition?: () => void;
+};
+
 type DocumentWithViewTransition = Document & {
-  startViewTransition?: (updateCallback: () => void) => {
-    ready?: Promise<void>;
-    finished?: Promise<void>;
-  };
+  startViewTransition?: (updateCallback: () => void) => ViewTransitionLike;
 };
 
 function canStartViewTransition(): DocumentWithViewTransition | null {
@@ -65,13 +69,13 @@ export function getTransitionOrigin(event?: TransitionEventLike): TransitionOrig
   };
 }
 
-export function createRadialClipAnimator(origin: TransitionOrigin): () => void {
+export function createRadialClipAnimator(origin: TransitionOrigin): () => Animation {
   const { x, y } = origin;
   const maxRadius = Math.hypot(
     Math.max(x, window.innerWidth - x),
     Math.max(y, window.innerHeight - y),
   );
-  return () => {
+  return () =>
     document.documentElement.animate(
       {
         clipPath: [
@@ -85,15 +89,35 @@ export function createRadialClipAnimator(origin: TransitionOrigin): () => void {
         pseudoElement: '::view-transition-new(root)',
       },
     );
-  };
 }
 
 export function createThemeTransitionRunner(): ThemeTransitionRunner {
   let activeTransitionId = 0;
+  let activeTransition: ViewTransitionLike | null = null;
+  let activeAnimation: Animation | null = null;
 
-  const clearTransitionClasses = (id: number) => {
+  const clearActive = (id: number) => {
     if (activeTransitionId !== id) return;
+    activeTransition = null;
+    activeAnimation = null;
     document.documentElement.classList.remove(RADIAL_TRANSITION_CLASS, SYNC_TRANSITION_CLASS);
+  };
+
+  const cancel = (): boolean => {
+    if (typeof document === 'undefined') return false;
+    const transition = activeTransition;
+    const animation = activeAnimation;
+    const root = document.documentElement;
+    const hadTransitionClass =
+      root.classList.contains(RADIAL_TRANSITION_CLASS) ||
+      root.classList.contains(SYNC_TRANSITION_CLASS);
+    activeTransitionId += 1;
+    activeTransition = null;
+    activeAnimation = null;
+    animation?.cancel();
+    transition?.skipTransition?.();
+    root.classList.remove(RADIAL_TRANSITION_CLASS, SYNC_TRANSITION_CLASS);
+    return transition !== null || animation !== null || hadTransitionClass;
   };
 
   const run = (
@@ -105,47 +129,57 @@ export function createThemeTransitionRunner(): ThemeTransitionRunner {
     const onReady = options?.onReady;
     const doc = canStartViewTransition();
     if (!doc || !doc.startViewTransition) {
+      cancel();
       commitFallback();
       return;
     }
 
-    const id = ++activeTransitionId;
+    cancel();
+    const id = activeTransitionId;
     const root = document.documentElement;
     const transitionClass = mode === 'radial' ? RADIAL_TRANSITION_CLASS : SYNC_TRANSITION_CLASS;
     const otherClass = mode === 'radial' ? SYNC_TRANSITION_CLASS : RADIAL_TRANSITION_CLASS;
     root.classList.remove(otherClass);
     root.classList.add(transitionClass);
 
-    let transition: { ready?: Promise<void>; finished?: Promise<void> };
+    let transition: ViewTransitionLike;
     try {
-      transition = doc.startViewTransition(commit);
+      transition = doc.startViewTransition(() => {
+        if (activeTransitionId !== id) return;
+        commit();
+      });
     } catch {
-      clearTransitionClasses(id);
+      clearActive(id);
       commitFallback();
       return;
     }
 
+    activeTransition = transition;
+
     if (onReady) {
-      transition?.ready
+      transition.ready
         ?.then(() => {
           if (activeTransitionId !== id) return;
-          onReady();
+          const animation = onReady();
+          if (animation) {
+            activeAnimation = animation;
+          }
         })
         .catch(() => undefined);
     } else {
-      transition?.ready?.catch(() => undefined);
+      transition.ready?.catch(() => undefined);
     }
 
-    if (transition?.finished) {
+    if (transition.finished) {
       transition.finished
         .catch(() => undefined)
         .finally(() => {
-          clearTransitionClasses(id);
+          clearActive(id);
         });
     } else {
-      clearTransitionClasses(id);
+      clearActive(id);
     }
   };
 
-  return { run };
+  return { run, cancel };
 }

@@ -51,12 +51,16 @@ function parseStoredTheme(value: string | null | undefined): SiteTheme | null {
   return value === 'light' || value === 'dark' ? value : null;
 }
 
-function readStoredTheme(): SiteTheme | null {
+function readStoredTheme(storageKey = SITE_THEME_STORAGE_KEY): SiteTheme | null {
   try {
-    return parseStoredTheme(localStorage.getItem(SITE_THEME_STORAGE_KEY));
+    return parseStoredTheme(localStorage.getItem(storageKey));
   } catch {
     return null;
   }
+}
+
+export function resolveStoredTheme(storageKey: string): SiteTheme {
+  return readStoredTheme(storageKey) ?? readSystemTheme();
 }
 
 function writeStoredTheme(theme: SiteTheme): void {
@@ -71,17 +75,17 @@ function resolveThemeValue(value: string | null | undefined): SiteTheme {
   return parseStoredTheme(value) ?? readSystemTheme();
 }
 
-export function readInitialSiteTheme(): SiteTheme {
+function readInitialSiteTheme(): SiteTheme {
   if (typeof document !== 'undefined') {
     const attr = document.documentElement.getAttribute('data-theme');
     if (attr === 'light' || attr === 'dark') {
       return attr;
     }
   }
-  return readStoredTheme() ?? readSystemTheme();
+  return resolveStoredTheme(SITE_THEME_STORAGE_KEY);
 }
 
-export function applySiteTheme(theme: SiteTheme, backdrop: SiteCanvasBackdrop = 'home'): void {
+function applySiteTheme(theme: SiteTheme, backdrop: SiteCanvasBackdrop = 'home'): void {
   if (typeof document === 'undefined') return;
   const isDark = theme === 'dark';
   const root = document.documentElement;
@@ -102,7 +106,6 @@ export function ThemeProvider({
 }) {
   const [theme, setTheme] = useState<SiteTheme>(() => readInitialSiteTheme());
   const themeRef = useRef<SiteTheme>(theme);
-  themeRef.current = theme;
   const backdropRef = useRef<SiteCanvasBackdrop>(backdrop);
   backdropRef.current = backdrop;
   const transitionRunnerRef = useRef<ThemeTransitionRunner | null>(null);
@@ -118,7 +121,7 @@ export function ThemeProvider({
   }, []);
 
   const runThemeTransition = useCallback(
-    (next: SiteTheme, mode: ThemeTransitionMode, onReady?: () => void) => {
+    (next: SiteTheme, mode: ThemeTransitionMode, onReady?: () => Animation | void) => {
       transitionRunnerRef.current?.run(
         mode,
         () => {
@@ -138,6 +141,7 @@ export function ThemeProvider({
   const commitSyncedTheme = useCallback(
     (next: SiteTheme) => {
       if (next === themeRef.current) return;
+      themeRef.current = next;
       notifySiteThemeToggle(next);
       runThemeTransition(next, 'sync');
     },
@@ -149,13 +153,20 @@ export function ThemeProvider({
   }, [theme, backdrop]);
 
   useEffect(() => {
+    return () => {
+      transitionRunnerRef.current?.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mql = window.matchMedia('(prefers-color-scheme: dark)');
     const onSystemChange = (event: MediaQueryListEvent) => {
       if (readStoredTheme() !== null) return;
       pendingSyncedThemeRef.current = null;
       const next: SiteTheme = event.matches ? 'dark' : 'light';
-      if (next === themeRef.current) return;
+      const cancelled = transitionRunnerRef.current?.cancel() ?? false;
+      if (!cancelled && next === themeRef.current) return;
       commitThemeImmediate(next);
     };
     mql.addEventListener('change', onSystemChange);
@@ -165,7 +176,7 @@ export function ThemeProvider({
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
-    const current = resolveThemeValue(readStoredTheme());
+    const current = resolveStoredTheme(SITE_THEME_STORAGE_KEY);
     if (current !== themeRef.current) {
       notifySiteThemeToggle(current);
       commitThemeImmediate(current);
@@ -208,6 +219,7 @@ export function ThemeProvider({
       pendingSyncedThemeRef.current = null;
 
       const next: SiteTheme = themeRef.current === 'dark' ? 'light' : 'dark';
+      themeRef.current = next;
       writeStoredTheme(next);
       notifySiteThemeToggle(next);
 

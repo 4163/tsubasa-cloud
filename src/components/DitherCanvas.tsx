@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { registerDitherSurface } from '../ditherCursor';
 import {
@@ -74,7 +74,7 @@ export function DitherCanvas({
     cacheRef.current = createDitherSurfaceCache();
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     const surface = cacheRef.current;
     if (!canvas || !surface) return;
