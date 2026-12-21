@@ -83,8 +83,7 @@ export async function hydrateAccount(
     const targetPoolId = existingAccount
       ? existingAccount.poolId
       : (explicitPoolId ?? 1);
-    const preferTargetWhenEmpty =
-      !hasLocalFiles && (existingAccount !== undefined || explicitPoolId !== undefined);
+    const preferTargetWhenEmpty = !hasLocalFiles && existingAccount !== undefined;
 
     const { rootFolderId, poolId } = await ensureRootFolder(
       drive,

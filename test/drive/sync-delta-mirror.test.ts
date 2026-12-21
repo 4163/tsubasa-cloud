@@ -33,6 +33,11 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
   let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
   let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
   let insertOutboxEntries: typeof import('../../src/server/drive/outbox/queue.js').insertOutboxEntries;
+  let hydratePool1Startup: typeof import('../../src/server/drive/sync/pool.js').hydratePool1Startup;
+  let syncAllAccounts: typeof import('../../src/server/drive/sync/pool.js').syncAllAccounts;
+  let hydrateAccount: typeof import('../../src/server/drive/accounts/hydration.js').hydrateAccount;
+  let switchAccountPool: typeof import('../../src/server/drive/accounts/hydration.js').switchAccountPool;
+  let SHARE_POOL_RESERVE_ID: number;
   let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
   let getCachedDiscrepancyReport: typeof import('../../src/server/drive/discrepancies/cache.js').getCachedDiscrepancyReport;
 
@@ -59,6 +64,9 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       outboxMod,
       outboxQueueMod,
       cacheMod,
+      poolSyncMod,
+      hydrationMod,
+      poolRegistryMod,
     ] = await Promise.all([
       import('../../src/server/db/index.js'),
       import('../../src/server/drive/core/auth.js'),
@@ -72,6 +80,9 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       import('../../src/server/drive/outbox/worker.js'),
       import('../../src/server/drive/outbox/queue.js'),
       import('../../src/server/drive/discrepancies/cache.js'),
+      import('../../src/server/drive/sync/pool.js'),
+      import('../../src/server/drive/accounts/hydration.js'),
+      import('../../src/server/drive/core/poolRegistry.js'),
     ]);
 
     getPoolRevision = dbMod.getPoolRevision;
@@ -94,6 +105,11 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     insertOutboxEntries = outboxQueueMod.insertOutboxEntries;
     discrepancyCache = cacheMod.discrepancyCache;
     getCachedDiscrepancyReport = cacheMod.getCachedDiscrepancyReport;
+    hydratePool1Startup = poolSyncMod.hydratePool1Startup;
+    syncAllAccounts = poolSyncMod.syncAllAccounts;
+    hydrateAccount = hydrationMod.hydrateAccount;
+    switchAccountPool = hydrationMod.switchAccountPool;
+    SHARE_POOL_RESERVE_ID = poolRegistryMod.SHARE_POOL_RESERVE_ID;
   });
 
   beforeEach(() => {
@@ -109,6 +125,37 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     await env?.cleanup();
     await fakeDrive?.close();
   });
+
+  function writeOauthFiles(
+    accountId: string,
+    handle: FakeDriveAccountHandle,
+    options: { includeTokens?: boolean } = {}
+  ): void {
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    fs.mkdirSync(oauthDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(oauthDir, `${accountId}.json`),
+      JSON.stringify({
+        installed: {
+          client_id: handle.clientId,
+          client_secret: handle.clientSecret,
+          redirect_uris: ['http://localhost:3001/api/auth/callback'],
+        },
+      }),
+      'utf8'
+    );
+    if (options.includeTokens !== false) {
+      fs.writeFileSync(
+        path.join(oauthDir, `${accountId}.tokens.json`),
+        JSON.stringify({
+          access_token: handle.accessToken,
+          refresh_token: handle.refreshToken,
+          expiry_date: Date.now() + 3_600_000,
+        }),
+        'utf8'
+      );
+    }
+  }
 
   function registerPoolAccount(
     accountId: string,
@@ -131,29 +178,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       recordChange: false,
     });
 
-    const oauthDir = path.join(env.homeDir, '.oauths');
-    fs.mkdirSync(oauthDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(oauthDir, `${accountId}.json`),
-      JSON.stringify({
-        installed: {
-          client_id: handle.clientId,
-          client_secret: handle.clientSecret,
-          redirect_uris: ['http://localhost:3001/api/auth/callback'],
-        },
-      }),
-      'utf8'
-    );
-    fs.writeFileSync(
-      path.join(oauthDir, `${accountId}.tokens.json`),
-      JSON.stringify({
-        access_token: handle.accessToken,
-        refresh_token: handle.refreshToken,
-        expiry_date: Date.now() + 3_600_000,
-      }),
-      'utf8'
-    );
-
+    writeOauthFiles(accountId, handle);
     authPool.scan();
 
     env.sqlite
@@ -1112,5 +1137,212 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       (f) => f.name === 'alpha' && f.parents.includes(projectFolders[0].id) && !f.trashed
     );
     assert.equal(alphaFolders.length, 1, 'must create exactly one /projects/alpha folder on Drive');
+  });
+
+  it('preserves empty accounts user-set pools on cold start across startup hydration, syncAll, and import/OAuth without retargeting remote folders to Pool 1', async () => {
+    const pool2Handle = fakeDrive.addAccount({
+      accountId: 'empty-pool2@example.com',
+      email: 'empty-pool2@example.com',
+      quotaLimitBytes: QUOTA_15GB,
+    });
+    const pool2Root = fakeDrive.seedFolder(pool2Handle.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '2' },
+      recordChange: false,
+    });
+    const pool2EmptySubfolder = fakeDrive.seedFolder(pool2Handle.email, {
+      name: 'drafts',
+      parents: [pool2Root.id],
+      appProperties: { tsubasa_managed: 'true' },
+      recordChange: false,
+    });
+    writeOauthFiles(pool2Handle.email, pool2Handle);
+
+    const shareHandle = fakeDrive.addAccount({
+      accountId: 'empty-share@example.com',
+      email: 'empty-share@example.com',
+      quotaLimitBytes: QUOTA_15GB,
+    });
+    const shareRoot = fakeDrive.seedFolder(shareHandle.email, {
+      name: '_Tsubasa~ Pool share',
+      parents: ['root'],
+      appProperties: { tsubasa_root: 'true', tsubasa_pool_id: String(SHARE_POOL_RESERVE_ID) },
+      recordChange: false,
+    });
+    writeOauthFiles(shareHandle.email, shareHandle);
+
+    const freshHandle = fakeDrive.addAccount({
+      accountId: 'brand-new@example.com',
+      email: 'brand-new@example.com',
+      quotaLimitBytes: QUOTA_15GB,
+    });
+    writeOauthFiles(freshHandle.email, freshHandle);
+
+    const getPoolIds = () =>
+      (
+        env.sqlite.prepare('SELECT id FROM pools ORDER BY id ASC').all() as Array<{ id: number }>
+      ).map((row) => row.id);
+
+    try {
+      await hydratePool1Startup();
+
+      const pool2Row = env.sqlite
+        .prepare('SELECT pool_id, root_folder_id FROM accounts WHERE id = ?')
+        .get(pool2Handle.email) as { pool_id: number; root_folder_id: string } | undefined;
+      assert.equal(pool2Row?.pool_id, 2, 'empty Pool 2 account must stay in Pool 2 on startup cold start');
+      assert.equal(pool2Row?.root_folder_id, pool2Root.id);
+      assert.equal(fakeDrive.getFile(pool2Root.id)?.name, '_Tsubasa~ Pool 2');
+      assert.equal(fakeDrive.getFile(pool2Root.id)?.appProperties.tsubasa_pool_id, '2');
+      assert.equal(
+        fakeDrive.getFile(pool2EmptySubfolder.id)?.trashed,
+        false,
+        'empty subfolders inside Pool 2 root must not be trashed during cold start'
+      );
+
+      const shareRow = env.sqlite
+        .prepare('SELECT pool_id, root_folder_id FROM accounts WHERE id = ?')
+        .get(shareHandle.email) as { pool_id: number; root_folder_id: string } | undefined;
+      assert.equal(
+        shareRow?.pool_id,
+        SHARE_POOL_RESERVE_ID,
+        'empty Share Pool account must stay in Share Pool on startup cold start'
+      );
+      assert.equal(shareRow?.root_folder_id, shareRoot.id);
+      assert.equal(fakeDrive.getFile(shareRoot.id)?.name, '_Tsubasa~ Pool share');
+
+      const freshRow = env.sqlite
+        .prepare('SELECT pool_id, root_folder_id FROM accounts WHERE id = ?')
+        .get(freshHandle.email) as { pool_id: number; root_folder_id: string } | undefined;
+      assert.equal(freshRow?.pool_id, 1, 'brand-new account without remote folder should default to Pool 1');
+      assert.ok(freshRow?.root_folder_id);
+      assert.equal(fakeDrive.getFile(freshRow.root_folder_id)?.name, '_Tsubasa~ Pool 1');
+      assert.deepEqual(getPoolIds(), [1, 2, SHARE_POOL_RESERVE_ID]);
+
+      const pool3Handle = fakeDrive.addAccount({
+        accountId: 'empty-pool3@example.com',
+        email: 'empty-pool3@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      const pool3Root = fakeDrive.seedFolder(pool3Handle.email, {
+        name: '_Tsubasa~ Pool 3',
+        parents: ['root'],
+        appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '3' },
+        recordChange: false,
+      });
+      writeOauthFiles(pool3Handle.email, pool3Handle);
+      authPool.scan();
+
+      await syncAllAccounts(1);
+
+      const pool3Row = env.sqlite
+        .prepare('SELECT pool_id, root_folder_id FROM accounts WHERE id = ?')
+        .get(pool3Handle.email) as { pool_id: number; root_folder_id: string } | undefined;
+      assert.equal(pool3Row?.pool_id, 3, 'syncAllAccounts(1) must not pull empty Pool 3 account into Pool 1');
+      assert.equal(pool3Row?.root_folder_id, pool3Root.id);
+      assert.equal(fakeDrive.getFile(pool3Root.id)?.name, '_Tsubasa~ Pool 3');
+
+      const importedHandle = fakeDrive.addAccount({
+        accountId: 'imported-pool4@example.com',
+        email: 'imported-pool4@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      const pool4Root = fakeDrive.seedFolder(importedHandle.email, {
+        name: '_Tsubasa~ Pool 4',
+        parents: ['root'],
+        appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '4' },
+        recordChange: false,
+      });
+      const app = env.createApp({ enableHttpLogger: false });
+      const importRes = await app.request('/api/accounts/oauth/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: `${importedHandle.email}.json`,
+          content: JSON.stringify({
+            installed: {
+              client_id: importedHandle.clientId,
+              client_secret: importedHandle.clientSecret,
+              redirect_uris: ['http://localhost:3001/api/auth/callback'],
+              access_token: importedHandle.accessToken,
+              refresh_token: importedHandle.refreshToken,
+              expiry_date: Date.now() + 3_600_000,
+            },
+          }),
+          poolId: 1,
+        }),
+      });
+      assert.equal(importRes.status, 201);
+      const importBody = (await importRes.json()) as {
+        authorized: boolean;
+        poolId: number;
+        accountId: string;
+      };
+      assert.equal(importBody.authorized, true);
+      assert.equal(importBody.accountId, importedHandle.email);
+      assert.equal(importBody.poolId, 4, 'importing empty Pool 4 account while viewing Pool 1 must preserve Pool 4');
+      assert.equal(fakeDrive.getFile(pool4Root.id)?.name, '_Tsubasa~ Pool 4');
+      await runColdReconciliation(importedHandle.email);
+
+      const oauthCallbackHandle = fakeDrive.addAccount({
+        accountId: 'callback-share@example.com',
+        email: 'callback-share@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      const callbackShareRoot = fakeDrive.seedFolder(oauthCallbackHandle.email, {
+        name: '_Tsubasa~ Pool share',
+        parents: ['root'],
+        appProperties: { tsubasa_root: 'true', tsubasa_pool_id: String(SHARE_POOL_RESERVE_ID) },
+        recordChange: false,
+      });
+      writeOauthFiles(oauthCallbackHandle.email, oauthCallbackHandle);
+      authPool.scan();
+      authPool.setPreferredPool(oauthCallbackHandle.email, 1);
+
+      const callbackHydrated = await hydrateAccount(oauthCallbackHandle.email);
+      assert.equal(
+        callbackHydrated.poolId,
+        SHARE_POOL_RESERVE_ID,
+        'OAuth callback hydration must preserve existing remote Share Pool folder over import-time Pool 1 default'
+      );
+      assert.equal(fakeDrive.getFile(callbackShareRoot.id)?.name, '_Tsubasa~ Pool share');
+      assert.deepEqual(getPoolIds(), [1, 2, 3, 4, SHARE_POOL_RESERVE_ID]);
+
+      const newPool2Handle = fakeDrive.addAccount({
+        accountId: 'new-in-pool2@example.com',
+        email: 'new-in-pool2@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      writeOauthFiles(newPool2Handle.email, newPool2Handle);
+      authPool.scan();
+
+      const newPool2Hydrated = await hydrateAccount(newPool2Handle.email, 2);
+      assert.equal(newPool2Hydrated.poolId, 2, 'brand-new account without remote folder should honor requested pool');
+      assert.equal(fakeDrive.getFile(newPool2Hydrated.rootFolderId)?.name, '_Tsubasa~ Pool 2');
+
+      const switched = await switchAccountPool(freshHandle.email, SHARE_POOL_RESERVE_ID);
+      assert.equal(switched.poolId, SHARE_POOL_RESERVE_ID);
+      assert.ok(switched.rootFolderId);
+      assert.equal(fakeDrive.getFile(switched.rootFolderId)?.name, '_Tsubasa~ Pool share');
+
+      fs.unlinkSync(path.join(env.homeDir, '.oauths', `${newPool2Handle.email}.tokens.json`));
+      authPool.scan();
+      const offlineSwitch = await switchAccountPool(newPool2Handle.email, 3);
+      assert.equal(offlineSwitch.poolId, 3);
+      assert.equal(fakeDrive.getFile(newPool2Hydrated.rootFolderId)?.name, '_Tsubasa~ Pool 2');
+
+      writeOauthFiles(newPool2Handle.email, newPool2Handle);
+      authPool.scan();
+      const rehydrated = await hydrateAccount(newPool2Handle.email);
+      assert.equal(
+        rehydrated.poolId,
+        3,
+        're-hydrating an existing DB account switched while unauthorized should align Drive to its DB pool'
+      );
+      assert.equal(fakeDrive.getFile(rehydrated.rootFolderId)?.name, '_Tsubasa~ Pool 3');
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
   });
 });
