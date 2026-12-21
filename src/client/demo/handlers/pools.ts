@@ -1,4 +1,8 @@
-import { SHARE_POOL_RESERVE_ID } from '../../../shared/poolSlug.js';
+import {
+  deriveUniquePoolSlug,
+  SHARE_POOL_RESERVE_ID,
+  validatePoolSlug,
+} from '../../../shared/poolSlug.js';
 import type { PoolSummary } from '../../types.js';
 import type { DemoPoolRecord } from '../schema.js';
 import {
@@ -6,7 +10,7 @@ import {
   runStoreMutation,
   withDemoWriteLock,
 } from '../db.js';
-import { DemoHttpError, deriveUniqueSlug } from './shared.js';
+import { DemoHttpError } from './shared.js';
 
 export async function handleListPools(): Promise<{ pools: Array<PoolSummary & { slug: string; sortOrder: number }> }> {
   const state = await loadDemoState();
@@ -49,7 +53,7 @@ export async function handleListPools(): Promise<{ pools: Array<PoolSummary & { 
   };
 }
 
-export async function handleCreatePool(input: { name?: string; slug?: string }) {
+export async function handleCreatePool(input: { name?: string; slug?: unknown }) {
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
     const existingIds = new Set(state.pools.map((p) => p.id));
@@ -57,14 +61,14 @@ export async function handleCreatePool(input: { name?: string; slug?: string }) 
 
     let requestedSlug: string | undefined;
     if (input.slug !== undefined) {
-      const cleaned = input.slug.trim().toLowerCase();
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleaned)) {
-        throw new DemoHttpError(400, 'Invalid pool slug format', 'VALIDATION_ERROR');
+      const validated = validatePoolSlug(input.slug);
+      if (!validated.ok) {
+        throw new DemoHttpError(400, validated.error, validated.code);
       }
-      if (existingSlugs.has(cleaned)) {
-        throw new DemoHttpError(409, `Pool slug '${cleaned}' is already in use`, 'ITEM_EXISTS');
+      if (existingSlugs.has(validated.slug)) {
+        throw new DemoHttpError(409, `Pool slug '${validated.slug}' is already in use`, 'ITEM_EXISTS');
       }
-      requestedSlug = cleaned;
+      requestedSlug = validated.slug;
     }
 
     const maxStandardId = state.pools
@@ -76,7 +80,7 @@ export async function handleCreatePool(input: { name?: string; slug?: string }) 
     }
 
     const poolName = input.name?.trim() || `Pool ${nextId}`;
-    const resolvedSlug = requestedSlug ?? deriveUniqueSlug(poolName, existingSlugs, nextId);
+    const resolvedSlug = requestedSlug ?? deriveUniquePoolSlug(poolName, existingSlugs, nextId);
     const maxSort = state.pools
       .filter((p) => !p.isSharePool)
       .reduce((max, p) => Math.max(max, p.sortOrder), 0);
@@ -119,7 +123,7 @@ export async function handleCreatePool(input: { name?: string; slug?: string }) 
   });
 }
 
-export async function handleRenamePool(poolId: number, input: { name: string; slug?: string }) {
+export async function handleRenamePool(poolId: number, input: { name: string; slug?: unknown }) {
   return withDemoWriteLock(async () => {
     const trimmedName = input.name?.trim();
     if (!trimmedName) {
@@ -137,14 +141,14 @@ export async function handleRenamePool(poolId: number, input: { name: string; sl
 
     let nextSlug = existing.slug;
     if (input.slug !== undefined) {
-      const cleaned = input.slug.trim().toLowerCase();
-      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleaned)) {
-        throw new DemoHttpError(400, 'Invalid pool slug format', 'VALIDATION_ERROR');
+      const validated = validatePoolSlug(input.slug);
+      if (!validated.ok) {
+        throw new DemoHttpError(400, validated.error, validated.code);
       }
-      if (state.pools.some((p) => p.id !== poolId && p.slug === cleaned)) {
-        throw new DemoHttpError(409, `Pool slug '${cleaned}' is already in use`, 'ITEM_EXISTS');
+      if (state.pools.some((p) => p.id !== poolId && p.slug === validated.slug)) {
+        throw new DemoHttpError(409, `Pool slug '${validated.slug}' is already in use`, 'ITEM_EXISTS');
       }
-      nextSlug = cleaned;
+      nextSlug = validated.slug;
     }
 
     const updated: DemoPoolRecord = {

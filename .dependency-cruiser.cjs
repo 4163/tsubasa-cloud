@@ -72,6 +72,46 @@ module.exports = {
       },
     },
     {
+      name: 'no-demo-to-ui-or-react',
+      severity: 'error',
+      comment:
+        'src/client/demo/ modules except backdrop.ts must stay free of React, api.ts, hooks, primitives, features, and shell imports.',
+      from: {
+        path: '^src/client/demo/',
+        pathNot: '^src/client/demo/backdrop\\.ts$',
+      },
+      to: {
+        path: '^(node_modules/react(/|$)|node_modules/react-dom(/|$)|src/client/(api\\.ts$|hooks/|primitives/|features/|shell/))',
+      },
+    },
+    {
+      name: 'no-demo-leaf-upward',
+      severity: 'error',
+      comment:
+        'Lower src/client/demo/ modules must not import handlers/ or transport.ts.',
+      from: {
+        path: '^src/client/demo/',
+        pathNot: '^src/client/demo/(handlers/|transport\\.ts$|index\\.ts$)',
+      },
+      to: {
+        path: '^src/client/demo/(handlers/|transport\\.ts$)',
+      },
+    },
+    {
+      name: 'no-demo-handler-cross-imports',
+      severity: 'error',
+      comment:
+        'Sibling src/client/demo/handlers/ modules may import only handlers/shared.ts; handlers/index.ts aggregates them.',
+      from: {
+        path: '^src/client/demo/handlers/',
+        pathNot: '^src/client/demo/handlers/index\\.ts$',
+      },
+      to: {
+        path: '^src/client/demo/handlers/',
+        pathNot: '^src/client/demo/handlers/shared\\.ts$',
+      },
+    },
+    {
       name: 'no-googleapis-outside-drive',
       severity: 'error',
       comment:

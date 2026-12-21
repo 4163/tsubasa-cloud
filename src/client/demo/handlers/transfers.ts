@@ -8,8 +8,10 @@ import {
   formatDemoFolderId,
   generateDemoId,
   getDemoBaseName,
+  getDemoResetGeneration,
   getRecordByKey,
   loadDemoState,
+  registerDemoResetListener,
   resetDemoDatabase,
   runStoreMutation,
   withDemoWriteLock,
@@ -21,10 +23,12 @@ import {
 } from '../placement.js';
 import {
   DemoHttpError,
+  assertDemoFolderPathNotOccupiedByFile,
   assertNotSharePool,
   allocateUniquePath,
   ensureFolderChainRecords,
   sleepWithAbort,
+  validateNameOrThrow,
   type DemoUploadParams,
   type DemoUploadResult,
 } from './shared.js';
@@ -46,8 +50,26 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
   }
 
   try {
+    for (const segment of normPath.split('/').filter(Boolean)) {
+      validateNameOrThrow(segment);
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  const startResetGeneration = getDemoResetGeneration();
+
+  try {
     const state = await loadDemoState();
     assertNotSharePool(state, params.poolId, 'Uploading directly to Share Pool is disabled');
+    assertDemoFolderPathNotOccupiedByFile(getParentDir(normPath), params.poolId, state.files);
+
+    const folderAtNormPath = state.folders.some(
+      (f) => f.poolId === params.poolId && f.virtualPath === normPath
+    );
+    if (folderAtNormPath && params.conflictMode !== 'keep_both') {
+      return { ok: false, error: `A folder already exists at "${normPath}"` };
+    }
 
     const existing = state.files.find(
       (f) => f.poolId === params.poolId && !f.isTrashed && f.virtualPath === normPath
@@ -56,12 +78,20 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
       return { ok: false, error: `A file already exists at "${normPath}"` };
     }
 
+    const preflightReplaced =
+      params.conflictMode === 'replace' && existing && !folderAtNormPath ? existing : null;
+    const preflightAccounts = state.accounts.map((acc) =>
+      preflightReplaced && acc.id === preflightReplaced.accountId
+        ? { ...acc, quotaUsedBytes: Math.max(0, acc.quotaUsedBytes - preflightReplaced.sizeBytes) }
+        : acc
+    );
+
     if (params.accountId) {
       validateDemoTargetPlacement(
         params.accountId,
         params.sizeBytes,
         params.poolId,
-        state.accounts,
+        preflightAccounts,
         state.transferLogs,
         Date.now()
       );
@@ -69,7 +99,7 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
       selectDemoPlacementForFile(
         { virtualPath: normPath, sizeBytes: params.sizeBytes },
         params.poolId,
-        state.accounts,
+        preflightAccounts,
         state.files,
         state.transferLogs,
         Date.now()
@@ -83,28 +113,45 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
   const steps = totalBytes === 0 ? 1 : Math.min(8, Math.max(3, Math.ceil(Math.log10(totalBytes + 10) - 2)));
   const stepDelayMs = totalBytes === 0 ? 40 : 75;
 
-  for (let step = 1; step < steps; step++) {
-    const ok = await sleepWithAbort(stepDelayMs, params.signal);
-    if (!ok) {
+  const uploadAbortController = new AbortController();
+  const onCallerAbort = () => uploadAbortController.abort();
+  if (params.signal?.aborted) {
+    uploadAbortController.abort();
+  } else {
+    params.signal?.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  const unregisterReset = registerDemoResetListener(() => {
+    uploadAbortController.abort();
+  });
+
+  try {
+    for (let step = 1; step < steps; step++) {
+      const ok = await sleepWithAbort(stepDelayMs, uploadAbortController.signal);
+      if (!ok || getDemoResetGeneration() !== startResetGeneration) {
+        return { ok: false, aborted: true };
+      }
+      const loaded = Math.min(totalBytes, Math.round((totalBytes * step) / steps));
+      params.onProgress?.(loaded, totalBytes);
+    }
+
+    const finalWaitOk = await sleepWithAbort(stepDelayMs, uploadAbortController.signal);
+    if (!finalWaitOk || getDemoResetGeneration() !== startResetGeneration) {
       return { ok: false, aborted: true };
     }
-    const loaded = Math.min(totalBytes, Math.round((totalBytes * step) / steps));
-    params.onProgress?.(loaded, totalBytes);
-  }
-
-  const finalWaitOk = await sleepWithAbort(stepDelayMs, params.signal);
-  if (!finalWaitOk) {
-    return { ok: false, aborted: true };
+  } finally {
+    unregisterReset();
+    params.signal?.removeEventListener('abort', onCallerAbort);
   }
 
   try {
     await withDemoWriteLock(async () => {
-      if (params.signal?.aborted) {
+      if (params.signal?.aborted || getDemoResetGeneration() !== startResetGeneration) {
         throw new Error('__DEMO_ABORTED__');
       }
 
       const state = await loadDemoState();
       assertNotSharePool(state, params.poolId, 'Uploading directly to Share Pool is disabled');
+      assertDemoFolderPathNotOccupiedByFile(getParentDir(normPath), params.poolId, state.files);
 
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
@@ -125,8 +172,22 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
       let finalPath = normPath;
       let replacedFile: DemoFileRecord | null = null;
       const existing = activeByPath.get(normPath);
+      const folderCollision = existingFolders.has(normPath);
 
-      if (existing) {
+      if (folderCollision) {
+        if (params.conflictMode !== 'keep_both') {
+          throw new DemoHttpError(409, `A folder already exists at "${normPath}"`, 'ITEM_EXISTS');
+        }
+        finalPath = allocateUniquePath({
+          targetDir: getParentDir(normPath),
+          baseName: getDemoBaseName(normPath),
+          kind: 'file',
+          style: 'numbered',
+          startCounter: 1,
+          skipBase: true,
+          isTaken: (p) => activeByPath.has(p) || existingFolders.has(p),
+        });
+      } else if (existing) {
         if (params.conflictMode === 'reject') {
           throw new DemoHttpError(409, `A file already exists at "${normPath}"`, 'ITEM_EXISTS');
         }
@@ -138,7 +199,7 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
             baseName: getDemoBaseName(normPath),
             kind: 'file',
             style: 'numbered',
-            startCounter: 2,
+            startCounter: 1,
             skipBase: true,
             isTaken: (p) => activeByPath.has(p) || existingFolders.has(p),
           });

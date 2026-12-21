@@ -61,6 +61,7 @@ export interface DemoBatchPlacementPlan {
   totalFiles: number;
   totalBytes: number;
   decisions: DemoPlacementDecision[];
+  decisionByInputIndex: DemoPlacementDecision[];
   accountAllocations: Record<string, { filesCount: number; bytesAllocated: number }>;
 }
 
@@ -297,10 +298,15 @@ function selectPlacementFromCandidates(
   );
 }
 
+interface IndexedDemoPlacementItem {
+  inputIndex: number;
+  item: DemoPlacementItem;
+}
+
 interface TreeNode {
   name: string;
   fullPath: string;
-  files: DemoPlacementItem[];
+  files: IndexedDemoPlacementItem[];
   subdirs: Map<string, TreeNode>;
   totalBranchBytes: number;
 }
@@ -314,7 +320,8 @@ function buildDirectoryTree(items: DemoPlacementItem[]): TreeNode {
     totalBranchBytes: 0,
   };
 
-  for (const item of items) {
+  for (let inputIndex = 0; inputIndex < items.length; inputIndex++) {
+    const item = items[inputIndex];
     const norm = normalizeVirtualPath(item.virtualPath);
     const dir = getParentDir(norm);
     const segments = dir === '/' ? [] : dir.split('/').filter(Boolean);
@@ -337,12 +344,12 @@ function buildDirectoryTree(items: DemoPlacementItem[]): TreeNode {
       current = next;
     }
 
-    current.files.push({ ...item, virtualPath: norm });
+    current.files.push({ inputIndex, item: { ...item, virtualPath: norm } });
   }
 
   function computeBranchSize(node: TreeNode): number {
     let total = 0;
-    for (const f of node.files) total += f.sizeBytes;
+    for (const f of node.files) total += f.item.sizeBytes;
     for (const child of node.subdirs.values()) total += computeBranchSize(child);
     node.totalBranchBytes = total;
     return total;
@@ -374,10 +381,12 @@ export function simulateDemoBatchPlacement(
     simulatedBudgets.get(accId) ?? base;
 
   const decisions: DemoPlacementDecision[] = [];
+  const decisionByInputIndex: DemoPlacementDecision[] = new Array(items.length);
   const accountAllocations: Record<string, { filesCount: number; bytesAllocated: number }> = {};
 
-  const recordDecision = (decision: DemoPlacementDecision) => {
+  const recordDecision = (inputIndex: number, decision: DemoPlacementDecision) => {
     decisions.push(decision);
+    decisionByInputIndex[inputIndex] = decision;
     if (!accountAllocations[decision.accountId]) {
       accountAllocations[decision.accountId] = { filesCount: 0, bytesAllocated: 0 };
     }
@@ -388,7 +397,7 @@ export function simulateDemoBatchPlacement(
 
   const tree = buildDirectoryTree(items);
 
-  function collectFiles(node: TreeNode): DemoPlacementItem[] {
+  function collectFiles(node: TreeNode): IndexedDemoPlacementItem[] {
     const out = [...node.files];
     for (const child of node.subdirs.values()) {
       out.push(...collectFiles(child));
@@ -429,12 +438,13 @@ export function simulateDemoBatchPlacement(
         target = pickBestFitCandidate(eligibleForBranch, node.totalBranchBytes, getEffectiveHeadroom);
       }
 
-      for (const f of branchFiles) {
+      for (const entry of branchFiles) {
         recordDecision(
+          entry.inputIndex,
           commitDecision(
             target,
-            f.virtualPath,
-            f.sizeBytes,
+            entry.item.virtualPath,
+            entry.item.sizeBytes,
             reason,
             getEffectiveHeadroom,
             getEffectiveBudget,
@@ -450,15 +460,15 @@ export function simulateDemoBatchPlacement(
       placeNode(child);
     }
 
-    for (const f of node.files) {
+    for (const entry of node.files) {
       const decision = selectPlacementFromCandidates(
-        f,
+        entry.item,
         candidates,
         simulatedHeadrooms,
         simulatedBudgets,
         affinityMap
       );
-      recordDecision(decision);
+      recordDecision(entry.inputIndex, decision);
     }
   }
 
@@ -469,6 +479,7 @@ export function simulateDemoBatchPlacement(
     totalFiles: items.length,
     totalBytes,
     decisions,
+    decisionByInputIndex,
     accountAllocations,
   };
 }
@@ -544,6 +555,7 @@ export function planDemoUploadBatchWithConflicts(
       replacedBytes: 0,
       netStorageDeltaBytes: 0,
       decisions: [],
+      decisionByInputIndex: [],
       accountAllocations: {},
       conflicts,
     };

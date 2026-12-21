@@ -144,7 +144,8 @@ async function dispatchDemoRequest(
   method: string,
   url: URL,
   input: RequestInfo | URL,
-  init?: RequestInit
+  init?: RequestInit,
+  signal?: AbortSignal
 ): Promise<Response> {
   const pathname = url.pathname;
   const query = url.searchParams;
@@ -175,7 +176,7 @@ async function dispatchDemoRequest(
     const body = await readJsonBody(input, init);
     const created = await handleCreatePool({
       name: typeof body.name === 'string' ? body.name : undefined,
-      slug: typeof body.slug === 'string' ? body.slug : undefined,
+      ...(body.slug !== undefined ? { slug: body.slug } : {}),
     });
     return jsonResponse(created, 201);
   }
@@ -195,7 +196,7 @@ async function dispatchDemoRequest(
       return jsonResponse(
         await handleRenamePool(poolId, {
           name: typeof body.name === 'string' ? body.name : '',
-          slug: typeof body.slug === 'string' ? body.slug : undefined,
+          ...(body.slug !== undefined ? { slug: body.slug } : {}),
         })
       );
     }
@@ -533,21 +534,37 @@ async function dispatchDemoRequest(
       );
     }
 
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const prepared = await prepareDemoRebalanceBatch(
       body.fileIds as string[],
       body.targetAccountId
     );
+    if (signal?.aborted) {
+      prepared.release();
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const encoder = new TextEncoder();
+    const streamAbortController = new AbortController();
+    const onRequestAbort = () => {
+      streamAbortController.abort();
+    };
+    signal?.addEventListener('abort', onRequestAbort, { once: true });
+
     let streamClosed = false;
     try {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           const enqueueEvent = (event: AccountMoveProgressEvent) => {
-            if (streamClosed) return;
+            if (streamClosed || streamAbortController.signal.aborted) return;
             try {
               controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
             } catch {
               streamClosed = true;
+              streamAbortController.abort();
             }
           };
 
@@ -561,17 +578,20 @@ async function dispatchDemoRequest(
           };
 
           void runDemoRebalanceBatchStream(prepared, {
+            signal: streamAbortController.signal,
             onProgress: enqueueEvent,
           })
             .catch((err) => {
               console.error('Unexpected error in demo rebalance batch stream:', err);
             })
             .finally(() => {
+              signal?.removeEventListener('abort', onRequestAbort);
               closeStream();
             });
         },
         cancel() {
           streamClosed = true;
+          streamAbortController.abort();
         },
       });
 
@@ -584,6 +604,7 @@ async function dispatchDemoRequest(
         },
       });
     } catch (err) {
+      signal?.removeEventListener('abort', onRequestAbort);
       prepared.release();
       throw err;
     }
@@ -661,7 +682,7 @@ export function createDemoFetch(): typeof fetch {
     }
 
     try {
-      const response = await dispatchDemoRequest(method, url, input, init);
+      const response = await dispatchDemoRequest(method, url, input, init, signal);
       if (signal?.aborted) {
         throw new DOMException('The operation was aborted.', 'AbortError');
       }

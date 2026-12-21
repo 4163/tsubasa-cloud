@@ -9,6 +9,7 @@ import {
 } from '../db.js';
 import {
   DemoHttpError,
+  assertDemoFolderPathNotOccupiedByFile,
   assertNotSharePool,
   validateNameOrThrow,
   ensureFolderChainRecords,
@@ -92,6 +93,7 @@ export async function handleCreateFolder(input: {
         'ITEM_EXISTS'
       );
     }
+    assertDemoFolderPathNotOccupiedByFile(normalizedPath, poolId, state.files);
 
     const existingByPath = new Map(poolFolders.map((f) => [f.virtualPath, f]));
     const created = ensureFolderChainRecords(

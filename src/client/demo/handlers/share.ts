@@ -39,11 +39,15 @@ import {
 } from '../placement.js';
 import { buildEmptyAccountsAcrossAllPools, MAX_SINGLE_FILE_BYTES } from '../quota.js';
 import {
+  computeLowestCommonParentDir,
+  formatCompactLocalTimestamp,
+  isDescendantPath,
+} from '../pathHelpers.js';
+import {
   DemoHttpError,
   assertNotSharePool,
   allocateUniquePath,
   ensureFolderChainRecords,
-  isDescendantPath,
 } from './shared.js';
 
 interface ResolvedShareTargets {
@@ -81,10 +85,6 @@ interface ResolvedShareTargets {
   overCeilingFiles: Array<{ id: string; name: string; virtualPath: string; sizeBytes: number }>;
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
 function generateShareBatchName(state: DemoDatabaseState, sharePoolId: number | null): string {
   const occupied = new Set<string>();
   if (sharePoolId !== null) {
@@ -105,44 +105,13 @@ function generateShareBatchName(state: DemoDatabaseState, sharePoolId: number | 
     }
   }
 
-  const now = new Date();
-  let candidate =
-    `${String(now.getFullYear()).padStart(4, '0')}` +
-    `${pad2(now.getMonth() + 1)}` +
-    `${pad2(now.getDate())}` +
-    `${pad2(now.getHours())}` +
-    `${pad2(now.getMinutes())}` +
-    `${pad2(now.getSeconds())}` +
-    `${String(now.getMilliseconds()).padStart(3, '0')}`;
-
+  let candidate = formatCompactLocalTimestamp();
   let guard = 0;
   while (occupied.has(candidate) && guard < 10_000) {
-    candidate = String(Number(candidate) + 1);
+    candidate = (BigInt(candidate) + 1n).toString();
     guard += 1;
   }
   return candidate;
-}
-
-function computeLowestCommonParentDir(paths: string[]): string {
-  if (paths.length === 0) return '/';
-  const lists = paths.map((p) => {
-    const parent = getParentDir(normalizeVirtualPath(p));
-    return parent === '/' ? [] : parent.split('/').filter(Boolean);
-  });
-
-  const first = lists[0];
-  let commonLen = first.length;
-  for (let i = 1; i < lists.length; i++) {
-    const cur = lists[i];
-    commonLen = Math.min(commonLen, cur.length);
-    for (let j = 0; j < commonLen; j++) {
-      if (first[j] !== cur[j]) {
-        commonLen = j;
-        break;
-      }
-    }
-  }
-  return commonLen === 0 ? '/' : `/${first.slice(0, commonLen).join('/')}`;
 }
 
 function stripLcpPrefix(virtualPath: string, lcpDir: string): string {

@@ -80,14 +80,26 @@ export function useThemeChoice() {
       const data = event.data as { type?: unknown; theme?: unknown } | null;
       if (!data || data.type !== 'tsubasa:site-theme-sync') return;
       if (data.theme !== 'light' && data.theme !== 'dark') return;
+      const notifyParentThemeApplied = () => {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(
+            { type: 'tsubasa:site-theme-applied', theme: data.theme },
+            window.location.origin
+          );
+        }
+      };
       pendingSyncedThemeRef.current = null;
-      if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) return;
+      if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) {
+        notifyParentThemeApplied();
+        return;
+      }
       themeChoiceRef.current = data.theme;
       effectiveThemeRef.current = data.theme;
       saveThemeChoice(data.theme);
       setThemeChoice(data.theme);
       setEffectiveTheme(data.theme);
       applyDocumentTheme(data.theme);
+      notifyParentThemeApplied();
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);

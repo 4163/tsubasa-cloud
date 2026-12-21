@@ -1,7 +1,5 @@
 export {
   DemoHttpError,
-  SHARE_POOL_FOLDER_NAME,
-  SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
   mapDemoErrorToHttp,
   type DemoAuthorizeResult,

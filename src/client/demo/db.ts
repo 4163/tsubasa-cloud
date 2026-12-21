@@ -16,27 +16,11 @@ import {
 } from './schema.js';
 import { buildInitialDemoDataset } from './seed.js';
 
-export const DEMO_DB_NAME = 'tsubasa-demo-v1';
-export const DEMO_DB_VERSION = 1;
+const DEMO_DB_NAME = 'tsubasa-demo-v1';
+const DEMO_DB_VERSION = 1;
 const DEMO_SYNC_CHANNEL_NAME = 'tsubasa-demo-sync';
 
-export {
-  DEMO_SEED_VERSION,
-  type DemoAccountRecord,
-  type DemoDatabaseState,
-  type DemoDiscrepancyRecord,
-  type DemoFileRecord,
-  type DemoFolderRecord,
-  type DemoMetaRecord,
-  type DemoPoolRecord,
-  type DemoSeedDataset,
-  type DemoShareLinkRecord,
-  type DemoSyncEvent,
-  type DemoSyncEventType,
-  type DemoTransferLogRecord,
-};
-
-export const DEMO_STORES = [
+const DEMO_STORES = [
   'meta',
   'pools',
   'accounts',
@@ -47,7 +31,7 @@ export const DEMO_STORES = [
   'shareLinks',
 ] as const;
 
-export type DemoStoreName = (typeof DEMO_STORES)[number];
+type DemoStoreName = (typeof DEMO_STORES)[number];
 
 export function formatDemoFolderId(poolId: number, virtualPath: string): string {
   return `${poolId}:${normalizeVirtualPath(virtualPath)}`;
@@ -102,8 +86,31 @@ function transactionToPromise(tx: IDBTransaction): Promise<void> {
 
 let openDbPromise: Promise<IDBDatabase> | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
+let demoResetGeneration = 0;
+const demoResetListeners = new Set<() => void>();
 const DEMO_TAB_ID = generateDemoId('tab');
 let syncSenderChannel: BroadcastChannel | null = null;
+
+export function getDemoResetGeneration(): number {
+  return demoResetGeneration;
+}
+
+export function registerDemoResetListener(listener: () => void): () => void {
+  demoResetListeners.add(listener);
+  return () => {
+    demoResetListeners.delete(listener);
+  };
+}
+
+function bumpDemoResetGeneration(): void {
+  demoResetGeneration += 1;
+  for (const listener of demoResetListeners) {
+    try {
+      listener();
+    } catch {
+    }
+  }
+}
 
 function notifyDemoSync(type: DemoSyncEventType): void {
   if (typeof BroadcastChannel === 'undefined') return;
@@ -248,24 +255,29 @@ async function openAndSeedDb(): Promise<IDBDatabase> {
     req.onerror = () => reject(req.error ?? new Error('Failed to open demo IndexedDB'));
   });
 
-  const tx = db.transaction('meta', 'readonly');
-  const meta = (await requestToPromise(tx.objectStore('meta').get('state'))) as DemoMetaRecord | undefined;
-  await transactionToPromise(tx);
-
-  if (!meta || meta.seedVersion !== DEMO_SEED_VERSION) {
-    const dataset = buildInitialDemoDataset(Date.now());
-    await writeDatasetToDb(db, dataset);
-  }
-
   db.onversionchange = () => {
     db.close();
     openDbPromise = null;
   };
 
+  try {
+    const tx = db.transaction('meta', 'readonly');
+    const meta = (await requestToPromise(tx.objectStore('meta').get('state'))) as DemoMetaRecord | undefined;
+    await transactionToPromise(tx);
+
+    if (!meta || meta.seedVersion !== DEMO_SEED_VERSION) {
+      const dataset = buildInitialDemoDataset(Date.now());
+      await writeDatasetToDb(db, dataset);
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
   return db;
 }
 
-export async function getDemoDb(): Promise<IDBDatabase> {
+async function getDemoDb(): Promise<IDBDatabase> {
   if (!openDbPromise) {
     openDbPromise = openAndSeedDb().catch((err) => {
       openDbPromise = null;
@@ -347,6 +359,7 @@ export async function runStoreMutation(
 
 export async function resetDemoDatabase(): Promise<void> {
   await withDemoWriteLock(async () => {
+    bumpDemoResetGeneration();
     if (openDbPromise) {
       try {
         const currentDb = await openDbPromise;

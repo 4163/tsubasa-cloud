@@ -14,7 +14,7 @@ import {
   ROLLING_WINDOW_MS,
 } from '../../shared/storageLimits.js';
 
-export { SAFETY_BUFFER_BYTES, MAX_SINGLE_FILE_BYTES, DAILY_UPLOAD_LIMIT_BYTES, ROLLING_WINDOW_MS };
+export { MAX_SINGLE_FILE_BYTES };
 
 export const DEFAULT_ACCOUNT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024;
 
@@ -100,7 +100,7 @@ export function computeTransferStatsByAccount(
   const downloadsByAccount = new Map<string, number>();
 
   for (const log of transferLogs) {
-    if (!wanted.has(log.accountId) || log.timestamp < windowStart) continue;
+    if (!wanted.has(log.accountId) || log.timestamp <= windowStart) continue;
 
     if (log.transferType === 'download') {
       downloadsByAccount.set(

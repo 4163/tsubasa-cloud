@@ -10,7 +10,7 @@ import {
   type DemoTransferLogRecord,
 } from './schema.js';
 import { HOCCHAN_SNAPSHOT_FILES } from './hocchanSnapshot.js';
-import { DEMO_ACCOUNT_ROSTER, type DemoPersona } from './roster.js';
+import { DEMO_ROSTER, type DemoPersona } from './roster.js';
 
 const KB = 1024;
 const MB = 1024 * KB;
@@ -20,7 +20,7 @@ const DEFAULT_QUOTA_LIMIT_BYTES = 15 * GB;
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
-export const WELCOME_FILE_CONTENT = [
+const WELCOME_FILE_CONTENT = [
   'Tsubasa~ Cloud live demo',
   '',
   'Everything here runs in your browser using IndexedDB metadata.',
@@ -329,7 +329,7 @@ function ensureFolderChain(
 
 export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
   const nowIso = new Date(nowMs).toISOString();
-  const seededPersonas = DEMO_ACCOUNT_ROSTER.slice(0, 9);
+  const seededPersonas = DEMO_ROSTER.slice(0, 9);
 
   const pools: DemoPoolRecord[] = [
     {
@@ -363,7 +363,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
   };
 
   MAIN_POOL_FILES.forEach((spec, idx) => {
-    const persona = DEMO_ACCOUNT_ROSTER[spec.accountIndex - 1];
+    const persona = DEMO_ROSTER[spec.accountIndex - 1];
     const accountId = makeAccountId(persona);
     const createdIso = new Date(nowMs - spec.daysAgo * DAY_MS).toISOString();
     const parentDir = getParentDir(spec.virtualPath);
@@ -401,7 +401,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
   });
 
   HOCCHAN_SNAPSHOT_FILES.forEach((item, idx) => {
-    const persona = DEMO_ACCOUNT_ROSTER[item.accountIndex - 1];
+    const persona = DEMO_ROSTER[item.accountIndex - 1];
     const accountId = makeAccountId(persona);
     const timestampIso = new Date(item.updatedAt).toISOString();
     const parentDir = getParentDir(item.virtualPath);
@@ -427,7 +427,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     addUsedBytes(accountId, item.sizeBytes);
   });
 
-  const account3Id = makeAccountId(DEMO_ACCOUNT_ROSTER[2]);
+  const account3Id = makeAccountId(DEMO_ROSTER[2]);
   const account3Tsubasa = usedBytesByAccount.get(account3Id) ?? 0;
   const account3QuotaUsed = Math.min(DEFAULT_QUOTA_LIMIT_BYTES, account3Tsubasa + ACCOUNT_3_EXTERNAL_BYTES);
   usedBytesByAccount.set(account3Id, account3QuotaUsed);
@@ -455,8 +455,8 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     };
   });
 
-  const account1Id = makeAccountId(DEMO_ACCOUNT_ROSTER[0]);
-  const account2Id = makeAccountId(DEMO_ACCOUNT_ROSTER[1]);
+  const account1Id = makeAccountId(DEMO_ROSTER[0]);
+  const account2Id = makeAccountId(DEMO_ROSTER[1]);
   const transferLogs: DemoTransferLogRecord[] = [
     {
       id: 'demo-xfer-1a',
@@ -481,7 +481,7 @@ export function buildInitialDemoDataset(nowMs = Date.now()): DemoSeedDataset {
     },
   ];
 
-  const account4Id = makeAccountId(DEMO_ACCOUNT_ROSTER[3]);
+  const account4Id = makeAccountId(DEMO_ROSTER[3]);
   const discrepancies: DemoDiscrepancyRecord[] = [
     {
       accountId: account3Id,

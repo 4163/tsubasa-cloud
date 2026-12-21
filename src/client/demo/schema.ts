@@ -96,16 +96,7 @@ export interface DemoShareLinkRecord {
   bytesAllocated: number;
 }
 
-export interface DemoSeedDataset {
-  meta: DemoMetaRecord;
-  pools: DemoPoolRecord[];
-  accounts: DemoAccountRecord[];
-  folders: DemoFolderRecord[];
-  files: DemoFileRecord[];
-  transferLogs: DemoTransferLogRecord[];
-  discrepancies: DemoDiscrepancyRecord[];
-  shareLinks: DemoShareLinkRecord[];
-}
+export type DemoSeedDataset = DemoDatabaseState;
 
 export interface DemoDatabaseState {
   meta: DemoMetaRecord;

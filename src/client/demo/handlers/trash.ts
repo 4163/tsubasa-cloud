@@ -10,6 +10,7 @@ import {
 } from '../db.js';
 import {
   DemoHttpError,
+  assertDemoFolderPathNotOccupiedByFile,
   allocateUniquePath,
   ensureFolderChainRecords,
   projectClientFile,
@@ -57,7 +58,9 @@ export async function handleRestoreFile(fileId: string) {
       throw new DemoHttpError(404, `File ${fileId} not found`, 'NOT_FOUND');
     }
 
-    const strippedPath = file.virtualPath.replace(/\.trashed-\d+(?:-[a-zA-Z0-9]+)?$/, '');
+    const strippedCandidate = file.virtualPath.replace(/(?:\.trashed-\d+(?:-[a-zA-Z0-9]+)?)+$/, '');
+    const strippedPath =
+      strippedCandidate && strippedCandidate !== '/' ? strippedCandidate : file.virtualPath;
     const activePaths = new Set(
       state.files
         .filter((f) => f.poolId === file.poolId && !f.isTrashed && f.id !== file.id)
@@ -77,6 +80,9 @@ export async function handleRestoreFile(fileId: string) {
     });
 
     const parentDir = getParentDir(restoredPath);
+    if (parentDir !== '/') {
+      assertDemoFolderPathNotOccupiedByFile(parentDir, file.poolId, state.files);
+    }
     const nowIso = new Date().toISOString();
     const existingFolders = new Map(
       state.folders.filter((f) => f.poolId === file.poolId).map((f) => [f.virtualPath, f])

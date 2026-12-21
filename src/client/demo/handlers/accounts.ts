@@ -4,7 +4,6 @@ import {
   SHARE_POOL_SLUG,
   SHARE_POOL_SORT_ORDER,
 } from '../../../shared/poolSlug.js';
-import { normalizeVirtualPath } from '../../utils/virtualPath.js';
 import type {
   DemoAccountRecord,
   DemoFileRecord,
@@ -361,11 +360,6 @@ export async function handleRemoveAccount(accountId: string) {
       affinityMap
     );
 
-    const decisionByPath = new Map<string, string>();
-    for (const dec of placementPlan.decisions) {
-      decisionByPath.set(dec.virtualPath, dec.accountId);
-    }
-
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const updatedAccounts = new Map<string, DemoAccountRecord>();
@@ -373,8 +367,9 @@ export async function handleRemoveAccount(accountId: string) {
     const newLogs: DemoTransferLogRecord[] = [];
     let bytesMoved = 0;
 
-    for (const file of accountFiles) {
-      const targetId = decisionByPath.get(normalizeVirtualPath(file.virtualPath));
+    for (let i = 0; i < accountFiles.length; i++) {
+      const file = accountFiles[i];
+      const targetId = placementPlan.decisionByInputIndex[i]?.accountId;
       if (!targetId) {
         throw new DemoInsufficientStorageError(
           `Not enough headroom to evacuate "${file.name}" to another drive in this pool.`

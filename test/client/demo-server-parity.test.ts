@@ -3,8 +3,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createDemoFetch, resetDemoState } from '../../src/client/demo/index.js';
+import { createDemoFetch, resetDemoState, runDemoUpload } from '../../src/client/demo/index.js';
 import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers/index.js';
+import { loadDemoState, runStoreMutation } from '../../src/client/demo/db.js';
+import {
+  computeLowestCommonParentDir,
+  formatCompactLocalTimestamp,
+  isDescendantPath,
+  splitFileNameExtension,
+} from '../../src/client/demo/pathHelpers.js';
+import { simulateDemoBatchPlacement } from '../../src/client/demo/placement.js';
+import { computeTransferStatsByAccount } from '../../src/client/demo/quota.js';
+import { allocateUniquePath } from '../../src/client/demo/handlers/shared.js';
+import { ROLLING_WINDOW_MS, SAFETY_BUFFER_BYTES } from '../../src/shared/storageLimits.js';
 import { readNdjsonEvents } from '../../src/client/utils/moveProgress.js';
 import type { AccountMoveProgressEvent } from '../../src/client/types.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
@@ -902,6 +913,840 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       extBody,
       ['accountId', 'poolFolderName', 'scannedFiles', 'conflicts', 'unindexed', 'modified', 'overCeiling', 'missingRemote'],
       'GET /api/sync/external-changes/:accountId'
+    );
+  });
+
+  it('enforces V1 conflict resolution guards, copy naming, quota accounting, batch validation, and V5 eject-all conflict preservation', async () => {
+    await resetDemoState();
+
+    const stateBefore = await loadDemoState();
+    const acc1 = stateBefore.accounts.find((a) => a.id === 'demo-acc-1');
+    const acc4 = stateBefore.accounts.find((a) => a.id === 'demo-acc-4');
+    const q1File = stateBefore.files.find(
+      (f) => f.poolId === 1 && !f.isTrashed && f.virtualPath === '/Documents/Q1-Expenses.xlsx'
+    );
+    assert.ok(acc1 && acc4 && q1File, 'Expected seeded demo accounts and Q1-Expenses.xlsx');
+
+    const conflictDriveId = 'demo-drive-v1-conflict';
+    const cleanUnindexedDriveId = 'demo-drive-v1-clean';
+    const uncollidedDriveId = 'demo-drive-v1-uncollided';
+    const batchDriveId = 'demo-drive-v1-batch';
+    const conflictBytes = 5_000_000;
+    const uncollidedBytes = 1_234_567;
+
+    const existingDisc = stateBefore.discrepancies.find((d) => d.accountId === acc4.id);
+    assert.ok(existingDisc, 'Expected seeded discrepancy report on demo-acc-4');
+
+    await runStoreMutation(['discrepancies'], (tx) => {
+      tx.objectStore('discrepancies').put({
+        ...existingDisc,
+        unindexed: [
+          ...existingDisc.unindexed,
+          {
+            driveFileId: conflictDriveId,
+            name: 'Q1-Expenses.xlsx',
+            virtualPath: '/Documents/Q1-Expenses.xlsx',
+            sizeBytes: conflictBytes,
+            mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            hash: 'conflict-hash-1',
+            accountId: acc4.id,
+            discrepancyType: 'unindexed',
+          },
+          {
+            driveFileId: cleanUnindexedDriveId,
+            name: 'clean-external.txt',
+            virtualPath: '/Documents/clean-external.txt',
+            sizeBytes: 1024,
+            mimeType: 'text/plain',
+            hash: 'clean-hash-1',
+            accountId: acc4.id,
+            discrepancyType: 'unindexed',
+          },
+        ],
+      });
+    });
+
+    // V5: eject-all removes only classified unindexed/modified items and leaves classified conflicts intact
+    const ejectRes = await demoFetch('/api/sync/resolve/eject-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: acc4.id }),
+    });
+    assert.equal(ejectRes.status, 200);
+    const ejectBody = (await ejectRes.json()) as { ejectedCount: number };
+    assert.ok(ejectBody.ejectedCount >= 2, 'Expected non-conflict unindexed/modified items to be ejected');
+
+    const extAfterEject = (await (
+      await demoFetch(`/api/sync/external-changes/${encodeURIComponent(acc4.id)}`)
+    ).json()) as {
+      conflicts: Array<{ driveFileId: string }>;
+      unindexed: Array<{ driveFileId: string }>;
+      modified: Array<{ driveFileId: string }>;
+    };
+    assert.equal(extAfterEject.unindexed.length, 0);
+    assert.equal(extAfterEject.modified.length, 0);
+    assert.ok(
+      extAfterEject.conflicts.some((c) => c.driveFileId === conflictDriveId),
+      'V5: classified conflict must survive eject-all'
+    );
+
+    // V1: replacedDriveFileId mismatch must return 409 ITEM_EXISTS even when expectedTarget is omitted and never strip item
+    const mismatchRes = await demoFetch('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc4.id,
+        driveFileId: conflictDriveId,
+        resolution: 'replace_existing',
+        targetVirtualPath: '/Documents/Q1-Expenses.xlsx',
+        replacedDriveFileId: 'stale-drive-id-mismatch',
+      }),
+    });
+    assert.equal(mismatchRes.status, 409);
+    const mismatchBody = (await mismatchRes.json()) as { code?: string };
+    assert.equal(mismatchBody.code, 'ITEM_EXISTS');
+
+    const extAfterMismatch = (await (
+      await demoFetch(`/api/sync/external-changes/${encodeURIComponent(acc4.id)}`)
+    ).json()) as { conflicts: Array<{ driveFileId: string }> };
+    assert.ok(
+      extAfterMismatch.conflicts.some((c) => c.driveFileId === conflictDriveId),
+      'V1: 409 conflict mismatch must not strip discrepancy entry'
+    );
+
+    // V1: valid replace_existing returns replacedDriveFileId and updates both accounts' quota
+    const replaceRes = await demoFetch('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc4.id,
+        driveFileId: conflictDriveId,
+        resolution: 'replace_existing',
+        targetVirtualPath: '/Documents/Q1-Expenses.xlsx',
+        expectedTarget: {
+          source: 'indexed',
+          fileId: q1File.id,
+          accountId: q1File.accountId,
+          driveFileId: q1File.driveFileId,
+        },
+      }),
+    });
+    assert.equal(replaceRes.status, 200);
+    const replaceBody = (await replaceRes.json()) as {
+      replacedDriveFileId?: string;
+      virtualPath?: string;
+    };
+    assert.equal(replaceBody.replacedDriveFileId, q1File.driveFileId);
+    assert.equal(replaceBody.virtualPath, '/Documents/Q1-Expenses.xlsx');
+
+    const stateAfterReplace = await loadDemoState();
+    const acc1After = stateAfterReplace.accounts.find((a) => a.id === acc1.id)!;
+    const acc4After = stateAfterReplace.accounts.find((a) => a.id === acc4.id)!;
+    assert.equal(acc1After.quotaUsedBytes, Math.max(0, acc1.quotaUsedBytes - q1File.sizeBytes));
+    assert.equal(acc4After.quotaUsedBytes, Math.min(acc4.quotaLimitBytes, acc4.quotaUsedBytes + conflictBytes));
+    assert.equal(
+      stateAfterReplace.files.filter((f) => f.driveFileId === conflictDriveId && f.accountId === acc4.id).length,
+      1
+    );
+
+    // V1: unindexed item no longer colliding must still enforce stale expectedTarget 409 and index on keep_both with (copy) naming
+    const discNow = stateAfterReplace.discrepancies.find((d) => d.accountId === acc4.id)!;
+    await runStoreMutation(['discrepancies'], (tx) => {
+      tx.objectStore('discrepancies').put({
+        ...discNow,
+        unindexed: [
+          ...discNow.unindexed,
+          {
+            driveFileId: uncollidedDriveId,
+            name: 'orphan-note.txt',
+            virtualPath: '/Documents/orphan-note.txt',
+            sizeBytes: uncollidedBytes,
+            mimeType: 'text/plain',
+            hash: 'orphan-hash',
+            accountId: acc4.id,
+            discrepancyType: 'unindexed',
+          },
+          {
+            driveFileId: batchDriveId,
+            name: 'Meeting-Notes.md',
+            virtualPath: '/Documents/Meeting-Notes.md',
+            sizeBytes: 2048,
+            mimeType: 'text/markdown',
+            hash: 'batch-hash',
+            accountId: acc4.id,
+            discrepancyType: 'unindexed',
+          },
+        ],
+      });
+    });
+
+    const staleTargetRes = await demoFetch('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc4.id,
+        driveFileId: uncollidedDriveId,
+        resolution: 'replace_existing',
+        targetVirtualPath: '/Documents/orphan-note.txt',
+        expectedTarget: {
+          source: 'indexed',
+          fileId: 'nonexistent-file-id',
+          accountId: acc1.id,
+          driveFileId: 'nonexistent-drive-id',
+        },
+      }),
+    });
+    assert.equal(staleTargetRes.status, 409);
+    assert.equal(((await staleTargetRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+    const keepBothRes = await demoFetch('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc4.id,
+        driveFileId: uncollidedDriveId,
+        resolution: 'keep_both',
+      }),
+    });
+    assert.equal(keepBothRes.status, 200);
+    const keepBothBody = (await keepBothRes.json()) as { virtualPath?: string };
+    assert.equal(keepBothBody.virtualPath, '/Documents/orphan-note (copy).txt');
+
+    const stateAfterKeepBoth = await loadDemoState();
+    assert.ok(
+      stateAfterKeepBoth.files.some(
+        (f) => f.driveFileId === uncollidedDriveId && f.virtualPath === '/Documents/orphan-note (copy).txt'
+      ),
+      'V1: keep_both must index non-colliding item with (copy) suffix'
+    );
+    const acc4AfterKeepBoth = stateAfterKeepBoth.accounts.find((a) => a.id === acc4.id)!;
+    assert.equal(
+      acc4AfterKeepBoth.quotaUsedBytes,
+      Math.min(acc4After.quotaLimitBytes, acc4After.quotaUsedBytes + uncollidedBytes)
+    );
+
+    // V1: batch conflict resolution validates missing account upfront and returns virtualPath on keep_both
+    const missingBatchRes = await demoFetch('/api/sync/resolve/conflicts-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: 'missing-account-id',
+        items: [{ driveFileId: batchDriveId }],
+        resolution: 'keep_both',
+      }),
+    });
+    assert.equal(missingBatchRes.status, 404);
+
+    const validBatchRes = await demoFetch('/api/sync/resolve/conflicts-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: acc4.id,
+        items: [{ driveFileId: batchDriveId }],
+        resolution: 'keep_both',
+      }),
+    });
+    assert.equal(validBatchRes.status, 200);
+    const validBatchBody = (await validBatchRes.json()) as {
+      resolvedCount: number;
+      failedCount: number;
+      results: Array<{ driveFileId: string; success: boolean; virtualPath?: string }>;
+    };
+    assert.equal(validBatchBody.resolvedCount, 1);
+    assert.equal(validBatchBody.failedCount, 0);
+    assert.equal(validBatchBody.results[0]?.virtualPath, '/Documents/Meeting-Notes (copy).md');
+  });
+
+  it('matches V2 pool slug validation error codes and reserved-name slug derivation against server', async () => {
+    await seedServerParityFixture();
+    await resetDemoState();
+
+    const invalidCases = [
+      { slug: 'share', expectedCode: 'RESERVED_POOL_SLUG' },
+      { slug: 'all', expectedCode: 'RESERVED_POOL_SLUG' },
+      { slug: '1234', expectedCode: 'INVALID_POOL_SLUG' },
+      { slug: 'a', expectedCode: 'INVALID_POOL_SLUG' },
+    ] as const;
+
+    for (const tc of invalidCases) {
+      const [srvRes, demoRes] = await Promise.all([
+        serverApp.request('/api/pools', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Slug Test', slug: tc.slug }),
+        }),
+        demoFetch('/api/pools', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Slug Test', slug: tc.slug }),
+        }),
+      ]);
+      assert.equal(srvRes.status, 400);
+      assert.equal(demoRes.status, 400);
+      const srvBody = (await srvRes.json()) as { code?: string };
+      const demoBody = (await demoRes.json()) as { code?: string };
+      assert.equal(srvBody.code, tc.expectedCode);
+      assert.equal(demoBody.code, tc.expectedCode);
+    }
+
+    const [srvDerivedRes, demoDerivedRes] = await Promise.all([
+      serverApp.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Share' }),
+      }),
+      demoFetch('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Share' }),
+      }),
+    ]);
+    assert.equal(srvDerivedRes.status, 201);
+    assert.equal(demoDerivedRes.status, 201);
+    const srvDerived = (await srvDerivedRes.json()) as { slug: string };
+    const demoDerived = (await demoDerivedRes.json()) as { slug: string };
+    assert.equal(demoDerived.slug, srvDerived.slug);
+    assert.equal(demoDerived.slug, 'pool-share');
+  });
+
+  it('guards V3 concurrent rebalance locks, stream cancellation, and reset generation drift during uploads and streams', async () => {
+    await resetDemoState();
+
+    const state = await loadDemoState();
+    const acc1Files = state.files.filter((f) => f.poolId === 1 && !f.isTrashed && f.accountId === 'demo-acc-1');
+    assert.ok(acc1Files.length >= 2, 'Expected at least 2 active files on demo-acc-1');
+
+    // Concurrent prepareDemoRebalanceBatch must serialize via write lock so the second caller gets 409 ACCOUNT_BUSY
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const [resA, resB] = await Promise.all([
+      demoFetch('/api/sync/rebalance/batch/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds: [acc1Files[0].id], targetAccountId: 'demo-acc-2' }),
+        signal: controllerA.signal,
+      }),
+      demoFetch('/api/sync/rebalance/batch/stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileIds: [acc1Files[1].id], targetAccountId: 'demo-acc-2' }),
+        signal: controllerB.signal,
+      }),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409], 'Expected one stream to succeed (200) and concurrent duplicate to fail (409)');
+
+    const winnerRes = resA.status === 200 ? resA : resB;
+    const winnerController = resA.status === 200 ? controllerA : controllerB;
+    const loserRes = resA.status === 409 ? resA : resB;
+    const loserBody = (await loserRes.json()) as { code?: string };
+    assert.equal(loserBody.code, 'ACCOUNT_BUSY');
+
+    // Cancel the winning stream via AbortSignal and verify accounts are released for subsequent rebalances
+    winnerController.abort();
+    await winnerRes.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const followUpRes = await demoFetch('/api/sync/rebalance/file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: acc1Files[0].id, targetAccountId: 'demo-acc-2' }),
+    });
+    assert.equal(followUpRes.status, 200, 'Account lock must be released after stream abort/cancel');
+
+    // Reset during in-flight upload must abort cleanly without writing stale data into fresh DB
+    await resetDemoState();
+    const uploadPromise = runDemoUpload({
+      poolId: 1,
+      virtualPath: '/Documents/stale-after-reset.bin',
+      sizeBytes: 512 * 1024,
+      mimeType: 'application/octet-stream',
+      conflictMode: 'reject',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    await resetDemoState();
+    const uploadResult = await uploadPromise;
+    assert.equal(uploadResult.ok, false);
+    assert.equal('aborted' in uploadResult ? uploadResult.aborted : false, true);
+
+    const stateAfterReset = await loadDemoState();
+    assert.equal(
+      stateAfterReset.files.some((f) => f.virtualPath === '/Documents/stale-after-reset.bin'),
+      false,
+      'Stale upload must not commit after resetDemoState'
+    );
+  });
+
+  it('enforces V4 atomic folder move staging and ancestor-file collision checks across move, copy, createFolder, upload, and restore', async () => {
+    await resetDemoState();
+
+    // Stage a folder move where file 1 is clean and file 2 collides with an existing destination folder
+    const uploadA = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/StageSrc/a-clean.txt',
+      sizeBytes: 128,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(uploadA.ok, true);
+    const uploadZ = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/StageSrc/z-collide.txt',
+      sizeBytes: 128,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(uploadZ.ok, true);
+
+    const createCollisionFolderRes = await demoFetch('/api/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        poolId: 1,
+        virtualPath: '/StageDst/StageSrc/z-collide.txt',
+        name: 'z-collide.txt',
+      }),
+    });
+    assert.equal(createCollisionFolderRes.status, 201);
+
+    const moveRes = await demoFetch('/api/items/move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        poolId: 1,
+        items: [{ kind: 'folder', id: '1:/StageSrc' }],
+        targetFolderPath: '/StageDst',
+        conflictMode: 'overwrite',
+      }),
+    });
+    assert.equal(moveRes.status, 200);
+    const moveBody = (await moveRes.json()) as Array<{ success: boolean }>;
+    assert.equal(moveBody[0]?.success, false);
+
+    const stateAfterFailedFolderMove = await loadDemoState();
+    assert.ok(
+      stateAfterFailedFolderMove.files.some((f) => f.virtualPath === '/StageSrc/a-clean.txt'),
+      'V4: failed folder move must not commit earlier staged child file moves'
+    );
+    assert.equal(
+      stateAfterFailedFolderMove.files.some((f) => f.virtualPath === '/StageDst/StageSrc/a-clean.txt'),
+      false,
+      'V4: failed folder move must not leak child file to destination'
+    );
+
+    // Ancestor-file collision guard across all 5 entry points
+    const blockerUpload = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/blocker-file',
+      sizeBytes: 64,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(blockerUpload.ok, true);
+
+    const createUnderFileRes = await demoFetch('/api/folders', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ poolId: 1, virtualPath: '/blocker-file/child', name: 'child' }),
+    });
+    assert.equal(createUnderFileRes.status, 409);
+    assert.equal(((await createUnderFileRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+    const moveUnderFileRes = await demoFetch('/api/items/move', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        poolId: 1,
+        items: [{ kind: 'file', id: '/StageSrc/a-clean.txt' }],
+        targetFolderPath: '/blocker-file/sub',
+        conflictMode: 'reject',
+      }),
+    });
+    assert.equal(moveUnderFileRes.status, 409);
+    assert.equal(((await moveUnderFileRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+    const copyUnderFileRes = await demoFetch('/api/items/copy', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        poolId: 1,
+        items: [{ kind: 'file', id: '/StageSrc/a-clean.txt' }],
+        targetFolderPath: '/blocker-file/sub',
+      }),
+    });
+    assert.equal(copyUnderFileRes.status, 409);
+    assert.equal(((await copyUnderFileRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+    const uploadUnderFileRes = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/blocker-file/sub/doc.txt',
+      sizeBytes: 32,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(uploadUnderFileRes.ok, false);
+
+    // Trash a file in /restore-dir, remove /restore-dir, place a file at /restore-dir, then attempt restore
+    const restoreSetup = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/restore-dir/nested.txt',
+      sizeBytes: 32,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(restoreSetup.ok, true);
+    const delDirRes = await demoFetch('/api/folders?poolId=1&virtualPath=%2Frestore-dir', {
+      method: 'DELETE',
+    });
+    assert.equal(delDirRes.status, 200);
+    const replaceDirWithFile = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/restore-dir',
+      sizeBytes: 32,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(replaceDirWithFile.ok, true);
+
+    const stateBeforeRestore = await loadDemoState();
+    const trashedNested = stateBeforeRestore.files.find(
+      (f) => f.poolId === 1 && f.isTrashed && f.virtualPath === '/restore-dir/nested.txt'
+    );
+    assert.ok(trashedNested, 'Expected trashed nested file');
+
+    const restoreBlockedRes = await demoFetch(
+      `/api/files/${encodeURIComponent(trashedNested.id)}/restore`,
+      { method: 'POST' }
+    );
+    assert.equal(restoreBlockedRes.status, 409);
+    assert.equal(((await restoreBlockedRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+  });
+
+  it('aligns V6 batch placement decisions by input index and evacuates duplicate-path files on account removal', async () => {
+    await resetDemoState();
+
+    const candidates = [
+      {
+        id: 'cand-small',
+        email: 'small@example.com',
+        headroomBytes: 2_000,
+        transferStats: {
+          accountId: 'cand-small',
+          rollingWindowMs: ROLLING_WINDOW_MS,
+          uploadedBytes24h: 0,
+          remainingUploadBytes24h: 100_000,
+          dailyUploadLimitBytes: 100_000,
+          isUploadRateLimited: false,
+          downloadedBytes24h: 0,
+          oldestTransferTimestamp: null,
+          latestTransferTimestamp: null,
+          nextResetMs: null,
+          fullResetMs: null,
+          nextExpiringBytes: null,
+          activeTransferCount24h: 0,
+        },
+        isOverCeiling: false,
+      },
+      {
+        id: 'cand-large',
+        email: 'large@example.com',
+        headroomBytes: 6_000,
+        transferStats: {
+          accountId: 'cand-large',
+          rollingWindowMs: ROLLING_WINDOW_MS,
+          uploadedBytes24h: 0,
+          remainingUploadBytes24h: 100_000,
+          dailyUploadLimitBytes: 100_000,
+          isUploadRateLimited: false,
+          downloadedBytes24h: 0,
+          oldestTransferTimestamp: null,
+          latestTransferTimestamp: null,
+          nextResetMs: null,
+          fullResetMs: null,
+          nextExpiringBytes: null,
+          activeTransferCount24h: 0,
+        },
+        isOverCeiling: false,
+      },
+    ];
+
+    const plan = simulateDemoBatchPlacement(
+      [
+        { virtualPath: '/root-file.bin', sizeBytes: 100 },
+        { virtualPath: '/dup/same.bin', sizeBytes: 5_000 },
+        { virtualPath: '/dup/same.bin', sizeBytes: 1_500 },
+      ],
+      candidates
+    );
+    assert.equal(plan.decisionByInputIndex.length, 3);
+    assert.equal(plan.decisionByInputIndex[0]?.virtualPath, '/root-file.bin');
+    assert.equal(plan.decisionByInputIndex[1]?.accountId, 'cand-large');
+    assert.equal(plan.decisionByInputIndex[1]?.sizeBytes, 5_000);
+    assert.equal(plan.decisionByInputIndex[2]?.accountId, 'cand-small');
+    assert.equal(plan.decisionByInputIndex[2]?.sizeBytes, 1_500);
+
+    // End-to-end handleRemoveAccount with active + trashed files sharing the exact same virtualPath
+    const nowIso = new Date().toISOString();
+    await runStoreMutation(['files'], (tx) => {
+      tx.objectStore('files').put({
+        id: 'dup-evac-active',
+        poolId: 1,
+        virtualPath: '/Reading/evac-dup.bin',
+        name: 'evac-dup.bin',
+        sizeBytes: 1024,
+        mimeType: 'application/octet-stream',
+        hash: null,
+        accountId: 'demo-acc-5',
+        driveFileId: 'drv-evac-active',
+        folderId: '1:/Reading',
+        isTrashed: false,
+        trashedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      tx.objectStore('files').put({
+        id: 'dup-evac-trashed',
+        poolId: 1,
+        virtualPath: '/Reading/evac-dup.bin',
+        name: 'evac-dup.bin',
+        sizeBytes: 2048,
+        mimeType: 'application/octet-stream',
+        hash: null,
+        accountId: 'demo-acc-5',
+        driveFileId: 'drv-evac-trashed',
+        folderId: '1:/Reading',
+        isTrashed: true,
+        trashedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    const removeRes = await demoFetch('/api/accounts/demo-acc-5', { method: 'DELETE' });
+    assert.equal(removeRes.status, 200);
+    const stateAfterRemove = await loadDemoState();
+    const movedActive = stateAfterRemove.files.find((f) => f.id === 'dup-evac-active');
+    const movedTrashed = stateAfterRemove.files.find((f) => f.id === 'dup-evac-trashed');
+    assert.ok(movedActive && movedActive.accountId !== 'demo-acc-5');
+    assert.ok(movedTrashed && movedTrashed.accountId !== 'demo-acc-5');
+  });
+
+  it('enforces V7 copy counter numbering, upload validation, folder collision, keep_both numbering, and replace size credit', async () => {
+    await resetDemoState();
+
+    // allocateUniquePath copy sequence must be base -> (copy) -> (copy 2) -> (copy 3)
+    const taken = new Set<string>(['/doc.txt']);
+    const firstCopy = allocateUniquePath({
+      targetDir: '/',
+      baseName: 'doc.txt',
+      kind: 'file',
+      style: 'copy',
+      isTaken: (p) => taken.has(p),
+    });
+    assert.equal(firstCopy, '/doc (copy).txt');
+    taken.add(firstCopy);
+    const secondCopy = allocateUniquePath({
+      targetDir: '/',
+      baseName: 'doc.txt',
+      kind: 'file',
+      style: 'copy',
+      isTaken: (p) => taken.has(p),
+    });
+    assert.equal(secondCopy, '/doc (copy 2).txt');
+
+    // runDemoUpload validates path segments
+    const invalidSeg = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/Documents/../escape.txt',
+      sizeBytes: 10,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(invalidSeg.ok, false);
+
+    // runDemoUpload rejects file-vs-folder collision in reject & replace modes, and uses (1) in keep_both
+    const folderReject = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/Documents',
+      sizeBytes: 10,
+      mimeType: 'text/plain',
+      conflictMode: 'reject',
+    });
+    assert.equal(folderReject.ok, false);
+
+    const folderReplace = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/Documents',
+      sizeBytes: 10,
+      mimeType: 'text/plain',
+      conflictMode: 'replace',
+    });
+    assert.equal(folderReplace.ok, false);
+
+    const fileKeepBoth = await runDemoUpload({
+      poolId: 1,
+      virtualPath: '/Documents/Meeting-Notes.md',
+      sizeBytes: 32,
+      mimeType: 'text/markdown',
+      conflictMode: 'keep_both',
+    });
+    assert.equal(fileKeepBoth.ok, true);
+    const stateAfterKeepBoth = await loadDemoState();
+    assert.ok(
+      stateAfterKeepBoth.files.some((f) => f.virtualPath === '/Documents/Meeting-Notes (1).md'),
+      'V7: upload keep_both must start at (1) matching allocateKeepBothUploadPath'
+    );
+
+    // Pre-flight replace credit: tighten demo-acc-5 so replacement only fits with replaced file credit
+    const targetFile = stateAfterKeepBoth.files.find((f) => f.accountId === 'demo-acc-5' && !f.isTrashed)!;
+    const acc5 = stateAfterKeepBoth.accounts.find((a) => a.id === 'demo-acc-5')!;
+    const usable = acc5.quotaLimitBytes - SAFETY_BUFFER_BYTES;
+    const tightQuotaUsed = usable - 1_000;
+    await runStoreMutation(['accounts'], (tx) => {
+      tx.objectStore('accounts').put({ ...acc5, quotaUsedBytes: tightQuotaUsed });
+    });
+
+    const replacementSize = targetFile.sizeBytes + 500;
+    const replaceUpload = await runDemoUpload({
+      poolId: 1,
+      virtualPath: targetFile.virtualPath,
+      sizeBytes: replacementSize,
+      mimeType: targetFile.mimeType,
+      accountId: acc5.id,
+      conflictMode: 'replace',
+    });
+    assert.equal(
+      replaceUpload.ok,
+      true,
+      'V7: replace upload must credit replaced file size during pre-flight placement validation'
+    );
+  });
+
+  it('verifies V19 shared pathHelpers, BigInt share batch collision, and V18 restore/windowStart boundaries', async () => {
+    await resetDemoState();
+
+    // V19 pure helpers
+    assert.equal(computeLowestCommonParentDir(['/a/b/c.txt', '/a/b/d/e.txt']), '/a/b');
+    assert.equal(computeLowestCommonParentDir(['/x/1.txt', '/y/2.txt']), '/');
+    assert.equal(isDescendantPath('/a/b/c', '/a'), true);
+    assert.equal(isDescendantPath('/ab/c', '/a'), false);
+    assert.deepEqual(splitFileNameExtension('archive.tar.gz'), { stem: 'archive.tar', ext: '.gz' });
+    assert.deepEqual(splitFileNameExtension('.env'), { stem: '.env', ext: '' });
+    assert.match(formatCompactLocalTimestamp(new Date(2026, 11, 21, 8, 5, 9, 7)), /^20261221080509007$/);
+
+    // V18 exact windowStart boundary (<= excluded, > included)
+    const nowMs = 1_750_000_000_000;
+    const boundaryStats = computeTransferStatsByAccount(
+      ['acc-boundary'],
+      [
+        {
+          id: 'at-edge',
+          accountId: 'acc-boundary',
+          transferType: 'upload',
+          byteCount: 5_000,
+          timestamp: nowMs - ROLLING_WINDOW_MS,
+        },
+        {
+          id: 'inside-window',
+          accountId: 'acc-boundary',
+          transferType: 'upload',
+          byteCount: 3_000,
+          timestamp: nowMs - ROLLING_WINDOW_MS + 1,
+        },
+      ],
+      nowMs
+    );
+    assert.equal(boundaryStats.get('acc-boundary')?.uploadedBytes24h, 3_000);
+
+    // V18 repeated .trashed- suffix stripping on restore
+    const nowIso = new Date().toISOString();
+    await runStoreMutation(['files'], (tx) => {
+      tx.objectStore('files').put({
+        id: 'multi-trashed-id',
+        poolId: 1,
+        virtualPath: '/Documents/report.pdf.trashed-111-abc123.trashed-222-def456',
+        name: 'report.pdf.trashed-111-abc123.trashed-222-def456',
+        sizeBytes: 512,
+        mimeType: 'application/pdf',
+        hash: null,
+        accountId: 'demo-acc-1',
+        driveFileId: 'drv-multi-trashed',
+        folderId: '1:/Documents',
+        isTrashed: true,
+        trashedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+    const restoreMultiRes = await demoFetch('/api/files/multi-trashed-id/restore', { method: 'POST' });
+    assert.equal(restoreMultiRes.status, 200);
+    const restoredMulti = (await restoreMultiRes.json()) as { virtualPath: string; name: string };
+    assert.equal(restoredMulti.virtualPath, '/Documents/report.pdf');
+    assert.equal(restoredMulti.name, 'report.pdf');
+
+    // V19 BigInt share batch collision increment (> Number.MAX_SAFE_INTEGER 17-digit timestamp)
+    const state = await loadDemoState();
+    const targetFile = state.files.find((f) => f.poolId === 1 && !f.isTrashed)!;
+    const inspectRes = await demoFetch('/api/share/inspect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sourcePoolId: 1, items: [{ kind: 'file', id: targetFile.id }] }),
+    });
+    assert.equal(inspectRes.status, 200);
+    const inspectBody = (await inspectRes.json()) as { emptyAccounts: Array<{ id: string }> };
+    const selectedAccountIds = inspectBody.emptyAccounts.slice(0, 1).map((a) => a.id);
+    assert.ok(selectedAccountIds.length === 1);
+
+    // Execute two shares back-to-back and verify 17-digit BigInt-safe distinct batch folder names
+    const share1Res = await demoFetch('/api/share/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourcePoolId: 1,
+        items: [{ kind: 'file', id: targetFile.id }],
+        selectedAccountIds,
+      }),
+    });
+    assert.equal(share1Res.status, 200);
+    const share1 = (await share1Res.json()) as { sharePoolId: number; batchFolderName: string };
+    assert.match(share1.batchFolderName, /^\d{17}$/);
+
+    // Occupy the next 200ms of timestamps in shareLinks so generateShareBatchName must increment via BigInt
+    const baseMs = Date.now();
+    await runStoreMutation(['shareLinks'], (tx) => {
+      const store = tx.objectStore('shareLinks');
+      for (let offset = -5; offset <= 200; offset++) {
+        const tsName = formatCompactLocalTimestamp(new Date(baseMs + offset));
+        store.put({
+          id: `slink-collide-${offset}`,
+          poolId: share1.sharePoolId,
+          batchFolderName: tsName,
+          accountId: selectedAccountIds[0],
+          driveFolderId: `drv-col-${offset}`,
+          webViewLink: `https://drive.google.com/drive/folders/drv-col-${offset}`,
+          filesCount: 0,
+          bytesAllocated: 0,
+        });
+      }
+    });
+
+    const share2Res = await demoFetch('/api/share/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourcePoolId: 1,
+        items: [{ kind: 'file', id: targetFile.id }],
+        selectedAccountIds: [],
+      }),
+    });
+    assert.equal(share2Res.status, 200);
+    const share2 = (await share2Res.json()) as { batchFolderName: string };
+    assert.match(share2.batchFolderName, /^\d{17}$/);
+    const maxOccupied = formatCompactLocalTimestamp(new Date(baseMs + 200));
+    assert.ok(
+      BigInt(share2.batchFolderName) > BigInt(maxOccupied),
+      `Expected BigInt-incremented batchFolderName (${share2.batchFolderName}) > ${maxOccupied}`
     );
   });
 });

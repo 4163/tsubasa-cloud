@@ -1,4 +1,4 @@
-export interface HocchanSnapshotFile {
+interface HocchanSnapshotFile {
   readonly accountIndex: 6 | 7 | 8;
   readonly virtualPath: string;
   readonly name: string;

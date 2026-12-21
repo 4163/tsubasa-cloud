@@ -22,6 +22,7 @@ import {
 } from '../placement.js';
 import {
   DemoHttpError,
+  assertDemoFolderPathNotOccupiedByFile,
   assertNotSharePool,
   validateNameOrThrow,
   allocateUniquePath,
@@ -191,12 +192,7 @@ export async function handleMoveItems(input: {
     assertNotSharePool(state, poolId, 'Moving items inside Share Pool is disabled');
 
     const destFolder = normalizeVirtualPath(input.targetFolderPath);
-    if (
-      destFolder !== '/' &&
-      state.files.some((f) => f.poolId === poolId && !f.isTrashed && f.virtualPath === destFolder)
-    ) {
-      throw new DemoHttpError(409, `A file already exists at "${destFolder}"`, 'ITEM_EXISTS');
-    }
+    assertDemoFolderPathNotOccupiedByFile(destFolder, poolId, state.files);
 
     const poolFiles = state.files.filter((f) => f.poolId === poolId);
     const poolFolders = state.folders.filter((f) => f.poolId === poolId);
@@ -247,38 +243,55 @@ export async function handleMoveItems(input: {
       return !selectedFolderPaths.some((anc) => anc !== itemPath && isDescendantPath(itemPath, anc));
     });
 
+    interface MoveStagingState {
+      claimedFilePaths: Set<string>;
+      claimedSourceByPath: Map<string, DemoFileRecord>;
+      claimedFolderPaths: Set<string>;
+      overwriteTargets: Map<string, DemoFileRecord>;
+      fileMutations: Map<string, DemoFileRecord>;
+      foldersToEnsure: Set<string>;
+      cleanCount: number;
+    }
+
     const results: DemoMoveResult[] = [];
     const conflicts: MoveConflictItem[] = [];
-    let cleanCount = 0;
 
-    const claimedFilePaths = new Set<string>();
-    const claimedSourceByPath = new Map<string, DemoFileRecord>();
-    const claimedFolderPaths = new Set<string>();
-    const overwriteTargets = new Map<string, DemoFileRecord>();
-    const fileMutations = new Map<string, DemoFileRecord>();
+    const batchState: MoveStagingState = {
+      claimedFilePaths: new Set<string>(),
+      claimedSourceByPath: new Map<string, DemoFileRecord>(),
+      claimedFolderPaths: new Set<string>(),
+      overwriteTargets: new Map<string, DemoFileRecord>(),
+      fileMutations: new Map<string, DemoFileRecord>(),
+      foldersToEnsure: new Set<string>(),
+      cleanCount: 0,
+    };
     const folderDeletes = new Set<string>();
     const folderUpserts = new Map<string, DemoFolderRecord>();
 
     const nowIso = new Date().toISOString();
 
-    const isPathTakenForKeepBoth = (candidate: string): boolean =>
-      claimedFilePaths.has(candidate) ||
-      claimedFolderPaths.has(candidate) ||
-      activeFileByPath.has(candidate) ||
-      folderByPath.has(candidate);
+    const hasClaimedFile = (candidate: string, stage: MoveStagingState): boolean =>
+      batchState.claimedFilePaths.has(candidate) || stage.claimedFilePaths.has(candidate);
+
+    const getClaimedSource = (candidate: string, stage: MoveStagingState): DemoFileRecord | undefined =>
+      stage.claimedSourceByPath.get(candidate) ?? batchState.claimedSourceByPath.get(candidate);
+
+    const hasClaimedFolder = (candidate: string, stage: MoveStagingState): boolean =>
+      batchState.claimedFolderPaths.has(candidate) || stage.claimedFolderPaths.has(candidate);
 
     const planSingleFile = (
       source: DemoFileRecord,
-      targetDir: string
+      targetDir: string,
+      stage: MoveStagingState
     ): { status: 'noop' | 'move' | 'skip' | 'conflict' | 'error'; destPath?: string; error?: string } => {
       const desiredPath = joinDemoPath(targetDir, source.name);
       if (desiredPath === source.virtualPath && !source.isTrashed) {
-        claimedFilePaths.add(desiredPath);
-        claimedSourceByPath.set(desiredPath, source);
+        stage.claimedFilePaths.add(desiredPath);
+        stage.claimedSourceByPath.set(desiredPath, source);
         return { status: 'noop', destPath: desiredPath };
       }
 
-      if (claimedFolderPaths.has(desiredPath) || folderByPath.has(desiredPath)) {
+      if (hasClaimedFolder(desiredPath, stage) || folderByPath.has(desiredPath)) {
         return {
           status: 'error',
           destPath: desiredPath,
@@ -288,14 +301,14 @@ export async function handleMoveItems(input: {
 
       const existingActive = activeFileByPath.get(desiredPath);
       const isExistingCollision = Boolean(existingActive && existingActive.id !== source.id);
-      const isBatchCollision = claimedFilePaths.has(desiredPath);
+      const isBatchCollision = hasClaimedFile(desiredPath, stage);
 
       if (!isExistingCollision && !isBatchCollision) {
-        claimedFilePaths.add(desiredPath);
-        claimedSourceByPath.set(desiredPath, source);
-        cleanCount += 1;
+        stage.claimedFilePaths.add(desiredPath);
+        stage.claimedSourceByPath.set(desiredPath, source);
+        stage.cleanCount += 1;
         const parentDir = getParentDir(desiredPath);
-        fileMutations.set(source.id, {
+        stage.fileMutations.set(source.id, {
           ...source,
           name: getDemoBaseName(desiredPath),
           virtualPath: desiredPath,
@@ -312,7 +325,7 @@ export async function handleMoveItems(input: {
           !isBatchCollision && existingActive && existingActive.id !== source.id
             ? existingActive
             : undefined;
-        const compareTarget = preExisting ?? claimedSourceByPath.get(desiredPath);
+        const compareTarget = preExisting ?? getClaimedSource(desiredPath, stage);
         conflicts.push({
           sourceFileId: source.id,
           sourcePath: source.virtualPath,
@@ -349,12 +362,12 @@ export async function handleMoveItems(input: {
         existingActive &&
         existingActive.id !== source.id &&
         !selectedFileIds.has(existingActive.id) &&
-        !claimedFilePaths.has(desiredPath)
+        !hasClaimedFile(desiredPath, stage)
       ) {
-        overwriteTargets.set(existingActive.id, existingActive);
-        claimedFilePaths.add(desiredPath);
+        stage.overwriteTargets.set(existingActive.id, existingActive);
+        stage.claimedFilePaths.add(desiredPath);
         const parentDir = getParentDir(desiredPath);
-        fileMutations.set(source.id, {
+        stage.fileMutations.set(source.id, {
           ...source,
           name: getDemoBaseName(desiredPath),
           virtualPath: desiredPath,
@@ -373,11 +386,15 @@ export async function handleMoveItems(input: {
         style: 'numbered',
         startCounter: 2,
         skipBase: true,
-        isTaken: isPathTakenForKeepBoth,
+        isTaken: (candidate) =>
+          hasClaimedFile(candidate, stage) ||
+          hasClaimedFolder(candidate, stage) ||
+          activeFileByPath.has(candidate) ||
+          folderByPath.has(candidate),
       });
-      claimedFilePaths.add(keepBothPath);
+      stage.claimedFilePaths.add(keepBothPath);
       const parentDir = getParentDir(keepBothPath);
-      fileMutations.set(source.id, {
+      stage.fileMutations.set(source.id, {
         ...source,
         name: getDemoBaseName(keepBothPath),
         virtualPath: keepBothPath,
@@ -389,8 +406,7 @@ export async function handleMoveItems(input: {
       return { status: 'move', destPath: keepBothPath };
     };
 
-    const foldersToEnsure = new Set<string>();
-    if (destFolder !== '/') foldersToEnsure.add(destFolder);
+    if (destFolder !== '/') batchState.foldersToEnsure.add(destFolder);
 
     for (const entry of pruned) {
       if (entry.kind === 'missing') {
@@ -407,7 +423,7 @@ export async function handleMoveItems(input: {
       }
 
       if (entry.kind === 'file') {
-        const res = planSingleFile(entry.file, destFolder);
+        const res = planSingleFile(entry.file, destFolder, batchState);
         if (res.status === 'noop' || res.status === 'move') {
           results.push({
             id: entry.file.id,
@@ -469,7 +485,7 @@ export async function handleMoveItems(input: {
         continue;
       }
 
-      if (activeFileByPath.has(newFolderPath) || claimedFilePaths.has(newFolderPath)) {
+      if (activeFileByPath.has(newFolderPath) || batchState.claimedFilePaths.has(newFolderPath)) {
         results.push({
           id: folder.id,
           kind: 'folder',
@@ -490,7 +506,7 @@ export async function handleMoveItems(input: {
       let subTypeError: string | null = null;
       for (const sub of descendantFolders) {
         const subDest = normalizeVirtualPath(newFolderPath + sub.virtualPath.slice(oldFolderPath.length));
-        if (activeFileByPath.has(subDest) || claimedFilePaths.has(subDest)) {
+        if (activeFileByPath.has(subDest) || batchState.claimedFilePaths.has(subDest)) {
           subTypeError = `A file named "${sub.name}" already exists at "${subDest}"`;
           break;
         }
@@ -508,12 +524,21 @@ export async function handleMoveItems(input: {
         continue;
       }
 
-      claimedFolderPaths.add(newFolderPath);
-      foldersToEnsure.add(newFolderPath);
+      const folderStage: MoveStagingState = {
+        claimedFilePaths: new Set<string>(),
+        claimedSourceByPath: new Map<string, DemoFileRecord>(),
+        claimedFolderPaths: new Set<string>(),
+        overwriteTargets: new Map<string, DemoFileRecord>(),
+        fileMutations: new Map<string, DemoFileRecord>(),
+        foldersToEnsure: new Set<string>(),
+        cleanCount: 0,
+      };
+      folderStage.claimedFolderPaths.add(newFolderPath);
+      folderStage.foldersToEnsure.add(newFolderPath);
       for (const sub of descendantFolders) {
         const subDest = normalizeVirtualPath(newFolderPath + sub.virtualPath.slice(oldFolderPath.length));
-        claimedFolderPaths.add(subDest);
-        foldersToEnsure.add(subDest);
+        folderStage.claimedFolderPaths.add(subDest);
+        folderStage.foldersToEnsure.add(subDest);
       }
 
       let folderConflictHit = false;
@@ -528,7 +553,7 @@ export async function handleMoveItems(input: {
         const targetDir = getParentDir(targetPath);
 
         if (df.isTrashed) {
-          fileMutations.set(df.id, {
+          folderStage.fileMutations.set(df.id, {
             ...df,
             virtualPath: targetPath,
             folderId: targetDir === '/' ? null : formatDemoFolderId(poolId, targetDir),
@@ -537,7 +562,7 @@ export async function handleMoveItems(input: {
           continue;
         }
 
-        const fileRes = planSingleFile(df, targetDir);
+        const fileRes = planSingleFile(df, targetDir, folderStage);
         if (fileRes.status === 'conflict') {
           folderConflictHit = true;
         } else if (fileRes.status === 'error') {
@@ -573,6 +598,14 @@ export async function handleMoveItems(input: {
         continue;
       }
 
+      for (const p of folderStage.claimedFilePaths) batchState.claimedFilePaths.add(p);
+      for (const [p, src] of folderStage.claimedSourceByPath) batchState.claimedSourceByPath.set(p, src);
+      for (const p of folderStage.claimedFolderPaths) batchState.claimedFolderPaths.add(p);
+      for (const [id, rec] of folderStage.overwriteTargets) batchState.overwriteTargets.set(id, rec);
+      for (const [id, rec] of folderStage.fileMutations) batchState.fileMutations.set(id, rec);
+      for (const p of folderStage.foldersToEnsure) batchState.foldersToEnsure.add(p);
+      batchState.cleanCount += folderStage.cleanCount + 1;
+
       if (skippedInFolder === 0) {
         folderDeletes.add(folder.id);
         for (const sub of descendantFolders) {
@@ -580,7 +613,6 @@ export async function handleMoveItems(input: {
         }
       }
 
-      cleanCount += 1;
       results.push({
         id: folder.id,
         kind: 'folder',
@@ -598,20 +630,24 @@ export async function handleMoveItems(input: {
           ? `"${conflicts[0].sourceName}" already exists in the destination folder`
           : `${conflicts.length} files already exist in the destination folder`,
         'MOVE_CONFLICT',
-        { conflicts, cleanCount }
+        { conflicts, cleanCount: batchState.cleanCount }
       );
     }
 
-    if (fileMutations.size > 0 || folderDeletes.size > 0 || overwriteTargets.size > 0) {
+    if (
+      batchState.fileMutations.size > 0 ||
+      folderDeletes.size > 0 ||
+      batchState.overwriteTargets.size > 0
+    ) {
       const existingFolderMap = new Map(poolFolders.map((f) => [f.virtualPath, f]));
-      for (const pathToEnsure of foldersToEnsure) {
+      for (const pathToEnsure of batchState.foldersToEnsure) {
         for (const created of ensureFolderChainRecords(poolId, pathToEnsure, existingFolderMap, nowIso)) {
           folderUpserts.set(created.id, created);
         }
       }
 
       const quotaReclaimByAccount = new Map<string, number>();
-      for (const target of overwriteTargets.values()) {
+      for (const target of batchState.overwriteTargets.values()) {
         quotaReclaimByAccount.set(
           target.accountId,
           (quotaReclaimByAccount.get(target.accountId) ?? 0) + target.sizeBytes
@@ -635,7 +671,7 @@ export async function handleMoveItems(input: {
         const foldersStore = tx.objectStore('folders');
         const accountsStore = tx.objectStore('accounts');
 
-        for (const target of overwriteTargets.values()) {
+        for (const target of batchState.overwriteTargets.values()) {
           filesStore.delete(target.id);
         }
         for (const id of folderDeletes) {
@@ -646,7 +682,7 @@ export async function handleMoveItems(input: {
         for (const f of folderUpserts.values()) {
           foldersStore.put(f);
         }
-        for (const f of fileMutations.values()) {
+        for (const f of batchState.fileMutations.values()) {
           filesStore.put(f);
         }
         for (const acc of updatedAccounts) {
@@ -670,15 +706,10 @@ export async function handleCopyItems(input: {
     assertNotSharePool(state, poolId, 'Copying items inside Share Pool is disabled');
 
     const destFolder = normalizeVirtualPath(input.targetFolderPath);
+    assertDemoFolderPathNotOccupiedByFile(destFolder, poolId, state.files);
+
     const poolFiles = state.files.filter((f) => f.poolId === poolId);
     const poolFolders = state.folders.filter((f) => f.poolId === poolId);
-
-    if (
-      destFolder !== '/' &&
-      poolFiles.some((f) => !f.isTrashed && f.virtualPath === destFolder)
-    ) {
-      throw new DemoHttpError(409, `A file already exists at "${destFolder}"`, 'ITEM_EXISTS');
-    }
 
     const occupiedFilePaths = new Set(poolFiles.filter((f) => !f.isTrashed).map((f) => f.virtualPath));
     const occupiedFolderPaths = new Set(poolFolders.map((f) => f.virtualPath));

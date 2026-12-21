@@ -1,5 +1,4 @@
 import {
-  SHARE_POOL_FOLDER_NAME,
   SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
 } from '../../../shared/poolSlug.js';
@@ -22,9 +21,10 @@ import {
   getDemoBaseName,
   joinDemoPath,
 } from '../db.js';
+import { isDescendantPath, splitFileNameExtension } from '../pathHelpers.js';
 import { DemoFileExceedsCeilingError, DemoInsufficientStorageError } from '../placement.js';
 
-export { SHARE_POOL_FOLDER_NAME, SHARE_POOL_RESERVE_ID, SHARE_POOL_SLUG };
+export { SHARE_POOL_SLUG, isDescendantPath };
 
 export class DemoHttpError extends Error {
   readonly status: number;
@@ -114,10 +114,11 @@ export interface PreparedDemoRebalanceBatch {
   targetAccountId: string;
   batchFiles: DemoFileRecord[];
   totalBytes: number;
+  resetGeneration: number;
   release: () => void;
 }
 
-export function isSharePoolRecord(pool: DemoPoolRecord | undefined, poolId: number): boolean {
+function isSharePoolRecord(pool: DemoPoolRecord | undefined, poolId: number): boolean {
   return Boolean(pool?.isSharePool) || poolId === SHARE_POOL_RESERVE_ID;
 }
 
@@ -150,29 +151,33 @@ export function validateNameOrThrow(rawName: string, label = 'Name'): string {
   return trimmed;
 }
 
-export function deriveUniqueSlug(name: string, existingSlugs: Set<string>, poolId: number): string {
-  const base =
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '') || `pool-${poolId}`;
-  if (!existingSlugs.has(base)) return base;
-  let counter = 2;
-  while (existingSlugs.has(`${base}-${counter}`)) {
-    counter += 1;
-  }
-  return `${base}-${counter}`;
-}
+export function assertDemoFolderPathNotOccupiedByFile(
+  folderPath: string,
+  poolId: number,
+  files: readonly DemoFileRecord[]
+): void {
+  const normalized = normalizeVirtualPath(folderPath);
+  if (normalized === '/') return;
 
-export function splitFileNameExtension(fileName: string): { stem: string; ext: string } {
-  const dotIdx = fileName.lastIndexOf('.');
-  if (dotIdx <= 0) {
-    return { stem: fileName, ext: '' };
+  const activeFilePaths = new Set<string>();
+  for (const f of files) {
+    if (f.poolId === poolId && !f.isTrashed) {
+      activeFilePaths.add(f.virtualPath);
+    }
   }
-  return {
-    stem: fileName.slice(0, dotIdx),
-    ext: fileName.slice(dotIdx),
-  };
+
+  const segments = normalized.split('/').filter(Boolean);
+  let current = '';
+  for (const segment of segments) {
+    current += `/${segment}`;
+    if (activeFilePaths.has(current)) {
+      throw new DemoHttpError(
+        409,
+        `Cannot use destination folder "${normalized}" because a file exists at "${current}"`,
+        'ITEM_EXISTS'
+      );
+    }
+  }
 }
 
 export function allocateUniquePath(options: {
@@ -184,7 +189,15 @@ export function allocateUniquePath(options: {
   startCounter?: number;
   skipBase?: boolean;
 }): string {
-  const { targetDir, baseName, kind, style, isTaken, startCounter = 2, skipBase = false } = options;
+  const {
+    targetDir,
+    baseName,
+    kind,
+    style,
+    isTaken,
+    startCounter = style === 'numbered' ? 2 : 1,
+    skipBase = false,
+  } = options;
 
   if (!skipBase) {
     const baseCandidate = joinDemoPath(targetDir, baseName);
@@ -199,7 +212,7 @@ export function allocateUniquePath(options: {
   for (let guard = 0; guard < 10_000; guard++) {
     let candidateName: string;
     if (style === 'copy') {
-      candidateName = counter === startCounter ? `${stem} (copy)${ext}` : `${stem} (copy ${counter})${ext}`;
+      candidateName = counter === 1 ? `${stem} (copy)${ext}` : `${stem} (copy ${counter})${ext}`;
     } else if (style === 'restored') {
       candidateName =
         counter === 1 ? `${stem} (restored)${ext}` : `${stem} (restored ${counter})${ext}`;
@@ -246,11 +259,6 @@ export function ensureFolderChainRecords(
   }
 
   return created;
-}
-
-export function isDescendantPath(candidatePath: string, ancestorPath: string): boolean {
-  if (ancestorPath === '/') return candidatePath !== '/';
-  return candidatePath.startsWith(`${ancestorPath}/`);
 }
 
 export function compareDemoContentMatch(

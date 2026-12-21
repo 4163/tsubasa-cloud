@@ -1,14 +1,22 @@
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
+import type {
+  DemoFileRecord,
+  DemoFolderRecord,
+  DemoTransferLogRecord,
+} from './schema.js';
 import {
   generateDemoId,
   getDemoBaseName,
   loadDemoState,
   runStoreMutation,
   withDemoWriteLock,
-  type DemoFileRecord,
-  type DemoFolderRecord,
-  type DemoTransferLogRecord,
 } from './db.js';
+import {
+  computeLowestCommonParentDir,
+  formatCompactLocalTimestamp,
+  isDescendantPath,
+  splitFileNameExtension,
+} from './pathHelpers.js';
 
 export interface DemoDownloadTargetInput {
   kind: 'file' | 'folder';
@@ -142,21 +150,6 @@ function buildStoreZip(entries: DemoZipEntry[]): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
-}
-
-function formatCompactLocalTimestamp(now = new Date()): string {
-  const yyyy = String(now.getFullYear()).padStart(4, '0');
-  const mm = pad2(now.getMonth() + 1);
-  const dd = pad2(now.getDate());
-  const hh = pad2(now.getHours());
-  const min = pad2(now.getMinutes());
-  const ss = pad2(now.getSeconds());
-  const ms = String(now.getMilliseconds()).padStart(3, '0');
-  return `${yyyy}${mm}${dd}${hh}${min}${ss}${ms}`;
-}
-
 function sanitizeArchiveSegment(raw: string, fallback = 'download'): string {
   let cleaned = raw.replace(ILLEGAL_SEGMENT_CHARS_RE, '_').replace(/[. ]+$/g, '').trim();
   if (!cleaned || cleaned === '.' || cleaned === '..') {
@@ -166,12 +159,6 @@ function sanitizeArchiveSegment(raw: string, fallback = 'download'): string {
     cleaned = `${cleaned}_`;
   }
   return cleaned.slice(0, 180);
-}
-
-function splitExtension(name: string): { stem: string; ext: string } {
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0) return { stem: name, ext: '' };
-  return { stem: name.slice(0, dot), ext: name.slice(dot) };
 }
 
 function allocateUniquePath(
@@ -189,7 +176,7 @@ function allocateUniquePath(
   const slashIdx = normalized.lastIndexOf('/');
   const dirPrefix = slashIdx === -1 ? '' : normalized.slice(0, slashIdx + 1);
   const leaf = slashIdx === -1 ? normalized : normalized.slice(slashIdx + 1);
-  const { stem, ext } = isDirectory ? { stem: leaf, ext: '' } : splitExtension(leaf);
+  const { stem, ext } = isDirectory ? { stem: leaf, ext: '' } : splitFileNameExtension(leaf);
 
   for (let counter = 2; counter < 100_000; counter++) {
     const candidate = `${dirPrefix}${stem} (${counter})${ext}`;
@@ -203,33 +190,6 @@ function allocateUniquePath(
   const fallback = `${dirPrefix}${stem} (${Date.now()})${ext}`;
   occupiedLower.add(fallback.toLowerCase());
   return fallback;
-}
-
-function isStrictDescendant(candidatePath: string, folderPath: string): boolean {
-  if (folderPath === '/') return candidatePath !== '/';
-  return candidatePath.startsWith(`${folderPath}/`);
-}
-
-function computeLowestCommonParentDir(paths: string[]): string {
-  if (paths.length === 0) return '/';
-  const segmentLists = paths.map((p) => {
-    const parent = getParentDir(normalizeVirtualPath(p));
-    return parent === '/' ? [] : parent.split('/').filter(Boolean);
-  });
-
-  const first = segmentLists[0];
-  let commonLen = first.length;
-  for (let i = 1; i < segmentLists.length; i++) {
-    const cur = segmentLists[i];
-    commonLen = Math.min(commonLen, cur.length);
-    for (let j = 0; j < commonLen; j++) {
-      if (first[j] !== cur[j]) {
-        commonLen = j;
-        break;
-      }
-    }
-  }
-  return commonLen === 0 ? '/' : `/${first.slice(0, commonLen).join('/')}`;
 }
 
 function stripParentPrefix(virtualPath: string, lcpDir: string): string {
@@ -302,12 +262,12 @@ export async function runDemoBatchDownload(
   const topLevelFolders = Array.from(selectedFoldersByPath.values()).filter((folder) => {
     const folderPath = normalizeVirtualPath(folder.virtualPath);
     return !allSelectedFolderPaths.some(
-      (otherPath) => otherPath !== folderPath && isStrictDescendant(folderPath, otherPath)
+      (otherPath) => otherPath !== folderPath && isDescendantPath(folderPath, otherPath)
     );
   });
   const topLevelFiles = Array.from(selectedFilesById.values()).filter((file) => {
     const filePath = normalizeVirtualPath(file.virtualPath);
-    return !allSelectedFolderPaths.some((folderPath) => isStrictDescendant(filePath, folderPath));
+    return !allSelectedFolderPaths.some((folderPath) => isDescendantPath(filePath, folderPath));
   });
 
   if (topLevelFolders.length === 0 && topLevelFiles.length === 0) {
@@ -350,7 +310,7 @@ export async function runDemoBatchDownload(
     });
 
     const descendantFolders = poolFolders
-      .filter((f) => isStrictDescendant(normalizeVirtualPath(f.virtualPath), sourceRoot))
+      .filter((f) => isDescendantPath(normalizeVirtualPath(f.virtualPath), sourceRoot))
       .sort((a, b) => a.virtualPath.length - b.virtualPath.length);
 
     for (const sub of descendantFolders) {
@@ -368,7 +328,7 @@ export async function runDemoBatchDownload(
     }
 
     const descendantFiles = poolFiles
-      .filter((f) => isStrictDescendant(normalizeVirtualPath(f.virtualPath), sourceRoot))
+      .filter((f) => isDescendantPath(normalizeVirtualPath(f.virtualPath), sourceRoot))
       .sort((a, b) => a.virtualPath.localeCompare(b.virtualPath));
 
     for (const subFile of descendantFiles) {

@@ -17,9 +17,12 @@ import type {
 import {
   formatDemoFolderId,
   generateDemoId,
+  getAllRecords,
   getDemoBaseName,
+  getDemoResetGeneration,
   getRecordByKey,
   loadDemoState,
+  registerDemoResetListener,
   runStoreMutation,
   withDemoWriteLock,
 } from '../db.js';
@@ -490,7 +493,7 @@ export async function handleAcceptAllExternalFiles(input: {
 export async function handleEjectAllExternalFiles(accountId: string) {
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
-    assertAccountNotInSharePool(
+    const account = assertAccountNotInSharePool(
       state,
       accountId,
       'External change resolution is disabled for Share Pool accounts'
@@ -501,7 +504,14 @@ export async function handleEjectAllExternalFiles(accountId: string) {
       return { ejectedCount: 0, failedCount: 0 };
     }
 
-    const targets = [...disc.unindexed, ...disc.modified];
+    const pool = state.pools.find((p) => p.id === account.poolId);
+    const poolFolderName = pool?.driveFolderName ?? `_Tsubasa~ Pool ${account.poolId}`;
+    const classified = classifyDemoDiscrepancyReport(state, account, disc, poolFolderName);
+    const targets = [...classified.unindexed, ...classified.modified];
+    if (targets.length === 0) {
+      return { ejectedCount: 0, failedCount: 0 };
+    }
+
     const targetDriveIds = new Set(targets.map((i) => i.driveFileId));
     const fileIdsToRemove = state.files
       .filter((f) => f.accountId === accountId && targetDriveIds.has(f.driveFileId))
@@ -509,8 +519,8 @@ export async function handleEjectAllExternalFiles(accountId: string) {
 
     const nextDisc: DemoDiscrepancyRecord = {
       ...disc,
-      unindexed: [],
-      modified: [],
+      unindexed: disc.unindexed.filter((i) => !targetDriveIds.has(i.driveFileId)),
+      modified: disc.modified.filter((i) => !targetDriveIds.has(i.driveFileId)),
     };
 
     await runStoreMutation(['files', 'discrepancies'], (tx) => {
@@ -606,45 +616,97 @@ export async function handleResolveConflict(input: {
     const conflict: PathConflictItem | undefined = classified?.conflicts.find(
       (c) => c.driveFileId === input.driveFileId
     );
+    const fallbackItem: ExternalDiscrepancyItem | undefined =
+      classified?.unindexed.find((u) => u.driveFileId === input.driveFileId) ??
+      classified?.modified.find((m) => m.driveFileId === input.driveFileId) ??
+      disc?.unindexed.find((u) => u.driveFileId === input.driveFileId) ??
+      disc?.modified.find((m) => m.driveFileId === input.driveFileId) ??
+      disc?.overCeiling.find((o) => o.driveFileId === input.driveFileId);
+    const existingRowsByDrive = state.files.filter(
+      (f) => f.accountId === account.id && f.driveFileId === input.driveFileId
+    );
+    const primaryExisting = existingRowsByDrive[0];
+    const extraExistingIds = existingRowsByDrive.slice(1).map((f) => f.id);
+    const prevSourceSizeBytes = existingRowsByDrive.reduce((sum, f) => sum + f.sizeBytes, 0);
     const nextDisc = disc ? stripDriveIdFromDiscrepancy(disc, input.driveFileId) : null;
+    const nowIso = new Date().toISOString();
 
-    if (!conflict) {
-      if (nextDisc) {
-        await runStoreMutation(['discrepancies'], (tx) => {
-          tx.objectStore('discrepancies').put(nextDisc);
-        });
-      }
+    if (input.resolution === 'eject' || input.resolution === 'deduplicate') {
+      const updatedAccount: DemoAccountRecord | null =
+        input.resolution === 'deduplicate' && prevSourceSizeBytes > 0
+          ? {
+              ...account,
+              quotaUsedBytes: Math.min(
+                account.quotaLimitBytes,
+                Math.max(0, account.quotaUsedBytes - prevSourceSizeBytes)
+              ),
+              updatedAt: nowIso,
+            }
+          : null;
+
+      await runStoreMutation(['files', 'accounts', 'discrepancies'], (tx) => {
+        const filesStore = tx.objectStore('files');
+        for (const row of existingRowsByDrive) filesStore.delete(row.id);
+        if (updatedAccount) tx.objectStore('accounts').put(updatedAccount);
+        if (nextDisc) tx.objectStore('discrepancies').put(nextDisc);
+      });
       return { success: true, resolution: input.resolution };
     }
 
-    const nowIso = new Date().toISOString();
+    const sourceMeta = conflict
+      ? {
+          driveFileId: conflict.driveFileId,
+          virtualPath: conflict.virtualPath,
+          sizeBytes: conflict.sizeBytes,
+          mimeType: conflict.mimeType,
+          hash: conflict.hash,
+        }
+      : fallbackItem
+        ? {
+            driveFileId: fallbackItem.driveFileId,
+            virtualPath: fallbackItem.virtualPath,
+            sizeBytes: fallbackItem.sizeBytes,
+            mimeType: fallbackItem.mimeType,
+            hash: fallbackItem.hash,
+          }
+        : primaryExisting
+          ? {
+              driveFileId: primaryExisting.driveFileId,
+              virtualPath: primaryExisting.virtualPath,
+              sizeBytes: primaryExisting.sizeBytes,
+              mimeType: primaryExisting.mimeType,
+              hash: primaryExisting.hash,
+            }
+          : null;
+
+    if (!sourceMeta) {
+      throw new DemoHttpError(404, `File ${input.driveFileId} not found`, 'NOT_FOUND');
+    }
+
+    assertValidDemoFileSize(sourceMeta.sizeBytes);
+
     const activePaths = new Set(
       state.files.filter((f) => f.poolId === account.poolId && !f.isTrashed).map((f) => f.virtualPath)
     );
     if (disc) {
       for (const item of [...disc.unindexed, ...disc.modified, ...disc.conflicts]) {
-        activePaths.add(normalizeVirtualPath(item.virtualPath));
+        if (item.driveFileId !== sourceMeta.driveFileId) {
+          activePaths.add(normalizeVirtualPath(item.virtualPath));
+        }
       }
     }
     const existingFolders = new Map(
       state.folders.filter((f) => f.poolId === account.poolId).map((f) => [f.virtualPath, f])
     );
 
-    if (input.resolution === 'eject' || input.resolution === 'deduplicate') {
-      await runStoreMutation(['discrepancies'], (tx) => {
-        if (nextDisc) tx.objectStore('discrepancies').put(nextDisc);
-      });
-      return { success: true, resolution: input.resolution };
-    }
-
     if (input.resolution === 'keep_both') {
-      const basePath = normalizeVirtualPath(input.targetVirtualPath ?? conflict.virtualPath);
+      const basePath = normalizeVirtualPath(input.targetVirtualPath ?? sourceMeta.virtualPath);
       const uniquePath = allocateUniquePath({
         targetDir: getParentDir(basePath),
         baseName: getDemoBaseName(basePath),
         kind: 'file',
-        style: 'numbered',
-        startCounter: 2,
+        style: 'copy',
+        startCounter: 1,
         skipBase: true,
         isTaken: (p) => activePaths.has(p) || existingFolders.has(p),
       });
@@ -655,89 +717,204 @@ export async function handleResolveConflict(input: {
           : [];
 
       const newFile: DemoFileRecord = {
-        id: generateDemoId('file'),
+        id: primaryExisting?.id ?? generateDemoId('file'),
         poolId: account.poolId,
         virtualPath: uniquePath,
         name: getDemoBaseName(uniquePath),
-        sizeBytes: conflict.sizeBytes,
-        mimeType: conflict.mimeType,
-        hash: conflict.hash,
+        sizeBytes: sourceMeta.sizeBytes,
+        mimeType: sourceMeta.mimeType,
+        hash: sourceMeta.hash,
         accountId: account.id,
-        driveFileId: conflict.driveFileId,
+        driveFileId: sourceMeta.driveFileId,
         folderId: parentDir === '/' ? null : formatDemoFolderId(account.poolId, parentDir),
         isTrashed: false,
         trashedAt: null,
-        createdAt: nowIso,
+        createdAt: primaryExisting?.createdAt ?? nowIso,
         updatedAt: nowIso,
       };
 
-      await runStoreMutation(['files', 'folders', 'discrepancies'], (tx) => {
+      const sizeDelta = sourceMeta.sizeBytes - prevSourceSizeBytes;
+      const updatedAccount: DemoAccountRecord | null =
+        sizeDelta !== 0
+          ? {
+              ...account,
+              quotaUsedBytes: Math.min(
+                account.quotaLimitBytes,
+                Math.max(0, account.quotaUsedBytes + sizeDelta)
+              ),
+              updatedAt: nowIso,
+            }
+          : null;
+
+      await runStoreMutation(['files', 'folders', 'accounts', 'discrepancies'], (tx) => {
+        const filesStore = tx.objectStore('files');
         const foldersStore = tx.objectStore('folders');
+        for (const extraId of extraExistingIds) filesStore.delete(extraId);
         for (const f of createdFolders) foldersStore.put(f);
-        tx.objectStore('files').put(newFile);
+        filesStore.put(newFile);
+        if (updatedAccount) tx.objectStore('accounts').put(updatedAccount);
         if (nextDisc) tx.objectStore('discrepancies').put(nextDisc);
       });
 
       return { success: true, resolution: input.resolution, virtualPath: uniquePath };
     }
 
-    const targetPath = normalizeVirtualPath(input.targetVirtualPath ?? conflict.virtualPath);
+    const targetPath = normalizeVirtualPath(input.targetVirtualPath ?? sourceMeta.virtualPath);
+    const replaced = state.files.find(
+      (f) =>
+        f.poolId === account.poolId &&
+        !f.isTrashed &&
+        f.virtualPath === targetPath &&
+        (f.driveFileId !== sourceMeta.driveFileId || f.accountId !== account.id)
+    );
+    const discSiblingsAtPath = disc
+      ? [...disc.modified, ...disc.unindexed, ...disc.conflicts].filter(
+          (item) =>
+            item.driveFileId !== sourceMeta.driveFileId &&
+            normalizeVirtualPath(item.virtualPath) === targetPath
+        )
+      : [];
+
+    const throwTargetChanged = (): never => {
+      throw new DemoHttpError(
+        409,
+        `The conflict target at "${targetPath}" changed. Scan again before replacing it.`,
+        'ITEM_EXISTS'
+      );
+    };
+
+    const expected = input.expectedTarget;
+    if (
+      expected &&
+      expected.driveFileId === sourceMeta.driveFileId &&
+      expected.accountId === account.id
+    ) {
+      throwTargetChanged();
+    }
+    if (
+      expected &&
+      expected.source === 'indexed' &&
+      (!replaced ||
+        replaced.id !== expected.fileId ||
+        replaced.accountId !== expected.accountId ||
+        replaced.driveFileId !== expected.driveFileId)
+    ) {
+      throwTargetChanged();
+    }
+    if (expected && expected.source === 'unindexed' && replaced) {
+      throwTargetChanged();
+    }
+
+    let replacedUnindexedDriveId: string | undefined;
+    if (replaced) {
+      if (input.replacedDriveFileId && input.replacedDriveFileId !== replaced.driveFileId) {
+        throwTargetChanged();
+      }
+    } else {
+      const candidateSiblingDriveId =
+        expected?.driveFileId ??
+        input.replacedDriveFileId ??
+        (conflict?.conflictSource === 'unindexed' ? conflict.existingFile.driveFileId : undefined) ??
+        discSiblingsAtPath[0]?.driveFileId;
+
+      if (candidateSiblingDriveId && candidateSiblingDriveId !== sourceMeta.driveFileId) {
+        if (expected && expected.accountId !== account.id) {
+          throwTargetChanged();
+        }
+        const isIndexedOnAccount = state.files.some(
+          (f) => f.accountId === account.id && f.driveFileId === candidateSiblingDriveId
+        );
+        if (isIndexedOnAccount) {
+          throwTargetChanged();
+        }
+        const matchingSibling = discSiblingsAtPath.find(
+          (item) => item.driveFileId === candidateSiblingDriveId
+        );
+        if (!matchingSibling) {
+          throwTargetChanged();
+        }
+        replacedUnindexedDriveId = candidateSiblingDriveId;
+      } else if (expected || input.replacedDriveFileId) {
+        throwTargetChanged();
+      }
+    }
+
     const parentDir = getParentDir(targetPath);
     const createdFolders =
       parentDir !== '/'
         ? ensureFolderChainRecords(account.poolId, parentDir, existingFolders, nowIso)
         : [];
-    const replaced = state.files.find((f) =>
-      f.poolId === account.poolId && !f.isTrashed && f.virtualPath === targetPath && f.driveFileId !== conflict.driveFileId
-    );
-    const expected = input.expectedTarget;
-    if (expected && (
-      expected.source === 'indexed'
-        ? !replaced || replaced.id !== expected.fileId || replaced.accountId !== expected.accountId || replaced.driveFileId !== expected.driveFileId
-        : Boolean(replaced) || expected.accountId !== input.accountId || expected.driveFileId !== conflict.existingFile.driveFileId
-    )) {
-      throw new DemoHttpError(409, 'The conflict target changed. Scan again before replacing it.', 'ITEM_EXISTS');
+
+    let finalDisc = nextDisc;
+    if (finalDisc && replaced && replaced.accountId === account.id) {
+      finalDisc = stripDriveIdFromDiscrepancy(finalDisc, replaced.driveFileId);
     }
-    const replacedUnindexedDriveId = !replaced
-      ? (input.replacedDriveFileId ??
-        (conflict.conflictSource === 'unindexed' ? conflict.existingFile.driveFileId : undefined))
-      : undefined;
-    const finalDisc =
-      nextDisc && replacedUnindexedDriveId
-        ? stripDriveIdFromDiscrepancy(nextDisc, replacedUnindexedDriveId)
-        : nextDisc;
+    if (finalDisc && replacedUnindexedDriveId) {
+      finalDisc = stripDriveIdFromDiscrepancy(finalDisc, replacedUnindexedDriveId);
+    }
 
     const newFile: DemoFileRecord = {
-      id: generateDemoId('file'),
+      id: primaryExisting?.id ?? generateDemoId('file'),
       poolId: account.poolId,
       virtualPath: targetPath,
       name: getDemoBaseName(targetPath),
-      sizeBytes: conflict.sizeBytes,
-      mimeType: conflict.mimeType,
-      hash: conflict.hash,
+      sizeBytes: sourceMeta.sizeBytes,
+      mimeType: sourceMeta.mimeType,
+      hash: sourceMeta.hash,
       accountId: account.id,
-      driveFileId: conflict.driveFileId,
+      driveFileId: sourceMeta.driveFileId,
       folderId: parentDir === '/' ? null : formatDemoFolderId(account.poolId, parentDir),
       isTrashed: false,
       trashedAt: null,
-      createdAt: nowIso,
+      createdAt: primaryExisting?.createdAt ?? nowIso,
       updatedAt: nowIso,
     };
 
-    await runStoreMutation(['files', 'folders', 'discrepancies'], (tx) => {
+    const quotaDeltaByAccount = new Map<string, number>();
+    if (replaced) {
+      quotaDeltaByAccount.set(
+        replaced.accountId,
+        (quotaDeltaByAccount.get(replaced.accountId) ?? 0) - replaced.sizeBytes
+      );
+    }
+    const sourceDelta = sourceMeta.sizeBytes - prevSourceSizeBytes;
+    if (sourceDelta !== 0) {
+      quotaDeltaByAccount.set(
+        account.id,
+        (quotaDeltaByAccount.get(account.id) ?? 0) + sourceDelta
+      );
+    }
+
+    const updatedAccounts: DemoAccountRecord[] = [];
+    for (const [accId, delta] of quotaDeltaByAccount) {
+      if (delta === 0) continue;
+      const acc = state.accounts.find((a) => a.id === accId);
+      if (!acc) continue;
+      updatedAccounts.push({
+        ...acc,
+        quotaUsedBytes: Math.min(acc.quotaLimitBytes, Math.max(0, acc.quotaUsedBytes + delta)),
+        updatedAt: nowIso,
+      });
+    }
+
+    await runStoreMutation(['files', 'folders', 'accounts', 'discrepancies'], (tx) => {
       const filesStore = tx.objectStore('files');
       const foldersStore = tx.objectStore('folders');
+      const accountsStore = tx.objectStore('accounts');
       if (replaced) filesStore.delete(replaced.id);
+      for (const extraId of extraExistingIds) filesStore.delete(extraId);
       for (const f of createdFolders) foldersStore.put(f);
       filesStore.put(newFile);
+      for (const acc of updatedAccounts) accountsStore.put(acc);
       if (finalDisc) tx.objectStore('discrepancies').put(finalDisc);
     });
 
+    const effectiveReplacedDriveFileId = replaced?.driveFileId ?? replacedUnindexedDriveId;
     return {
       success: true,
       resolution: input.resolution,
       virtualPath: targetPath,
-      ...(replacedUnindexedDriveId ? { replacedDriveFileId: replacedUnindexedDriveId } : {}),
+      ...(effectiveReplacedDriveFileId ? { replacedDriveFileId: effectiveReplacedDriveFileId } : {}),
     };
   });
 }
@@ -747,18 +924,34 @@ export async function handleResolveConflictsBatch(input: {
   items: Array<{ driveFileId: string; targetVirtualPath?: string }>;
   resolution: 'keep_both' | 'deduplicate';
 }) {
-  const results: Array<{ driveFileId: string; success: boolean; error?: string }> = [];
+  const initialState = await loadDemoState();
+  assertAccountNotInSharePool(
+    initialState,
+    input.accountId,
+    'Conflict resolution is disabled for Share Pool accounts'
+  );
+
+  const results: Array<{
+    driveFileId: string;
+    success: boolean;
+    virtualPath?: string;
+    error?: string;
+  }> = [];
   let failedCount = 0;
 
   for (const item of input.items) {
     try {
-      await handleResolveConflict({
+      const resolved = await handleResolveConflict({
         accountId: input.accountId,
         driveFileId: item.driveFileId,
         resolution: input.resolution,
         targetVirtualPath: item.targetVirtualPath,
       });
-      results.push({ driveFileId: item.driveFileId, success: true });
+      results.push({
+        driveFileId: item.driveFileId,
+        success: true,
+        ...(resolved.virtualPath ? { virtualPath: resolved.virtualPath } : {}),
+      });
     } catch (err) {
       failedCount += 1;
       results.push({
@@ -776,7 +969,10 @@ export async function handleResolveConflictsBatch(input: {
   };
 }
 
-const activeDemoRebalanceAccounts = new Set<string>();
+const activeDemoRebalanceAccounts = new Map<string, symbol>();
+registerDemoResetListener(() => {
+  activeDemoRebalanceAccounts.clear();
+});
 
 function assertDemoAccountsNotBusy(sourceAccountId: string, targetAccountId: string): void {
   if (
@@ -979,48 +1175,78 @@ export async function prepareDemoRebalanceBatch(
   fileIds: string[],
   targetAccountId: string
 ): Promise<PreparedDemoRebalanceBatch> {
-  const state = await loadDemoState();
-  const validated = validateDemoRebalanceBatch(
-    state,
-    fileIds,
-    targetAccountId,
-    'Moving Share Pool files in batches is disabled'
-  );
+  return withDemoWriteLock(async () => {
+    const resetGeneration = getDemoResetGeneration();
+    const state = await loadDemoState();
+    const validated = validateDemoRebalanceBatch(
+      state,
+      fileIds,
+      targetAccountId,
+      'Moving Share Pool files in batches is disabled'
+    );
 
-  activeDemoRebalanceAccounts.add(validated.sourceAccountId);
-  activeDemoRebalanceAccounts.add(targetAccountId);
+    const ownerToken = Symbol('demo-rebalance');
+    activeDemoRebalanceAccounts.set(validated.sourceAccountId, ownerToken);
+    activeDemoRebalanceAccounts.set(targetAccountId, ownerToken);
 
-  let released = false;
-  const release = () => {
-    if (released) return;
-    released = true;
-    activeDemoRebalanceAccounts.delete(validated.sourceAccountId);
-    activeDemoRebalanceAccounts.delete(targetAccountId);
-  };
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (activeDemoRebalanceAccounts.get(validated.sourceAccountId) === ownerToken) {
+        activeDemoRebalanceAccounts.delete(validated.sourceAccountId);
+      }
+      if (activeDemoRebalanceAccounts.get(targetAccountId) === ownerToken) {
+        activeDemoRebalanceAccounts.delete(targetAccountId);
+      }
+    };
 
-  return {
-    sourceAccountId: validated.sourceAccountId,
-    targetAccountId,
-    batchFiles: validated.batchFiles,
-    totalBytes: validated.totalBytes,
-    release,
-  };
+    return {
+      sourceAccountId: validated.sourceAccountId,
+      targetAccountId,
+      batchFiles: validated.batchFiles,
+      totalBytes: validated.totalBytes,
+      resetGeneration,
+      release,
+    };
+  });
 }
 
 export async function runDemoRebalanceBatchStream(
   prepared: PreparedDemoRebalanceBatch,
   options: {
     onProgress: (event: AccountMoveProgressEvent) => void;
+    signal?: AbortSignal;
   }
 ): Promise<void> {
-  const { targetAccountId, batchFiles, totalBytes, release } = prepared;
-  const { onProgress } = options;
+  const { targetAccountId, batchFiles, totalBytes, resetGeneration, release } = prepared;
+  const { onProgress, signal } = options;
+
+  const cancelController = new AbortController();
+  const onExternalAbort = () => cancelController.abort();
+  if (signal?.aborted) {
+    cancelController.abort();
+  } else {
+    signal?.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const unregisterReset = registerDemoResetListener(() => {
+    cancelController.abort();
+  });
+
+  const isCancelled = () =>
+    cancelController.signal.aborted || getDemoResetGeneration() !== resetGeneration;
 
   let movedCount = 0;
   let failedCount = 0;
   let movedBytes = 0;
+  let aborted = false;
 
   try {
+    if (isCancelled()) {
+      aborted = true;
+      return;
+    }
+
     onProgress({
       type: 'start',
       totalFiles: batchFiles.length,
@@ -1033,16 +1259,29 @@ export async function runDemoRebalanceBatchStream(
         : Math.max(120, Math.min(280, Math.round(1400 / batchFiles.length)));
 
     for (const file of batchFiles) {
+      if (isCancelled()) {
+        aborted = true;
+        break;
+      }
+
       onProgress({
         type: 'file_start',
         fileId: file.id,
         virtualPath: file.virtualPath,
       });
 
-      await sleepWithAbort(stepDelayMs);
+      const sleptOk = await sleepWithAbort(stepDelayMs, cancelController.signal);
+      if (!sleptOk || isCancelled()) {
+        aborted = true;
+        break;
+      }
 
       try {
         const committed = await withDemoWriteLock(async () => {
+          if (isCancelled()) {
+            return null;
+          }
+
           const liveFile = await getRecordByKey<DemoFileRecord>('files', file.id);
           if (!liveFile) {
             throw new Error(`File ${file.name} not found`);
@@ -1068,6 +1307,16 @@ export async function runDemoRebalanceBatchStream(
           }
 
           const nowMs = Date.now();
+          const transferLogs = await getAllRecords<DemoTransferLogRecord>('transferLogs');
+          const statsMap = computeTransferStatsByAccount([targetAccountId], transferLogs, nowMs);
+          const targetStats =
+            statsMap.get(targetAccountId) ?? buildEmptyTransferStats(targetAccountId);
+          if (targetStats.remainingUploadBytes24h < liveFile.sizeBytes) {
+            throw new DemoInsufficientStorageError(
+              `Target account ${liveTarget.email} has insufficient Google 750 GB daily transfer quota`
+            );
+          }
+
           const nowIso = new Date(nowMs).toISOString();
           const newDriveFileId = generateDemoId('demo-drv');
 
@@ -1110,6 +1359,11 @@ export async function runDemoRebalanceBatchStream(
           return { newDriveFileId, bytesMoved: liveFile.sizeBytes };
         });
 
+        if (!committed) {
+          aborted = true;
+          break;
+        }
+
         movedCount += 1;
         movedBytes += committed.bytesMoved;
         onProgress({
@@ -1119,6 +1373,10 @@ export async function runDemoRebalanceBatchStream(
           newDriveFileId: committed.newDriveFileId,
         });
       } catch (err) {
+        if (isCancelled()) {
+          aborted = true;
+          break;
+        }
         failedCount += 1;
         onProgress({
           type: 'file_error',
@@ -1129,15 +1387,19 @@ export async function runDemoRebalanceBatchStream(
       }
     }
   } finally {
+    unregisterReset();
+    signal?.removeEventListener('abort', onExternalAbort);
     release();
   }
 
-  onProgress({
-    type: 'complete',
-    movedCount,
-    failedCount,
-    movedBytes,
-  });
+  if (!aborted && !isCancelled()) {
+    onProgress({
+      type: 'complete',
+      movedCount,
+      failedCount,
+      movedBytes,
+    });
+  }
 }
 
 export async function handleAutoRebalance(sourceAccountId: string) {
