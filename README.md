@@ -11,25 +11,27 @@ npm run preview    # Serve built dist/ bundle on http://localhost:28303
 npm run typecheck  # TypeScript check without emitting files
 ```
 
-- **Site URL (`VITE_SITE_ORIGIN`).** Defaults to `https://tsubasa.moe.page`. Builds use this URL to set the asset base path (`/` for a root domain, or the URL path when hosted under a subpath) and fill in canonical links in HTML, `robots.txt`, and `sitemap.xml`. Override it with `VITE_SITE_ORIGIN=https://example.com npm run build`.
+- **Site URL (`VITE_SITE_ORIGIN`).** Defaults to `https://tsubasa.moe.page`. Builds derive the Vite asset base path from this URL (`/` for a root domain, or the URL path under a subpath) and rewrite canonical links in HTML, `robots.txt`, and `sitemap.xml`. Override it with `VITE_SITE_ORIGIN=https://example.com npm run build`.
 
 ## Demo bundle and sync
 
-The homepage embeds the main React client compiled in demo mode. Run this from the `main` branch repository root with this branch mounted as a worktree at `site/`:
+The homepage embeds the main React client compiled in demo mode. Run these commands from the `main` branch repository root with `site` mounted as a worktree at `site/`:
 
 ```bash
-npm run sync:demo  # Build static demo bundle and mirror it into site/public/demo/
+npm run sync:demo                  # Build dist/demo/ and mirror it into site/public/demo/
+node scripts/sync-demo.mjs --check # Verify SHA-256 parity between dist/demo/ and site/public/demo/
 ```
 
-- **Build isolation.** `npm run sync:demo` compiles the main React app in demo mode into `dist/demo/` and mirrors it into `site/public/demo/`. Demo builds use relative asset paths and a separate `tsubasa-demo-theme-choice` storage key. Standard desktop and localhost builds (`npm run build:web`) strip all demo code out.
-- **Static deployment.** Keep `public/demo/` committed on this branch so static hosts deploy the site without checking out `main`. Re-run `npm run sync:demo` from `main` whenever demo-visible client code changes.
+- **Build isolation.** `npm run sync:demo` compiles the main React app in demo mode into `dist/demo/`, mirrors it into `site/public/demo/`, and warns if `src/client/shell/GhostWorkspaceBackdrop.tsx` lags behind recent workspace chrome commits. Demo builds use relative asset paths and a separate `tsubasa-demo-theme-choice` storage key. Standard desktop and localhost builds (`npm run build:web`) strip all demo code.
+- **Parity check and deployment.** Keep `public/demo/` committed on this branch so static hosts deploy without checking out `main`. Run `node scripts/sync-demo.mjs --check` to verify every file, including `index.html`, matches `dist/demo/` by SHA-256, and re-run `npm run sync:demo` from `main` whenever demo-visible client code changes.
 
 ## Architecture and contracts
 
-- **Pages.** Two static pages: `/` (`HomePage`) and `/data-policy` (`DataPolicyPage`), wrapped in a shared `SiteLayout` with `SiteHeader`, `DitherCanvas`, and `RevealingFooter`.
-- **Demo frame and grain exclusion.** `DemoWindow` embeds `public/demo/index.html` in a `1280x720` frame (`540px` tall on mobile at `<= 768px`). It masks the host page's grain layer (`.grain-masked-none`) so the self-grained demo iframe does not double-grain while staying below `SiteHeader`.
-- **Cross-frame theme sync.** The site saves its theme under `tsubasa-site-theme`, and the demo saves its own choice under `tsubasa-demo-theme-choice` so its theme selector works independently (`auto` follows OS `prefers-color-scheme`). When `/` changes theme, `DemoWindow` sends a same-origin `tsubasa:site-theme-sync` `postMessage` to the iframe, switching `/demo/` directly to explicit `'light'` or `'dark'` and saving it to `tsubasa-demo-theme-choice` (which also syncs popped-out `/demo/` tabs via `storage`).
-- **Client-only demo runtime.** Demo builds run without a backend server. `createDemoFetch()` intercepts Hono RPC calls in-browser with zero network requests and stores metadata-only state in IndexedDB (`tsubasa-demo-v1`), never saving real file bytes. `DemoWorkspaceBackdrop` fills the frame while the demo loads, initializes IndexedDB, or resets.
+- **Pages and dither surfaces.** `SiteLayout` wraps `/` (`HomePage`) and `/data-policy` (`DataPolicyPage`) with `SiteHeader`, `RevealingFooter`, and `DitherCanvas` (`home-top` and `home-bottom` on `/`, `policy` on `/data-policy`). `ditherRenderer.ts` owns Bayer 4x4 palette selection, surface caching, and `ImageData` drawing. `ditherCursor.ts` owns the shared pointer listener that toggles the `text` cursor on transition pixels outside `header`, `footer`, `a`, `button`, and `[data-demo-window]`.
+- **Responsive demo frame and grain exclusion.** `DemoWindow` embeds `public/demo/index.html` in a `16:9` frame up to `1280px` wide (`min-height: 640px`) on desktop, switching to a full-width `540px` tall frame at `<= 768px`. It masks host grain with `.grain-masked-none` to prevent double-graining while staying above `.grain-overlay` and below `SiteHeader`, and pins `color-scheme: light dark` on the iframe so `/demo/` `'auto'` mode follows OS `prefers-color-scheme`.
+- **Ready gate and fallback.** `DemoWindow` holds a themed, grained `[data-demo-cover]` overlay over the iframe until `DemoReadyGate` (`useDemoReadySignal`) posts same-origin `tsubasa:demo-ready` on its first animation frame. A `250 ms` fallback timer starts on iframe `onLoad`, or on `tsubasa:demo-ready` when a theme sync is queued, and reveals the iframe if the ready signal or theme ack does not arrive in time.
+- **Theme transitions and cross-frame sync.** `theme.ts` manages `tsubasa-site-theme`, OS `prefers-color-scheme` fallback, cross-tab `storage` sync deferred until the tab is visible, and toggle subscriptions. `themeTransition.ts` runs View Transitions, using a `radial` clip-path on toggles and a `sync` cross-fade on cross-tab updates, and cancels stale in-flight transitions. When `/` toggles or receives a cross-tab theme sync, `DemoWindow` posts same-origin `tsubasa:site-theme-sync` to switch `/demo/` to explicit `'light'` or `'dark'` and save `tsubasa-demo-theme-choice`, which also syncs popped-out `/demo/` tabs via `storage`. Pre-ready toggles queue until `tsubasa:demo-ready`, resend `tsubasa:site-theme-sync`, and keep `[data-demo-cover]` up until `/demo/` replies with matching `tsubasa:site-theme-applied` or the `250 ms` fallback fires.
+- **Client-only demo runtime and shared backdrop.** Demo builds run without a backend. `createDemoFetch()` intercepts Hono RPC calls in-browser with zero network requests and stores metadata-only state in IndexedDB (`tsubasa-demo-v1`), never saving real file bytes. While IndexedDB initializes or resets, the demo renders `DemoWorkspaceBackdrop`, re-exported from the shared `GhostWorkspaceBackdrop` (`src/client/shell/GhostWorkspaceBackdrop.tsx`).
 
 ## Project structure
 
@@ -37,15 +39,18 @@ npm run sync:demo  # Build static demo bundle and mirror it into site/public/dem
 tsubasa-site/
 ├─ index.html                # `/` entry HTML with pre-paint theme script and metadata
 ├─ data-policy/index.html    # `/data-policy` entry HTML
-├─ vite.config.ts            # MPA config, VITE_SITE_ORIGIN substitution, clean route rewrite
+├─ vite.config.ts            # MPA config, VITE_SITE_ORIGIN substitution, clean route rewrites
 ├─ src/
 │  ├─ entries/               # Page mount scripts (home.tsx, data-policy.tsx)
 │  ├─ pages/                 # HomePage.tsx and DataPolicyPage.tsx
 │  ├─ components/            # SiteLayout, SiteHeader, DemoWindow, DitherCanvas, BrandMark, RevealingFooter
-│  ├─ theme.ts               # ThemeProvider, View Transitions toggle, toggle pub-sub
-│  ├─ tokens.stylex.ts       # Light and dark StyleX tokens
+│  ├─ ditherRenderer.ts      # Bayer 4x4 palettes, surface cache, and ImageData dither rendering
+│  ├─ ditherCursor.ts        # Shared pointer listener for dither transition-pixel cursor state
+│  ├─ theme.ts               # ThemeProvider, site theme storage and cross-tab sync, toggle pub-sub
+│  ├─ themeTransition.ts     # View Transitions runner, radial clip animator, stale-transition cancel
+│  ├─ tokens.stylex.ts       # Light and dark StyleX tokens and root theme colors
 │  ├─ url.ts                 # siteUrl() helper honoring import.meta.env.BASE_URL
-│  └─ global.css             # Fonts, grain overlay, grain-masked rules, reduced-motion
+│  └─ global.css             # Fonts, grain overlay, demo cover, View Transition and reduced-motion rules
 └─ public/
    ├─ assets/                # Banner images and SVG brand mark
    ├─ fonts/                 # Self-hosted Montserrat and Pixelify Sans woff2
