@@ -13,6 +13,7 @@ import {
   resolveDemoModuleImport,
   scanBundleAssetsForForbiddenMarkers,
   stripDemoModulePlugin,
+  transformDemoIndexHtml,
 } from '../../vite.config.js';
 
 const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -103,6 +104,10 @@ describe('S3-1 build and demo isolation', () => {
 
     assert.equal(resolveDemoModuleImport('./utils/demoLink.js', clientApiImporter, ROOT_DIR), null);
     assert.equal(resolveDemoModuleImport('@/client/utils/demoLink.js', clientApiImporter, ROOT_DIR), null);
+    assert.equal(
+      resolveDemoModuleImport('./demo/index.js', `${clientApiImporter}?dir=/unrelated/path#frag`, ROOT_DIR),
+      DEMO_NOOP_VIRTUAL_ID,
+    );
   });
 
   it('fails non-demo builds on direct demo subpath imports', () => {
@@ -140,8 +145,8 @@ describe('S3-1 build and demo isolation', () => {
 
     const leaks = scanBundleAssetsForForbiddenMarkers([
       { fileName: 'assets/a.js', code: 'const db = "tsubasa-demo-v1";' },
-      { fileName: 'assets/b.js', code: 'export const f = createDemoFetch; const r = DEMO_ROSTER;' },
-      { fileName: 'assets/c.js', code: 'const h = HOCCHAN_SNAPSHOT_FILES;' },
+      { fileName: 'assets/b.js', code: 'const ch = "tsubasa-demo-sync"; const slug = "hocchan";' },
+      { fileName: 'assets/c.js', code: 'const share = "demo-share";' },
     ]);
     assert.deepEqual(
       leaks.map((item) => item.marker),
@@ -215,6 +220,46 @@ describe('S3-1 build and demo isolation', () => {
     );
   });
 
+  it('transforms CRLF index.html without leaving bare CR characters', () => {
+    const crlfInput = [
+      '<!doctype html>',
+      '<head>',
+      '  <link rel="icon" href="/favicon.svg" />',
+      '',
+      '  <link rel="apple-touch-icon" href="/apple-touch-icon.png">',
+      '  <link rel="preload" as="font" href="/src/client/assets/fonts/inter.woff2" />',
+      "  <script>localStorage.getItem('tsubasa-theme-choice');</script>",
+      '</head>',
+      '',
+    ].join('\r\n');
+
+    const transformed = transformDemoIndexHtml(crlfInput);
+    assert.equal(/\r(?!\n)/.test(transformed), false, `Found bare CR in output: ${JSON.stringify(transformed)}`);
+    assert.equal(transformed.includes('favicon'), false);
+    assert.equal(transformed.includes('apple-touch-icon.png'), false);
+    assert.equal(transformed.includes('/src/client/assets/fonts/'), false);
+    assert.equal(transformed.includes("'tsubasa-demo-theme-choice'"), true);
+    assert.equal(transformed.includes("'tsubasa-theme-choice'"), false);
+  });
+
+  it('retains every FORBIDDEN_STANDARD_BUILD_MARKERS entry in dist/demo/assets/*.js', () => {
+    ensureDemoBuildHtml();
+    const demoAssetsDir = path.join(ROOT_DIR, 'dist', 'demo', 'assets');
+    const demoAssets = fs
+      .readdirSync(demoAssetsDir)
+      .filter((name) => name.endsWith('.js'))
+      .sort()
+      .map((name) => fs.readFileSync(path.join(demoAssetsDir, name), 'utf8'));
+
+    assert.ok(demoAssets.length > 0, 'Expected JS assets in dist/demo/assets/');
+    for (const marker of FORBIDDEN_STANDARD_BUILD_MARKERS) {
+      assert.ok(
+        demoAssets.some((code) => code.includes(marker)),
+        `Expected demo bundle marker "${marker}" to survive in dist/demo/assets/*.js`,
+      );
+    }
+  });
+
   it('keeps index.html inline boot colors aligned with tokens.stylex.ts and theme.ts', () => {
     const tokensSource = fs.readFileSync(
       path.join(ROOT_DIR, 'src', 'client', 'tokens.stylex.ts'),
@@ -280,6 +325,10 @@ describe('S3-1 build and demo isolation', () => {
     assert.equal(resolveDemoAppEntry('./shell/lazyApp.js', mainImporter, ROOT_DIR), expectedAppPath);
     assert.equal(resolveDemoAppEntry('./shell/lazyApp.ts', mainImporter, ROOT_DIR), expectedAppPath);
     assert.equal(resolveDemoAppEntry('./shell/lazyApp.js?v=1#top', mainImporter, ROOT_DIR), expectedAppPath);
+    assert.equal(
+      resolveDemoAppEntry('./shell/lazyApp.js', `${mainImporter}?dir=/other/path#frag`, ROOT_DIR),
+      expectedAppPath,
+    );
     assert.equal(resolveDemoAppEntry('@/client/shell/lazyApp.js', mainImporter, ROOT_DIR), expectedAppPath);
     assert.equal(resolveDemoAppEntry('/src/client/shell/lazyApp.ts', mainImporter, ROOT_DIR), expectedAppPath);
     assert.equal(

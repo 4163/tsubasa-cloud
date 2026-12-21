@@ -12,17 +12,19 @@ const pkg = JSON.parse(
   fs.readFileSync(path.resolve(ROOT_DIR, './package.json'), 'utf8'),
 ) as { version: string };
 
+export function transformDemoIndexHtml(html: string): string {
+  return html
+    .replace(/^[ \t]*<link\b[^>]*href="\/(?:favicon[^"]*|apple-touch-icon\.png)"[^>]*\/?>\r?\n?/gm, '')
+    .replace(/^[ \t]*<link\b[^>]*rel="preload"[^>]*href="\/src\/client\/assets\/fonts\/[^"]*"[^>]*\/?>\r?\n?/gm, '')
+    .replaceAll("'tsubasa-theme-choice'", "'tsubasa-demo-theme-choice'");
+}
+
 function demoHtmlPlugin(): Plugin {
   return {
     name: 'tsubasa-demo-html',
     transformIndexHtml: {
       order: 'pre',
-      handler(html) {
-        return html
-          .replace(/^\s*<link\b[^>]*href="\/(?:favicon[^"]*|apple-touch-icon\.png)"[^>]*\/?>\r?\n?/gm, '')
-          .replace(/^\s*<link\b[^>]*rel="preload"[^>]*href="\/src\/client\/assets\/fonts\/[^"]*"[^>]*\/?>\r?\n?/gm, '')
-          .replaceAll("'tsubasa-theme-choice'", "'tsubasa-demo-theme-choice'");
-      },
+      handler: transformDemoIndexHtml,
     },
   };
 }
@@ -32,9 +34,9 @@ export const DEMO_BACKDROP_NOOP_VIRTUAL_ID = '\0tsubasa-demo-backdrop-noop';
 
 export const FORBIDDEN_STANDARD_BUILD_MARKERS = [
   'tsubasa-demo-v1',
-  'createDemoFetch',
-  'DEMO_ROSTER',
-  'HOCCHAN_SNAPSHOT_FILES',
+  'tsubasa-demo-sync',
+  'hocchan',
+  'demo-share',
 ] as const;
 
 export interface BundleMarkerLeak {
@@ -55,6 +57,30 @@ export function resolveDebugFlag(
   return command === 'serve' || mode === 'demo' || env.TSUBASA_DEBUG === '1';
 }
 
+function resolveSrcSpecifier(
+  cleanSource: string,
+  importer: string | undefined,
+  rootDir: string,
+): string | null {
+  const srcDir = path.resolve(rootDir, './src');
+  if (cleanSource.startsWith('@/')) {
+    return path.resolve(srcDir, cleanSource.slice(2));
+  }
+  if (cleanSource.startsWith('/src/')) {
+    return path.resolve(srcDir, cleanSource.slice('/src/'.length));
+  }
+  if (cleanSource.startsWith('.')) {
+    if (!importer) return null;
+    const cleanImporter = importer.split(/[?#]/, 1)[0];
+    if (!cleanImporter) return null;
+    return path.resolve(path.dirname(cleanImporter), cleanSource);
+  }
+  if (path.isAbsolute(cleanSource)) {
+    return path.resolve(cleanSource);
+  }
+  return null;
+}
+
 export function resolveDemoAppEntry(
   source: string,
   importer?: string,
@@ -64,19 +90,8 @@ export function resolveDemoAppEntry(
   if (!cleanSource.toLowerCase().includes('lazyapp')) return null;
 
   const srcDir = path.resolve(rootDir, './src');
-  let resolved: string;
-  if (cleanSource.startsWith('@/')) {
-    resolved = path.resolve(srcDir, cleanSource.slice(2));
-  } else if (cleanSource.startsWith('/src/')) {
-    resolved = path.resolve(srcDir, cleanSource.slice('/src/'.length));
-  } else if (cleanSource.startsWith('.')) {
-    if (!importer) return null;
-    resolved = path.resolve(path.dirname(importer), cleanSource);
-  } else if (path.isAbsolute(cleanSource)) {
-    resolved = path.resolve(cleanSource);
-  } else {
-    return null;
-  }
+  const resolved = resolveSrcSpecifier(cleanSource, importer, rootDir);
+  if (!resolved) return null;
 
   const targetBase = normalizePathForCompare(path.resolve(srcDir, './client/shell/lazyApp'));
   const normalizedResolved = normalizePathForCompare(resolved);
@@ -111,19 +126,8 @@ export function resolveDemoModuleImport(
   const srcDir = path.resolve(rootDir, './src');
   const demoDir = path.resolve(srcDir, './client/demo');
 
-  let resolved: string;
-  if (cleanSource.startsWith('@/')) {
-    resolved = path.resolve(srcDir, cleanSource.slice(2));
-  } else if (cleanSource.startsWith('/src/')) {
-    resolved = path.resolve(srcDir, cleanSource.slice('/src/'.length));
-  } else if (cleanSource.startsWith('.')) {
-    if (!importer) return null;
-    resolved = path.resolve(path.dirname(importer), cleanSource);
-  } else if (path.isAbsolute(cleanSource)) {
-    resolved = path.resolve(cleanSource);
-  } else {
-    return null;
-  }
+  const resolved = resolveSrcSpecifier(cleanSource, importer, rootDir);
+  if (!resolved) return null;
 
   const normalizedDemoDir = normalizePathForCompare(demoDir);
   const normalizedResolved = normalizePathForCompare(resolved);
