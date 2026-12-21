@@ -26,7 +26,9 @@ import {
   CHROME_SOURCE_FILES,
   collectDirectoryDigests,
   compareDemoDirectories,
+  main as runSyncDemoMain,
   parseSyncDemoArgs,
+  replaceInPlace,
   runSyncDemoCheck,
   syncBuiltDemoDir,
   warnOnBackdropDrift,
@@ -1208,6 +1210,84 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
     });
     assert.equal(driftResult, null);
     assert.deepEqual(warnings, []);
+  });
+
+  it('detects symlink cycles and wraps broken symlink stat errors with path context', () => {
+    const cycleDir = allocTempDir('tsubasa-sync-cycle-');
+    const loopLink = path.join(cycleDir, 'loop');
+    try {
+      fs.writeFileSync(path.join(cycleDir, 'index.html'), 'demo', 'utf8');
+      fs.symlinkSync(cycleDir, loopLink, 'junction');
+      assert.throws(() => collectDirectoryDigests(cycleDir), /Symlink cycle detected/i);
+    } finally {
+      if (fs.existsSync(loopLink) || fs.lstatSync(loopLink, { throwIfNoEntry: false })) {
+        fs.unlinkSync(loopLink);
+      }
+    }
+
+    const brokenDir = allocTempDir('tsubasa-sync-broken-link-');
+    const missingTarget = path.join(allocTempDir('tsubasa-sync-missing-target-'), 'gone');
+    const brokenLink = path.join(brokenDir, 'dangling');
+    try {
+      fs.writeFileSync(path.join(brokenDir, 'index.html'), 'demo', 'utf8');
+      fs.symlinkSync(missingTarget, brokenLink, 'junction');
+      assert.throws(
+        () => collectDirectoryDigests(brokenDir),
+        (err: unknown) =>
+          err instanceof Error &&
+          err.message.includes('Failed to stat symlink') &&
+          err.message.includes(brokenLink)
+      );
+    } finally {
+      if (fs.lstatSync(brokenLink, { throwIfNoEntry: false })) {
+        fs.unlinkSync(brokenLink);
+      }
+    }
+  });
+
+  it('replaces in place by copying before pruning stale entries and preserving destination on copy error', () => {
+    const workDir = allocTempDir('tsubasa-sync-inplace-');
+    const sourceDir = path.join(workDir, 'src');
+    const destDir = path.join(workDir, 'dest');
+
+    writeTree(destDir, {
+      'index.html': 'old-index',
+      'stale-top.txt': 'remove-me',
+      'assets/keep.js': 'old-keep',
+      'assets/stale-nested.js': 'remove-nested',
+      'old-dir/file.txt': 'remove-dir',
+    });
+    writeTree(sourceDir, {
+      'index.html': 'new-index',
+      'assets/keep.js': 'new-keep',
+      'assets/added.js': 'added',
+    });
+
+    replaceInPlace(sourceDir, destDir);
+    assert.deepEqual(snapshotTreeState(destDir), [
+      ['assets/', 'dir'],
+      ['assets/added.js', 'added'],
+      ['assets/keep.js', 'new-keep'],
+      ['index.html', 'new-index'],
+    ]);
+
+    const snapshotBeforeError = snapshotTreeState(destDir);
+    const missingSource = path.join(workDir, 'does-not-exist');
+    assert.throws(() => replaceInPlace(missingSource, destDir));
+    assert.deepEqual(snapshotTreeState(destDir), snapshotBeforeError);
+  });
+
+  it('logs buildResult.error.message and returns 1 when sync-demo build spawn errors', () => {
+    const errors: string[] = [];
+    const exitCode = runSyncDemoMain([], {
+      spawnSync: () => ({
+        status: null,
+        error: new Error('ENOENT: npm.cmd not found'),
+      }),
+      error: (message: string) => errors.push(message),
+    });
+    assert.equal(exitCode, 1);
+    assert.deepEqual(errors, ['ENOENT: npm.cmd not found']);
   });
 });
 

@@ -82,27 +82,51 @@ export function collectDirectoryDigests(dirPath) {
   }
 
   const digests = new Map();
+  const visitedDirs = new Set();
+
+  const resolveRealDirKey = (absDir) => {
+    const realDir = fs.realpathSync(absDir);
+    const normalized = path.normalize(realDir);
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  };
 
   const walk = (absDir, relDir) => {
-    const entries = fs.readdirSync(absDir, { withFileTypes: true });
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const realDirKey = resolveRealDirKey(absDir);
+    if (visitedDirs.has(realDirKey)) {
+      throw new Error(`Symlink cycle detected at directory: ${absDir}`);
+    }
+    visitedDirs.add(realDirKey);
+    try {
+      const entries = fs.readdirSync(absDir, { withFileTypes: true });
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    for (const entry of entries) {
-      const absPath = path.join(absDir, entry.name);
-      const relPath = relDir ? path.posix.join(relDir, entry.name) : entry.name;
+      for (const entry of entries) {
+        const absPath = path.join(absDir, entry.name);
+        const relPath = relDir ? path.posix.join(relDir, entry.name) : entry.name;
 
-      if (entry.isDirectory()) {
-        walk(absPath, relPath);
-      } else if (entry.isFile()) {
-        digests.set(relPath, hashFileSha256(absPath));
-      } else if (entry.isSymbolicLink()) {
-        const targetStat = fs.statSync(absPath);
-        if (targetStat.isDirectory()) {
+        if (entry.isDirectory()) {
           walk(absPath, relPath);
-        } else if (targetStat.isFile()) {
+        } else if (entry.isFile()) {
           digests.set(relPath, hashFileSha256(absPath));
+        } else if (entry.isSymbolicLink()) {
+          let targetStat;
+          try {
+            targetStat = fs.statSync(absPath);
+          } catch (err) {
+            throw new Error(
+              `Failed to stat symlink ${absPath}: ${err instanceof Error ? err.message : String(err)}`,
+              { cause: err }
+            );
+          }
+          if (targetStat.isDirectory()) {
+            walk(absPath, relPath);
+          } else if (targetStat.isFile()) {
+            digests.set(relPath, hashFileSha256(absPath));
+          }
         }
       }
+    } finally {
+      visitedDirs.delete(realDirKey);
     }
   };
 
@@ -229,12 +253,27 @@ function isDirLockError(err) {
   );
 }
 
-function replaceInPlace(sourceDir, destinationDir) {
-  fs.mkdirSync(destinationDir, { recursive: true });
-  for (const entry of fs.readdirSync(destinationDir)) {
-    fs.rmSync(path.join(destinationDir, entry), RM_OPTIONS);
+function removeStaleEntries(sourceDir, destinationDir) {
+  const sourceNames = new Set(fs.readdirSync(sourceDir));
+  for (const entry of fs.readdirSync(destinationDir, { withFileTypes: true })) {
+    const destPath = path.join(destinationDir, entry.name);
+    if (!sourceNames.has(entry.name)) {
+      fs.rmSync(destPath, RM_OPTIONS);
+      continue;
+    }
+    if (entry.isDirectory()) {
+      const sourcePath = path.join(sourceDir, entry.name);
+      if (fs.lstatSync(sourcePath).isDirectory()) {
+        removeStaleEntries(sourcePath, destPath);
+      }
+    }
   }
+}
+
+export function replaceInPlace(sourceDir, destinationDir) {
+  fs.mkdirSync(destinationDir, { recursive: true });
   fs.cpSync(sourceDir, destinationDir, { recursive: true, force: true });
+  removeStaleEntries(sourceDir, destinationDir);
 }
 
 export function syncBuiltDemoDir(sourceDir = distDemoDir, targetDir = targetDemoDir) {
@@ -352,7 +391,7 @@ export function warnOnBackdropDrift(options = {}) {
   return warningText;
 }
 
-export function main(argv = process.argv.slice(2)) {
+export function main(argv = process.argv.slice(2), options = {}) {
   const { check } = parseSyncDemoArgs(argv);
 
   if (check) {
@@ -371,11 +410,18 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  const buildResult = spawnSync(npmCmd, ['run', 'build:demo'], {
+  const spawnImpl = options.spawnSync ?? spawnSync;
+  const logError = options.error ?? ((message) => console.error(message));
+  const buildResult = spawnImpl(npmCmd, ['run', 'build:demo'], {
     cwd: rootDir,
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });
+
+  if (buildResult.error) {
+    logError(buildResult.error.message);
+    return 1;
+  }
 
   if (buildResult.status !== 0) {
     return buildResult.status ?? 1;
