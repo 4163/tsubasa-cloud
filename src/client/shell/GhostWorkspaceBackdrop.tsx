@@ -627,7 +627,6 @@ const styles = stylex.create({
     flex: 1,
     minWidth: 0,
     overflow: 'hidden',
-    textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     color: colors.dimText,
     fontFamily: typography.fontFamilyBody,
