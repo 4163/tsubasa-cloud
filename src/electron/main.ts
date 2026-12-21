@@ -165,9 +165,10 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
   const rim = createRimmedWindow({
     windowOptions: {
       width: 1280 + RIM_INSET_PX * 2,
-      height: 800 + RIM_INSET_PX * 2,
+      height: 720 + RIM_INSET_PX * 2,
       minWidth: 640 + RIM_INSET_PX * 2,
       minHeight: 480 + RIM_INSET_PX * 2,
+      useContentSize: true,
       show: false,
       title: APP_NAME,
       ...(useEmbeddedExeIcon ? {} : { icon: APP_ICON_PATH }),

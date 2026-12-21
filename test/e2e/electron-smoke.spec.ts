@@ -451,6 +451,13 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
       await waitForWorkspaceIdle(mainPage, { errorGuard: mainGuard });
 
+      const initialViewport = await mainPage.evaluate(() => ({
+        width: window.innerWidth,
+        height: window.innerHeight,
+      }));
+      expect(initialViewport.width).toBeGreaterThan(0);
+      expect(initialViewport.width * 9).toBe(initialViewport.height * 16);
+
       const bridgeInfo = await mainPage.evaluate(() => ({
         isElectron: window.tsubasaDesktop?.isElectron,
         hasSetTitle: typeof window.tsubasaDesktop?.setTitle === 'function',
