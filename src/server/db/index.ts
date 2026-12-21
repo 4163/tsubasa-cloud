@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { computeDbFingerprint, resolveDbPath } from '../paths.js';
+import { normalizeVirtualPath } from '../virtualPath.js';
 
 export const dbPath = resolveDbPath();
 export const dbFingerprint = computeDbFingerprint(dbPath);
@@ -15,19 +16,27 @@ if (dbPath !== ':memory:') {
 
 export const sqlite = new Database(dbPath);
 
-// Performance pragmas for zero-latency local operations
 sqlite.pragma('busy_timeout = 5000');
-sqlite.pragma('journal_mode = WAL');
+export const journalMode = String(sqlite.pragma('journal_mode = WAL', { simple: true }) ?? 'wal');
 sqlite.pragma('synchronous = NORMAL');
-sqlite.pragma('cache_size = -64000'); // 64 MB
+sqlite.pragma('cache_size = -64000');
 sqlite.pragma('temp_store = MEMORY');
-sqlite.pragma('mmap_size = 268435456'); // 256 MB
+sqlite.pragma('mmap_size = 268435456');
 sqlite.pragma('foreign_keys = ON');
 sqlite.pragma('wal_autocheckpoint = 2000');
 sqlite.pragma('journal_size_limit = 67108864');
 
 export const db = drizzle(sqlite, { schema });
 export type DatabaseInstance = typeof db;
+
+export function openReadOnlySnapshot(): Database.Database | null {
+  if (dbPath === ':memory:') {
+    return null;
+  }
+  const snapshot = new Database(dbPath, { readonly: true });
+  snapshot.pragma('busy_timeout = 5000');
+  return snapshot;
+}
 
 let globalPoolRevisionEpoch = Date.now() * 1000 + crypto.randomInt(1000);
 const poolRevisions = new Map<number, number>();
@@ -46,6 +55,15 @@ export function bumpPoolRevision(poolId?: number): number {
   return globalPoolRevisionEpoch + next;
 }
 
+export function getPoolRevisionsSnapshot(): Record<number, number> {
+  return Object.fromEntries(poolRevisions);
+}
+
+export function resetPoolRevisionsForTests(): void {
+  poolRevisions.clear();
+  globalPoolRevisionEpoch += 1;
+}
+
 export function chunkArray<T>(items: readonly T[], chunkSize = 400): T[][] {
   if (chunkSize <= 0 || !Number.isInteger(chunkSize)) {
     throw new RangeError(`chunkSize must be a positive integer, got ${chunkSize}`);
@@ -61,7 +79,8 @@ export function chunkArray<T>(items: readonly T[], chunkSize = 400): T[][] {
 }
 
 export function buildDirectoryPrefixBounds(dirPath: string): { lower: string; upper: string } {
-  const cleanDir = dirPath.replace(/\/+$/, '');
+  const normalized = normalizeVirtualPath(dirPath);
+  const cleanDir = normalized === '/' ? '' : normalized.replace(/\/+$/, '');
   if (!cleanDir) {
     return { lower: '/', upper: '0' };
   }
@@ -75,6 +94,10 @@ function prepareRenameStatements() {
     updateAccountIdAndEmail: sqlite.prepare('UPDATE accounts SET id = ?, email = ? WHERE id = ?'),
     deleteAccountById: sqlite.prepare('DELETE FROM accounts WHERE id = ?'),
     updateFilesAccount: sqlite.prepare('UPDATE files SET account_id = ? WHERE account_id = ?'),
+    updateDriveFolderPathsAccount: sqlite.prepare(
+      'UPDATE OR IGNORE drive_folder_paths SET account_id = ? WHERE account_id = ?'
+    ),
+    deleteMergedDriveFolderPaths: sqlite.prepare('DELETE FROM drive_folder_paths WHERE account_id = ?'),
     updateTransferLogsAccount: sqlite.prepare('UPDATE transfer_logs SET account_id = ? WHERE account_id = ?'),
     updateShareLinksAccount: sqlite.prepare('UPDATE share_links SET account_id = ? WHERE account_id = ?'),
     deleteConflictingShareLinks: sqlite.prepare(
@@ -89,6 +112,11 @@ function prepareRenameStatements() {
     ),
     updatePendingDriveSyncAccount: sqlite.prepare('UPDATE pending_drive_sync SET account_id = ? WHERE account_id = ?'),
     updateDriveOutboxAccount: sqlite.prepare('UPDATE drive_outbox SET account_id = ? WHERE account_id = ?'),
+    updateReplacementTargetAccount: sqlite.prepare(`
+      UPDATE drive_outbox SET payload_json = json_set(payload_json, '$.conditionalTrash.accountId', ?)
+      WHERE op_type = 'file_rename'
+        AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conditionalTrash.accountId') END = ?
+    `),
     updateTransferJobsAccount: sqlite.prepare('UPDATE transfer_jobs SET account_id = ? WHERE account_id = ?'),
     updateTransferJobItemsSourceAccount: sqlite.prepare(
       'UPDATE transfer_job_items SET source_account_id = ? WHERE source_account_id = ?'
@@ -122,6 +150,18 @@ function prepareRenameStatements() {
              AND target.drive_file_id = pending_drive_sync.drive_file_id
          )`
     ),
+    hasAnyChildRowsForAccount: sqlite.prepare(
+      `SELECT 1 WHERE
+         EXISTS (SELECT 1 FROM files WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM drive_folder_paths WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_logs WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM share_links WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM pending_drive_sync WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM drive_outbox WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_jobs WHERE account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_job_items WHERE source_account_id = ? OR target_account_id = ?) OR
+         EXISTS (SELECT 1 FROM transfer_job_shares WHERE source_account_id = ? OR target_account_id = ?)`
+    ),
   };
 }
 
@@ -140,10 +180,13 @@ function reassignAccountRows(stmts: RenameStatements, oldId: string, targetId: s
   stmts.deleteConflictingPendingDriveSync.run(oldId, targetId);
   stmts.deleteConflictingTransferJobShares.run(oldId, targetId);
   const filesRes = stmts.updateFilesAccount.run(targetId, oldId);
+  stmts.updateDriveFolderPathsAccount.run(targetId, oldId);
+  stmts.deleteMergedDriveFolderPaths.run(oldId);
   stmts.updateTransferLogsAccount.run(targetId, oldId);
   stmts.updateShareLinksAccount.run(targetId, oldId);
   stmts.updatePendingDriveSyncAccount.run(targetId, oldId);
   stmts.updateDriveOutboxAccount.run(targetId, oldId);
+  stmts.updateReplacementTargetAccount.run(targetId, oldId);
   stmts.updateTransferJobsAccount.run(targetId, oldId);
   stmts.updateTransferJobItemsSourceAccount.run(targetId, oldId);
   stmts.updateTransferJobItemsTargetAccount.run(targetId, oldId);
@@ -152,8 +195,16 @@ function reassignAccountRows(stmts: RenameStatements, oldId: string, targetId: s
   return filesRes.changes;
 }
 
-export function renameAccountInDb(oldId: string, newId: string): void {
-  if (!oldId || !newId || oldId === newId) {
+export interface RenameAccountOptions {
+  newEmail?: string;
+}
+
+export function renameAccountInDb(
+  oldId: string,
+  newId: string,
+  options?: RenameAccountOptions
+): void {
+  if (!oldId || !newId || !oldId.trim() || !newId.trim() || oldId === newId) {
     return;
   }
 
@@ -165,21 +216,54 @@ export function renameAccountInDb(oldId: string, newId: string): void {
 
     const existingWithOld = stmts.getAccountById.get(oldId) as { id: string; email: string } | undefined;
     const existingWithNewId = stmts.getAccountById.get(newId) as { id: string; email: string } | undefined;
-    const existingWithNewEmail = stmts.getAccountByEmailExcludingId.get(newId, oldId) as
+
+    const explicitEmail = options?.newEmail?.trim();
+    const nextEmail =
+      explicitEmail && explicitEmail.length > 0
+        ? explicitEmail
+        : existingWithOld
+          ? newId.includes('@')
+            ? newId
+            : existingWithOld.email
+          : newId;
+
+    const existingWithNewEmail = stmts.getAccountByEmailExcludingId.get(nextEmail, oldId) as
       | { id: string; email: string }
       | undefined;
 
     if (existingWithOld) {
       if (existingWithNewId || existingWithNewEmail) {
-        const targetId = existingWithNewId?.id ?? existingWithNewEmail?.id ?? newId;
+        const targetId = existingWithNewId?.id ?? existingWithNewEmail!.id;
         filesChanged = reassignAccountRows(stmts, oldId, targetId);
         stmts.deleteAccountById.run(oldId);
       } else {
-        stmts.updateAccountIdAndEmail.run(newId, newId, oldId);
+        stmts.updateAccountIdAndEmail.run(newId, nextEmail, oldId);
         filesChanged = reassignAccountRows(stmts, oldId, newId);
       }
     } else {
-      filesChanged = reassignAccountRows(stmts, oldId, newId);
+      const targetAccount = existingWithNewId ?? existingWithNewEmail;
+      if (targetAccount) {
+        filesChanged = reassignAccountRows(stmts, oldId, targetAccount.id);
+      } else {
+        const hasChildRows = stmts.hasAnyChildRowsForAccount.get(
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId,
+          oldId
+        );
+        if (hasChildRows) {
+          throw new Error(
+            `Cannot reassign account rows from "${oldId}" to missing target account "${newId}"`
+          );
+        }
+      }
     }
   }).immediate();
 
@@ -187,5 +271,4 @@ export function renameAccountInDb(oldId: string, newId: string): void {
     bumpPoolRevision();
   }
 }
-
 

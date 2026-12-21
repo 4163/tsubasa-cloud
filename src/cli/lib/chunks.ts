@@ -1,7 +1,14 @@
-export const CHUNK_ALIGNMENT_BYTES = 256 * 1024;
-export const DEFAULT_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
-export const MAX_IN_FLIGHT_RAM_BYTES = 32 * 1024 * 1024;
-export const SMALL_UPLOAD_FAST_PATH_BYTES = 5 * 1024 * 1024;
+import {
+  CHUNK_ALIGNMENT_BYTES,
+  DEFAULT_CHUNK_SIZE_BYTES,
+  MAX_IN_FLIGHT_RAM_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+} from '../../shared/storageLimits.js';
+
+export {
+  DEFAULT_CHUNK_SIZE_BYTES,
+  SMALL_UPLOAD_FAST_PATH_BYTES,
+};
 
 export function validateTransferMemoryBudget(
   chunkSizeBytes: number,
@@ -44,6 +51,13 @@ export function validateTransferMemoryBudget(
 
 export function buildContentRangeHeader(start: number, end: number, totalBytes: number): string {
   return `bytes ${start}-${end}/${totalBytes}`;
+}
+
+export function toZeroCopyUint8ArrayView(buf: Buffer): Uint8Array<ArrayBuffer> {
+  if (buf.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  return new Uint8Array(buf);
 }
 
 const HEX_32_REGEX = /^[0-9a-f]{32}$/i;

@@ -1,12 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-
-type DesktopThemeChoice = 'auto' | 'light' | 'dark';
-
-interface DesktopAuthCompletedPayload {
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
-}
+import type { DesktopAuthCompletedPayload, DesktopThemeChoice } from '../shared/desktop.js';
 
 contextBridge.exposeInMainWorld('tsubasaDesktop', {
   isElectron: true as const,

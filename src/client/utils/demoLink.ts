@@ -11,7 +11,6 @@ export function getDemoExternalUrl(): string {
       try {
         return new URL('./', window.location.href).href;
       } catch {
-        // Fall back to canonical production demo URL.
       }
     }
   }

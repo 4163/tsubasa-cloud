@@ -1,7 +1,4 @@
-// Static trimmed snapshot of Hocchan Union archive (directories_g.json).
-// Never fetched at runtime; every file size is strictly below the 14.5 GB ceiling.
-
-export interface HocchanSnapshotFile {
+interface HocchanSnapshotFile {
   readonly accountIndex: 6 | 7 | 8;
   readonly virtualPath: string;
   readonly name: string;

@@ -1,22 +1,22 @@
-import type { AccountStorageSummary, EmptyShareAccount } from '../../server/storage/quota.js';
+import type { AccountStorageSummary, EmptyShareAccount } from '../../shared/domainTypes.js';
 import type { AccountTransferStats, StorageOverview } from '../types.js';
 import type {
   DemoAccountRecord,
   DemoFileRecord,
   DemoPoolRecord,
   DemoTransferLogRecord,
-} from './db.js';
+} from './schema.js';
 
 import {
   SAFETY_BUFFER_BYTES,
   MAX_SINGLE_FILE_BYTES,
   DAILY_UPLOAD_LIMIT_BYTES,
+  ROLLING_WINDOW_MS,
 } from '../../shared/storageLimits.js';
 
-export { SAFETY_BUFFER_BYTES, MAX_SINGLE_FILE_BYTES, DAILY_UPLOAD_LIMIT_BYTES };
+export { MAX_SINGLE_FILE_BYTES };
 
-export const DEFAULT_ACCOUNT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024; // 15 GB
-export const ROLLING_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_ACCOUNT_QUOTA_BYTES = 15 * 1024 * 1024 * 1024;
 
 export function calculateUsableLimit(quotaLimitBytes: number): number {
   return Math.max(0, quotaLimitBytes - SAFETY_BUFFER_BYTES);
@@ -100,7 +100,7 @@ export function computeTransferStatsByAccount(
   const downloadsByAccount = new Map<string, number>();
 
   for (const log of transferLogs) {
-    if (!wanted.has(log.accountId) || log.timestamp < windowStart) continue;
+    if (!wanted.has(log.accountId) || log.timestamp <= windowStart) continue;
 
     if (log.transferType === 'download') {
       downloadsByAccount.set(
@@ -171,7 +171,6 @@ export function buildPooledStorageOverview(
   transferLogs: DemoTransferLogRecord[],
   nowMs = Date.now()
 ): StorageOverview & { poolId: number; accounts: AccountStorageSummary[] } {
-  // Match server behavior: only hydrated (authorized) accounts appear in storage overview.
   const poolAccounts = allAccounts
     .filter((acc) => acc.poolId === poolId && acc.authorized)
     .sort((a, b) => a.email.localeCompare(b.email));

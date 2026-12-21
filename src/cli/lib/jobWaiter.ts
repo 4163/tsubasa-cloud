@@ -1,5 +1,5 @@
 import type { CliContext } from '../context.js';
-import { CliError, EXIT_CODES, type ExitCode } from './errors.js';
+import { CliError, EXIT_CODES, mapErrorCodeToExitCode, type ExitCode } from './errors.js';
 import {
   formatBytes,
   formatStderrEvent,
@@ -31,6 +31,7 @@ export interface FailedJobItemEntry {
   targetAccountId: string | null;
   sizeBytes: number;
   lastError: string | null;
+  errorCode?: string | null;
 }
 
 export interface RedactedFailedJobItemEntry extends FailedJobItemEntry {
@@ -93,6 +94,7 @@ export interface TerminalJobCheckInput {
   transferredBytes: number;
   pauseReason?: string | null;
   lastError?: string | null;
+  errorCode?: string | null;
   targetAccountSummary?: TargetAccountSummaryEntry[];
   failedItems?: FailedJobItemEntry[];
   failedItemsTotal?: number;
@@ -137,8 +139,7 @@ export function redactFailedItems(
 }
 
 export function renderTargetAccountSummaryTable(
-  entries: readonly RedactedTargetAccountSummaryEntry[],
-  showEmails: boolean
+  entries: readonly RedactedTargetAccountSummaryEntry[]
 ): string {
   if (entries.length === 0) return '';
   return renderTable(
@@ -148,7 +149,7 @@ export function renderTargetAccountSummaryTable(
       {
         key: 'accountId',
         header: 'TARGET ACCOUNT',
-        format: (r) => (r.accountId ? (showEmails ? r.accountId : r.accountId) : '-'),
+        format: (r) => r.accountId ?? '-',
       },
       {
         key: 'completedItems',
@@ -189,7 +190,7 @@ export function renderFailedItemsTable(
   return table;
 }
 
-export function emitLocalRunNotice(ctx: CliContext, label: string): void {
+function emitLocalRunNotice(ctx: CliContext, label: string): void {
   if (ctx.transport.mode !== 'local' || ctx.flags.quiet || ctx.flags.json) {
     return;
   }
@@ -268,9 +269,52 @@ export async function pollJobUntilTerminal(
   return detail;
 }
 
-function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitCode: ExitCode } {
-  const errText = `${input.lastError ?? ''} ${(input.failedItems ?? []).map((f) => f.lastError ?? '').join(' ')}`.toLowerCase();
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
+function stripPathsFromErrorText(
+  text: string,
+  knownPaths: readonly string[]
+): string {
+  let cleaned = text;
+  for (const candidate of knownPaths) {
+    if (candidate.length === 0) continue;
+    cleaned = cleaned.replace(new RegExp(escapeRegExp(candidate), 'gi'), ' ');
+  }
+  cleaned = cleaned.replace(/(^|[\s'"(])(?:[A-Za-z]:)?(?:\/|\\)[^\s'",;:()]+/g, '$1 ');
+  return cleaned;
+}
+
+const STRUCTURED_CODE_PATTERNS: ReadonlyArray<{
+  pattern: RegExp;
+  code: string;
+  exitCode: ExitCode;
+}> = [
+  { pattern: /\bPATH_TOO_LONG\b/, code: 'PATH_TOO_LONG', exitCode: EXIT_CODES.USAGE },
+  {
+    pattern: /\b(?:TRANSFER_QUOTA_EXCEEDED|DAILY_TRANSFER_CAP)\b/,
+    code: 'TRANSFER_QUOTA_EXCEEDED',
+    exitCode: EXIT_CODES.QUOTA,
+  },
+  {
+    pattern: /\b(?:QUOTA_EXCEEDED|INSUFFICIENT_STORAGE|EXCEEDS_CEILING|STORAGE_QUOTA_EXCEEDED)\b/,
+    code: 'QUOTA_EXCEEDED',
+    exitCode: EXIT_CODES.QUOTA,
+  },
+  {
+    pattern: /\b(?:MOVE_CONFLICT|ITEM_EXISTS|LOCAL_FILE_CHANGED|EVACUATION_IN_PROGRESS|CONFLICT)\b/,
+    code: 'CONFLICT',
+    exitCode: EXIT_CODES.CONFLICT,
+  },
+  {
+    pattern: /\b(?:AUTH_ERROR|UPSTREAM_ERROR|UNAUTHORIZED|INVALID_GRANT|RATE_LIMIT_EXCEEDED|USER_RATE_LIMIT_EXCEEDED)\b/,
+    code: 'UPSTREAM_ERROR',
+    exitCode: EXIT_CODES.AUTH_UPSTREAM,
+  },
+];
+
+export function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitCode: ExitCode } {
   if (input.status === 'paused') {
     if (input.pauseReason === 'DAILY_TRANSFER_CAP') {
       return { code: 'TRANSFER_QUOTA_EXCEEDED', exitCode: EXIT_CODES.QUOTA };
@@ -282,8 +326,37 @@ function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitC
     return { code: 'CONFLICT', exitCode: EXIT_CODES.CONFLICT };
   }
 
+  const explicitCode =
+    input.errorCode?.trim() ||
+    (input.failedItems ?? []).find((f) => typeof f.errorCode === 'string' && f.errorCode.trim().length > 0)
+      ?.errorCode?.trim();
+  if (explicitCode) {
+    const normalized = explicitCode.toUpperCase();
+    return { code: normalized, exitCode: mapErrorCodeToExitCode(normalized) };
+  }
+
+  const knownPaths: string[] = [];
+  for (const item of input.failedItems ?? []) {
+    if (item.virtualPath) knownPaths.push(item.virtualPath);
+    if (item.fileName) knownPaths.push(item.fileName);
+  }
+  knownPaths.sort((a, b) => b.length - a.length);
+
+  const rawJoined = [
+    input.lastError ?? '',
+    ...(input.failedItems ?? []).map((f) => f.lastError ?? ''),
+  ].join(' ');
+  const sanitized = stripPathsFromErrorText(rawJoined, knownPaths);
+
+  for (const rule of STRUCTURED_CODE_PATTERNS) {
+    if (rule.pattern.test(sanitized)) {
+      return { code: rule.code, exitCode: rule.exitCode };
+    }
+  }
+
+  const errText = sanitized.toLowerCase();
+
   if (
-    errText.includes('path_too_long') ||
     errText.includes('124 bytes') ||
     errText.includes('appproperties') ||
     errText.includes('exceeds 104')
@@ -296,21 +369,30 @@ function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitC
     errText.includes('exceeds ceiling') ||
     errText.includes('headroom') ||
     errText.includes('daily upload') ||
-    errText.includes('quota')
+    errText.includes('daily transfer') ||
+    errText.includes('storage quota') ||
+    errText.includes('quota exceeded') ||
+    errText.includes('storagequotaexceeded')
   ) {
     return { code: 'QUOTA_EXCEEDED', exitCode: EXIT_CODES.QUOTA };
   }
 
-  if (errText.includes('conflict') || errText.includes('already exists')) {
+  if (/\bconflict\b/.test(errText) || errText.includes('already exists')) {
     return { code: 'CONFLICT', exitCode: EXIT_CODES.CONFLICT };
   }
 
   if (
-    errText.includes('google') ||
-    errText.includes('drive') ||
+    errText.includes('google drive api') ||
+    errText.includes('google api') ||
+    errText.includes('googleapis') ||
+    errText.includes('drive api') ||
     errText.includes('oauth') ||
+    errText.includes('invalid_grant') ||
     errText.includes('unauthorized') ||
-    errText.includes('rate limit')
+    errText.includes('rate limit') ||
+    errText.includes('ratelimitexceeded') ||
+    errText.includes('userratelimitexceeded') ||
+    /\bhttp\s+(?:401|403|502|503|504)\b/.test(errText)
   ) {
     return { code: 'UPSTREAM_ERROR', exitCode: EXIT_CODES.AUTH_UPSTREAM };
   }
@@ -318,12 +400,8 @@ function classifyJobFailure(input: TerminalJobCheckInput): { code: string; exitC
   return { code: 'RUNTIME_ERROR', exitCode: EXIT_CODES.RUNTIME };
 }
 
-export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void {
-  const hasFailure =
-    input.status === 'failed' ||
-    input.status === 'cancelled' ||
-    input.status === 'paused' ||
-    input.failedItemsCount > 0;
+function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void {
+  const hasFailure = input.status !== 'completed' || input.failedItemsCount > 0;
 
   if (!hasFailure) {
     return;
@@ -343,7 +421,7 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
   if (!ctx.flags.json && !ctx.flags.quiet) {
     if (redactedTargets.length > 0) {
       ctx.stderr.write(
-        `\nTarget Accounts:\n${renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails)}\n`
+        `\nTarget Accounts:\n${renderTargetAccountSummaryTable(redactedTargets)}\n`
       );
     }
     if (redactedFailures.length > 0) {
@@ -397,4 +475,245 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
     },
     hint,
   });
+}
+
+export interface InlineJobResultLike {
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems?: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason?: string | null;
+  lastError?: string | null;
+  errorCode?: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItemDetails?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
+}
+
+export interface InlineJobFallback {
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItemsCount: number;
+  skippedItems?: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason?: string | null;
+  lastError?: string | null;
+  errorCode?: string | null;
+  targetAccountSummary?: TargetAccountSummaryEntry[];
+  failedItems?: FailedJobItemEntry[];
+  failedItemsTotal?: number;
+}
+
+export function buildInlineJobFallback(res: InlineJobResultLike): InlineJobFallback {
+  return {
+    status: res.status,
+    totalItems: res.totalItems,
+    completedItems: res.completedItems,
+    failedItemsCount: res.failedItems,
+    skippedItems: res.skippedItems,
+    totalBytes: res.totalBytes,
+    transferredBytes: res.transferredBytes,
+    pauseReason: res.pauseReason ?? null,
+    lastError: res.lastError ?? null,
+    errorCode: res.errorCode,
+    targetAccountSummary: res.targetAccountSummary,
+    failedItems: res.failedItemDetails,
+    failedItemsTotal: res.failedItemsTotal ?? res.failedItems,
+  };
+}
+
+export interface ResolvedJobOutcome {
+  jobId: string | null;
+  kind: string;
+  status: string;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+  pauseReason: string | null;
+  lastError: string | null;
+  detail: JobDetailResponse | null;
+  targetAccountSummary: RedactedTargetAccountSummaryEntry[];
+}
+
+export interface RunAndWaitJobOptions<TStart> {
+  localNoticeLabel?: string;
+  wait: boolean;
+  start: (waitInPlace: boolean) => Promise<TStart>;
+  getJobId: (startResult: TStart) => string | null;
+  kind: string | ((startResult: TStart, detail: JobDetailResponse | null) => string);
+  eventName: string;
+  labelPrefix: string | ((startResult: TStart) => string);
+  pollIntervalMs?: number;
+  queryString?: string;
+  getInlineFallback?: (startResult: TStart) => InlineJobFallback;
+  isDetached?: (startResult: TStart) => boolean;
+  extraDetails?:
+    | Record<string, unknown>
+    | ((startResult: TStart, detail: JobDetailResponse | null) => Record<string, unknown>);
+}
+
+export type RunAndWaitJobResult<TStart> =
+  | { detached: true; startResult: TStart }
+  | { detached: false; startResult: TStart; outcome: ResolvedJobOutcome };
+
+export async function runAndWaitJob<TStart>(
+  ctx: CliContext,
+  options: RunAndWaitJobOptions<TStart>
+): Promise<RunAndWaitJobResult<TStart>> {
+  const waitInPlace = ctx.transport.mode === 'local';
+  if (waitInPlace && options.localNoticeLabel) {
+    emitLocalRunNotice(ctx, options.localNoticeLabel);
+  }
+
+  const startResult = await options.start(waitInPlace);
+  const detached = options.isDetached ? options.isDetached(startResult) : !options.wait;
+  if (detached) {
+    return { detached: true, startResult };
+  }
+
+  const jobId = options.getJobId(startResult);
+  let detail: JobDetailResponse | null = null;
+  let status = 'failed';
+  let totalItems = 0;
+  let completedItems = 0;
+  let failedItemsCount = 0;
+  let skippedItems = 0;
+  let totalBytes = 0;
+  let transferredBytes = 0;
+  let pauseReason: string | null = null;
+  let lastError: string | null = null;
+  let errorCode: string | null | undefined;
+  let targetAccountSummary: TargetAccountSummaryEntry[] | undefined;
+  let failedItems: FailedJobItemEntry[] | undefined;
+  let failedItemsTotal = 0;
+
+  if (!waitInPlace && jobId) {
+    const labelPrefix =
+      typeof options.labelPrefix === 'function'
+        ? options.labelPrefix(startResult)
+        : options.labelPrefix;
+    detail = await pollJobUntilTerminal(ctx, jobId, {
+      eventName: options.eventName,
+      labelPrefix,
+      pollIntervalMs: options.pollIntervalMs,
+      queryString: options.queryString,
+    });
+    status = detail.job.status;
+    totalItems = detail.job.totalItems;
+    completedItems = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    skippedItems = detail.job.skippedItems;
+    totalBytes = detail.job.totalBytes;
+    transferredBytes = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItems = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  } else if (options.getInlineFallback) {
+    const fallback = options.getInlineFallback(startResult);
+    status = fallback.status;
+    totalItems = fallback.totalItems;
+    completedItems = fallback.completedItems;
+    failedItemsCount = fallback.failedItemsCount;
+    skippedItems = fallback.skippedItems ?? 0;
+    totalBytes = fallback.totalBytes;
+    transferredBytes = fallback.transferredBytes;
+    pauseReason = fallback.pauseReason ?? null;
+    lastError = fallback.lastError ?? null;
+    errorCode = fallback.errorCode;
+    targetAccountSummary = fallback.targetAccountSummary;
+    failedItems = fallback.failedItems;
+    failedItemsTotal = fallback.failedItemsTotal ?? failedItemsCount;
+
+    if (
+      jobId &&
+      (status !== 'completed' || failedItemsCount > 0) &&
+      (!failedItems || failedItems.length === 0)
+    ) {
+      const qs = options.queryString ? `?${options.queryString}` : '';
+      detail = await ctx.transport.requestJson<JobDetailResponse>(
+        `/api/jobs/${encodeURIComponent(jobId)}${qs}`
+      );
+      pauseReason = pauseReason ?? detail.job.pauseReason;
+      lastError = lastError ?? detail.job.lastError;
+      targetAccountSummary = targetAccountSummary ?? detail.targetAccountSummary;
+      failedItems = detail.failedItems;
+      failedItemsTotal = detail.failedItemsTotal ?? failedItemsCount;
+    }
+  } else if (jobId) {
+    const qs = options.queryString ? `?${options.queryString}` : '';
+    detail = await ctx.transport.requestJson<JobDetailResponse>(
+      `/api/jobs/${encodeURIComponent(jobId)}${qs}`
+    );
+    status = detail.job.status;
+    totalItems = detail.job.totalItems;
+    completedItems = detail.job.completedItems;
+    failedItemsCount = detail.job.failedItems;
+    skippedItems = detail.job.skippedItems;
+    totalBytes = detail.job.totalBytes;
+    transferredBytes = detail.job.transferredBytes;
+    pauseReason = detail.job.pauseReason;
+    lastError = detail.job.lastError;
+    targetAccountSummary = detail.targetAccountSummary;
+    failedItems = detail.failedItems;
+    failedItemsTotal = detail.failedItemsTotal ?? detail.job.failedItems;
+  }
+
+  const kind =
+    typeof options.kind === 'function' ? options.kind(startResult, detail) : options.kind;
+  const extraDetails =
+    typeof options.extraDetails === 'function'
+      ? options.extraDetails(startResult, detail)
+      : options.extraDetails;
+
+  assertJobSucceeded(ctx, {
+    jobId,
+    kind,
+    status,
+    totalItems,
+    completedItems,
+    failedItemsCount,
+    skippedItems,
+    totalBytes,
+    transferredBytes,
+    pauseReason,
+    lastError,
+    errorCode,
+    targetAccountSummary,
+    failedItems,
+    failedItemsTotal,
+    extraDetails,
+  });
+
+  const safeLastError =
+    lastError && !ctx.flags.showEmails ? scrubEmailsInString(lastError) : lastError;
+
+  return {
+    detached: false,
+    startResult,
+    outcome: {
+      jobId,
+      kind,
+      status,
+      totalItems,
+      completedItems,
+      failedItems: failedItemsCount,
+      skippedItems,
+      totalBytes,
+      transferredBytes,
+      pauseReason,
+      lastError: safeLastError,
+      detail,
+      targetAccountSummary: redactTargetAccountSummary(targetAccountSummary, ctx.flags.showEmails),
+    },
+  };
 }

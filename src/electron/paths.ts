@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import type { DesktopThemeChoice } from '../shared/desktop.js';
 
-export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
+export type { DesktopThemeChoice };
 
 export interface DesktopPrefs {
   themeChoice: DesktopThemeChoice;
@@ -55,7 +56,7 @@ export function readDesktopPrefs(homeDir: string): DesktopPrefs {
       return { themeChoice: parsed.themeChoice };
     }
   } catch {
-    // Missing or unreadable prefs fall back to system default.
+    return { themeChoice: 'auto' };
   }
   return { themeChoice: 'auto' };
 }

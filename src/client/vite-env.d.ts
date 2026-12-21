@@ -1,29 +1,50 @@
 /// <reference types="vite/client" />
 
 import 'react';
+import type { TabLockDebugState } from './hooks/useTabLock.js';
+import type {
+  DesktopAuthCompletedPayload,
+  DesktopThemeChoice,
+  TsubasaDesktopBridge,
+} from '../shared/desktop.js';
 
-export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
+export type {
+  DesktopAuthCompletedPayload,
+  DesktopThemeChoice,
+  TsubasaDesktopBridge,
+};
 
-export interface DesktopAuthCompletedPayload {
-  account?: string;
-  poolId?: number;
-  conflicts?: number;
+export interface TsubasaDebugMoveJobSnapshot {
+  jobId: string;
+  poolId: number;
+  status: 'running' | 'done' | 'partial' | 'error';
+  totalFiles: number;
+  completedFiles: number;
+  failedFiles: number;
 }
 
-export interface TsubasaDesktopBridge {
-  readonly isElectron: true;
-  setTitle(title: string): void;
-  getThemeChoice(): DesktopThemeChoice;
-  setThemeChoice(choice: DesktopThemeChoice): void;
-  isElevated?(): Promise<boolean>;
-  onAuthCompleted(callback: (payload: DesktopAuthCompletedPayload) => void): () => void;
+export type TsubasaDebugTabLockSnapshot = TabLockDebugState;
+
+export interface TsubasaDebugState {
+  pendingOpsCount: number;
+  inFlightReads: string[];
+  accountMoveJobs: TsubasaDebugMoveJobSnapshot[];
+  tabLock: TsubasaDebugTabLockSnapshot;
+  isIdle: boolean;
+}
+
+export interface TsubasaDebugInspector {
+  getState(): TsubasaDebugState;
+  reset(): Promise<void>;
 }
 
 declare global {
   const __APP_VERSION__: string;
   const __DEMO_MODE__: boolean;
+  const __TSUBASA_DEBUG__: boolean;
   interface Window {
     tsubasaDesktop?: TsubasaDesktopBridge;
+    __tsubasaDebug?: TsubasaDebugInspector;
   }
 }
 

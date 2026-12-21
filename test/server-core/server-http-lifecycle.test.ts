@@ -1,0 +1,814 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import type { AuthCompletedEvent } from '../../src/shared/desktop.js';
+import { readWriterLock } from '../../src/server/lock.js';
+import { getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
+import {
+  createServerTestEnv,
+  createTempHomeDir,
+  removeTempDir,
+  type ServerTestEnv,
+} from '../helpers/serverTestEnv.js';
+import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
+
+const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
+
+interface RawHttpResult {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer;
+}
+
+function rawHttpRequest(
+  baseUrl: string,
+  reqPath: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer;
+  } = {}
+): Promise<RawHttpResult> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(baseUrl);
+    const req = http.request(
+      {
+        hostname: parsed.hostname,
+        port: Number(parsed.port),
+        path: reqPath,
+        method: options.method ?? 'GET',
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on('error', reject);
+      }
+    );
+    req.on('error', reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function* readNdjson(
+  url: string,
+  options: { method?: string; body?: string; timeoutMs?: number } = {}
+): AsyncGenerator<Record<string, unknown>> {
+  const req = http.request(url, {
+    method: options.method ?? 'GET',
+    headers: {
+      'Accept-Encoding': 'gzip',
+      ...(options.body && { 'Content-Type': 'application/json' }),
+    },
+    signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
+  });
+  let response: http.IncomingMessage | undefined;
+  try {
+    response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      req.once('response', resolve);
+      req.on('error', reject);
+      req.once('close', () => reject(new Error('Request closed before NDJSON response')));
+      req.end(options.body);
+    });
+    assert.equal(response.statusCode, 200, `Unexpected HTTP status ${response.statusCode}`);
+    assert.equal(response.headers['content-type'], 'application/x-ndjson; charset=utf-8', 'Expected NDJSON');
+    assert.equal(response.headers['content-encoding'], undefined);
+    let pending = '';
+    let received = false;
+    for await (const chunk of response.setEncoding('utf8')) {
+      pending += chunk;
+      let end: number;
+      while ((end = pending.indexOf('\n')) >= 0) {
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        received = true;
+        yield JSON.parse(line) as Record<string, unknown>;
+      }
+    }
+    assert.ok(received, 'Response ended before the first NDJSON line');
+    assert.equal(pending, '', 'Incomplete NDJSON line');
+  } finally {
+    response?.destroy();
+    req.destroy();
+  }
+}
+
+describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and server lifecycle', () => {
+  let env: ServerTestEnv;
+  let fakeDrive: FakeDriveServer;
+  let resetDriveRuntimeStateForTests: () => void;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
+  const extraTempDirs: string[] = [];
+  const spawnedChildren: ChildProcess[] = [];
+
+  before(async () => {
+    fakeDrive = await startFakeDriveServer();
+    env = await createServerTestEnv({
+      debug: true,
+      env: {
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      },
+    });
+
+    const [driveMod, driveDebugMod] = await Promise.all([
+      import('../../src/server/drive/index.js'),
+      import('../../src/server/drive/debugState.js'),
+    ]);
+    resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
+    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
+    authPool = driveMod.authPool;
+  });
+
+  beforeEach(() => {
+    fakeDrive.reset();
+    env.reset(resetDriveRuntimeStateForTests);
+  });
+
+  after(async () => {
+    for (const child of spawnedChildren) {
+      if (child.exitCode === null && !child.killed) {
+        child.kill('SIGKILL');
+      }
+    }
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
+    for (const dir of extraTempDirs) {
+      await removeTempDir(dir);
+    }
+  });
+
+  async function seedAuthorizedAccount(accountId: string, email: string, liveUsage = 0) {
+    const fakeAcc = fakeDrive.addAccount({
+      accountId,
+      email,
+      quotaLimitBytes: QUOTA_15GB,
+      quotaUsedBytes: liveUsage,
+    });
+    const creds = JSON.stringify({
+      installed: {
+        client_id: fakeAcc.clientId,
+        client_secret: fakeAcc.clientSecret,
+        redirect_uris: ['http://localhost'],
+        access_token: fakeAcc.accessToken,
+        refresh_token: fakeAcc.refreshToken,
+        expiry_date: Date.now() + 3600_000,
+      },
+    });
+    const imported = await authPool.importCredentials(`${accountId}.json`, creds, 1);
+    assert.equal(imported.success, true);
+    const id = imported.accountId!;
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state)
+         VALUES (?, ?, ?, 1, ?, 0, ?, 'idle')`
+      )
+      .run(id, fakeAcc.email, fakeAcc.displayName, QUOTA_15GB, fakeAcc.rootFolderId);
+    return { id, fakeAcc };
+  }
+
+  async function seedTransferSource(trashed = false) {
+    const source = await seedAuthorizedAccount('source', 'source@example.com');
+    const file = fakeDrive.seedFile(source.fakeAcc.email, {
+      name: 'source.txt',
+      parents: [source.fakeAcc.rootFolderId],
+      content: 'payload',
+      trashed,
+    });
+    env.sqlite.prepare(
+      `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
+       VALUES ('source-id', 1, '/source.txt', 'source.txt', 7, 'text/plain', ?, ?, ?)`
+    ).run(source.id, file.id, Number(trashed));
+    return { accountId: source.id, driveFileId: file.id };
+  }
+
+  async function waitForIdle(active: () => readonly unknown[]) {
+    const deadline = Date.now() + 5000;
+    while (active().length && Date.now() < deadline) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(active(), []);
+  }
+
+  it('limits downloads by pool and trash state for every supported identifier', async () => {
+    const { driveFileId } = await seedTransferSource();
+    const app = env.createApp({ enableHttpLogger: false });
+    const paths = ['source-id', '/source.txt', driveFileId].map(
+      (id) => `/api/files/${encodeURIComponent(id)}/download`
+    );
+    for (const path of paths) {
+      const response = await app.request(`${path}?poolId=1`);
+      assert.equal(response.status, 200, path);
+      assert.equal(await response.text(), 'payload');
+    }
+    fakeDrive.clearRequests();
+    for (const path of paths) {
+      assert.equal((await app.request(`${path}?poolId=2`)).status, 404, path);
+    }
+    env.sqlite.prepare("UPDATE files SET is_trashed = 1 WHERE id = 'source-id'").run();
+    for (const path of paths) {
+      assert.equal((await app.request(`${path}?poolId=1`)).status, 404, path);
+    }
+    assert.deepEqual(fakeDrive.getRequests({ method: 'GET', pathPrefix: '/drive/v3/files/' }), []);
+  });
+
+  it('rolls back a share pool switch when live quota invalidates the planned placement', async () => {
+    await seedTransferSource();
+    const target = await seedAuthorizedAccount('donor', 'donor@example.com', QUOTA_15GB);
+    const root = fakeDrive.seedFolder(target.fakeAcc.email, {
+      name: '_Tsubasa~ Pool 1',
+      parents: [target.fakeAcc.rootFolderId],
+      appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '1' },
+    });
+    env.sqlite.prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?').run(root.id, target.id);
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/share/execute', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: [{ kind: 'file', id: 'source-id' }],
+        selectedAccountIds: [target.id],
+      }),
+    });
+    const result = await response.json() as { code: string };
+    assert.equal(response.status, 507, JSON.stringify(result));
+    assert.equal(result.code, 'INSUFFICIENT_STORAGE');
+    assert.equal(fakeDrive.getFile(root.id)?.name, '_Tsubasa~ Pool 1');
+    assert.deepEqual(
+      env.sqlite.prepare('SELECT pool_id, quota_used_bytes FROM accounts WHERE id = ?').get(target.id),
+      { pool_id: 1, quota_used_bytes: QUOTA_15GB }
+    );
+    assert.equal(fakeDrive.getRequests().some((request) => request.path.endsWith('/copy')), false);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+  });
+
+  it('cancels rebalance during trash propagation without deleting the source or losing transfer accounting', async () => {
+    const source = await seedTransferSource(true);
+    const target = await seedAuthorizedAccount('target', 'target@example.com');
+    const barrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: '/drive/v3/files/',
+      account: target.fakeAcc.email,
+      once: true,
+    });
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/sync/rebalance/batch/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileIds: ['source-id'], targetAccountId: target.id }),
+    });
+    try {
+      assert.equal(response.status, 200);
+      assert.ok(response.body);
+      await fakeDrive.waitForBarrierHit(barrier, 5000);
+      await response.body.cancel();
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await waitForIdle(() => env.buildDebugState().drive.activeRebalanceAccounts);
+    }
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+    assert.deepEqual(
+      env.sqlite.prepare("SELECT account_id, drive_file_id FROM files WHERE id = 'source-id'").get(),
+      { account_id: source.accountId, drive_file_id: source.driveFileId }
+    );
+    assert.ok(fakeDrive.getFile(source.driveFileId));
+    assert.equal(fakeDrive.getState().files.some((file) => file.ownerEmail === target.fakeAcc.email), false);
+    assert.deepEqual(env.sqlite.prepare('SELECT op_type FROM drive_outbox').all(), []);
+    assert.deepEqual(
+      env.sqlite.prepare("SELECT byte_count FROM transfer_logs WHERE account_id = ? AND transfer_type = 'upload'").all(target.id),
+      [{ byte_count: 7 }]
+    );
+  });
+
+  it('reports a failed queued import when source credentials disappear before resume', async () => {
+    env.sqlite.prepare(
+      `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)
+       VALUES ('retry-import', 'import_drive', 'paused', 1, 1, ?)`
+    ).run(JSON.stringify({
+      sourceAuthPath: path.join(env.homeDir, 'missing.json'),
+      homeDir: env.homeDir,
+      sourceScopeMode: 'drive',
+      noBrowser: true,
+    }));
+    env.sqlite.prepare(
+      `INSERT INTO transfer_job_items (id, job_id, virtual_path, file_name)
+       VALUES ('retry-item', 'retry-import', '/resume.txt', 'resume.txt')`
+    ).run();
+    const app = env.createApp({ enableHttpLogger: false });
+    const response = await app.request('/api/jobs/retry-import/resume', { method: 'POST' });
+    assert.equal(response.status, 202);
+    await waitForIdle(() => env.buildDebugState().drive.activeJobs.importDrive);
+    const detail = await app.request('/api/jobs/retry-import');
+    assert.equal(detail.status, 200);
+    const { job, items } = await detail.json() as {
+      job: { status: string; lastError: string };
+      items: Array<{ status: string }>;
+    };
+    assert.equal(job.status, 'failed');
+    assert.match(job.lastError, /credential file not found/i);
+    assert.deepEqual(items.map((item) => item.status), ['pending']);
+  });
+
+  it('pauses orphans before revoking shares and continues past missing account credentials', async () => {
+    const { recoverOrphanedTransferJobsOnStartup } = await import('../../src/server/drive/index.js');
+    const { id, fakeAcc } = await seedAuthorizedAccount('recovery', 'recovery@example.com');
+    const folder = fakeDrive.seedFolder(fakeAcc.email, { name: 'shared' });
+    const permission = fakeDrive.grantPermission(fakeAcc.email, folder.id, {
+      type: 'user', role: 'reader', emailAddress: 'recipient@example.com',
+    });
+    env.sqlite.prepare(
+      `INSERT INTO transfer_jobs (id, kind, status, pool_id)
+       VALUES ('orphan', 'cross_pool_move', 'running', 1), ('upload', 'upload', 'running', 1)`
+    ).run();
+    env.sqlite.prepare(
+      `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+       VALUES ('orphan', 'missing', 'recipient', 'unresolved', 'no-credentials'),
+              ('orphan', ?, 'recipient', ?, ?)`
+    ).run(folder.id, permission.id, id);
+    const barrier = fakeDrive.addBarrier({ method: 'DELETE', pathPrefix: `/drive/v3/files/${folder.id}/permissions/` });
+    const recovery = recoverOrphanedTransferJobsOnStartup();
+    const statuses = env.sqlite.prepare('SELECT id, status FROM transfer_jobs ORDER BY id');
+    let result;
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5000);
+      assert.deepEqual(statuses.all(), [{ id: 'orphan', status: 'paused' }, { id: 'upload', status: 'paused' }]);
+      env.sqlite.prepare("UPDATE transfer_jobs SET status = 'cancelled' WHERE id = 'upload'").run();
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      result = await recovery;
+    }
+    assert.deepEqual(result, { recoveredJobs: 2, revokedShares: 1, failedShareRevocations: 1 });
+    assert.deepEqual(statuses.all(), [{ id: 'orphan', status: 'paused' }, { id: 'upload', status: 'cancelled' }]);
+    assert.deepEqual(
+      env.buildDebugState().drive.unrevokedTransferJobShares.map((share) => share.permissionId),
+      ['unresolved']
+    );
+    assert.equal(fakeDrive.getFile(folder.id)?.permissions.some((p) => p.id === permission.id), false);
+  });
+
+  describe('compress() bypass for NDJSON streams and binary Range/ticket downloads', () => {
+    it('closes the JSONL export snapshot for HEAD before later writes and WAL checkpoints', async () => {
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        const headRes = await rawHttpRequest(server.url, '/api/export?format=jsonl', {
+          method: 'HEAD',
+          headers: { 'Accept-Encoding': 'gzip' },
+        });
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.body.byteLength, 0);
+        assert.equal(headRes.headers['content-type'], 'application/x-ndjson; charset=utf-8');
+        assert.equal(headRes.headers['cache-control'], 'no-cache, no-transform');
+        assert.equal(headRes.headers['content-encoding'], undefined);
+
+        env.sqlite.prepare(
+          `INSERT INTO folders (id, pool_id, virtual_path, name)
+           VALUES ('1:/after-head', 1, '/after-head', 'after-head')`
+        ).run();
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+
+        const invalidHead = await rawHttpRequest(server.url, '/api/export?format=jsonl&pool=does-not-exist', {
+          method: 'HEAD',
+        });
+        assert.equal(invalidHead.status, 404);
+        assert.equal(invalidHead.body.byteLength, 0);
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('rejects error statuses, non-NDJSON responses and streams that end without a line', async () => {
+      const server = await env.startServer();
+      try {
+        const url = `${server.url}/api/export?format=jsonl`;
+        await assert.rejects(readNdjson(`${url}&pool=missing`).next(), /Unexpected HTTP status 404/);
+        await assert.rejects(readNdjson(`${server.url}/api/health`).next(), /Expected NDJSON/);
+        await assert.rejects(readNdjson(url, { method: 'HEAD' }).next(), /ended before the first NDJSON line/);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('rejects a dropped connection and times out while waiting for NDJSON headers', async () => {
+      const pathPrefix = '/drive/v3/files';
+      const url = `${fakeDrive.url}${pathPrefix}`;
+      fakeDrive.addFault({ pathPrefix, abortSocket: 'beforeHeaders', once: true });
+      await assert.rejects(readNdjson(url).next(), { code: 'ECONNRESET' });
+
+      const barrier = fakeDrive.addBarrier({ pathPrefix });
+      const fallback = setTimeout(() => fakeDrive.releaseBarrier(barrier), 5_000);
+      try {
+        await Promise.all([
+          fakeDrive.waitForBarrierHit(barrier),
+          assert.rejects(readNdjson(url, { timeoutMs: 500 }).next(), { code: 'ABORT_ERR' }),
+        ]);
+      } finally {
+        clearTimeout(fallback);
+        fakeDrive.releaseBarrier(barrier);
+      }
+    });
+
+    it('streams JSONL metadata under gzip while the export still holds its WAL snapshot', async () => {
+      const count = 4096;
+      env.sqlite.prepare(
+        `WITH RECURSIVE rows(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM rows WHERE i < ?)
+         INSERT INTO folders (id, pool_id, virtual_path, name)
+         SELECT '1:/' || i, 1, '/' || i, ? FROM rows`
+      ).run(count, 'x'.repeat(2048));
+
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        let lines = 0;
+        for await (const record of readNdjson(`${server.url}/api/export?format=jsonl&include=folders`)) {
+          if (lines === 0) {
+            assert.equal(record._type, 'meta');
+            env.sqlite.prepare(
+              "INSERT INTO folders (id, pool_id, virtual_path, name) VALUES ('1:/later', 1, '/later', 'later')"
+            ).run();
+            const [checkpoint] = env.sqlite.pragma('wal_checkpoint(PASSIVE)') as {
+              log: number; checkpointed: number;
+            }[];
+            assert.ok(checkpoint.checkpointed < checkpoint.log, 'Export snapshot closed before metadata arrived');
+          } else {
+            assert.equal(record._type, 'folders');
+            assert.notEqual(record.id, '1:/later');
+          }
+          lines++;
+        }
+        assert.equal(lines, count + 1);
+        assert.deepEqual(env.sqlite.pragma('wal_checkpoint(TRUNCATE)'), [
+          { busy: 0, log: 0, checkpointed: 0 },
+        ]);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('preserves Range 200/206/416 and ticket GET/HEAD headers under Accept-Encoding: gzip', async () => {
+      const { id: accId, fakeAcc } = await seedAuthorizedAccount('dl-acc', 'dl@example.com');
+      const payload = Buffer.from('0123456789ABCDEF');
+      const remoteFile = fakeDrive.seedFile(fakeAcc.email, {
+        name: 'sample.bin',
+        parents: [fakeAcc.rootFolderId],
+        content: payload,
+      });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, hash, account_id, drive_file_id, is_trashed)
+           VALUES ('file-bin', 1, '/sample.bin', 'sample.bin', ?, 'application/octet-stream', ?, ?, ?, 0),
+                  ('file-zero', 1, '/empty.bin', 'empty.bin', 0, 'application/octet-stream', NULL, ?, 'drv-zero', 0)`
+        )
+        .run(payload.byteLength, remoteFile.md5Override ?? null, accId, remoteFile.id, accId);
+
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        const zeroRes = await rawHttpRequest(server.url, '/api/files/file-zero/download', {
+          headers: { 'Accept-Encoding': 'gzip' },
+        });
+        assert.equal(zeroRes.status, 200);
+        assert.equal(zeroRes.headers['content-encoding'], undefined);
+        assert.equal(zeroRes.headers['content-length'], '0');
+        assert.equal(zeroRes.body.byteLength, 0);
+
+        const fullRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
+          headers: { 'Accept-Encoding': 'gzip' },
+        });
+        assert.equal(fullRes.status, 200);
+        assert.equal(fullRes.headers['content-encoding'], undefined);
+        assert.equal(fullRes.headers['content-length'], String(payload.byteLength));
+        assert.deepEqual(fullRes.body, payload);
+
+        const rangeRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
+          headers: { 'Accept-Encoding': 'gzip', Range: 'bytes=2-5' },
+        });
+        assert.equal(rangeRes.status, 206);
+        assert.equal(rangeRes.headers['content-encoding'], undefined);
+        assert.equal(rangeRes.headers['content-range'], `bytes 2-5/${payload.byteLength}`);
+        assert.equal(rangeRes.headers['content-length'], '4');
+        assert.equal(rangeRes.body.toString('utf8'), '2345');
+
+        const badRangeRes = await rawHttpRequest(server.url, '/api/files/file-bin/download', {
+          headers: { 'Accept-Encoding': 'gzip', Range: 'bytes=500-600' },
+        });
+        assert.equal(badRangeRes.status, 416);
+
+        const ticketRes = await rawHttpRequest(server.url, '/api/items/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items: [{ kind: 'file', id: 'file-bin' }], poolId: 1 }),
+        });
+        assert.equal(ticketRes.status, 200);
+        const ticketBody = JSON.parse(ticketRes.body.toString('utf8')) as {
+          ticket: string;
+          contentLength: number;
+        };
+
+        const headRes = await rawHttpRequest(
+          server.url,
+          `/api/items/download/${encodeURIComponent(ticketBody.ticket)}`,
+          { method: 'HEAD', headers: { 'Accept-Encoding': 'gzip' } }
+        );
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.headers['content-encoding'], undefined);
+        assert.equal(headRes.headers['content-length'], String(ticketBody.contentLength));
+        assert.equal(headRes.body.byteLength, 0);
+
+        const zipRes = await rawHttpRequest(
+          server.url,
+          `/api/items/download/${encodeURIComponent(ticketBody.ticket)}`,
+          { method: 'GET', headers: { 'Accept-Encoding': 'gzip' } }
+        );
+        assert.equal(zipRes.status, 200);
+        assert.equal(zipRes.headers['content-encoding'], undefined);
+        assert.equal(zipRes.headers['content-length'], String(ticketBody.contentLength));
+        assert.equal(zipRes.body.byteLength, ticketBody.contentLength);
+        assert.equal(zipRes.body.subarray(0, 4).toString('hex'), '504b0304');
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('delivers incremental NDJSON chunks on /api/sync/rebalance/batch/stream under gzip and releases reservations on mid-stream client abort', async () => {
+      const { id: srcId, fakeAcc: srcFake } = await seedAuthorizedAccount('reb-src', 'reb-src@example.com');
+      const { id: dstId } = await seedAuthorizedAccount('reb-dst', 'reb-dst@example.com');
+
+      const f1 = fakeDrive.seedFile(srcFake.email, {
+        name: 'one.txt',
+        parents: [srcFake.rootFolderId],
+        content: 'file-one',
+      });
+      const f2 = fakeDrive.seedFile(srcFake.email, {
+        name: 'two.txt',
+        parents: [srcFake.rootFolderId],
+        content: 'file-two',
+      });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
+           VALUES ('rf-1', 1, '/one.txt', 'one.txt', 8, 'text/plain', ?, ?, 0),
+                  ('rf-2', 1, '/two.txt', 'two.txt', 8, 'text/plain', ?, ?, 0)`
+        )
+        .run(srcId, f1.id, srcId, f2.id);
+
+      const server = await env.startServer({ enableCompress: true });
+      try {
+        const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix: '/drive/v3/files/' });
+        try {
+          const stream = readNdjson(`${server.url}/api/sync/rebalance/batch/stream`, {
+            method: 'POST',
+            body: JSON.stringify({ fileIds: ['rf-1', 'rf-2'], targetAccountId: dstId }),
+          });
+          for await (const event of stream) {
+            assert.equal(event.type, 'start');
+            await fakeDrive.waitForBarrierHit(barrier, 5_000);
+            break;
+          }
+        } finally {
+          fakeDrive.releaseBarrier(barrier);
+          await waitForIdle(() => env.buildDebugState().drive.activeRebalanceAccounts);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+  });
+
+  describe('static SPA serving, cache headers, HEAD, and path traversal rejection', () => {
+    it('serves SPA fallback, immutable /assets/*, 404 on missing assets and /api/*, empty HEAD, and blocks traversal', async () => {
+      const staticRoot = createTempHomeDir('tsubasa-static-');
+      extraTempDirs.push(staticRoot);
+      const staticDir = path.join(staticRoot, 'dist');
+      fs.mkdirSync(path.join(staticDir, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(staticRoot, 'secret.txt'), 'TOP_SECRET', 'utf8');
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html><html><body>SPA</body></html>', 'utf8');
+      fs.writeFileSync(path.join(staticDir, 'assets', 'app.js'), 'console.log("ok");', 'utf8');
+
+      const server = await env.startServer({ staticDir, enableCompress: false });
+      try {
+        const spaRes = await rawHttpRequest(server.url, '/pools/archive/files');
+        assert.equal(spaRes.status, 200);
+        assert.equal(spaRes.headers['cache-control'], 'no-cache');
+        assert.ok(spaRes.body.toString('utf8').includes('SPA'));
+
+        const assetRes = await rawHttpRequest(server.url, '/assets/app.js');
+        assert.equal(assetRes.status, 200);
+        assert.equal(assetRes.headers['cache-control'], 'public, max-age=31536000, immutable');
+        assert.equal(assetRes.body.toString('utf8'), 'console.log("ok");');
+
+        const missingAsset = await rawHttpRequest(server.url, '/assets/missing.js');
+        assert.equal(missingAsset.status, 404);
+
+        const api404 = await rawHttpRequest(server.url, '/api/nonexistent-endpoint');
+        assert.equal(api404.status, 404);
+
+        const headAsset = await rawHttpRequest(server.url, '/assets/app.js', { method: 'HEAD' });
+        assert.equal(headAsset.status, 200);
+        assert.equal(headAsset.body.byteLength, 0);
+        assert.equal(headAsset.headers['content-length'], String(Buffer.byteLength('console.log("ok");')));
+
+        for (const normalizedTraversal of ['/../secret.txt', '/%2e%2e/secret.txt']) {
+          const res = await rawHttpRequest(server.url, normalizedTraversal);
+          assert.equal(res.body.toString('utf8').includes('TOP_SECRET'), false);
+        }
+
+        for (const attackPath of ['/%2e%2e%2fsecret.txt', '/%5c..%5csecret.txt', '/assets/%00.js']) {
+          const res = await rawHttpRequest(server.url, attackPath);
+          assert.ok(res.status === 404 || res.status === 400, `Expected 404/400 for ${attackPath}, got ${res.status}`);
+          assert.equal(res.body.toString('utf8').includes('TOP_SECRET'), false);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+  });
+
+  describe('server lifecycle: ephemeral fallback, writer.lock port, and standalone IPC', () => {
+    it('falls back to an ephemeral port on EADDRINUSE and records bound port in writer.lock', async () => {
+      const blocker = net.createServer();
+      await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
+      const occupiedPort = (blocker.address() as net.AddressInfo).port;
+
+      try {
+        const server = await env.startServer({
+          port: occupiedPort,
+          fallbackToEphemeralPort: true,
+        });
+        try {
+          assert.notEqual(server.port, occupiedPort);
+          const lock = readWriterLock(resolveWriterLockPath(env.homeDir));
+          assert.ok(lock);
+          assert.equal(lock.port, server.port);
+        } finally {
+          await server.close();
+        }
+      } finally {
+        await new Promise<void>((resolve) => blocker.close(() => resolve()));
+      }
+    });
+
+    it('emits tsubasa-server-ready, tsubasa-auth-completed (with seq), and closes SQLite + writer.lock on tsubasa-server-shutdown IPC', async () => {
+      const childHome = createTempHomeDir('tsubasa-ipc-');
+      extraTempDirs.push(childHome);
+
+      const fakeAcc = fakeDrive.addAccount({
+        accountId: 'ipc-acc',
+        email: 'ipc@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      fakeDrive.issueAuthCode('test-oauth-code', {
+        email: fakeAcc.email,
+        clientId: fakeAcc.clientId,
+        accessToken: fakeAcc.accessToken,
+        refreshToken: fakeAcc.refreshToken,
+      });
+
+      const oauthsDir = path.join(childHome, '.oauths');
+      fs.mkdirSync(oauthsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(oauthsDir, 'ipc-acc.json'),
+        JSON.stringify({
+          installed: {
+            client_id: fakeAcc.clientId,
+            client_secret: fakeAcc.clientSecret,
+            redirect_uris: ['http://localhost'],
+          },
+        }),
+        'utf8'
+      );
+
+      const repoRoot = getPackageRootDir();
+      const tsxCli = path.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+      const serverEntry = path.join(repoRoot, 'src', 'server', 'index.ts');
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TSUBASA_HOME: childHome,
+        PORT: '0',
+        TSUBASA_HOSTNAME: '127.0.0.1',
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      };
+      delete childEnv.TSUBASA_DB_PATH;
+
+      const child = spawn(process.execPath, [tsxCli, serverEntry], {
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+        env: childEnv,
+      });
+      spawnedChildren.push(child);
+
+      const ipcMessages: Array<Record<string, unknown>> = [];
+      let stderrOutput = '';
+      child.stderr?.on('data', (d: Buffer) => {
+        stderrOutput += d.toString('utf8');
+      });
+
+      const waitForIpc = (type: string, timeoutMs = 25_000) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const existing = ipcMessages.find((m) => m.type === type);
+          if (existing) {
+            resolve(existing);
+            return;
+          }
+          const cleanupListeners = () => {
+            clearTimeout(timer);
+            child.off('message', onMsg);
+            child.off('exit', onEarlyExit);
+          };
+          const timer = setTimeout(() => {
+            cleanupListeners();
+            reject(new Error(`Timed out waiting for IPC '${type}'. stderr=${stderrOutput}`));
+          }, timeoutMs);
+          const onEarlyExit = (code: number | null, signal: NodeJS.Signals | null) => {
+            cleanupListeners();
+            reject(
+              new Error(
+                `Child exited before IPC '${type}' (code=${String(code)}, signal=${String(signal)}). stderr=${stderrOutput}`
+              )
+            );
+          };
+          const onMsg = (msg: unknown) => {
+            if (msg && typeof msg === 'object') {
+              const rec = msg as Record<string, unknown>;
+              ipcMessages.push(rec);
+              if (rec.type === type) {
+                cleanupListeners();
+                resolve(rec);
+              }
+            }
+          };
+          child.on('message', onMsg);
+          child.once('exit', onEarlyExit);
+        });
+
+      const ready = await waitForIpc('tsubasa-server-ready');
+      const childUrl = String(ready.url);
+      assert.ok(Number(ready.port) > 0);
+      assert.ok(fs.existsSync(resolveWriterLockPath(childHome)));
+
+      const authCompletedPromise = waitForIpc('tsubasa-auth-completed');
+      const cbRes = await rawHttpRequest(
+        childUrl,
+        '/api/auth/callback?code=test-oauth-code&state=ipc-acc'
+      );
+      assert.equal(cbRes.status, 302);
+
+      const authMsg = await authCompletedPromise;
+      const authPayload = authMsg.payload as AuthCompletedEvent;
+      assert.ok(cbRes.headers.location);
+      const redirect = new URL(cbRes.headers.location).searchParams;
+      assert.ok(authPayload.authGeneration.length > 0);
+      assert.equal(redirect.get('authGeneration'), authPayload.authGeneration);
+      assert.equal(redirect.get('authSeq'), String(authPayload.seq));
+      assert.equal(authPayload.seq, 1);
+      assert.equal(authPayload.account, fakeAcc.email);
+      assert.equal(authPayload.poolId, 1);
+
+      const claimRes = await rawHttpRequest(childUrl, '/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId: 'electron-attached', ownerKind: 'electron' }),
+      });
+      assert.equal(claimRes.status, 200);
+      const claimBody = JSON.parse(claimRes.body.toString('utf8')) as {
+        authGeneration: string;
+        lastAuthCompleted: AuthCompletedEvent | null;
+      };
+      assert.equal(claimBody.authGeneration, authPayload.authGeneration);
+      assert.deepEqual(claimBody.lastAuthCompleted, {
+        authGeneration: authPayload.authGeneration,
+        seq: 1,
+        account: fakeAcc.email,
+        poolId: 1,
+        conflicts: 0,
+      });
+
+      const exitPromise = new Promise<number | null>((resolve) => {
+        child.once('exit', (code) => resolve(code));
+      });
+      child.send({ type: 'tsubasa-server-shutdown' });
+      const exitCode = await exitPromise;
+      assert.equal(exitCode, 0);
+      assert.equal(fs.existsSync(resolveWriterLockPath(childHome)), false);
+    });
+  });
+});

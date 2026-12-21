@@ -17,7 +17,7 @@ export interface MoveConflictPayload {
 }
 
 export function reportDevError(context: string, err: unknown): void {
-  if (import.meta.env.DEV) {
+  if (import.meta.env?.DEV) {
     console.error(`[tsubasa] ${context}:`, err);
   }
 }
@@ -134,7 +134,6 @@ export function safeStorageSet(storage: Storage | undefined, key: string, value:
   try {
     storage.setItem(key, value);
   } catch {
-    // Ignore storage access errors in restricted browser contexts.
   }
 }
 
@@ -143,7 +142,6 @@ export function safeStorageRemove(storage: Storage | undefined, key: string): vo
   try {
     storage.removeItem(key);
   } catch {
-    // Ignore storage access errors in restricted browser contexts.
   }
 }
 
@@ -193,7 +191,6 @@ export function runWithViewTransition(
       return;
     } catch {
       cleanup();
-      // Fall back to direct update if startViewTransition throws.
     }
   }
   update();
@@ -203,7 +200,6 @@ export function isModalActive(): boolean {
   return typeof document !== 'undefined' && Boolean(document.querySelector('dialog[open], [role="dialog"]'));
 }
 
-/** Sets `title` only while single-line text overflows its element. */
 export function syncOverflowTitle(
   e: { currentTarget: HTMLElement },
   text?: string
@@ -221,7 +217,9 @@ export function syncOverflowTitle(
   }
 }
 
-const OAUTH_RESULT_QUERY_PARAMS = ['auth', 'account', 'poolId', 'conflicts'] as const;
+const OAUTH_RESULT_QUERY_PARAMS = [
+  'auth', 'account', 'poolId', 'conflicts', 'authGeneration', 'authSeq',
+] as const;
 
 export function stripOAuthSearchParams(): void {
   if (typeof window === 'undefined') return;

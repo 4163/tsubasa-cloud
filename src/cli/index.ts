@@ -13,27 +13,18 @@ import {
   type HelpCommandSchema,
   type HelpFlagSchema,
 } from './lib/helpSchema.js';
-import {
-  handleStatus,
-  handleLs,
-  handleStat,
-  handleFind,
-  handleMkdir,
-  handleMv,
-  handleCp,
-  handleRm,
-} from './commands/files.js';
+import { handleStatus } from './commands/files/status.js';
+import { handleLs, handleStat, handleFind } from './commands/files/browse.js';
+import { handleMkdir, handleCp, handleRm } from './commands/files/mutate.js';
+import { handleMv } from './commands/files/move.js';
 import { handlePool } from './commands/pools.js';
-import { handleAccount } from './commands/accounts.js';
-import {
-  handleTrash,
-  handleSync,
-  handleOutbox,
-  handleShare,
-  handleAudit,
-  handleDupes,
-  handleDb,
-} from './commands/ops.js';
+import { handleAccount } from './commands/accounts/index.js';
+import { handleTrash } from './commands/trash.js';
+import { handleSync } from './commands/sync.js';
+import { handleOutbox } from './commands/outbox.js';
+import { handleShare } from './commands/share.js';
+import { handleAudit, handleDupes } from './commands/audit.js';
+import { handleDb } from './commands/db.js';
 import { runAuthCommand } from './commands/auth.js';
 import { handleExport } from './commands/export.js';
 import { handleExt } from './commands/ext.js';
@@ -106,6 +97,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
     case 'download':
     case 'export':
     case 'plan':
+    case 'db':
       return false;
 
     case 'mkdir':
@@ -116,43 +108,52 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return true;
 
     case 'job':
-      return sub !== 'list' && sub !== 'status';
+      return sub === 'resume' || sub === 'cancel';
 
     case 'pool':
-      return sub !== 'list' && sub !== 'show';
+      return (
+        sub === 'create' ||
+        sub === 'rename' ||
+        sub === 'delete' ||
+        sub === 'reorder' ||
+        sub === 'rebalance'
+      );
 
     case 'account':
-      if (sub === 'list' || sub === 'show') {
-        return false;
-      }
       if (sub === 'quota') {
         return subArgs.includes('--refresh');
       }
-      return true;
+      return (
+        sub === 'enable' ||
+        sub === 'disable' ||
+        sub === 'evacuate' ||
+        sub === 'move-pool' ||
+        sub === 'remove'
+      );
 
     case 'trash':
-      return sub !== 'list';
+      return sub === 'restore' || sub === 'purge';
 
     case 'outbox':
-      return sub !== 'list';
+      return sub === 'retry' || sub === 'drop';
 
     case 'share':
-      return sub !== 'list';
+      return sub === 'clear';
 
     case 'sync':
-      return true;
+      return sub === 'delta' || sub === 'cold';
 
     case 'auth':
-      return sub !== 'check';
-
-    case 'db':
-      return sub !== 'backup';
+      return sub === 'add';
 
     case 'import':
-      if (sub === 'tokens' && subArgs[1] === 'list') {
-        return false;
+      if (sub === 'drive') {
+        return true;
       }
-      return true;
+      if (sub === 'tokens') {
+        return subArgs[1] === 'clear';
+      }
+      return false;
 
     default:
       return false;
@@ -270,11 +271,12 @@ async function main(): Promise<void> {
     }
 
     const transport =
-      command === 'ext'
+      command === 'ext' || command === 'db'
         ? await createProbeOnlyTransport({
             homeDir: flags.home,
             server: flags.server,
             local: flags.local,
+            skipServerProbe: command === 'db',
           })
         : await createCliTransport({
             homeDir: flags.home,
@@ -282,6 +284,8 @@ async function main(): Promise<void> {
             local: flags.local,
             write: isWriteCommand(command, subArgs, flags),
             noWaitOutbox: flags.noWaitOutbox,
+            json: flags.json,
+            quiet: flags.quiet,
           });
 
     const ctx: CliContext = {

@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   emitSuccess,
   readFlagValue,
+  readInlineFlagValue,
   resolveRemoteTarget,
   type CliContext,
   type PoolInfo,
@@ -10,14 +11,10 @@ import {
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import {
-  assertJobSucceeded,
-  emitLocalRunNotice,
-  pollJobUntilTerminal,
-  redactTargetAccountSummary,
   renderTargetAccountSummaryTable,
-  type JobDetailResponse,
+  runAndWaitJob,
 } from '../lib/jobWaiter.js';
-import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
+import { maskEmail, toAccountRef } from '../lib/redact.js';
 
 type ImportDriveMode = 'copy' | 'stream';
 type ImportDriveConflictMode = 'skip' | 'reject' | 'replace' | 'keep_both';
@@ -157,7 +154,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--key=')) {
-        cacheKey = token.slice('--key='.length).trim();
+        cacheKey = readInlineFlagValue(token, '--key');
         continue;
       }
       if (token === '--email') {
@@ -166,7 +163,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--email=')) {
-        email = token.slice('--email='.length).trim();
+        email = readInlineFlagValue(token, '--email');
         continue;
       }
       if (token === '--client-id') {
@@ -175,7 +172,7 @@ async function handleTokensCommand(ctx: CliContext, args: string[]): Promise<voi
         continue;
       }
       if (token.startsWith('--client-id=')) {
-        clientId = token.slice('--client-id='.length).trim();
+        clientId = readInlineFlagValue(token, '--client-id');
         continue;
       }
       throw new CliError('USAGE_ERROR', `Unknown argument '${token}' for import tokens clear.`, {
@@ -273,7 +270,7 @@ async function runImportDriveImpl(
       continue;
     }
     if (token.startsWith('--dest=')) {
-      destRaw = token.slice('--dest='.length).trim();
+      destRaw = readInlineFlagValue(token, '--dest');
       continue;
     }
     if (token === '--source-auth') {
@@ -355,7 +352,17 @@ async function runImportDriveImpl(
     positionals.push(token);
   }
 
+  const dryRun = forceDryRun || ctx.flags.dryRun;
+
   if (clearSourceTokensFirst && positionals.length === 0 && !sourceAuthRaw) {
+    if (dryRun) {
+      emitSuccess(
+        ctx,
+        { dryRun: true, action: 'import tokens clear', cacheKey: null, email: null, clientId: null },
+        '[dry-run] clear cached source OAuth tokens'
+      );
+      return;
+    }
     const res = await ctx.transport.requestJson<{
       removedCount: number;
       deletedKeys: string[];
@@ -394,8 +401,6 @@ async function runImportDriveImpl(
     });
   }
 
-  const dryRun = forceDryRun || ctx.flags.dryRun;
-
   if (clearSourceTokensFirst && !dryRun) {
     await ctx.transport.requestJson('/api/transfers/source-tokens', { method: 'DELETE' });
   }
@@ -428,30 +433,40 @@ async function runImportDriveImpl(
     return;
   }
 
-  const waitInPlace = ctx.transport.mode === 'local';
-  if (waitInPlace) {
-    emitLocalRunNotice(ctx, 'Drive import');
-  }
-  const started = await ctx.transport.requestJson<ImportDriveJobResult>(
-    '/api/transfers/import-drive',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        folderIdOrUrl,
-        destPath,
-        poolId: pool.id,
-        sourceAuthPath,
-        mode,
-        conflictMode,
-        noBrowser,
-        detach: !waitInPlace,
-        wait: waitInPlace,
+  const runRes = await runAndWaitJob(ctx, {
+    localNoticeLabel: 'Drive import',
+    wait: !detach,
+    start: (waitInPlace) =>
+      ctx.transport.requestJson<ImportDriveJobResult>('/api/transfers/import-drive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          folderIdOrUrl,
+          destPath,
+          poolId: pool.id,
+          sourceAuthPath,
+          mode,
+          conflictMode,
+          noBrowser,
+          detach: !waitInPlace,
+          wait: waitInPlace,
+        }),
       }),
-    }
-  );
+    getJobId: (started) => started.jobId,
+    kind: 'import_drive',
+    eventName: 'import_progress',
+    labelPrefix: 'import',
+    extraDetails: (_started, detail) => ({
+      poolId: pool.id,
+      poolSlug: pool.slug,
+      destPath,
+      itemSummary: detail?.itemSummary,
+      activeShareCount: detail?.activeShareCount,
+    }),
+  });
 
-  if (detach) {
+  if (runRes.detached) {
+    const started = runRes.startResult;
     emitSuccess(
       ctx,
       { poolSlug: pool.slug, ...started },
@@ -460,72 +475,31 @@ async function runImportDriveImpl(
     return;
   }
 
-  const detail = waitInPlace
-    ? await ctx.transport.requestJson<JobDetailResponse>(
-        `/api/jobs/${encodeURIComponent(started.jobId)}`
-      )
-    : await pollJobUntilTerminal(ctx, started.jobId, {
-        eventName: 'import_progress',
-        labelPrefix: 'import',
-      });
-
-  const finalJob = detail.job;
-  const safeLastError =
-    finalJob.lastError && !ctx.flags.showEmails
-      ? scrubEmailsInString(finalJob.lastError)
-      : finalJob.lastError;
-  const redactedTargets = redactTargetAccountSummary(
-    detail.targetAccountSummary,
-    ctx.flags.showEmails
-  );
+  const { outcome } = runRes;
   const summary = {
-    jobId: finalJob.id,
-    status: finalJob.status,
+    jobId: outcome.jobId,
+    status: outcome.status,
     poolId: pool.id,
     poolSlug: pool.slug,
     destPath,
-    totalItems: finalJob.totalItems,
-    completedItems: finalJob.completedItems,
-    skippedItems: finalJob.skippedItems,
-    failedItems: finalJob.failedItems,
-    totalBytes: finalJob.totalBytes,
-    transferredBytes: finalJob.transferredBytes,
-    pauseReason: finalJob.pauseReason,
-    lastError: safeLastError,
-    itemSummary: detail.itemSummary,
-    activeShareCount: detail.activeShareCount,
-    targetAccountSummary: redactedTargets,
+    totalItems: outcome.totalItems,
+    completedItems: outcome.completedItems,
+    skippedItems: outcome.skippedItems,
+    failedItems: outcome.failedItems,
+    totalBytes: outcome.totalBytes,
+    transferredBytes: outcome.transferredBytes,
+    pauseReason: outcome.pauseReason,
+    lastError: outcome.lastError,
+    itemSummary: outcome.detail?.itemSummary ?? {},
+    activeShareCount: outcome.detail?.activeShareCount ?? 0,
+    targetAccountSummary: outcome.targetAccountSummary,
   };
 
-  assertJobSucceeded(ctx, {
-    jobId: finalJob.id,
-    kind: 'import_drive',
-    status: finalJob.status,
-    totalItems: finalJob.totalItems,
-    completedItems: finalJob.completedItems,
-    failedItemsCount: finalJob.failedItems,
-    skippedItems: finalJob.skippedItems,
-    totalBytes: finalJob.totalBytes,
-    transferredBytes: finalJob.transferredBytes,
-    pauseReason: finalJob.pauseReason,
-    lastError: finalJob.lastError,
-    targetAccountSummary: detail.targetAccountSummary,
-    failedItems: detail.failedItems,
-    failedItemsTotal: detail.failedItemsTotal ?? finalJob.failedItems,
-    extraDetails: {
-      poolId: pool.id,
-      poolSlug: pool.slug,
-      destPath,
-      itemSummary: detail.itemSummary,
-      activeShareCount: detail.activeShareCount,
-    },
-  });
-
   const lines = [
-    `Import drive job ${finalJob.id} (${finalJob.status}): completed=${finalJob.completedItems}/${finalJob.totalItems}, skipped=${finalJob.skippedItems}, failed=${finalJob.failedItems}, transferred=${formatBytes(finalJob.transferredBytes)}.`,
+    `Import drive job ${outcome.jobId} (${outcome.status}): completed=${outcome.completedItems}/${outcome.totalItems}, skipped=${outcome.skippedItems}, failed=${outcome.failedItems}, transferred=${formatBytes(outcome.transferredBytes)}.`,
   ];
-  if (redactedTargets.length > 0) {
-    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets, ctx.flags.showEmails));
+  if (outcome.targetAccountSummary.length > 0) {
+    lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(outcome.targetAccountSummary));
   }
 
   emitSuccess(ctx, summary, lines.join('\n'));

@@ -35,6 +35,7 @@ interface InFlightEntry<T = unknown> {
   promise: Promise<T>;
   controller: AbortController;
   subscribers: number;
+  cancelScheduled: boolean;
 }
 
 const poolCache = new Map<number, PoolCacheEntry>();
@@ -46,9 +47,6 @@ function nowMs(): number {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
-/**
- * Yield control back to the browser event loop so urgent input and paint work can run.
- */
 export function yieldToMain(): Promise<void> {
   const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
   if (scheduler && typeof scheduler.yield === 'function') {
@@ -59,10 +57,6 @@ export function yieldToMain(): Promise<void> {
   });
 }
 
-/**
- * Execute an array of async tasks with bounded concurrency, yielding to the main thread
- * whenever cumulative work exceeds the 50ms frame budget.
- */
 export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -112,7 +106,6 @@ export function getPoolCache(poolId: number): PoolCacheEntry | undefined {
   const existing = poolCache.get(poolId);
   if (!existing) return undefined;
 
-  // Refresh insertion order for LRU eviction.
   poolCache.delete(poolId);
   poolCache.set(poolId, existing);
   return existing;
@@ -209,11 +202,20 @@ export function invalidateShareInspectCache(): void {
   shareInspectCache.clear();
 }
 
-/**
- * Deduplicate concurrent identical reads by sharing a single in-flight promise.
- * Each subscriber gets an independent abort wrapper; the underlying request only
- * aborts when every active subscriber has aborted.
- */
+export function getInFlightReadKeys(): string[] {
+  return Array.from(inFlightReads.keys());
+}
+
+export function resetQueryCachesForTests(): void {
+  poolCache.clear();
+  discrepancyCache.clear();
+  shareInspectCache.clear();
+  for (const entry of inFlightReads.values()) {
+    entry.controller.abort();
+  }
+  inFlightReads.clear();
+}
+
 export function dedupeInFlight<T>(
   key: string,
   fn: (signal: AbortSignal) => Promise<T>,
@@ -242,6 +244,7 @@ export function dedupeInFlight<T>(
       promise: rawPromise,
       controller,
       subscribers: 0,
+      cancelScheduled: false,
     };
     inFlightReads.set(key, created);
     entry = created;
@@ -265,9 +268,15 @@ export function dedupeInFlight<T>(
           if (settled) return;
           settled = true;
           activeEntry.subscribers -= 1;
-          if (activeEntry.subscribers <= 0 && inFlightReads.get(key) === activeEntry) {
-            inFlightReads.delete(key);
-            activeEntry.controller.abort();
+          if (activeEntry.subscribers <= 0 && !activeEntry.cancelScheduled) {
+            activeEntry.cancelScheduled = true;
+            queueMicrotask(() => {
+              activeEntry.cancelScheduled = false;
+              if (activeEntry.subscribers <= 0 && inFlightReads.get(key) === activeEntry) {
+                inFlightReads.delete(key);
+                activeEntry.controller.abort();
+              }
+            });
           }
           reject(new DOMException('The operation was aborted.', 'AbortError'));
         }

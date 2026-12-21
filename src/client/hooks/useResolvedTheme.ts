@@ -21,19 +21,6 @@ export function useThemeChoice() {
   const effectiveThemeRef = useRef<EffectiveTheme>(effectiveTheme);
   effectiveThemeRef.current = effectiveTheme;
   const pendingSyncedThemeRef = useRef<ThemeChoice | null>(null);
-  const visibilityRaf1Ref = useRef<number | null>(null);
-  const visibilityRaf2Ref = useRef<number | null>(null);
-
-  const cancelScheduledSync = useCallback(() => {
-    if (visibilityRaf1Ref.current !== null) {
-      window.cancelAnimationFrame(visibilityRaf1Ref.current);
-      visibilityRaf1Ref.current = null;
-    }
-    if (visibilityRaf2Ref.current !== null) {
-      window.cancelAnimationFrame(visibilityRaf2Ref.current);
-      visibilityRaf2Ref.current = null;
-    }
-  }, []);
 
   const commitThemeWithTransition = useCallback((nextChoice: ThemeChoice) => {
     if (nextChoice === themeChoiceRef.current) return;
@@ -54,13 +41,12 @@ export function useThemeChoice() {
 
   const handleThemeChange = useCallback(
     (newTheme: ThemeChoice) => {
-      cancelScheduledSync();
       pendingSyncedThemeRef.current = null;
       saveThemeChoice(newTheme);
       window.tsubasaDesktop?.setThemeChoice(newTheme);
       commitThemeWithTransition(newTheme);
     },
-    [cancelScheduledSync, commitThemeWithTransition]
+    [commitThemeWithTransition]
   );
 
   useLayoutEffect(() => {
@@ -94,19 +80,30 @@ export function useThemeChoice() {
       const data = event.data as { type?: unknown; theme?: unknown } | null;
       if (!data || data.type !== 'tsubasa:site-theme-sync') return;
       if (data.theme !== 'light' && data.theme !== 'dark') return;
-      cancelScheduledSync();
+      const notifyParentThemeApplied = () => {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(
+            { type: 'tsubasa:site-theme-applied', theme: data.theme },
+            window.location.origin
+          );
+        }
+      };
       pendingSyncedThemeRef.current = null;
-      if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) return;
+      if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) {
+        notifyParentThemeApplied();
+        return;
+      }
       themeChoiceRef.current = data.theme;
       effectiveThemeRef.current = data.theme;
       saveThemeChoice(data.theme);
       setThemeChoice(data.theme);
       setEffectiveTheme(data.theme);
       applyDocumentTheme(data.theme);
+      notifyParentThemeApplied();
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [cancelScheduledSync]);
+  }, []);
 
   useEffect(() => {
     if (!__DEMO_MODE__) return;
@@ -124,40 +121,25 @@ export function useThemeChoice() {
         pendingSyncedThemeRef.current = nextChoice === themeChoiceRef.current ? null : nextChoice;
         return;
       }
-      cancelScheduledSync();
       pendingSyncedThemeRef.current = null;
       commitThemeWithTransition(nextChoice);
     };
 
     const onVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') {
-        cancelScheduledSync();
-        return;
-      }
-      if (pendingSyncedThemeRef.current === null) return;
-      cancelScheduledSync();
-      visibilityRaf1Ref.current = window.requestAnimationFrame(() => {
-        visibilityRaf1Ref.current = null;
-        if (document.visibilityState !== 'visible' || pendingSyncedThemeRef.current === null) return;
-        visibilityRaf2Ref.current = window.requestAnimationFrame(() => {
-          visibilityRaf2Ref.current = null;
-          if (document.visibilityState !== 'visible') return;
-          const pending = pendingSyncedThemeRef.current;
-          if (pending === null) return;
-          pendingSyncedThemeRef.current = null;
-          commitThemeWithTransition(pending);
-        });
-      });
+      if (document.visibilityState !== 'visible') return;
+      const pending = pendingSyncedThemeRef.current;
+      if (pending === null) return;
+      pendingSyncedThemeRef.current = null;
+      commitThemeWithTransition(pending);
     };
 
     window.addEventListener('storage', onStorage);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      cancelScheduledSync();
       window.removeEventListener('storage', onStorage);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [cancelScheduledSync, commitThemeWithTransition]);
+  }, [commitThemeWithTransition]);
 
   return { themeChoice, effectiveTheme, handleThemeChange };
 }

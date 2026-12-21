@@ -1,4 +1,7 @@
 import { yieldToMain } from './queryCache.js';
+import type { FileContentVerification } from '../types.js';
+
+export type { FileContentVerification };
 
 const HASH_CHUNK_BYTES = 2 * 1024 * 1024;
 const HASH_YIELD_BUDGET_MS = 50;
@@ -8,7 +11,6 @@ function nowMs(): number {
 }
 
 export type ContentHashAlgorithm = 'md5' | 'sha256';
-export type FileContentVerification = 'identical' | 'different' | 'unverified';
 
 export interface ParsedContentHash {
   algo: ContentHashAlgorithm;
@@ -27,7 +29,6 @@ export function parseContentHash(raw?: string | null): ParsedContentHash | null 
   return null;
 }
 
-// Per-round shift amounts and sine constants for RFC 1321 MD5.
 const MD5_SHIFTS = new Uint8Array([
   7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
   5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,

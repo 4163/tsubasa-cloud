@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { sqlite } from '../db/index.js';
 import {
   runColdReconciliation,
   runIncrementalSync,
@@ -7,8 +6,12 @@ import {
   isSharePoolId,
   getOutboxStatusSummary,
   retryOutboxEntries,
+  deleteOutboxEntry,
+  listOutboxEntries,
+  purgeOutboxEntries,
+  type OutboxStatus,
 } from '../drive/index.js';
-import { calculateUsableLimit } from '../storage/index.js';
+import { runLocalStorageAudit } from '../storage/localAudit.js';
 import {
   INVALID_POOL_ID_ERROR,
   parseOptionalPoolId,
@@ -17,22 +20,7 @@ import {
   isAccountInSharePool,
 } from './shared.js';
 
-const VALID_OUTBOX_STATUSES = new Set(['pending', 'processing', 'failed', 'dead']);
-
-interface OutboxRow {
-  id: string;
-  accountId: string;
-  poolId: number | null;
-  opType: string;
-  driveFileId: string | null;
-  payloadJson: string;
-  status: string;
-  attempts: number;
-  nextRetryAt: number;
-  lastError: string | null;
-  createdAt: number;
-  updatedAt: number;
-}
+const VALID_OUTBOX_STATUSES = new Set<string>(['pending', 'processing', 'failed', 'dead']);
 
 const router = new Hono()
   .get('/api/sync/status', (c) => {
@@ -57,40 +45,11 @@ const router = new Hono()
       limit = parsed;
     }
 
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-    if (rawStatus) {
-      conditions.push('status = ?');
-      params.push(rawStatus);
-    }
-    if (rawAccountId) {
-      conditions.push('account_id = ?');
-      params.push(rawAccountId);
-    }
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    params.push(limit);
-
-    const entries = sqlite
-      .prepare(
-        `SELECT
-           id,
-           account_id as accountId,
-           pool_id as poolId,
-           op_type as opType,
-           drive_file_id as driveFileId,
-           payload_json as payloadJson,
-           status,
-           attempts,
-           next_retry_at as nextRetryAt,
-           last_error as lastError,
-           created_at as createdAt,
-           updated_at as updatedAt
-         FROM drive_outbox
-         ${whereClause}
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?`
-      )
-      .all(...params) as OutboxRow[];
+    const entries = listOutboxEntries({
+      status: rawStatus as OutboxStatus | undefined,
+      accountId: rawAccountId || undefined,
+      limit,
+    });
 
     return c.json({
       entries,
@@ -101,31 +60,25 @@ const router = new Hono()
     const id = c.req.param('id');
     const force = c.req.query('force') === 'true' || c.req.query('force') === '1';
 
-    const existing = sqlite
-      .prepare('SELECT id, status FROM drive_outbox WHERE id = ? LIMIT 1')
-      .get(id) as { id: string; status: string } | undefined;
-
-    if (!existing) {
+    const result = deleteOutboxEntry(id, force);
+    if (result.outcome === 'not_found') {
       return c.json({ error: `Outbox entry '${id}' not found`, code: 'NOT_FOUND' }, 404);
     }
-
-    const isPending = existing.status === 'pending' || existing.status === 'processing';
-    if (isPending && !force) {
+    if (result.outcome === 'conflict') {
       return c.json(
         {
-          error: `Outbox entry '${id}' has status '${existing.status}'. Pass force=true to drop pending items.`,
+          error: `Outbox entry '${id}' has status '${result.status}'. Pass force=true to drop pending items.`,
           code: 'CONFLICT',
         },
         409
       );
     }
 
-    sqlite.prepare('DELETE FROM drive_outbox WHERE id = ?').run(id);
     return c.json({
       deleted: true,
-      id: existing.id,
-      status: existing.status,
-      warning: isPending
+      id: result.id,
+      status: result.status,
+      warning: result.wasPending
         ? 'Dropped a pending outbox item. Run `tsubasa sync cold` to reconcile Drive metadata.'
         : null,
     });
@@ -134,40 +87,7 @@ const router = new Hono()
     const force = c.req.query('force') === 'true' || c.req.query('force') === '1';
     const accountId = c.req.query('accountId')?.trim();
 
-    const result = sqlite
-      .transaction(() => {
-        const statuses = force ? ['dead', 'failed', 'pending'] : ['dead', 'failed'];
-        const placeholders = statuses.map(() => '?').join(', ');
-        const params: unknown[] = [...statuses];
-        let accountClause = '';
-        if (accountId) {
-          accountClause = ' AND account_id = ?';
-          params.push(accountId);
-        }
-
-        let droppedPendingCount = 0;
-        if (force) {
-          const pendingParams: unknown[] = accountId ? [accountId] : [];
-          const pendingRow = sqlite
-            .prepare(
-              `SELECT COUNT(*) as cnt FROM drive_outbox WHERE status = 'pending'${
-                accountId ? ' AND account_id = ?' : ''
-              }`
-            )
-            .get(...pendingParams) as { cnt: number } | undefined;
-          droppedPendingCount = Number(pendingRow?.cnt ?? 0);
-        }
-
-        const info = sqlite
-          .prepare(`DELETE FROM drive_outbox WHERE status IN (${placeholders})${accountClause}`)
-          .run(...params);
-
-        return {
-          deletedCount: info.changes,
-          droppedPendingCount,
-        };
-      })
-      .immediate();
+    const result = purgeOutboxEntries({ force, accountId: accountId || undefined });
 
     return c.json({
       deletedCount: result.deletedCount,
@@ -185,136 +105,24 @@ const router = new Hono()
     }
     const scopedPoolId = parsedPool.poolId;
 
-    const integrityRows = sqlite.pragma('integrity_check') as Array<{ integrity_check: string }>;
-    const integrityMessages = integrityRows.map((row) => String(row.integrity_check));
-    const integrityOk = integrityMessages.length === 1 && integrityMessages[0] === 'ok';
-
-    const orphanFolderFiles = (
-      scopedPoolId !== undefined
-        ? sqlite
-            .prepare(
-              `SELECT id, pool_id as poolId, virtual_path as virtualPath, folder_id as folderId
-               FROM files
-               WHERE pool_id = ?
-                 AND folder_id IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = files.folder_id)`
-            )
-            .all(scopedPoolId)
-        : sqlite
-            .prepare(
-              `SELECT id, pool_id as poolId, virtual_path as virtualPath, folder_id as folderId
-               FROM files
-               WHERE folder_id IS NOT NULL
-                 AND NOT EXISTS (SELECT 1 FROM folders f WHERE f.id = files.folder_id)`
-            )
-            .all()
-    ) as Array<{ id: string; poolId: number; virtualPath: string; folderId: string }>;
-
-    const orphanAccountFiles = (
-      scopedPoolId !== undefined
-        ? sqlite
-            .prepare(
-              `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId
-               FROM files
-               WHERE pool_id = ?
-                 AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = files.account_id)`
-            )
-            .all(scopedPoolId)
-        : sqlite
-            .prepare(
-              `SELECT id, pool_id as poolId, virtual_path as virtualPath, account_id as accountId
-               FROM files
-               WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.id = files.account_id)`
-            )
-            .all()
-    ) as Array<{ id: string; poolId: number; virtualPath: string; accountId: string }>;
-
-    const accountRows = (
-      scopedPoolId !== undefined
-        ? sqlite
-            .prepare(
-              `SELECT
-                 a.id as accountId,
-                 a.email,
-                 a.pool_id as poolId,
-                 a.quota_limit_bytes as quotaLimitBytes,
-                 a.quota_used_bytes as quotaUsedBytes,
-                 COALESCE(f.total_bytes, 0) as indexedBytes
-               FROM accounts a
-               LEFT JOIN (
-                 SELECT account_id, SUM(size_bytes) as total_bytes
-                 FROM files
-                 GROUP BY account_id
-               ) f ON f.account_id = a.id
-               WHERE a.pool_id = ?
-               ORDER BY a.pool_id ASC, a.email ASC`
-            )
-            .all(scopedPoolId)
-        : sqlite
-            .prepare(
-              `SELECT
-                 a.id as accountId,
-                 a.email,
-                 a.pool_id as poolId,
-                 a.quota_limit_bytes as quotaLimitBytes,
-                 a.quota_used_bytes as quotaUsedBytes,
-                 COALESCE(f.total_bytes, 0) as indexedBytes
-               FROM accounts a
-               LEFT JOIN (
-                 SELECT account_id, SUM(size_bytes) as total_bytes
-                 FROM files
-                 GROUP BY account_id
-               ) f ON f.account_id = a.id
-               ORDER BY a.pool_id ASC, a.email ASC`
-            )
-            .all()
-    ) as Array<{
-      accountId: string;
-      email: string;
-      poolId: number;
-      quotaLimitBytes: number;
-      quotaUsedBytes: number;
-      indexedBytes: number;
-    }>;
-
-    const accountQuotaChecks = accountRows.map((row) => {
-      const usableLimitBytes = calculateUsableLimit(row.quotaLimitBytes);
-      const overCeilingBytes = Math.max(0, row.quotaUsedBytes - usableLimitBytes);
-      return {
-        accountId: row.accountId,
-        email: row.email,
-        poolId: row.poolId,
-        quotaLimitBytes: row.quotaLimitBytes,
-        quotaUsedBytes: row.quotaUsedBytes,
-        usableLimitBytes,
-        indexedBytes: Number(row.indexedBytes),
-        driftBytes: row.quotaUsedBytes - Number(row.indexedBytes),
-        overCeilingBytes,
-        isOverCeiling: overCeilingBytes > 0,
-      };
-    });
-
-    const overCeilingAccounts = accountQuotaChecks.filter((acc) => acc.isOverCeiling);
+    const audit = runLocalStorageAudit(scopedPoolId);
     const outbox = getOutboxStatusSummary(scopedPoolId);
 
     const ok =
-      integrityOk &&
-      orphanFolderFiles.length === 0 &&
-      orphanAccountFiles.length === 0 &&
-      overCeilingAccounts.length === 0 &&
+      audit.integrity.ok &&
+      audit.orphanFolderFiles.length === 0 &&
+      audit.orphanAccountFiles.length === 0 &&
+      audit.overCeilingAccounts.length === 0 &&
       outbox.counts.dead === 0;
 
     return c.json({
       ok,
       poolId: scopedPoolId ?? null,
-      integrity: {
-        ok: integrityOk,
-        messages: integrityMessages,
-      },
-      orphanFolderFiles,
-      orphanAccountFiles,
-      accountQuotaChecks,
-      overCeilingAccounts,
+      integrity: audit.integrity,
+      orphanFolderFiles: audit.orphanFolderFiles,
+      orphanAccountFiles: audit.orphanAccountFiles,
+      accountQuotaChecks: audit.accountQuotaChecks,
+      overCeilingAccounts: audit.overCeilingAccounts,
       outbox,
     });
   })

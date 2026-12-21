@@ -1,9 +1,6 @@
 export { createDemoFetch } from './transport.js';
-export {
-  subscribeDemoSync,
-  type DemoSyncEvent,
-  type DemoSyncEventType,
-} from './db.js';
+export { subscribeDemoSync } from './db.js';
+export type { DemoSyncEvent, DemoSyncEventType } from './schema.js';
 export {
   authorizeDemoAccount,
   recordDemoDownload,
@@ -12,7 +9,7 @@ export {
   type DemoAuthorizeResult,
   type DemoUploadParams,
   type DemoUploadResult,
-} from './handlers.js';
+} from './handlers/index.js';
 export {
   runDemoBatchDownload,
   type DemoBatchDownloadResult,

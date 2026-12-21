@@ -1,0 +1,558 @@
+import assert from 'node:assert/strict';
+import { beforeEach, describe, it } from 'node:test';
+import type {
+  AccountItem,
+  AccountMoveJob,
+  AccountMoveProgressEvent,
+  ActionPortalClipboard,
+  ExistingPoolFile,
+} from '../../src/client/types.js';
+import {
+  applyMoveProgressEvent,
+  parseMoveProgressLine,
+  readNdjsonEvents,
+} from '../../src/client/utils/moveProgress.js';
+import {
+  dedupeInFlight,
+  getInFlightReadKeys,
+  getPoolCache,
+  resetQueryCachesForTests,
+  setPoolCache,
+} from '../../src/client/utils/queryCache.js';
+import {
+  buildUploadDisplayModel,
+  computeBatchFit,
+  computeFolderSummaries,
+  computePoolTransferBudgets,
+  type NormalizedUploadItem,
+} from '../../src/client/utils/uploadQueueModel.js';
+import {
+  canDropInternalItemsToPath,
+  filterMovableItemsToPath,
+} from '../../src/client/utils/virtualPath.js';
+import {
+  applyMoveResultsToClipboard,
+  reportDevError,
+} from '../../src/client/utils/workspaceHelpers.js';
+
+function makeAccount(
+  id: string,
+  overrides: Partial<AccountItem> & { remainingUploadBytes24h?: number } = {}
+): AccountItem {
+  const { remainingUploadBytes24h, ...rest } = overrides;
+  return {
+    id,
+    email: `${id}@example.com`,
+    displayName: id,
+    quotaLimitBytes: 15_000_000_000,
+    quotaUsedBytes: 5_000_000_000,
+    usableLimitBytes: 14_000_000_000,
+    headroomBytes: 9_000_000_000,
+    syncState: 'idle',
+    isDisabled: false,
+    authorized: true,
+    transferStats:
+      remainingUploadBytes24h !== undefined
+        ? {
+            accountId: id,
+            rollingWindowMs: 86_400_000,
+            uploadedBytes24h: 750_000_000_000 - remainingUploadBytes24h,
+            remainingUploadBytes24h,
+            dailyUploadLimitBytes: 750_000_000_000,
+            isUploadRateLimited: remainingUploadBytes24h <= 0,
+            downloadedBytes24h: 0,
+            oldestTransferTimestamp: null,
+            latestTransferTimestamp: null,
+            nextResetMs: null,
+            fullResetMs: null,
+            nextExpiringBytes: null,
+            activeTransferCount24h: 0,
+          }
+        : undefined,
+    ...rest,
+  };
+}
+
+function makeUploadItem(virtualPath: string, sizeBytes: number, index = 0): NormalizedUploadItem {
+  const name = virtualPath.split('/').pop() || 'file.bin';
+  const file = { name, size: sizeBytes } as File;
+  return {
+    file,
+    virtualPath,
+    key: `${virtualPath}::${index}`,
+  };
+}
+
+function makeMoveJob(fileIds: string[]): AccountMoveJob {
+  return {
+    jobId: 'job-1',
+    poolId: 1,
+    sourceAccountId: 'acc-1',
+    sourceAccountName: 'Account 1',
+    targetAccountId: 'acc-2',
+    targetAccountName: 'Account 2',
+    origin: 'modal',
+    rootFolderIds: [],
+    folderCount: 0,
+    items: fileIds.map((fileId, idx) => ({
+      fileId,
+      name: `file-${idx + 1}.bin`,
+      virtualPath: `/folder/file-${idx + 1}.bin`,
+      sizeBytes: 1000 * (idx + 1),
+      status: 'pending',
+    })),
+    status: 'running',
+    totalFiles: fileIds.length,
+    completedFiles: 0,
+    failedFiles: 0,
+    totalBytes: fileIds.reduce((sum, _, idx) => sum + 1000 * (idx + 1), 0),
+    movedBytes: 0,
+    activePath: null,
+  };
+}
+
+describe('queryCache pure logic', () => {
+  beforeEach(() => {
+    resetQueryCachesForTests();
+  });
+
+  it('keeps in-flight fetch alive on partial subscriber abort and cancels on last abort', async () => {
+    let observedSignal: AbortSignal | undefined;
+    let resolveWork!: (value: string) => void;
+    let callCount = 0;
+
+    const work = (signal: AbortSignal) => {
+      callCount += 1;
+      observedSignal = signal;
+      return new Promise<string>((resolve) => {
+        resolveWork = resolve;
+      });
+    };
+
+    const sub1 = new AbortController();
+    const sub2 = new AbortController();
+
+    const p1 = dedupeInFlight('files:1:/', work, sub1.signal);
+    const p2 = dedupeInFlight('files:1:/', work, sub2.signal);
+
+    assert.equal(callCount, 1);
+    assert.deepEqual(getInFlightReadKeys(), ['files:1:/']);
+    assert.equal(observedSignal?.aborted, false);
+
+    sub1.abort();
+    await assert.rejects(p1, { name: 'AbortError' });
+    assert.equal(observedSignal?.aborted, false);
+    assert.deepEqual(getInFlightReadKeys(), ['files:1:/']);
+
+    resolveWork('payload-ok');
+    assert.equal(await p2, 'payload-ok');
+    assert.deepEqual(getInFlightReadKeys(), []);
+
+    const sub3 = new AbortController();
+    const sub4 = new AbortController();
+    const p3 = dedupeInFlight('files:1:/docs', work, sub3.signal);
+    const p4 = dedupeInFlight('files:1:/docs', work, sub4.signal);
+    assert.equal(callCount, 2);
+
+    sub3.abort();
+    await assert.rejects(p3, { name: 'AbortError' });
+    assert.equal(observedSignal?.aborted, false);
+
+    sub4.abort();
+    await assert.rejects(p4, { name: 'AbortError' });
+    assert.equal(observedSignal?.aborted, true);
+    assert.deepEqual(getInFlightReadKeys(), []);
+  });
+
+  it('reuses in-flight fetch when a new subscriber attaches synchronously after unmount abort and aborts on final disconnect', async () => {
+    let observedSignal: AbortSignal | undefined;
+    let resolveWork!: (value: string) => void;
+    let callCount = 0;
+
+    const work = (signal: AbortSignal) => {
+      callCount += 1;
+      observedSignal = signal;
+      return new Promise<string>((resolve) => {
+        resolveWork = resolve;
+      });
+    };
+
+    const mount1 = new AbortController();
+    const mount2 = new AbortController();
+
+    const p1 = dedupeInFlight('files:1:/strict', work, mount1.signal);
+    mount1.abort();
+    const p2 = dedupeInFlight('files:1:/strict', work, mount2.signal);
+
+    await assert.rejects(p1, { name: 'AbortError' });
+    assert.equal(callCount, 1);
+    assert.equal(observedSignal?.aborted, false);
+    assert.deepEqual(getInFlightReadKeys(), ['files:1:/strict']);
+
+    resolveWork('strict-remount-ok');
+    assert.equal(await p2, 'strict-remount-ok');
+    assert.deepEqual(getInFlightReadKeys(), []);
+
+    const realMount = new AbortController();
+    const p3 = dedupeInFlight('files:1:/unmount', work, realMount.signal);
+    realMount.abort();
+    await assert.rejects(p3, { name: 'AbortError' });
+    assert.equal(observedSignal?.aborted, true);
+    assert.deepEqual(getInFlightReadKeys(), []);
+  });
+
+  it('propagates errors to all subscribers and cleans up settled keys', async () => {
+    const boom = new Error('network down');
+    let rejectWork!: (err: Error) => void;
+    const work = () =>
+      new Promise<string>((_, reject) => {
+        rejectWork = reject;
+      });
+
+    const p1 = dedupeInFlight('storage:1', work);
+    const p2 = dedupeInFlight('storage:1', work);
+    assert.deepEqual(getInFlightReadKeys(), ['storage:1']);
+
+    rejectWork(boom);
+    await assert.rejects(p1, /network down/);
+    await assert.rejects(p2, /network down/);
+    assert.deepEqual(getInFlightReadKeys(), []);
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let started = false;
+    await assert.rejects(
+      dedupeInFlight(
+        'never-started',
+        async () => {
+          started = true;
+          return 'ok';
+        },
+        preAborted.signal
+      ),
+      { name: 'AbortError' }
+    );
+    assert.equal(started, false);
+  });
+
+  it('enforces poolCache LRU eviction at max 16 entries', () => {
+    for (let id = 1; id <= 16; id++) {
+      setPoolCache(id, { loadedFilesPoolId: id });
+    }
+    assert.equal(getPoolCache(1)?.loadedFilesPoolId, 1);
+
+    setPoolCache(17, { loadedFilesPoolId: 17 });
+    assert.equal(getPoolCache(1)?.loadedFilesPoolId, 1);
+    assert.equal(getPoolCache(2), undefined);
+    assert.equal(getPoolCache(17)?.loadedFilesPoolId, 17);
+
+    resetQueryCachesForTests();
+    assert.equal(getPoolCache(1), undefined);
+    assert.equal(getPoolCache(17), undefined);
+  });
+});
+
+describe('uploadQueueModel pure logic', () => {
+  it('accounts for replace freed headroom vs keep_both and 24h transfer budget across eligible/disabled accounts', () => {
+    const eligible = makeAccount('acc-1', {
+      headroomBytes: 600,
+      remainingUploadBytes24h: 1_200,
+    });
+    const disabled = makeAccount('acc-2', {
+      isDisabled: true,
+      headroomBytes: 10_000,
+      remainingUploadBytes24h: 10_000,
+    });
+    const unauthorized = makeAccount('acc-3', {
+      authorized: false,
+      headroomBytes: 10_000,
+      remainingUploadBytes24h: 10_000,
+    });
+    const accounts = [eligible, disabled, unauthorized];
+    const accountById = new Map(accounts.map((acc) => [acc.id, acc]));
+    const budgets = computePoolTransferBudgets(accounts);
+
+    assert.equal(budgets.totalPoolHeadroom, 600);
+    assert.equal(budgets.totalPoolUploadBudget, 1_200);
+
+    const items = [makeUploadItem('/photos/a.jpg', 900, 0), makeUploadItem('/photos/b.jpg', 200, 1)];
+    const { folderGroupByKey } = buildUploadDisplayModel(items, [], '/', {});
+    const conflictsByPath: Record<string, ExistingPoolFile> = {
+      '/photos/a.jpg': {
+        id: 'file-a',
+        virtualPath: '/photos/a.jpg',
+        name: 'a.jpg',
+        sizeBytes: 600,
+        hash: null,
+        accountId: 'acc-1',
+        updatedAt: 1,
+      },
+    };
+
+    const summaries = computeFolderSummaries({
+      folderGroupByKey,
+      accountsCount: accounts.length,
+      accountById,
+      previewByPath: new Map(),
+      conflictsByPath,
+      conflictActions: { '/photos/a.jpg::0': 'replace' },
+      fileProgress: {},
+      contentMatchByKey: {},
+      selectedAccounts: {},
+      budgets,
+    });
+
+    const photosSummary = summaries.get('folder::/photos');
+    assert.ok(photosSummary);
+    assert.equal(photosSummary.folderCanFitReplace, true);
+    assert.equal(photosSummary.folderCanFitKeepBoth, false);
+
+    const batchFit = computeBatchFit({
+      normalizedItems: items,
+      fileProgress: {},
+      conflictsByPath,
+      accountsCount: accounts.length,
+      accountById,
+      budgets,
+    });
+    assert.deepEqual(batchFit, {
+      batchCanFitReplace: true,
+      batchCanFitKeepBoth: false,
+    });
+
+    const disabledConflict: Record<string, ExistingPoolFile> = {
+      '/photos/a.jpg': {
+        ...conflictsByPath['/photos/a.jpg'],
+        accountId: 'acc-2',
+      },
+    };
+    const disabledFit = computeBatchFit({
+      normalizedItems: items,
+      fileProgress: {},
+      conflictsByPath: disabledConflict,
+      accountsCount: accounts.length,
+      accountById,
+      budgets,
+    });
+    assert.deepEqual(disabledFit, {
+      batchCanFitReplace: false,
+      batchCanFitKeepBoth: false,
+    });
+
+    const tightBudget = computePoolTransferBudgets([
+      makeAccount('acc-1', { headroomBytes: 10_000, remainingUploadBytes24h: 1_000 }),
+    ]);
+    const tightBudgetMap = new Map([
+      ['acc-1', makeAccount('acc-1', { headroomBytes: 10_000, remainingUploadBytes24h: 1_000 })],
+    ]);
+    const budgetFit = computeBatchFit({
+      normalizedItems: items,
+      fileProgress: {},
+      conflictsByPath,
+      accountsCount: 1,
+      accountById: tightBudgetMap,
+      budgets: tightBudget,
+    });
+    assert.deepEqual(budgetFit, {
+      batchCanFitReplace: false,
+      batchCanFitKeepBoth: false,
+    });
+  });
+});
+
+describe('workspaceHelpers pure logic', () => {
+  it('remaps cut vs copy clipboard items, nested folder prefixes, skipped/failed results, and folder IDs', () => {
+    const cutClipboard: ActionPortalClipboard = {
+      mode: 'cut',
+      items: [
+        { kind: 'file', id: 'f-1', name: 'one.txt', virtualPath: '/docs/one.txt' },
+        { kind: 'file', id: 'f-2', name: 'two.txt', virtualPath: '/docs/two.txt' },
+        { kind: 'file', id: 'f-3', name: 'three.txt', virtualPath: '/docs/three.txt' },
+      ],
+    };
+
+    const afterPartialCut = applyMoveResultsToClipboard(cutClipboard, 2, [
+      { kind: 'file', id: 'f-1', newPath: '/dest/one.txt', success: true },
+      { kind: 'file', id: 'f-2', newPath: '/dest/two.txt', success: true, skipped: true },
+      { kind: 'file', id: 'f-3', success: false, error: 'conflict' },
+    ]);
+    assert.deepEqual(afterPartialCut, {
+      mode: 'cut',
+      items: [
+        { kind: 'file', id: 'f-2', name: 'two.txt', virtualPath: '/docs/two.txt' },
+        { kind: 'file', id: 'f-3', name: 'three.txt', virtualPath: '/docs/three.txt' },
+      ],
+    });
+
+    const afterFullCut = applyMoveResultsToClipboard(
+      { mode: 'cut', items: [{ kind: 'file', id: 'f-1', name: 'one.txt', virtualPath: '/one.txt' }] },
+      2,
+      [{ kind: 'file', id: 'f-1', newPath: '/dest/one.txt', success: true }]
+    );
+    assert.equal(afterFullCut, null);
+
+    const copyClipboard: ActionPortalClipboard = {
+      mode: 'copy',
+      items: [
+        { kind: 'folder', id: '3:/docs', name: 'docs', virtualPath: '/docs' },
+        { kind: 'folder', id: '3:/docs/sub', name: 'sub', virtualPath: '/docs/sub' },
+        { kind: 'file', id: 'f-nested', name: 'note.md', virtualPath: '/docs/sub/note.md' },
+        { kind: 'file', id: 'f-sibling', name: 'keep.md', virtualPath: '/docs2/keep.md' },
+        { kind: 'file', id: 'f-direct', name: 'old.txt', virtualPath: '/loose/old.txt' },
+      ],
+    };
+
+    const afterCopyMove = applyMoveResultsToClipboard(copyClipboard, 3, [
+      { kind: 'folder', id: '3:/docs', oldPath: '/docs', newPath: '/archive/docs', success: true },
+      { kind: 'file', id: 'f-direct', newPath: '/dest/renamed.txt', success: true },
+      { kind: 'folder', id: '3:/docs2', oldPath: '/docs2', newPath: '/ignored', success: true, skipped: true },
+    ]);
+
+    assert.deepEqual(afterCopyMove, {
+      mode: 'copy',
+      items: [
+        { kind: 'folder', id: '3:/archive/docs', name: 'docs', virtualPath: '/archive/docs' },
+        { kind: 'folder', id: '3:/archive/docs/sub', name: 'sub', virtualPath: '/archive/docs/sub' },
+        { kind: 'file', id: 'f-nested', name: 'note.md', virtualPath: '/archive/docs/sub/note.md' },
+        { kind: 'file', id: 'f-sibling', name: 'keep.md', virtualPath: '/docs2/keep.md' },
+        { kind: 'file', id: 'f-direct', name: 'renamed.txt', virtualPath: '/dest/renamed.txt' },
+      ],
+    });
+  });
+
+  it('guards import.meta.env in Node without throwing', () => {
+    assert.doesNotThrow(() => reportDevError('node-test', new Error('silent')));
+  });
+});
+
+describe('virtualPath drop/move guards', () => {
+  it('rejects self-drops, descendant drops, and same-parent no-ops', () => {
+    const folderPayload = [{ kind: 'folder' as const, virtualPath: '/projects/app' }];
+
+    assert.equal(canDropInternalItemsToPath('/projects/app', folderPayload), false);
+    assert.equal(canDropInternalItemsToPath('/projects/app/src', folderPayload), false);
+    assert.equal(canDropInternalItemsToPath('/projects', folderPayload), false);
+    assert.equal(canDropInternalItemsToPath('/projects', folderPayload, true), true);
+    assert.equal(canDropInternalItemsToPath('/projects/app2', folderPayload), true);
+    assert.equal(canDropInternalItemsToPath('/archive', folderPayload), true);
+    assert.equal(canDropInternalItemsToPath('/archive', []), false);
+    assert.equal(canDropInternalItemsToPath('/archive', null), false);
+  });
+
+  it('filters out invalid self, descendant, and same-parent items in filterMovableItemsToPath', () => {
+    const items = [
+      { kind: 'folder' as const, id: '1:/a', path: '/a' },
+      { kind: 'folder' as const, id: '1:/a/b', path: '/a/b' },
+      { kind: 'file' as const, id: 'f-same', path: '/a/b/c/stay.txt' },
+      { kind: 'file' as const, id: 'f-move', path: '/other/go.txt' },
+      { kind: 'file' as const, id: 'f-unknown', path: undefined },
+    ];
+
+    const { normalizedTarget, validItems } = filterMovableItemsToPath(
+      items,
+      '/a/b/c/',
+      (item) => item.path
+    );
+    assert.equal(normalizedTarget, '/a/b/c');
+    assert.deepEqual(
+      validItems.map((item) => item.id),
+      ['f-move', 'f-unknown']
+    );
+  });
+});
+
+describe('moveProgress NDJSON and state reducer', () => {
+  it('parses chunk-split UTF-8 lines and skips malformed lines', async () => {
+    const lines = [
+      JSON.stringify({ type: 'start', totalFiles: 2, totalBytes: 3000 }),
+      '{bad json',
+      JSON.stringify({ foo: 'missing-type' }),
+      JSON.stringify({ type: 'file_start', fileId: 'f1', virtualPath: '/日本語/ファイル🚀.bin' }),
+      JSON.stringify({ type: 'file_done', fileId: 'f1', bytesMoved: 1000, newDriveFileId: 'drv-1' }),
+    ].join('\n');
+
+    const bytes = new TextEncoder().encode(lines);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += 7) {
+          controller.enqueue(bytes.subarray(i, Math.min(i + 7, bytes.length)));
+        }
+        controller.close();
+      },
+    });
+
+    const events: AccountMoveProgressEvent[] = [];
+    await readNdjsonEvents(stream, (ev) => events.push(ev));
+
+    assert.equal(events.length, 3);
+    assert.deepEqual(events[0], { type: 'start', totalFiles: 2, totalBytes: 3000 });
+    assert.deepEqual(events[1], {
+      type: 'file_start',
+      fileId: 'f1',
+      virtualPath: '/日本語/ファイル🚀.bin',
+    });
+    assert.deepEqual(events[2], {
+      type: 'file_done',
+      fileId: 'f1',
+      bytesMoved: 1000,
+      newDriveFileId: 'drv-1',
+    });
+    assert.equal(parseMoveProgressLine('   '), null);
+    assert.equal(parseMoveProgressLine('null'), null);
+  });
+
+  it('handles duplicate events, partial/error completion, and truncated streams without complete', () => {
+    let job = makeMoveJob(['f1', 'f2']);
+
+    job = applyMoveProgressEvent(job, { type: 'start', totalFiles: 2, totalBytes: 3000 });
+    job = applyMoveProgressEvent(job, { type: 'file_start', fileId: 'f1', virtualPath: '/folder/file-1.bin' });
+    const itemsRefAfterStart = job.items;
+    job = applyMoveProgressEvent(job, { type: 'file_start', fileId: 'f1', virtualPath: '/folder/file-1.bin' });
+    assert.equal(job.items, itemsRefAfterStart);
+
+    job = applyMoveProgressEvent(job, { type: 'file_done', fileId: 'f1', bytesMoved: 1000, newDriveFileId: 'd1' });
+    job = applyMoveProgressEvent(job, { type: 'file_done', fileId: 'f1', bytesMoved: 1000, newDriveFileId: 'd1' });
+    assert.equal(job.completedFiles, 1);
+    assert.equal(job.movedBytes, 1000);
+
+    job = applyMoveProgressEvent(job, {
+      type: 'file_error',
+      fileId: 'f2',
+      virtualPath: '/folder/file-2.bin',
+      error: 'quota exceeded',
+    });
+    job = applyMoveProgressEvent(job, {
+      type: 'file_error',
+      fileId: 'f2',
+      virtualPath: '/folder/file-2.bin',
+      error: 'quota exceeded',
+    });
+    assert.equal(job.failedFiles, 1);
+    assert.equal(job.status, 'running');
+
+    const partialDone = applyMoveProgressEvent(job, {
+      type: 'complete',
+      movedCount: 1,
+      failedCount: 1,
+      movedBytes: 1000,
+    });
+    assert.equal(partialDone.status, 'partial');
+    assert.equal(partialDone.activePath, null);
+
+    const allError = applyMoveProgressEvent(makeMoveJob(['f1']), {
+      type: 'complete',
+      movedCount: 0,
+      failedCount: 1,
+      movedBytes: 0,
+    });
+    assert.equal(allError.status, 'error');
+
+    const allDone = applyMoveProgressEvent(makeMoveJob(['f1']), {
+      type: 'complete',
+      movedCount: 1,
+      failedCount: 0,
+      movedBytes: 1000,
+    });
+    assert.equal(allDone.status, 'done');
+  });
+});

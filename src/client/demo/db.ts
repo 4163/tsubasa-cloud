@@ -1,118 +1,26 @@
-import type { DiscrepancyReport } from '../types.js';
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
+import {
+  DEMO_SEED_VERSION,
+  type DemoAccountRecord,
+  type DemoDatabaseState,
+  type DemoDiscrepancyRecord,
+  type DemoFileRecord,
+  type DemoFolderRecord,
+  type DemoMetaRecord,
+  type DemoPoolRecord,
+  type DemoSeedDataset,
+  type DemoShareLinkRecord,
+  type DemoSyncEvent,
+  type DemoSyncEventType,
+  type DemoTransferLogRecord,
+} from './schema.js';
 import { buildInitialDemoDataset } from './seed.js';
 
-export const DEMO_DB_NAME = 'tsubasa-demo-v1';
-export const DEMO_DB_VERSION = 1;
-export const DEMO_SEED_VERSION = 2;
+const DEMO_DB_NAME = 'tsubasa-demo-v1';
+const DEMO_DB_VERSION = 1;
 const DEMO_SYNC_CHANNEL_NAME = 'tsubasa-demo-sync';
 
-export type DemoSyncEventType = 'mutated' | 'reset';
-
-export interface DemoSyncEvent {
-  type: DemoSyncEventType;
-  senderId: string;
-  ts: number;
-}
-
-export interface DemoMetaRecord {
-  key: 'state';
-  seedVersion: number;
-  nextPoolId: number;
-  usedPersonaEmails: string[];
-}
-
-export interface DemoPoolRecord {
-  id: number;
-  name: string;
-  slug: string;
-  sortOrder: number;
-  driveFolderName: string;
-  isSharePool: boolean;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DemoAccountRecord {
-  id: string;
-  email: string;
-  displayName: string;
-  avatarUrl: string | null;
-  poolId: number;
-  quotaLimitBytes: number;
-  quotaUsedBytes: number;
-  syncState: 'idle' | 'syncing' | 'error';
-  isDisabled: boolean;
-  authorized: boolean;
-  sourceFile: string;
-  clientId: string;
-  mtimeMs: number;
-  rootFolderId: string | null;
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface DemoFolderRecord {
-  id: string;
-  poolId: number;
-  virtualPath: string;
-  name: string;
-  parentFolderId: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DemoFileRecord {
-  id: string;
-  poolId: number;
-  virtualPath: string;
-  name: string;
-  sizeBytes: number;
-  mimeType: string;
-  hash: string | null;
-  accountId: string;
-  driveFileId: string;
-  folderId: string | null;
-  isTrashed: boolean;
-  trashedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  contentText?: string;
-}
-
-export interface DemoTransferLogRecord {
-  id: string;
-  accountId: string;
-  transferType: 'upload' | 'download';
-  byteCount: number;
-  timestamp: number;
-}
-
-export type DemoDiscrepancyRecord = DiscrepancyReport;
-
-export interface DemoShareLinkRecord {
-  id: string;
-  poolId: number;
-  batchFolderName: string;
-  accountId: string;
-  driveFolderId: string;
-  webViewLink: string;
-  filesCount: number;
-  bytesAllocated: number;
-}
-
-export interface DemoSeedDataset {
-  meta: DemoMetaRecord;
-  pools: DemoPoolRecord[];
-  accounts: DemoAccountRecord[];
-  folders: DemoFolderRecord[];
-  files: DemoFileRecord[];
-  transferLogs: DemoTransferLogRecord[];
-  discrepancies: DemoDiscrepancyRecord[];
-  shareLinks: DemoShareLinkRecord[];
-}
-
-export const DEMO_STORES = [
+const DEMO_STORES = [
   'meta',
   'pools',
   'accounts',
@@ -123,18 +31,7 @@ export const DEMO_STORES = [
   'shareLinks',
 ] as const;
 
-export type DemoStoreName = (typeof DEMO_STORES)[number];
-
-export interface DemoDatabaseState {
-  meta: DemoMetaRecord;
-  pools: DemoPoolRecord[];
-  accounts: DemoAccountRecord[];
-  folders: DemoFolderRecord[];
-  files: DemoFileRecord[];
-  transferLogs: DemoTransferLogRecord[];
-  discrepancies: DemoDiscrepancyRecord[];
-  shareLinks: DemoShareLinkRecord[];
-}
+type DemoStoreName = (typeof DEMO_STORES)[number];
 
 export function formatDemoFolderId(poolId: number, virtualPath: string): string {
   return `${poolId}:${normalizeVirtualPath(virtualPath)}`;
@@ -189,8 +86,31 @@ function transactionToPromise(tx: IDBTransaction): Promise<void> {
 
 let openDbPromise: Promise<IDBDatabase> | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
+let demoResetGeneration = 0;
+const demoResetListeners = new Set<() => void>();
 const DEMO_TAB_ID = generateDemoId('tab');
 let syncSenderChannel: BroadcastChannel | null = null;
+
+export function getDemoResetGeneration(): number {
+  return demoResetGeneration;
+}
+
+export function registerDemoResetListener(listener: () => void): () => void {
+  demoResetListeners.add(listener);
+  return () => {
+    demoResetListeners.delete(listener);
+  };
+}
+
+function bumpDemoResetGeneration(): void {
+  demoResetGeneration += 1;
+  for (const listener of demoResetListeners) {
+    try {
+      listener();
+    } catch {
+    }
+  }
+}
 
 function notifyDemoSync(type: DemoSyncEventType): void {
   if (typeof BroadcastChannel === 'undefined') return;
@@ -205,7 +125,6 @@ function notifyDemoSync(type: DemoSyncEventType): void {
     };
     syncSenderChannel.postMessage(payload);
   } catch {
-    // Ignore BroadcastChannel errors in restricted iframe or privacy contexts.
   }
 }
 
@@ -237,7 +156,6 @@ export function subscribeDemoSync(listener: (event: DemoSyncEvent) => void): () 
       channel.onmessage = null;
       channel.close();
     } catch {
-      // Ignore close errors if channel was already closed.
     }
   };
 }
@@ -337,24 +255,29 @@ async function openAndSeedDb(): Promise<IDBDatabase> {
     req.onerror = () => reject(req.error ?? new Error('Failed to open demo IndexedDB'));
   });
 
-  const tx = db.transaction('meta', 'readonly');
-  const meta = (await requestToPromise(tx.objectStore('meta').get('state'))) as DemoMetaRecord | undefined;
-  await transactionToPromise(tx);
-
-  if (!meta || meta.seedVersion !== DEMO_SEED_VERSION) {
-    const dataset = buildInitialDemoDataset(Date.now());
-    await writeDatasetToDb(db, dataset);
-  }
-
   db.onversionchange = () => {
     db.close();
     openDbPromise = null;
   };
 
+  try {
+    const tx = db.transaction('meta', 'readonly');
+    const meta = (await requestToPromise(tx.objectStore('meta').get('state'))) as DemoMetaRecord | undefined;
+    await transactionToPromise(tx);
+
+    if (!meta || meta.seedVersion !== DEMO_SEED_VERSION) {
+      const dataset = buildInitialDemoDataset(Date.now());
+      await writeDatasetToDb(db, dataset);
+    }
+  } catch (err) {
+    db.close();
+    throw err;
+  }
+
   return db;
 }
 
-export async function getDemoDb(): Promise<IDBDatabase> {
+async function getDemoDb(): Promise<IDBDatabase> {
   if (!openDbPromise) {
     openDbPromise = openAndSeedDb().catch((err) => {
       openDbPromise = null;
@@ -423,18 +346,6 @@ export async function getRecordByKey<T>(storeName: DemoStoreName, key: IDBValidK
   return row;
 }
 
-export async function getRecordsByIndex<T>(
-  storeName: DemoStoreName,
-  indexName: string,
-  query: IDBValidKey | IDBKeyRange
-): Promise<T[]> {
-  const db = await getDemoDb();
-  const tx = db.transaction(storeName, 'readonly');
-  const rows = (await requestToPromise(tx.objectStore(storeName).index(indexName).getAll(query))) as T[];
-  await transactionToPromise(tx);
-  return rows;
-}
-
 export async function runStoreMutation(
   stores: DemoStoreName[],
   mutate: (tx: IDBTransaction) => void
@@ -448,12 +359,12 @@ export async function runStoreMutation(
 
 export async function resetDemoDatabase(): Promise<void> {
   await withDemoWriteLock(async () => {
+    bumpDemoResetGeneration();
     if (openDbPromise) {
       try {
         const currentDb = await openDbPromise;
         currentDb.close();
       } catch {
-        // Ignore close errors if previous open failed
       }
       openDbPromise = null;
     }
@@ -471,7 +382,7 @@ export async function resetDemoDatabase(): Promise<void> {
       return;
     }
 
-    // Fallback when another handle momentarily blocks deleteDatabase: clear and re-seed in place.
+    // IndexedDB deleteDatabase can block while another handle is open; clear and re-seed in place.
     const db = await getDemoDb();
     const dataset = buildInitialDemoDataset(Date.now());
     await writeDatasetToDb(db, dataset);

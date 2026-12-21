@@ -1,6 +1,12 @@
-import { readFlagValue, throwHttpError, type CliContext } from '../context.js';
+import {
+  readFlagValue,
+  readInlineFlagValue,
+  throwHttpError,
+  type CliContext,
+} from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatCsv } from '../lib/format.js';
+import { writeChunkToStream } from '../lib/streamWrite.js';
 
 const EXPORT_ENTITIES = new Set([
   'pools',
@@ -32,19 +38,9 @@ function projectRowFields(
   return out;
 }
 
-async function writeChunk(stream: NodeJS.WriteStream, chunk: Uint8Array | string): Promise<void> {
-  if (stream.write(chunk)) {
-    return;
-  }
-  await new Promise<void>((resolve) => {
-    stream.once('drain', resolve);
-  });
-}
-
 export async function handleExport(ctx: CliContext, args: string[]): Promise<void> {
   let preset = 'standard';
   const includes: string[] = [];
-  let explicitPool: string | undefined;
   let account: string | undefined;
   let pathFilter: string | undefined;
   let trashed = 'exclude';
@@ -74,22 +70,13 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
       includes.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
       continue;
     }
-    if (token === '--pool') {
-      explicitPool = readFlagValue(args, i, '--pool').trim();
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('--pool=')) {
-      explicitPool = token.slice('--pool='.length).trim();
-      continue;
-    }
     if (token === '--account') {
       account = readFlagValue(args, i, '--account').trim();
       i += 1;
       continue;
     }
     if (token.startsWith('--account=')) {
-      account = token.slice('--account='.length).trim();
+      account = readInlineFlagValue(token, '--account');
       continue;
     }
     if (token === '--path') {
@@ -98,7 +85,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
       continue;
     }
     if (token.startsWith('--path=')) {
-      pathFilter = token.slice('--path='.length).trim();
+      pathFilter = readInlineFlagValue(token, '--path');
       continue;
     }
     if (token === '--trashed') {
@@ -231,9 +218,8 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
   if (effectiveInclude.length > 0) {
     query.set('include', effectiveInclude.join(','));
   }
-  const poolFilter = explicitPool || ctx.flags.pool;
-  if (poolFilter) {
-    query.set('pool', poolFilter);
+  if (ctx.flags.pool) {
+    query.set('pool', ctx.flags.pool);
   }
   if (account) {
     query.set('account', account);
@@ -266,7 +252,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
           const { done, value } = await reader.read();
           if (done) break;
           if (value && value.byteLength > 0) {
-            await writeChunk(ctx.stdout, value);
+            await writeChunkToStream(ctx.stdout, value);
           }
         }
       } finally {
@@ -275,7 +261,6 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
       return;
     }
 
-    // Stream line-by-line when projecting --fields on a single entity.
     const decoder = new TextDecoder();
     let buffer = '';
     try {
@@ -293,7 +278,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
               parsed._type === 'meta'
                 ? parsed
                 : projectRowFields(parsed, fields, true);
-            await writeChunk(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
+            await writeChunkToStream(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
           }
           newlineIdx = buffer.indexOf('\n');
         }
@@ -305,7 +290,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
           parsed._type === 'meta'
             ? parsed
             : projectRowFields(parsed, fields, true);
-        await writeChunk(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
+        await writeChunkToStream(ctx.stdout, `${JSON.stringify(outRecord)}\n`);
       }
     } finally {
       reader.releaseLock();

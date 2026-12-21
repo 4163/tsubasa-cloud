@@ -1,0 +1,213 @@
+import { sqlite } from '../../db/index.js';
+import {
+  FileExceedsCeilingError,
+  getEligibleAccounts,
+  InsufficientStorageError,
+  simulateBatchPlacement,
+} from '../../storage/index.js';
+import type { VirtualPathLimitViolation } from '../core/appProperties.js';
+import { authPool } from '../core/auth.js';
+import { ItemNotFoundError, UploadValidationError } from '../core/errors.js';
+
+export interface PlanAccountEvacuationOptions {
+  removeAfterEvacuate?: boolean;
+  targetAccountId?: string;
+  keepEnabled?: boolean;
+}
+
+export interface AccountEvacuationPlanTargetSummary {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+export interface AccountEvacuationPlanResult {
+  canProceed: boolean;
+  blockedReason: string | null;
+  sourceAccountId: string;
+  poolId: number;
+  totalItems: number;
+  totalBytes: number;
+  willDisableSource: boolean;
+  targetAccountSummary: AccountEvacuationPlanTargetSummary[];
+  availableDailyBudgetBytes: number;
+  dailyCapPauseExpected: boolean;
+  pathLimitViolations: VirtualPathLimitViolation[];
+}
+
+export async function resolveEvacuationCandidates(
+  sourceAccountId: string,
+  poolId: number,
+  targetAccountId?: string
+) {
+  if (targetAccountId) {
+    if (targetAccountId === sourceAccountId) {
+      throw new UploadValidationError('Target account must be different from source account');
+    }
+
+    const targetRow = sqlite
+      .prepare('SELECT id, pool_id as poolId, is_disabled as isDisabled FROM accounts WHERE id = ? LIMIT 1')
+      .get(targetAccountId) as { id: string; poolId: number; isDisabled: number } | undefined;
+
+    if (!targetRow) {
+      throw new UploadValidationError(`Target account '${targetAccountId}' not found`);
+    }
+    if (targetRow.poolId !== poolId) {
+      throw new UploadValidationError(
+        `Target account '${targetAccountId}' belongs to pool ${targetRow.poolId}, not pool ${poolId}`
+      );
+    }
+    if (targetRow.isDisabled) {
+      throw new UploadValidationError(`Target account '${targetAccountId}' is disabled`);
+    }
+    if (!authPool.getRecord(targetAccountId)?.authorized) {
+      throw new UploadValidationError(`Target account '${targetAccountId}' is not authorized`);
+    }
+
+    const eligible = (await getEligibleAccounts(poolId)).filter((c) => c.id === targetAccountId);
+    if (eligible.length === 0) {
+      throw new InsufficientStorageError(
+        `Target account '${targetAccountId}' has no available storage headroom or daily transfer budget`
+      );
+    }
+    return eligible;
+  }
+
+  const otherEligible = (await getEligibleAccounts(poolId)).filter((c) => c.id !== sourceAccountId);
+  if (otherEligible.length === 0) {
+    throw new InsufficientStorageError(
+      'No other active account available in this pool to evacuate files to'
+    );
+  }
+  return otherEligible;
+}
+
+export async function planAccountEvacuation(
+  accountId: string,
+  options: PlanAccountEvacuationOptions = {}
+): Promise<AccountEvacuationPlanResult> {
+  const { removeAfterEvacuate = false, targetAccountId, keepEnabled = false } = options;
+
+  if (keepEnabled && removeAfterEvacuate) {
+    throw new UploadValidationError('Cannot combine keepEnabled with account removal');
+  }
+
+  const account = sqlite
+    .prepare(
+      `SELECT id, pool_id as poolId, is_disabled as isDisabled
+       FROM accounts WHERE id = ? LIMIT 1`
+    )
+    .get(accountId) as { id: string; poolId: number; isDisabled: number } | undefined;
+
+  if (!account) {
+    throw new ItemNotFoundError(`Account '${accountId}' not found`);
+  }
+
+  const accountFiles = sqlite
+    .prepare(
+      `SELECT virtual_path as virtualPath, size_bytes as sizeBytes
+       FROM files
+       WHERE account_id = ?
+       ORDER BY size_bytes DESC, virtual_path ASC`
+    )
+    .all(accountId) as Array<{ virtualPath: string; sizeBytes: number }>;
+
+  const totalItems = accountFiles.length;
+  const totalBytes = accountFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+  const willDisableSource = !removeAfterEvacuate && !keepEnabled && !account.isDisabled;
+  const pathLimitViolations: VirtualPathLimitViolation[] = [];
+
+  if (totalItems === 0) {
+    if (targetAccountId) {
+      await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+    }
+    return {
+      canProceed: true,
+      blockedReason: null,
+      sourceAccountId: accountId,
+      poolId: account.poolId,
+      totalItems: 0,
+      totalBytes: 0,
+      willDisableSource,
+      targetAccountSummary: [],
+      availableDailyBudgetBytes: 0,
+      dailyCapPauseExpected: false,
+      pathLimitViolations: [],
+    };
+  }
+
+  let candidates: Awaited<ReturnType<typeof getEligibleAccounts>> = [];
+  let blockedReason: string | null = null;
+  try {
+    candidates = await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+  } catch (err) {
+    if (err instanceof InsufficientStorageError) {
+      blockedReason = err.message;
+    } else {
+      throw err;
+    }
+  }
+
+  const availableDailyBudgetBytes = candidates.reduce(
+    (sum, c) => sum + c.transferStats.remainingUploadBytes24h,
+    0
+  );
+  const dailyCapPauseExpected = totalBytes > availableDailyBudgetBytes;
+  const targetAccountSummary: AccountEvacuationPlanTargetSummary[] = [];
+
+  if (candidates.length > 0) {
+    try {
+      const plan = await simulateBatchPlacement(
+        accountFiles.map((f) => ({ virtualPath: f.virtualPath, sizeBytes: f.sizeBytes })),
+        candidates,
+        account.poolId
+      );
+      const candidateById = new Map(candidates.map((c) => [c.id, c]));
+      const allocMap = new Map<string, { filesCount: number; bytesAllocated: number }>();
+
+      for (const decision of plan.decisions) {
+        const cur = allocMap.get(decision.accountId) ?? { filesCount: 0, bytesAllocated: 0 };
+        cur.filesCount += 1;
+        cur.bytesAllocated += decision.sizeBytes;
+        allocMap.set(decision.accountId, cur);
+      }
+
+      for (const [accId, alloc] of allocMap.entries()) {
+        const cand = candidateById.get(accId);
+        const headroomBeforeBytes = cand?.headroomBytes ?? 0;
+        targetAccountSummary.push({
+          accountId: accId,
+          filesCount: alloc.filesCount,
+          bytesAllocated: alloc.bytesAllocated,
+          headroomBeforeBytes,
+          headroomAfterBytes: Math.max(0, headroomBeforeBytes - alloc.bytesAllocated),
+        });
+      }
+      targetAccountSummary.sort(
+        (a, b) => b.bytesAllocated - a.bytesAllocated || a.accountId.localeCompare(b.accountId)
+      );
+    } catch (err) {
+      if (err instanceof InsufficientStorageError || err instanceof FileExceedsCeilingError) {
+        blockedReason = blockedReason ?? err.message;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    canProceed: blockedReason === null,
+    blockedReason,
+    sourceAccountId: accountId,
+    poolId: account.poolId,
+    totalItems,
+    totalBytes,
+    willDisableSource,
+    targetAccountSummary,
+    availableDailyBudgetBytes,
+    dailyCapPauseExpected,
+    pathLimitViolations,
+  };
+}

@@ -4,12 +4,15 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
-import { createAccountsRouter, type AuthCompletedEvent } from './routes/accounts.js';
+import type { AuthCompletedEvent } from '../shared/desktop.js';
+import { createAccountsRouter } from './routes/accounts.js';
+import debugRouter from './routes/debug.js';
 import discrepanciesRouter from './routes/discrepancies.js';
 import filesRouter from './routes/files.js';
 import foldersRouter from './routes/folders.js';
 import instanceRouter from './routes/instance.js';
 import itemsRouter from './routes/items.js';
+import jobsRouter from './routes/jobs.js';
 import poolsRouter from './routes/pools.js';
 import rebalanceRouter from './routes/rebalance.js';
 import shareRouter from './routes/share.js';
@@ -18,7 +21,7 @@ import syncRouter from './routes/sync.js';
 import transfersRouter from './routes/transfers.js';
 import trashRouter from './routes/trash.js';
 
-export type { AuthCompletedEvent } from './routes/accounts.js';
+export type { AuthCompletedEvent };
 
 export interface CreateAppOptions {
   enableHttpLogger?: boolean;
@@ -83,8 +86,6 @@ function createStaticResponse(
   return new Response(body, { status: 200, headers });
 }
 
-// Attach the static fallback route as a statement on the already-chained router
-// so createApp's inferred Hono route generic (AppType) stays unchanged for Hono RPC.
 function attachStaticFrontend(
   router: { on: Hono['on'] },
   staticDir: string
@@ -105,7 +106,7 @@ function attachStaticFrontend(
       return c.text('Bad Request', 400);
     }
 
-    if (decodedPath.includes('\0')) {
+    if (decodedPath.includes('\0') || decodedPath.includes('\\')) {
       return c.notFound();
     }
 
@@ -138,6 +139,22 @@ function attachStaticFrontend(
   });
 }
 
+function shouldBypassCompression(reqPath: string, formatQuery: string | undefined): boolean {
+  if (reqPath === '/api/sync/rebalance/batch/stream') {
+    return true;
+  }
+  if (reqPath === '/api/export' && (formatQuery ?? '').trim().toLowerCase() === 'jsonl') {
+    return true;
+  }
+  if (reqPath.startsWith('/api/files/') && reqPath.endsWith('/download')) {
+    return true;
+  }
+  if (reqPath.startsWith('/api/items/download/')) {
+    return true;
+  }
+  return false;
+}
+
 export function createApp(options: CreateAppOptions = {}) {
   const {
     enableHttpLogger = true,
@@ -148,7 +165,13 @@ export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono();
 
   if (enableCompress) {
-    app.use('*', compress());
+    const compressMiddleware = compress();
+    app.use('*', async (c, next) => {
+      if (shouldBypassCompression(c.req.path, c.req.query('format'))) {
+        return next();
+      }
+      return compressMiddleware(c, next);
+    });
   }
 
   if (enableHttpLogger) {
@@ -176,7 +199,12 @@ export function createApp(options: CreateAppOptions = {}) {
     .route('/', discrepanciesRouter)
     .route('/', rebalanceRouter)
     .route('/', shareRouter)
-    .route('/', transfersRouter);
+    .route('/', transfersRouter)
+    .route('/', jobsRouter);
+
+  if (process.env.TSUBASA_DEBUG === '1') {
+    routes.route('/', debugRouter);
+  }
 
   if (staticDir) {
     attachStaticFrontend(routes, staticDir);

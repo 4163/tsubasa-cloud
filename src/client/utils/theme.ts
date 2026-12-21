@@ -15,12 +15,10 @@ export function readThemeChoice(): ThemeChoice {
       return desktopChoice;
     }
   } catch {
-    // Fall through to localStorage if the desktop bridge is unavailable.
   }
   try {
     return parseThemeChoice(window.localStorage.getItem(THEME_STORAGE_KEY));
   } catch {
-    // Ignore storage access errors in restricted browser contexts.
   }
   return 'auto';
 }
@@ -30,7 +28,6 @@ export function saveThemeChoice(choice: ThemeChoice): void {
   try {
     window.localStorage.setItem(THEME_STORAGE_KEY, choice);
   } catch {
-    // Ignore storage access errors in restricted browser contexts.
   }
 }
 

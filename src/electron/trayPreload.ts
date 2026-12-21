@@ -1,12 +1,5 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-
-type TrayMenuAction = 'show' | 'toggle-autostart' | 'quit';
-
-interface TrayMenuState {
-  isDark: boolean;
-  autostartEnabled: boolean;
-  autostartAvailable: boolean;
-}
+import type { TrayMenuAction, TrayMenuState } from '../shared/desktop.js';
 
 contextBridge.exposeInMainWorld('tsubasaTrayMenu', {
   onState(callback: (state: TrayMenuState) => void): () => void {

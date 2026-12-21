@@ -15,17 +15,30 @@
     "start": "node scripts/start.mjs",
     "tsubasa": "tsx src/cli/index.ts",
     "typecheck": "tsc --noEmit",
+    "typecheck:all": "tsc --noEmit && tsc --noEmit -p tsconfig.server.json && tsc --noEmit -p tsconfig.cli.json && tsc --noEmit -p tsconfig.electron.json && tsc --noEmit -p tsconfig.electron.preload.json && tsc --noEmit -p tsconfig.test.json && node scripts/check-site.mjs",
+    "lint": "oxlint -c .oxlintrc.json src scripts site/src test playwright.config.ts",
+    "check:deps": "node scripts/check-deps.mjs",
+    "check:guardrails": "node scripts/check-guardrails.mjs",
     "build:web": "vite build",
     "build:demo": "vite build --mode demo",
     "sync:demo": "node scripts/sync-demo.mjs",
     "build:server": "tsc -p tsconfig.server.json",
     "build:cli": "tsc -p tsconfig.cli.json",
-    "build:electron": "tsc -p tsconfig.electron.json && tsc -p tsconfig.electron.preload.json && node -e \"import('node:fs').then(fs => { fs.renameSync('dist/electron/preload.js', 'dist/electron/preload.cjs'); if (fs.existsSync('dist/electron/trayPreload.js')) fs.renameSync('dist/electron/trayPreload.js', 'dist/electron/trayPreload.cjs'); })\"",
+    "build:electron": "tsc -p tsconfig.electron.json && tsc -p tsconfig.electron.preload.json && node -e \"import('node:fs').then((fs) => { try { fs.renameSync('.build/electron-preload/electron/preload.js', 'dist/electron/preload.cjs'); fs.renameSync('.build/electron-preload/electron/trayPreload.js', 'dist/electron/trayPreload.cjs'); } finally { fs.rmSync('.build/electron-preload', { recursive: true, force: true }); } })\"",
     "build": "npm run typecheck && npm run build:web && npm run build:server",
     "package:win": "npm run typecheck && npm run build:web && npm run build:server && npm run build:electron && npm run build:cli && node scripts/package-win.mjs",
     "preview": "vite preview",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "test:helpers": "tsx --test --test-reporter=spec \"test/helpers/*.test.ts\"",
+    "test:server-core": "tsx --test --test-reporter=spec \"test/server-core/*.test.ts\"",
+    "test:drive": "tsx --test --test-reporter=spec \"test/drive/*.test.ts\"",
+    "test:cli": "tsx --test --test-reporter=spec \"test/cli/*.test.ts\"",
+    "test:client": "tsx --test --test-reporter=spec \"test/client/*.test.ts\"",
+    "test:desktop-build": "tsx --test --test-reporter=spec \"test/desktop/*.test.ts\"",
+    "test:e2e:web": "playwright test test/e2e/web-demo.spec.ts test/e2e/web-live.spec.ts",
+    "test:e2e:desktop": "playwright test test/e2e/electron-smoke.spec.ts",
+    "test:e2e:site": "playwright test test/e2e/site-demo.spec.ts"
   },
   "dependencies": {
     "@hono/node-server": "^1.13.8",
@@ -40,17 +53,24 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.65.2",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.13.1",
     "@types/react": "^19.0.8",
     "@types/react-dom": "^19.0.3",
+    "@types/yauzl": "^3.4.0",
     "@vitejs/plugin-react": "^4.3.4",
+    "dependency-cruiser": "^18.9.0",
     "drizzle-kit": "^0.30.4",
     "electron": "^45.5.0",
     "electron-builder": "^26.18.0",
+    "fake-indexeddb": "^6.2.9",
+    "oxlint": "^1.96.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3",
     "unplugin-stylex": "^0.6.3",
-    "vite": "^6.1.0"
+    "vite": "^6.1.0",
+    "yauzl": "^3.4.0"
   }
 }

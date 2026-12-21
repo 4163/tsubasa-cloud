@@ -1,5 +1,5 @@
 import type { Context } from 'hono';
-import { sqlite, getPoolRevision } from '../db/index.js';
+import { getPoolRevision } from '../db/index.js';
 import { files, folders } from '../db/schema.js';
 import {
   UploadConflictError,
@@ -18,11 +18,19 @@ import {
   DownloadValidationError,
   DownloadAuthError,
   type ShareTargetInput,
+  EvacuationInProgressError,
+  LocalFileChangedError,
+  UploadIntegrityError,
+  UploadJobStateError,
+  UploadSessionExpiredError,
 } from '../drive/index.js';
 import {
   FileExceedsCeilingError,
   InsufficientStorageError,
 } from '../storage/index.js';
+import { getAccountPoolId } from '../storage/catalogQuery.js';
+
+export { getAccountPoolId };
 
 export const INVALID_POOL_ID_ERROR = 'poolId must be a positive integer';
 
@@ -76,11 +84,36 @@ export function parseConflictMode<T extends string>(
   return { ok: true, value: raw as T };
 }
 
+function normalizeWeakEtag(tag: string): string {
+  return tag.startsWith('W/') || tag.startsWith('w/') ? tag.slice(2) : tag;
+}
+
 export function checkPoolEtag(c: Context, key: string, poolId: number): boolean {
   const etag = `W/"${encodeURIComponent(key)}-r${getPoolRevision(poolId)}"`;
   c.header('ETag', etag);
   c.header('Cache-Control', 'no-cache');
-  return c.req.header('if-none-match') === etag;
+  const ifNoneMatch = c.req.header('if-none-match');
+  if (!ifNoneMatch) {
+    return false;
+  }
+  if (ifNoneMatch.trim() === '*') {
+    return true;
+  }
+  const target = normalizeWeakEtag(etag);
+  let quoted = false;
+  let start = 0;
+  for (let i = 0; i <= ifNoneMatch.length; i += 1) {
+    if (ifNoneMatch[i] === '"') {
+      quoted = !quoted;
+    } else if (i === ifNoneMatch.length || (ifNoneMatch[i] === ',' && !quoted)) {
+      const candidate = ifNoneMatch.slice(start, i).trim();
+      if (normalizeWeakEtag(candidate) === target) {
+        return true;
+      }
+      start = i + 1;
+    }
+  }
+  return false;
 }
 
 export function mapDomainErrorToResponse(c: Context, err: unknown) {
@@ -126,14 +159,35 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
   ) {
     return c.json({ error: err.message, code: 'VALIDATION_ERROR' }, 400);
   }
+  console.error('[server] Unhandled route error:', err instanceof Error ? (err.stack ?? err.message) : err);
   return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
 }
 
-export function getAccountPoolId(accountId: string): number | undefined {
-  const acc = sqlite.prepare('SELECT pool_id as poolId FROM accounts WHERE id = ? LIMIT 1').get(accountId) as
-    | { poolId: number }
-    | undefined;
-  return acc?.poolId;
+export function mapTransferError(c: Context, err: unknown) {
+  if (err instanceof UploadSessionExpiredError) {
+    return c.json(
+      {
+        error: err.message,
+        code: err.code,
+        jobId: err.jobId,
+        restartRequired: true,
+      },
+      410
+    );
+  }
+  if (err instanceof LocalFileChangedError) {
+    return c.json({ error: err.message, code: err.code }, 409);
+  }
+  if (err instanceof UploadJobStateError) {
+    return c.json({ error: err.message, code: err.code }, 409);
+  }
+  if (err instanceof EvacuationInProgressError) {
+    return c.json({ error: err.message, code: err.code, jobId: err.jobId }, 409);
+  }
+  if (err instanceof UploadIntegrityError) {
+    return c.json({ error: err.message, code: err.code }, 502);
+  }
+  return mapDomainErrorToResponse(c, err);
 }
 
 export function isAccountInSharePool(accountId: string): boolean {

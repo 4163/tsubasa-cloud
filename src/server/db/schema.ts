@@ -1,7 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { sqliteTable, text, integer, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core';
 
-// Runtime DDL and migrations live in src/server/db/init.ts; keep these Drizzle definitions synchronized with init.ts.
 export const pools = sqliteTable('pools', {
   id: integer('id').primaryKey(),
   name: text('name').notNull(),
@@ -22,7 +21,7 @@ export const accounts = sqliteTable('accounts', {
   displayName: text('display_name').notNull(),
   avatarUrl: text('avatar_url'),
   poolId: integer('pool_id').notNull().default(1).references(() => pools.id),
-  quotaLimitBytes: integer('quota_limit_bytes').notNull().default(16106127360), // 15 GB default
+  quotaLimitBytes: integer('quota_limit_bytes').notNull().default(16106127360),
   quotaUsedBytes: integer('quota_used_bytes').notNull().default(0),
   syncState: text('sync_state', { enum: ['idle', 'syncing', 'error'] }).notNull().default('idle'),
   isDisabled: integer('is_disabled', { mode: 'boolean' }).notNull().default(false),
@@ -79,7 +78,7 @@ export const transferLogs = sqliteTable('transfer_logs', {
   accountId: text('account_id').notNull().references(() => accounts.id, { onDelete: 'cascade' }),
   transferType: text('transfer_type', { enum: ['upload', 'download'] }).notNull(),
   byteCount: integer('byte_count').notNull(),
-  timestamp: integer('timestamp').notNull(), // epoch ms for high-precision 24-hour rolling aggregation
+  timestamp: integer('timestamp').notNull(),
 }, (table) => [
   index('transfer_account_type_ts_bytes_idx').on(table.accountId, table.transferType, table.timestamp, table.byteCount),
   index('transfer_ts_idx').on(table.timestamp),
@@ -99,6 +98,16 @@ export const shareLinks = sqliteTable('share_links', {
   uniqueIndex('share_links_pool_batch_account_idx').on(table.poolId, table.batchFolderName, table.accountId),
   index('share_links_pool_batch_idx').on(table.poolId, table.batchFolderName),
   index('share_links_account_idx').on(table.accountId),
+]);
+
+export const driveFolderPaths = sqliteTable('drive_folder_paths', {
+  accountId: text('account_id').notNull().references(() => accounts.id, { onDelete: 'cascade' }),
+  rootFolderId: text('root_folder_id').notNull(),
+  driveFolderId: text('drive_folder_id').notNull(),
+  virtualPath: text('virtual_path').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.accountId, table.rootFolderId, table.driveFolderId] }),
+  index('drive_folder_paths_path_idx').on(table.accountId, table.rootFolderId, table.virtualPath),
 ]);
 
 export const pendingDriveSync = sqliteTable('pending_drive_sync', {
@@ -238,5 +247,4 @@ export type NewTransferJobItem = typeof transferJobItems.$inferInsert;
 
 export type TransferJobShare = typeof transferJobShares.$inferSelect;
 export type NewTransferJobShare = typeof transferJobShares.$inferInsert;
-
 

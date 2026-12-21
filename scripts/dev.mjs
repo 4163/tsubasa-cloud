@@ -79,7 +79,6 @@ function forceKillTree(child) {
   try {
     child.kill('SIGKILL');
   } catch {
-    // Process already exited.
   }
 }
 
@@ -89,7 +88,6 @@ function requestStop(child, signal) {
   }
 
   if (IS_WIN) {
-    // Attempt graceful process-tree termination first; callers follow up with forceKillTree.
     spawn('taskkill', ['/PID', String(child.pid), '/T'], { stdio: 'ignore' });
     return;
   }
@@ -97,7 +95,6 @@ function requestStop(child, signal) {
   try {
     child.kill(signal);
   } catch {
-    // Process already exited.
   }
 }
 

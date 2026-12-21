@@ -131,7 +131,6 @@ function resolveRealPathOrAncestor(targetPath: string): string {
   try {
     return realpathFn(resolved);
   } catch {
-    // Walk up until an existing ancestor is found, then rejoin remaining path segments.
   }
 
   const tailSegments: string[] = [];

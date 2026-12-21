@@ -1,10 +1,11 @@
-import { sqlite } from '../db/index.js';
+import { chunkArray, sqlite } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   buildPoolFolderAffinityMap,
   getEligibleAccounts,
   InsufficientStorageError,
-  simulateBatchPlacement,
+  pickBestFitCandidate,
+  simulateBatchPlacementIndexed,
   type CandidateAccount,
 } from './placement.js';
 import {
@@ -72,10 +73,8 @@ function loadExistingFilesMap(
 ): Map<string, ExistingFileRow> {
   const result = new Map<string, ExistingFileRow>();
   const uniquePaths = Array.from(new Set(virtualPaths));
-  const chunkSize = 400;
 
-  for (let i = 0; i < uniquePaths.length; i += chunkSize) {
-    const chunk = uniquePaths.slice(i, i + chunkSize);
+  for (const chunk of chunkArray(uniquePaths, 400)) {
     const placeholders = chunk.map(() => '?').join(', ');
     const rows = sqlite
       .prepare(
@@ -91,26 +90,6 @@ function loadExistingFilesMap(
   }
 
   return result;
-}
-
-function pickBestFit(
-  candidates: readonly CandidateAccount[],
-  sizeBytes: number,
-  headroomMap: ReadonlyMap<string, number>
-): CandidateAccount {
-  let best = candidates[0];
-  let bestSlack = (headroomMap.get(best.id) ?? 0) - sizeBytes;
-
-  for (let i = 1; i < candidates.length; i += 1) {
-    const cand = candidates[i];
-    const slack = (headroomMap.get(cand.id) ?? 0) - sizeBytes;
-    if (slack < bestSlack) {
-      best = cand;
-      bestSlack = slack;
-    }
-  }
-
-  return best;
 }
 
 export async function planDryRunUpload(
@@ -138,10 +117,12 @@ export async function planDryRunUpload(
   interface PendingPlacement {
     index: number;
     item: (typeof normalizedItems)[number];
+    conflictPolicy: UploadPlanConflictPolicy;
     existing?: ExistingFileRow;
   }
 
   const pendingPlacements: PendingPlacement[] = [];
+  const plannedBatchPaths = new Map<string, number>();
   let plannedFiles = 0;
   let skippedFiles = 0;
   let rejectedFiles = 0;
@@ -150,12 +131,64 @@ export async function planDryRunUpload(
   let plannedBytes = 0;
   let replacedBytes = 0;
 
+  function resolveConflict(i: number): PendingPlacement | null {
+    const item = normalizedItems[i];
+    const conflictPolicy = item.conflict ?? defaultConflict;
+    const existing = existingByPath.get(item.virtualPath);
+    const batchSize = plannedBatchPaths.get(item.virtualPath);
+
+    if (existing || batchSize !== undefined) {
+      if (conflictPolicy === 'skip') {
+        skippedFiles += 1;
+        decisions[i] = {
+          relativePath: item.relativePath,
+          virtualPath: item.virtualPath,
+          sizeBytes: item.sizeBytes,
+          status: 'skip',
+          accountId: existing?.accountId ?? null,
+          reason: existing
+            ? 'Existing file at target path skipped per conflict policy.'
+            : 'Duplicate target path in upload batch skipped per conflict policy.',
+          existingFileId: existing?.id,
+          existingSizeBytes: existing?.sizeBytes ?? batchSize,
+        };
+        return null;
+      }
+
+      if (conflictPolicy === 'reject') {
+        conflictFiles += 1;
+        decisions[i] = {
+          relativePath: item.relativePath,
+          virtualPath: item.virtualPath,
+          sizeBytes: item.sizeBytes,
+          status: 'conflict',
+          accountId: null,
+          reason: existing
+            ? 'Target path already exists.'
+            : 'Duplicate target path in upload batch.',
+          existingFileId: existing?.id,
+          existingSizeBytes: existing?.sizeBytes ?? batchSize,
+        };
+        return null;
+      }
+    }
+
+    return { index: i, item, conflictPolicy, existing };
+  }
+
+  function recordPath({ item, conflictPolicy, existing }: PendingPlacement): void {
+    const previousSize = plannedBatchPaths.get(item.virtualPath) ?? existing?.sizeBytes;
+    if (conflictPolicy === 'replace') {
+      replacedBytes += previousSize ?? 0;
+    }
+    if (previousSize === undefined || conflictPolicy === 'replace') {
+      plannedBatchPaths.set(item.virtualPath, item.sizeBytes);
+    }
+  }
+
   for (let i = 0; i < normalizedItems.length; i += 1) {
     const item = normalizedItems[i];
     totalBytes += item.sizeBytes;
-    const conflictPolicy = item.conflict ?? defaultConflict;
-    const existing = existingByPath.get(item.virtualPath);
-
     if (item.sizeBytes > MAX_SINGLE_FILE_BYTES) {
       rejectedFiles += 1;
       decisions[i] = {
@@ -168,69 +201,26 @@ export async function planDryRunUpload(
       };
       continue;
     }
-
-    if (existing) {
-      if (conflictPolicy === 'skip') {
-        skippedFiles += 1;
-        decisions[i] = {
-          relativePath: item.relativePath,
-          virtualPath: item.virtualPath,
-          sizeBytes: item.sizeBytes,
-          status: 'skip',
-          accountId: existing.accountId,
-          reason: 'Existing file at target path skipped per conflict policy.',
-          existingFileId: existing.id,
-          existingSizeBytes: existing.sizeBytes,
-        };
-        continue;
-      }
-
-      if (conflictPolicy === 'reject') {
-        conflictFiles += 1;
-        decisions[i] = {
-          relativePath: item.relativePath,
-          virtualPath: item.virtualPath,
-          sizeBytes: item.sizeBytes,
-          status: 'conflict',
-          accountId: null,
-          reason: 'Target path already exists.',
-          existingFileId: existing.id,
-          existingSizeBytes: existing.sizeBytes,
-        };
-        continue;
-      }
-
-      // Do not credit existing.sizeBytes back to headroom: real uploads hold both old and
-      // new objects on Drive until async post-commit deletion completes.
-      if (conflictPolicy === 'replace') {
-        replacedBytes += existing.sizeBytes;
-      }
-    }
-
-    pendingPlacements.push({ index: i, item, existing });
+    const pending = resolveConflict(i);
+    if (!pending) continue;
+    recordPath(pending);
+    pendingPlacements.push(pending);
   }
 
   if (pendingPlacements.length > 0) {
-    // Reuse placement.ts bottom-up branch sizing so dry runs match real uploads.
     let batchSucceeded = false;
     try {
-      const batchPlan = await simulateBatchPlacement(
+      const batchPlan = await simulateBatchPlacementIndexed(
         pendingPlacements.map((p) => ({ virtualPath: p.item.virtualPath, sizeBytes: p.item.sizeBytes })),
         candidates,
         poolId
       );
 
-      const decisionQueueByPath = new Map<string, (typeof batchPlan.decisions)[number][]>();
-      for (const decision of batchPlan.decisions) {
-        const list = decisionQueueByPath.get(decision.virtualPath) ?? [];
-        list.push(decision);
-        decisionQueueByPath.set(decision.virtualPath, list);
-      }
-
-      for (const pending of pendingPlacements) {
-        const matched = decisionQueueByPath.get(pending.item.virtualPath)?.shift();
+      for (let pendingIdx = 0; pendingIdx < pendingPlacements.length; pendingIdx += 1) {
+        const pending = pendingPlacements[pendingIdx];
+        const matched = batchPlan.decisionByInputIndex[pendingIdx];
         if (!matched) {
-          throw new InsufficientStorageError(`Missing placement decision for ${pending.item.virtualPath}`);
+          throw new Error(`Missing placement decision for ${pending.item.virtualPath}`);
         }
 
         plannedFiles += 1;
@@ -260,8 +250,11 @@ export async function planDryRunUpload(
       }
     }
 
-    // When the full batch cannot fit, diagnose each item individually without crediting replaced bytes.
     if (!batchSucceeded) {
+      plannedBatchPaths.clear();
+      skippedFiles = 0;
+      conflictFiles = 0;
+      replacedBytes = 0;
       const affinityMap = await buildPoolFolderAffinityMap(poolId);
       const headroomMap = new Map<string, number>();
       const remaining24hMap = new Map<string, number>();
@@ -273,8 +266,11 @@ export async function planDryRunUpload(
         candidateById.set(cand.id, cand);
       }
 
-      for (const pending of pendingPlacements) {
-        const { index, item, existing } = pending;
+      for (let index = 0; index < normalizedItems.length; index += 1) {
+        if (decisions[index]?.status === 'reject_ceiling') continue;
+        const pending = resolveConflict(index);
+        if (!pending) continue;
+        const { item, existing } = pending;
         const headroomEligible = candidates.filter(
           (cand) => !cand.isOverCeiling && (headroomMap.get(cand.id) ?? 0) >= item.sizeBytes
         );
@@ -322,7 +318,11 @@ export async function planDryRunUpload(
           chosen = candidateById.get(affinityAccounts[0])!;
           placementReason = 'folder_affinity';
         } else {
-          chosen = pickBestFit(fullyEligible, item.sizeBytes, headroomMap);
+          chosen = pickBestFitCandidate(
+            fullyEligible,
+            item.sizeBytes,
+            (accId) => headroomMap.get(accId) ?? 0
+          );
           placementReason = 'best_fit';
         }
 
@@ -336,6 +336,7 @@ export async function planDryRunUpload(
 
         plannedFiles += 1;
         plannedBytes += item.sizeBytes;
+        recordPath(pending);
         const alloc = accountAllocations[chosen.id] ?? { filesCount: 0, bytesAllocated: 0 };
         alloc.filesCount += 1;
         alloc.bytesAllocated += item.sizeBytes;

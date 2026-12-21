@@ -24,11 +24,6 @@ function isTextOrWidgetControl(node: EventTarget | null): boolean {
   );
 }
 
-/**
- * Enables Home, End, PageUp, and PageDown scrolling for overflowing list containers.
- * In 'dialog' scope (default), binds to the enclosing <dialog> so paging keys work
- * even while focus rests on a modal/drawer button rather than inside the scroll box.
- */
 export function useScrollableKeyboardNav({
   scrollRef,
   enabled = true,

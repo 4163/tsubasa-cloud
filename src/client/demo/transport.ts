@@ -1,3 +1,4 @@
+import { isExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
 import type { AccountMoveProgressEvent } from '../types.js';
 import {
   DemoHttpError,
@@ -49,7 +50,7 @@ import {
   handleSyncAll,
   handleTrashFile,
   mapDemoErrorToHttp,
-} from './handlers.js';
+} from './handlers/index.js';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -143,12 +144,12 @@ async function dispatchDemoRequest(
   method: string,
   url: URL,
   input: RequestInfo | URL,
-  init?: RequestInit
+  init?: RequestInit,
+  signal?: AbortSignal
 ): Promise<Response> {
   const pathname = url.pathname;
   const query = url.searchParams;
 
-  // --- Health & instance (safe fallbacks; multi-tab lock is bypassed in demo mode) ---
   if (method === 'GET' && pathname === '/api/health') {
     return jsonResponse({
       status: 'ok',
@@ -168,7 +169,6 @@ async function dispatchDemoRequest(
     return jsonResponse({ released: true });
   }
 
-  // --- Pools ---
   if (method === 'GET' && pathname === '/api/pools') {
     return jsonResponse(await handleListPools());
   }
@@ -176,7 +176,7 @@ async function dispatchDemoRequest(
     const body = await readJsonBody(input, init);
     const created = await handleCreatePool({
       name: typeof body.name === 'string' ? body.name : undefined,
-      slug: typeof body.slug === 'string' ? body.slug : undefined,
+      ...(body.slug !== undefined ? { slug: body.slug } : {}),
     });
     return jsonResponse(created, 201);
   }
@@ -196,7 +196,7 @@ async function dispatchDemoRequest(
       return jsonResponse(
         await handleRenamePool(poolId, {
           name: typeof body.name === 'string' ? body.name : '',
-          slug: typeof body.slug === 'string' ? body.slug : undefined,
+          ...(body.slug !== undefined ? { slug: body.slug } : {}),
         })
       );
     }
@@ -205,7 +205,6 @@ async function dispatchDemoRequest(
     }
   }
 
-  // --- Storage & Placement ---
   if (method === 'GET' && (pathname === '/api/storage' || pathname === '/api/storage/overview')) {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleStorageOverview(poolId));
@@ -240,7 +239,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Accounts ---
   if (method === 'GET' && (pathname === '/api/accounts' || pathname === '/api/accounts/pool')) {
     const poolId = parseOptionalPoolId(query.get('poolId'));
     return jsonResponse(await handleGetAccounts(poolId));
@@ -289,7 +287,6 @@ async function dispatchDemoRequest(
     return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
   }
 
-  // --- Files & Folders ---
   if (method === 'GET' && pathname === '/api/files') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     const folderPath = query.get('path') || '/';
@@ -326,7 +323,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Items (Move, Copy, Rename) ---
   if (method === 'POST' && pathname === '/api/items/move') {
     const body = await readJsonBody(input, init);
     if (!Array.isArray(body.items) || typeof body.targetFolderPath !== 'string') {
@@ -380,7 +376,6 @@ async function dispatchDemoRequest(
     );
   }
 
-  // --- Trash & Permanent Purge ---
   if (method === 'GET' && pathname === '/api/trash') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleListTrash(poolId));
@@ -404,7 +399,6 @@ async function dispatchDemoRequest(
     }
   }
 
-  // --- Sync, External Changes & Rebalance ---
   if (method === 'POST' && pathname === '/api/sync/all') {
     const poolId = parsePoolIdWithDefault(query.get('poolId'), 1);
     return jsonResponse(await handleSyncAll(poolId));
@@ -477,8 +471,12 @@ async function dispatchDemoRequest(
     ) {
       throw new DemoHttpError(400, 'accountId, driveFileId, and valid resolution required');
     }
+    if (body.expectedTarget !== undefined && !isExpectedConflictTarget(body.expectedTarget)) {
+      return jsonResponse({ error: 'Invalid expected conflict target' }, 400);
+    }
     return jsonResponse(
       await handleResolveConflict({
+        expectedTarget: body.expectedTarget,
         accountId: body.accountId,
         driveFileId: body.driveFileId,
         resolution: body.resolution,
@@ -536,21 +534,37 @@ async function dispatchDemoRequest(
       );
     }
 
+    if (signal?.aborted) {
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const prepared = await prepareDemoRebalanceBatch(
       body.fileIds as string[],
       body.targetAccountId
     );
+    if (signal?.aborted) {
+      prepared.release();
+      throw new DOMException('The operation was aborted.', 'AbortError');
+    }
+
     const encoder = new TextEncoder();
+    const streamAbortController = new AbortController();
+    const onRequestAbort = () => {
+      streamAbortController.abort();
+    };
+    signal?.addEventListener('abort', onRequestAbort, { once: true });
+
     let streamClosed = false;
     try {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
           const enqueueEvent = (event: AccountMoveProgressEvent) => {
-            if (streamClosed) return;
+            if (streamClosed || streamAbortController.signal.aborted) return;
             try {
               controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
             } catch {
               streamClosed = true;
+              streamAbortController.abort();
             }
           };
 
@@ -560,22 +574,24 @@ async function dispatchDemoRequest(
             try {
               controller.close();
             } catch {
-              // Stream may already be closed or cancelled.
             }
           };
 
           void runDemoRebalanceBatchStream(prepared, {
+            signal: streamAbortController.signal,
             onProgress: enqueueEvent,
           })
             .catch((err) => {
               console.error('Unexpected error in demo rebalance batch stream:', err);
             })
             .finally(() => {
+              signal?.removeEventListener('abort', onRequestAbort);
               closeStream();
             });
         },
         cancel() {
           streamClosed = true;
+          streamAbortController.abort();
         },
       });
 
@@ -588,6 +604,7 @@ async function dispatchDemoRequest(
         },
       });
     } catch (err) {
+      signal?.removeEventListener('abort', onRequestAbort);
       prepared.release();
       throw err;
     }
@@ -601,7 +618,6 @@ async function dispatchDemoRequest(
     return jsonResponse(await handleSyncAccount(decodeURIComponent(syncAccountMatch[1])));
   }
 
-  // --- Public Sharing & Share Pool ---
   if (method === 'POST' && pathname === '/api/share/inspect') {
     const body = await readJsonBody(input, init);
     if (!Array.isArray(body.items) || body.items.length === 0) {
@@ -666,7 +682,7 @@ export function createDemoFetch(): typeof fetch {
     }
 
     try {
-      const response = await dispatchDemoRequest(method, url, input, init);
+      const response = await dispatchDemoRequest(method, url, input, init, signal);
       if (signal?.aborted) {
         throw new DOMException('The operation was aborted.', 'AbortError');
       }

@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
 import {
   getAccountTransferStats,
@@ -25,23 +25,18 @@ import {
   parsePoolIdWithDefault,
 } from './shared.js';
 
+async function handleStorageOverview(c: Context) {
+  const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
+  if (poolId === null) {
+    return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
+  }
+  const overview = await getPooledStorageOverview(poolId);
+  return c.json(overview);
+}
+
 const router = new Hono()
-  .get('/api/storage', async (c) => {
-    const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
-    if (poolId === null) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const overview = await getPooledStorageOverview(poolId);
-    return c.json(overview);
-  })
-  .get('/api/storage/overview', async (c) => {
-    const poolId = parsePoolIdWithDefault(c.req.query('poolId'), 1);
-    if (poolId === null) {
-      return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-    }
-    const overview = await getPooledStorageOverview(poolId);
-    return c.json(overview);
-  })
+  .get('/api/storage', handleStorageOverview)
+  .get('/api/storage/overview', handleStorageOverview)
   .get('/api/storage/transfer-stats/:id', async (c) => {
     const accountId = c.req.param('id');
     try {
@@ -202,6 +197,14 @@ const router = new Hono()
       if (rawFormat === 'jsonl') {
         const generator = iterateExportJsonl(options);
         const first = await generator.next();
+        const headers = {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        };
+        if (c.req.method === 'HEAD') {
+          await generator.return(undefined);
+          return new Response(null, { status: 200, headers });
+        }
         const encoder = new TextEncoder();
 
         const stream = new ReadableStream<Uint8Array>({
@@ -231,10 +234,7 @@ const router = new Hono()
 
         return new Response(stream, {
           status: 200,
-          headers: {
-            'Content-Type': 'application/x-ndjson; charset=utf-8',
-            'Cache-Control': 'no-cache, no-transform',
-          },
+          headers,
         });
       }
 

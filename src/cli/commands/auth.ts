@@ -3,16 +3,14 @@ import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
-import { resolveOAuthsDir } from '../../server/paths.js';
 import {
   emitSuccess,
-  readFlagValue,
   resolvePoolArg,
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
-import { renderTable } from '../lib/format.js';
-import { maskEmail, toAccountRef } from '../lib/redact.js';
+import { formatStderrEvent, renderTable } from '../lib/format.js';
+import { maskEmail, redactPayload, toAccountRef } from '../lib/redact.js';
 import { resolveAccountSelector } from '../lib/selectors.js';
 
 interface AccountListItem {
@@ -58,7 +56,6 @@ function tryOpenBrowser(url: string): void {
     });
     child.unref();
   } catch {
-    // Browser launch is best-effort; URL is always printed to stderr.
   }
 }
 
@@ -116,7 +113,7 @@ async function handleAuthCheck(ctx: CliContext, args: string[]): Promise<void> {
     targetAccounts = [matched];
   }
 
-  const oauthDir = resolveOAuthsDir(ctx.transport.homeDir);
+  const oauthDir = ctx.transport.oauthsDir;
   const { credentialBaseNames, tokenBaseNames } = scanOauthDirReadOnly(oauthDir);
 
   const rows: AuthCheckRow[] = targetAccounts.map((acc) => {
@@ -214,7 +211,7 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
         return;
       }
 
-      if (!code || (state && state !== expectedState)) {
+      if (!code || state !== expectedState) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<h1>Invalid callback parameters</h1><p>You may close this tab.</p>');
         return;
@@ -277,7 +274,6 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
           try {
             server.close();
           } catch {
-            // Ignore close errors.
           }
         },
       });
@@ -285,10 +281,12 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
   });
 }
 
-async function promptForManualCode(ctx: CliContext): Promise<string> {
+async function promptForManualCode(ctx: CliContext, signal?: AbortSignal): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: ctx.stderr });
   try {
-    const raw = (await rl.question('Paste the authorization code or full callback URL: ')).trim();
+    const raw = (
+      await rl.question('Paste the authorization code or full callback URL: ', { signal })
+    ).trim();
     if (!raw) {
       throw new CliError('USAGE_ERROR', 'Authorization code is required.', {
         exitCode: EXIT_CODES.USAGE,
@@ -313,21 +311,11 @@ async function promptForManualCode(ctx: CliContext): Promise<string> {
 async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
   let noBrowser = false;
   let credFilePath: string | null = null;
-  let explicitPool: string | undefined;
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
     if (token === '--no-browser') {
       noBrowser = true;
-      continue;
-    }
-    if (token === '--pool') {
-      explicitPool = readFlagValue(args, i, '--pool');
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('--pool=')) {
-      explicitPool = token.slice('--pool='.length);
       continue;
     }
     if (token.startsWith('-')) {
@@ -358,7 +346,7 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
   }
 
   const content = fs.readFileSync(resolvedFile, 'utf8');
-  const pool = await resolvePoolArg(ctx, explicitPool);
+  const pool = await resolvePoolArg(ctx);
 
   const imported = await ctx.transport.requestJson<{
     success: boolean;
@@ -395,7 +383,9 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(
       `/api/accounts/auth-url/${encodeURIComponent(imported.accountId)}?redirect_uri=${encodeURIComponent(redirectUri)}`
     );
-    ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    if (!ctx.flags.json && !ctx.flags.quiet) {
+      ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    }
     if (!noBrowser) {
       tryOpenBrowser(authUrlRes.url);
     }
@@ -414,22 +404,43 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     return;
   }
 
-  // Standalone local mode: run ephemeral loopback OAuth server on 127.0.0.1:0.
   const loopback = await startLoopbackCallbackServer(imported.accountId);
   try {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(
       `/api/accounts/auth-url/${encodeURIComponent(imported.accountId)}?redirect_uri=${encodeURIComponent(loopback.redirectUri)}`
     );
-    ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+    if (!ctx.flags.quiet) {
+      if (ctx.flags.json) {
+        const authEvent = redactPayload(
+          {
+            event: 'auth_url',
+            accountId: imported.accountId,
+            accountRef: toAccountRef(imported.accountId),
+            url: authUrlRes.url,
+          },
+          { showEmails: ctx.flags.showEmails }
+        );
+        ctx.stderr.write(formatStderrEvent(authEvent));
+      } else {
+        ctx.stderr.write(`Open this URL to authorize:\n${authUrlRes.url}\n`);
+      }
+    }
 
     let code: string;
     if (noBrowser) {
       if (ctx.isTTY) {
-        const result = await Promise.race([
-          loopback.waitForCode().then((r) => r.code),
-          promptForManualCode(ctx),
-        ]);
-        code = result;
+        const manualPromptController = new AbortController();
+        try {
+          code = await Promise.race([
+            loopback.waitForCode().then((r) => {
+              manualPromptController.abort();
+              return r.code;
+            }),
+            promptForManualCode(ctx, manualPromptController.signal),
+          ]);
+        } finally {
+          manualPromptController.abort();
+        }
       } else {
         const result = await loopback.waitForCode();
         code = result.code;
@@ -440,8 +451,7 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
       code = result.code;
     }
 
-    const { authPool } = await import('../../server/drive/auth.js');
-    const callbackRes = await authPool.handleCallback(
+    const callbackRes = await ctx.transport.handleOAuthCallback(
       imported.accountId,
       code,
       loopback.redirectUri

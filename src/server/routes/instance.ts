@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { dbFingerprint, sqlite } from '../db/index.js';
+import type { AuthCompletedEvent } from '../../shared/desktop.js';
+import { dbFingerprint, journalMode } from '../db/index.js';
 
 const INSTANCE_LEASE_TTL_MS = 15_000;
 
@@ -14,6 +16,34 @@ interface ActiveInstanceLease {
 
 let activeInstanceLease: ActiveInstanceLease | null = null;
 
+let authGeneration = randomUUID();
+let authCompletedSeq = 0;
+let lastAuthCompleted: AuthCompletedEvent | null = null;
+
+export function recordAuthCompleted(
+  event: Omit<AuthCompletedEvent, 'seq' | 'authGeneration'>
+): AuthCompletedEvent {
+  authCompletedSeq += 1;
+  lastAuthCompleted = {
+    authGeneration,
+    seq: authCompletedSeq,
+    account: event.account,
+    poolId: event.poolId,
+    conflicts: event.conflicts,
+  };
+  return { ...lastAuthCompleted };
+}
+
+export function getLastAuthCompletedSnapshot(): AuthCompletedEvent | null {
+  return lastAuthCompleted ? { ...lastAuthCompleted } : null;
+}
+
+export interface ActiveInstanceLeaseSnapshot {
+  instanceId: string;
+  ownerKind: 'browser' | 'electron';
+  expiresAtMs: number;
+}
+
 function getLiveInstanceLease(now = Date.now()): ActiveInstanceLease | null {
   if (!activeInstanceLease) return null;
   if (activeInstanceLease.expiresAt <= now) {
@@ -21,6 +51,25 @@ function getLiveInstanceLease(now = Date.now()): ActiveInstanceLease | null {
     return null;
   }
   return activeInstanceLease;
+}
+
+export function getActiveInstanceLeaseSnapshot(now = Date.now()): ActiveInstanceLeaseSnapshot | null {
+  const live = getLiveInstanceLease(now);
+  if (!live) {
+    return null;
+  }
+  return {
+    instanceId: live.instanceId,
+    ownerKind: live.ownerKind,
+    expiresAtMs: live.expiresAt,
+  };
+}
+
+export function resetActiveInstanceLeaseForTests(): void {
+  activeInstanceLease = null;
+  authGeneration = randomUUID();
+  lastAuthCompleted = null;
+  authCompletedSeq = 0;
 }
 
 function canSupersedeLease(live: ActiveInstanceLease, ownerKind: InstanceOwnerKind): boolean {
@@ -39,14 +88,13 @@ function parseNonEmptyInstanceId(raw: unknown): string | undefined {
 
 const router = new Hono()
   .get('/api/health', (c) => {
-    const pragmaRes = sqlite.pragma('journal_mode', { simple: true });
     return c.json({
       status: 'ok',
       service: 'tsubasa-backend',
       dbFingerprint,
       timestamp: Date.now(),
       sqlite: {
-        journalMode: String(pragmaRes ?? 'wal'),
+        journalMode,
       },
     });
   })
@@ -109,6 +157,8 @@ const router = new Hono()
           acquired: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          authGeneration,
+          lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200
       );
@@ -165,6 +215,8 @@ const router = new Hono()
           active: true,
           ownerKind: activeInstanceLease.ownerKind,
           leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+          authGeneration,
+          lastAuthCompleted: getLastAuthCompletedSnapshot(),
         },
         200
       );

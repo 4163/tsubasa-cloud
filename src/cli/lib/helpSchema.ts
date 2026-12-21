@@ -228,6 +228,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       ],
       notes: [
         'Pass --pool <id|slug> to isolate local or remote audit results to one pool.',
+        'Place --local before `audit` to force standalone transport without HTTP probing (for example, `tsubasa --local audit --remote`).',
       ],
     },
     {
@@ -370,7 +371,14 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       description: 'Inspect, restore, or permanently purge trashed virtual items.',
       subcommands: [
         { name: 'list', usage: 'tsubasa trash list', description: 'List items currently in the virtual trash.' },
-        { name: 'restore', usage: 'tsubasa trash restore <ids...>', description: 'Restore trashed items back to their virtual paths.' },
+        {
+          name: 'restore',
+          usage: 'tsubasa trash restore <ids...> [--stdin]',
+          description: 'Restore trashed items back to their virtual paths.',
+          flags: [
+            { name: '--stdin', description: 'Read newline-delimited item IDs from standard input.' },
+          ],
+        },
         { name: 'purge', usage: 'tsubasa trash purge', description: 'Permanently delete all trashed items in the active pool.', destructive: true },
       ],
     },
@@ -406,10 +414,13 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         },
         {
           name: 'drop',
-          usage: 'tsubasa outbox drop [id] [--force]',
+          usage: 'tsubasa outbox drop [id] [--account <selector>] [--force]',
           description: 'Drop dead and failed outbox rows (or pending rows with --force).',
           destructive: true,
-          flags: [{ name: '--force', description: 'Allow dropping pending outbox rows (run sync cold afterwards).' }],
+          flags: [
+            { name: '--account', arg: '<selector>', description: 'Restrict drop to one account (cannot be combined with [id]).' },
+            { name: '--force', description: 'Allow dropping pending outbox rows (run sync cold afterwards).' },
+          ],
         },
       ],
     },
@@ -418,8 +429,22 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       usage: 'tsubasa sync <action>',
       description: 'Synchronize local SQLite state with remote Google Drive changes.',
       subcommands: [
-        { name: 'delta', usage: 'tsubasa sync delta [account]', description: 'Fetch incremental changes using stored Drive changes.list tokens.' },
-        { name: 'cold', usage: 'tsubasa sync cold [account]', description: 'Run a full metadata crawl to reconcile the local SQLite index.' },
+        {
+          name: 'delta',
+          usage: 'tsubasa sync delta [account] [--account <selector>]',
+          description: 'Fetch incremental changes using stored Drive changes.list tokens.',
+          flags: [
+            { name: '--account', arg: '<selector>', description: 'Target a specific account (cannot be combined with positional [account]).' },
+          ],
+        },
+        {
+          name: 'cold',
+          usage: 'tsubasa sync cold [account] [--account <selector>]',
+          description: 'Run a full metadata crawl to reconcile the local SQLite index.',
+          flags: [
+            { name: '--account', arg: '<selector>', description: 'Target a specific account (cannot be combined with positional [account]).' },
+          ],
+        },
       ],
     },
     {
@@ -468,13 +493,20 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--mode', arg: '<copy|stream>', description: 'Transfer mode: temporary folder shares (copy) or streaming (stream).' },
             { name: '--conflict', arg: '<skip|reject|replace|keep_both>', description: 'Collision policy (default skip).' },
             { name: '--no-browser', description: 'Print source OAuth URL without launching a browser.' },
+            { name: '--wait', description: 'Wait for the import job to finish (default in HTTP and local modes).' },
             { name: '--detach', description: 'Start import and return jobId immediately (HTTP mode only).' },
+            { name: '--clear-source-tokens', description: 'Clear cached external source OAuth tokens before importing (or alone to clear all).' },
           ],
         },
         {
           name: 'tokens',
-          usage: 'tsubasa import tokens <list|clear>',
+          usage: 'tsubasa import tokens <list|clear> [--key <key>] [--email <email>] [--client-id <id>]',
           description: 'List or clear cached external source OAuth tokens in data/source-tokens/.',
+          flags: [
+            { name: '--key', arg: '<cacheKey>', description: 'Clear only the cached token matching this cache key (clear only).' },
+            { name: '--email', arg: '<email>', description: 'Clear cached tokens matching this email address (clear only).' },
+            { name: '--client-id', arg: '<clientId>', description: 'Clear cached tokens matching this OAuth client ID (clear only).' },
+          ],
         },
       ],
     },

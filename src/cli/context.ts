@@ -1,10 +1,20 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { CliError, EXIT_CODES, mapErrorCodeToExitCode } from './lib/errors.js';
+import {
+  CliError,
+  EXIT_CODES,
+  throwHttpError,
+} from './lib/errors.js';
 import { formatJsonlLine } from './lib/format.js';
-import { redactPayload } from './lib/redact.js';
-import { parseRemoteSelector } from './lib/selectors.js';
-import type { CliTransport } from './transport.js';
+import { redactPayload, scrubEmailsInString, toAccountRef } from './lib/redact.js';
+import {
+  parseRemoteSelector,
+  resolveAccountSelector,
+  type AccountCandidate,
+} from './lib/selectors.js';
+import type { CliTransport } from './lib/transportTypes.js';
+
+export { throwHttpError };
 
 export interface GlobalFlags {
   json: boolean;
@@ -35,6 +45,23 @@ export interface PoolInfo {
   accountCount: number;
   fileCount: number;
   totalBytes: number;
+}
+
+export interface AccountListItem {
+  accountId: string;
+  clientId: string;
+  authorized: boolean;
+  sourceFile: string;
+  isDisabled: boolean;
+  mtimeMs: number;
+  poolId: number;
+  canSwitchPool: boolean;
+}
+
+export interface ResolvedAccount extends AccountListItem, AccountCandidate {
+  id: string;
+  email: string;
+  accountRef: string;
 }
 
 export interface CliContext {
@@ -68,6 +95,40 @@ export function readFlagValue(argv: readonly string[], index: number, flagName: 
     });
   }
   return value;
+}
+
+export function readInlineFlagValue(token: string, flagName: string): string {
+  const value = token.slice(`${flagName}=`.length).trim();
+  if (!value) {
+    throw new CliError('USAGE_ERROR', `Flag ${flagName} requires a non-empty value.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return value;
+}
+
+export function parseBoundedInt(
+  raw: string,
+  flagName: string,
+  options: { min?: number; max?: number } = {}
+): number {
+  const min = options.min ?? 1;
+  const max = options.max;
+  const trimmed = raw.trim();
+  const isIntString = /^-?\d+$/.test(trimmed);
+  const parsed = isIntString ? Number(trimmed) : Number.NaN;
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed < min ||
+    (max !== undefined && parsed > max)
+  ) {
+    const rangeText =
+      max !== undefined ? `an integer between ${min} and ${max}` : `an integer >= ${min}`;
+    throw new CliError('VALIDATION_ERROR', `Flag ${flagName} must be ${rangeText}.`, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return parsed;
 }
 
 export function normalizePosixPath(input: string): string {
@@ -125,6 +186,24 @@ export async function resolveRemoteTarget(
   };
 }
 
+export async function resolveBatchTargets(
+  ctx: CliContext,
+  rawInputs: readonly string[]
+): Promise<{ pool: PoolInfo; paths: string[] }> {
+  const resolved = await Promise.all(rawInputs.map((raw) => resolveRemoteTarget(ctx, raw)));
+  const firstPool = resolved[0].pool;
+  for (const item of resolved) {
+    if (item.pool.id !== firstPool.id) {
+      throw new CliError(
+        'USAGE_ERROR',
+        `Cross-pool paths are not supported in this command ('${firstPool.slug}' vs '${item.pool.slug}').`,
+        { exitCode: EXIT_CODES.USAGE }
+      );
+    }
+  }
+  return { pool: firstPool, paths: resolved.map((r) => r.path) };
+}
+
 export function formatTimestamp(value: number | string | Date | null | undefined): string {
   if (value === null || value === undefined || value === '') {
     return '-';
@@ -148,61 +227,6 @@ export function formatTimestamp(value: number | string | Date | null | undefined
   return Number.isNaN(parsed.getTime()) ? value : parsed.toISOString();
 }
 
-export async function throwHttpError(
-  response: Response,
-  fallbackMessage?: string
-): Promise<never> {
-  const text = await response.text();
-  let parsed: Record<string, unknown> = {};
-  if (text.length > 0) {
-    try {
-      const json = JSON.parse(text);
-      if (typeof json === 'object' && json !== null) {
-        parsed = json as Record<string, unknown>;
-      } else {
-        parsed = { error: text };
-      }
-    } catch {
-      parsed = { error: text };
-    }
-  }
-
-  const code =
-    typeof parsed.code === 'string' && parsed.code.length > 0
-      ? parsed.code
-      : response.status === 404
-        ? 'NOT_FOUND'
-        : response.status === 409
-          ? 'CONFLICT'
-          : response.status === 401 || response.status === 403
-            ? 'AUTH_ERROR'
-            : response.status === 400
-              ? 'VALIDATION_ERROR'
-              : 'RUNTIME_ERROR';
-  const message =
-    typeof parsed.error === 'string' && parsed.error.length > 0
-      ? parsed.error
-      : typeof parsed.message === 'string' && parsed.message.length > 0
-        ? parsed.message
-        : fallbackMessage ?? `Request failed with HTTP ${response.status}`;
-  const hint = typeof parsed.hint === 'string' && parsed.hint.length > 0 ? parsed.hint : null;
-  const details =
-    parsed.details !== undefined
-      ? parsed.details
-      : 'conflicts' in parsed || 'cleanCount' in parsed
-        ? {
-            ...(parsed.conflicts !== undefined ? { conflicts: parsed.conflicts } : {}),
-            ...(parsed.cleanCount !== undefined ? { cleanCount: parsed.cleanCount } : {}),
-          }
-        : null;
-
-  throw new CliError(code, message, {
-    exitCode: mapErrorCodeToExitCode(code, response.status),
-    details,
-    hint,
-  });
-}
-
 export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
   const flags = createDefaultGlobalFlags();
   const args: string[] = [];
@@ -224,7 +248,6 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
 
-    // Preserve everything verbatim after `ext <name>` (except `ext list`).
     if (extSeen && !token.startsWith('-')) {
       args.push(token);
       if (token !== 'list') {
@@ -259,7 +282,11 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token === '--local') {
-      flags.local = true;
+      if (args[0] === 'audit') {
+        args.push(token);
+      } else {
+        flags.local = true;
+      }
       continue;
     }
     if (token === '--help' || token === '-h') {
@@ -273,13 +300,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--pool=')) {
-      const value = token.slice('--pool='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --pool requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.pool = value;
+      flags.pool = readInlineFlagValue(token, '--pool');
       continue;
     }
 
@@ -289,13 +310,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--server=')) {
-      const value = token.slice('--server='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --server requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.server = value;
+      flags.server = readInlineFlagValue(token, '--server');
       continue;
     }
 
@@ -305,13 +320,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
       continue;
     }
     if (token.startsWith('--home=')) {
-      const value = token.slice('--home='.length).trim();
-      if (!value) {
-        throw new CliError('USAGE_ERROR', 'Flag --home requires a non-empty value.', {
-          exitCode: EXIT_CODES.USAGE,
-        });
-      }
-      flags.home = value;
+      flags.home = readInlineFlagValue(token, '--home');
       continue;
     }
 
@@ -378,26 +387,16 @@ export async function readStdinLines(): Promise<string[]> {
     .filter((line) => line.length > 0);
 }
 
-export async function resolvePoolArg(
-  ctx: CliContext,
-  explicitPool?: string
-): Promise<PoolInfo> {
-  const payload = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
-  const allPools = payload.pools ?? [];
-  if (allPools.length === 0) {
+export function selectPoolFromList(pools: readonly PoolInfo[], selector?: string): PoolInfo {
+  if (pools.length === 0) {
     throw new CliError('POOL_NOT_FOUND', 'No storage pools exist.', {
       exitCode: EXIT_CODES.NOT_FOUND,
     });
   }
 
-  const selector =
-    explicitPool?.trim() ||
-    ctx.flags.pool?.trim() ||
-    process.env.TSUBASA_POOL?.trim() ||
-    '';
-
-  if (!selector) {
-    const firstStandard = allPools.find((p) => !p.isSharePool);
+  const trimmed = selector?.trim() ?? '';
+  if (!trimmed) {
+    const firstStandard = pools.find((p) => !p.isSharePool);
     if (!firstStandard) {
       throw new CliError('POOL_NOT_FOUND', 'No standard storage pool is available.', {
         exitCode: EXIT_CODES.NOT_FOUND,
@@ -406,29 +405,82 @@ export async function resolvePoolArg(
     return firstStandard;
   }
 
-  if (/^\d+$/.test(selector)) {
-    const targetId = Number(selector);
-    const byId = allPools.find((p) => p.id === targetId);
+  if (/^\d+$/.test(trimmed)) {
+    const targetId = Number(trimmed);
+    const byId = pools.find((p) => p.id === targetId);
     if (byId) {
       return byId;
     }
   }
 
-  const lower = selector.toLowerCase();
-  const bySlug = allPools.find((p) => p.slug.toLowerCase() === lower);
+  const lower = trimmed.toLowerCase();
+  const bySlug = pools.find((p) => p.slug.toLowerCase() === lower);
   if (bySlug) {
     return bySlug;
   }
 
-  throw new CliError('POOL_NOT_FOUND', `Pool '${selector}' not found.`, {
+  throw new CliError('POOL_NOT_FOUND', `Pool '${trimmed}' not found.`, {
     exitCode: EXIT_CODES.NOT_FOUND,
     hint: 'Run `tsubasa pool list` to see available pool IDs and slugs.',
   });
 }
 
-export function emitSuccess<T>(ctx: CliContext, data: T, humanText?: string): void {
+export async function resolvePoolArg(
+  ctx: CliContext,
+  explicitPool?: string
+): Promise<PoolInfo> {
+  const payload = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
+  const allPools = payload.pools ?? [];
+  const selector =
+    explicitPool?.trim() ||
+    ctx.flags.pool?.trim() ||
+    process.env.TSUBASA_POOL?.trim() ||
+    '';
+  return selectPoolFromList(allPools, selector);
+}
+
+export async function fetchAccountCandidates(
+  ctx: CliContext,
+  poolId?: number
+): Promise<ResolvedAccount[]> {
+  const url = poolId !== undefined ? `/api/accounts?poolId=${poolId}` : '/api/accounts';
+  const res = await ctx.transport.requestJson<{ accounts: AccountListItem[] }>(url);
+  return (res.accounts ?? []).map((acc) => ({
+    ...acc,
+    id: acc.accountId,
+    email: acc.accountId,
+    accountRef: toAccountRef(acc.accountId),
+  }));
+}
+
+export async function resolveAccountArg(
+  ctx: CliContext,
+  selector: string,
+  poolId?: number
+): Promise<ResolvedAccount> {
+  const candidates = await fetchAccountCandidates(ctx, poolId);
+  const matched = resolveAccountSelector(selector, candidates);
+  if (!matched) {
+    throw new CliError('ACCOUNT_NOT_FOUND', `Account '${selector}' not found.`, {
+      exitCode: EXIT_CODES.NOT_FOUND,
+      hint: 'Run `tsubasa account list` to see available accountRef values and accounts.',
+    });
+  }
+  return matched;
+}
+
+export interface EmitSuccessOptions {
+  forceJson?: boolean;
+}
+
+export function emitSuccess<T>(
+  ctx: CliContext,
+  data: T,
+  humanText?: string,
+  options?: EmitSuccessOptions
+): void {
   const redacted = redactPayload(data, { showEmails: ctx.flags.showEmails });
-  if (ctx.flags.json) {
+  if (ctx.flags.json || options?.forceJson) {
     ctx.stdout.write(`${JSON.stringify(redacted, null, 2)}\n`);
     return;
   }
@@ -436,7 +488,11 @@ export function emitSuccess<T>(ctx: CliContext, data: T, humanText?: string): vo
     return;
   }
   if (humanText !== undefined) {
-    const normalized = humanText.endsWith('\n') || humanText.length === 0 ? humanText : `${humanText}\n`;
+    const safeHumanText = ctx.flags.showEmails ? humanText : scrubEmailsInString(humanText);
+    const normalized =
+      safeHumanText.endsWith('\n') || safeHumanText.length === 0
+        ? safeHumanText
+        : `${safeHumanText}\n`;
     ctx.stdout.write(normalized);
     return;
   }

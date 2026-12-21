@@ -3,16 +3,20 @@ import ReactDOM from 'react-dom/client';
 import * as stylex from '@stylexjs/stylex';
 import { colors, darkColors } from './tokens.stylex.js';
 import { useResolvedTheme } from './hooks/useResolvedTheme.js';
-import { readThemeChoice } from './utils/theme.js';
-import { DemoWorkspaceBackdrop } from './demo/backdrop.js';
-import { useTabLock } from './utils/useTabLock.js';
+import { useDemoReadySignal } from './hooks/useDemoReadySignal.js';
+import { ErrorBoundary } from './primitives/ErrorBoundary.js';
+import { installTsubasaDebugHook } from './utils/debugHook.js';
+import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
+import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './hooks/useTabLock.js';
 import { applyWindowTitle, BASE_WINDOW_TITLE } from './utils/windowTitle.js';
+import App from './shell/lazyApp.js';
 import './global.css';
 
-const App = React.lazy(() => import('./App.js'));
-const TabBlockedModal = React.lazy(() =>
-  import('./components/TabBlockedModal.js').then((m) => ({ default: m.TabBlockedModal }))
-);
+const TabBlockedModal = __DEMO_MODE__
+  ? null
+  : React.lazy(() =>
+      import('./shell/TabBlockedModal.js').then((m) => ({ default: m.TabBlockedModal }))
+    );
 
 const gateStyles = stylex.create({
   checkingShell: {
@@ -24,7 +28,6 @@ const gateStyles = stylex.create({
 
 function CheckingShell() {
   const effectiveTheme = useResolvedTheme();
-  const themeChoice = readThemeChoice();
 
   React.useEffect(() => {
     applyWindowTitle(BASE_WINDOW_TITLE);
@@ -34,15 +37,7 @@ function CheckingShell() {
     <div
       {...stylex.props(gateStyles.checkingShell, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
-    >
-      {__DEMO_MODE__ && (
-        <DemoWorkspaceBackdrop
-          effectiveTheme={effectiveTheme}
-          themeChoice={themeChoice}
-          isDemoMode={true}
-        />
-      )}
-    </div>
+    />
   );
 }
 
@@ -55,7 +50,7 @@ function TabLockGate() {
 
   return (
     <React.Suspense fallback={<CheckingShell />}>
-      {status === 'blocked' ? (
+      {status === 'blocked' && TabBlockedModal ? (
         <TabBlockedModal ownerKind={ownerKind} authCompleted={authCompleted} />
       ) : (
         <App />
@@ -65,37 +60,32 @@ function TabLockGate() {
 }
 
 function DemoReadyGate({ children }: { children: React.ReactNode }) {
-  React.useEffect(() => {
-    if (typeof window === 'undefined' || window.parent === window) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => {
-        window.parent.postMessage({ type: 'tsubasa:demo-ready' }, window.location.origin);
-      });
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      window.cancelAnimationFrame(raf2);
-    };
-  }, []);
-
+  useDemoReadySignal();
   return <>{children}</>;
+}
+
+if (__TSUBASA_DEBUG__ && typeof window !== 'undefined') {
+  installTsubasaDebugHook(window, {
+    getInFlightReads: getInFlightReadKeys,
+    resetQueryCaches: resetQueryCachesForTests,
+    getTabLock: getTabLockDebugState,
+    resetTabLock: resetTabLockForTests,
+  });
 }
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
-      {__DEMO_MODE__ ? (
-        <React.Suspense fallback={<CheckingShell />}>
+      <ErrorBoundary>
+        {__DEMO_MODE__ ? (
           <DemoReadyGate>
             <App />
           </DemoReadyGate>
-        </React.Suspense>
-      ) : (
-        <TabLockGate />
-      )}
+        ) : (
+          <TabLockGate />
+        )}
+      </ErrorBoundary>
     </React.StrictMode>
   );
 }

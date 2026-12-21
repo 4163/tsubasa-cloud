@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { validator } from 'hono/validator';
 import { eq, and } from 'drizzle-orm';
 import { db, bumpPoolRevision } from '../db/index.js';
-import { files, folders } from '../db/schema.js';
+import { folders } from '../db/schema.js';
 import {
   validateItemName,
   trashFolder,
@@ -11,6 +11,7 @@ import {
   formatFolderId,
   isSharePoolId,
 } from '../drive/index.js';
+import { createLocalFolderIfAbsent } from '../storage/catalogQuery.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
 import {
   INVALID_POOL_ID_ERROR,
@@ -79,13 +80,9 @@ const router = new Hono()
         return c.json({ error: 'Folder name does not match the basename of virtualPath' }, 400);
       }
       try {
-        const existing = await db.query.folders.findFirst({
-          where: and(
-            eq(folders.poolId, poolId),
-            eq(folders.virtualPath, normalizedPath)
-          ),
-        });
-        if (existing) {
+        const outcome = createLocalFolderIfAbsent(poolId, normalizedPath, ensureLocalFolderPath);
+
+        if (outcome === 'folder_exists') {
           return c.json(
             {
               error: `A folder named "${trimmedName}" already exists in this directory`,
@@ -94,14 +91,7 @@ const router = new Hono()
             409
           );
         }
-        const collidingFile = await db.query.files.findFirst({
-          where: and(
-            eq(files.poolId, poolId),
-            eq(files.virtualPath, normalizedPath),
-            eq(files.isTrashed, false)
-          ),
-        });
-        if (collidingFile) {
+        if (outcome === 'file_exists') {
           return c.json(
             {
               error: `A file named "${trimmedName}" already exists in this directory`,
@@ -110,7 +100,6 @@ const router = new Hono()
             409
           );
         }
-        ensureLocalFolderPath(normalizedPath, poolId);
         bumpPoolRevision(poolId);
         return c.json(
           { id: formatFolderId(poolId, normalizedPath), poolId, virtualPath: normalizedPath, name: trimmedName },

@@ -21,13 +21,3 @@ export const DEMO_ROSTER: readonly DemoPersona[] = [
   { index: 13, displayName: 'Yozuru Kagenui', email: 'yozuru.kagenui@gmail.com', avatarUrl: null },
   { index: 14, displayName: 'Suicide-Master', email: 'deathtopia.vsm@gmail.com', avatarUrl: null },
 ] as const;
-
-export const DEMO_ACCOUNT_ROSTER = DEMO_ROSTER;
-
-const personaByEmail = new Map<string, DemoPersona>(
-  DEMO_ROSTER.map((persona) => [persona.email.toLowerCase(), persona])
-);
-
-export function getPersonaByEmail(email: string): DemoPersona | undefined {
-  return personaByEmail.get(email.toLowerCase());
-}
