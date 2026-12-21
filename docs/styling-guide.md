@@ -79,7 +79,7 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 - **Grain overlay (`src/client/global.css`).** Fixed `pointer-events: none` layer (`z-index: 9999`) applied via `.grain-overlay` and `dialog:modal::after`. Light mode uses a 128x128 pre-attenuated PNG tile (`opacity: 0.8`); dark mode uses a 256px SVG `feTurbulence` tile (`opacity: 0.35`).
 - **Flat elevation.** No drop shadows or blurry card shadows. Define structure with 1px borders, distinct surface values, and 3px gold selection bars.
 - **Dither dividers (`src/client/primitives/DitherDivider.tsx`).** A `<div aria-hidden="true">` tiled with inline `crispEdges` SVG data URIs (`6px 4px` vertical, `4px 6px` horizontal, `6px` strip width/height) separates the sidebar from the workspace on desktop and hides at `<= 768px`.
-- **Radius scale.** `0px` (table rows, nav rows, dividers, drawers), `4px` (`radius.compact`: inputs, selects, badges, checkboxes, modal/drawer buttons), `8px` (`radius.button` / `radius.card`: Action Portal buttons, cards, `ModalDialog` surfaces), `9999px` (avatars, pills). `radius.modal` (`12px`) and `radius.sheet` (`16px`) are defined in `tokens.stylex.ts` but currently unused.
+- **Radius scale.** `0px` (table rows, nav rows, dividers, drawers), `4px` (`radius.compact`: inputs, selects, badges, checkboxes, modal/drawer buttons), `8px` (`radius.button` / `radius.card`: Action Portal buttons, cards, `ModalDialog` surfaces), `12px` (`radius.modal`: `ErrorBoundary` card), `9999px` (avatars, pills). `radius.sheet` (`16px`) is defined in `tokens.stylex.ts` and currently unused.
 - **Scrollbars.** `6px` width/height, transparent track, pill thumb (`#8ea194` hover `#2d453b` light; `#2d453b` hover `#a6c2b5` dark).
 - **Motion and loading feedback.** Tokenized transitions run at `150ms` fast, `200ms` normal, and `100ms` tap. Window resizing applies `.resize-animation-stopper` for `150ms`, and `@media (prefers-reduced-motion: reduce)` collapses transitions and animations. Table loading uses `<progress data-loading-spinner="true">` with a `150ms` fade-in delay so fast local SQLite reads never flash a spinner.
 
@@ -93,7 +93,7 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 
 ### Overlays (`src/client/primitives/ModalDialog.tsx`, `DrawerPrimitives.tsx`, `ModalChrome.tsx`)
 
-All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalHeader` (`48px` height) and `modalChromeStyles` (`radius.card` `8px` shell, `1px` `border`).
+All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalDialog` (`radius.card` `8px` shell, `1px` `border`), `ModalHeader` (`48px` height), and `modalChromeStyles`.
 
 ### Ghost workspace backdrop (`src/client/shell/GhostWorkspaceBackdrop.tsx`)
 
@@ -102,8 +102,8 @@ One blurred, non-interactive workspace shell backs both the duplicate-tab blocke
 ### Buttons and account meters
 
 - **Primary button:** `32px` height (`26px` in `DrawerPrimitives`), `brandAccent` background (`#135349` light, `#35c4a8` dark), `brandAccentText` (`#ffffff` light, `#111d18` dark), and `brandAccentHover` on hover. Uses `8px` (`radius.button`) in Action Portal and `4px` (`radius.compact`) in modals and drawers.
-- **Secondary button:** `32px` height, transparent background, `1px` `border`, `rowHover` background on hover. Action Portal secondary buttons also shift border and text to `brandAccent` on hover.
-- **Quota gauges:** Pool meter isolates Tsubasa usage from external Drive items. Account cards show headroom, total Drive usage, and 24-hour upload totals, displaying a `Full` pill, `danger` bar fill, and inline `danger` breach notice when `quotaUsedBytes > usableLimitBytes` and `tsubasaUsedBytes > 0`.
+- **Secondary button:** `32px` height with transparent or `surface` background (`26px` on `surface` in `DrawerPrimitives`), `1px` `border`, `rowHover` background on hover. Action Portal secondary buttons also shift border and text to `brandAccent` on hover.
+- **Quota gauges:** Pool meter isolates Tsubasa usage from external Drive items. Account cards show headroom, total Drive usage, and 24-hour upload totals. When `quotaUsedBytes > usableLimitBytes`, cards switch the bar fill to `danger`, replace `Active` with a `Full` pill on enabled accounts, and show an inline `danger` breach notice when `tsubasaUsedBytes > 0`.
 - **Email masking:** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) via `RedactedEmail` to prevent layout shift on hover while keeping text selectable. Modals and drawers show full emails.
 
 ### Interaction boundaries

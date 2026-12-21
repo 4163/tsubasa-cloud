@@ -13,12 +13,12 @@ tsubasa ext <name> [args...]         # Run an extension
 tsubasa --dry-run --json ext <name>  # Validate manifest and print resolved env without spawning
 ```
 
-- Global flags placed before `ext` configure Tsubasa. Every token after `ext <name>` passes verbatim to the child process.
+- Global flags placed before `ext` or between `ext` and `<name>` configure Tsubasa. Every token after `ext <name>` passes verbatim to the child process. `ext list` also accepts global flags after `list`.
 - `tsubasa ext` only probes `/api/health`. It never opens SQLite or holds `data/tsubasa.writer.lock`, so extensions can run `tsubasa` read and write commands without lock conflicts.
 
-## Manifest contract
+## Manifest and entry validation
 
-Each extension requires `extensions/<name>/manifest.json`:
+Each extension requires a JSON object in `extensions/<name>/manifest.json`:
 
 ```json
 {
@@ -32,9 +32,10 @@ Each extension requires `extensions/<name>/manifest.json`:
 
 - `name`: lowercase alphanumeric with hyphens (`^[a-z0-9][a-z0-9-]*$`), matching the directory name. `list` is reserved.
 - `description`: non-empty string shown by `tsubasa ext list`.
-- `entry`: relative path inside `extensions/<name>/`. Paths escaping the directory directly or via symlinks fail validation.
-- `runtime`: `node`, `python`, or `exec`. `exec` spawns `entry` directly with `shell: false` (native binary or `+x` script with a shebang on POSIX).
-- `minSchemaVersion`: optional positive integer declaring the minimum `tsubasa export` schema version (currently `1`).
+- `entry`: non-empty relative path inside `extensions/<name>/`. Rejects absolute paths, Windows drive prefixes (`C:`), leading `/` or `\`, lexical escapes (`..`), symlinks or symlinked parent directories resolving outside `extensions/<name>/`, dangling symlinks, missing files, and non-regular files such as directories.
+- `runtime`: `node`, `python`, or `exec`. `node` runs `process.execPath`, `python` probes Python 3, and `exec` spawns `entry` directly with `shell: false` (native binary or `+x` script with a shebang on POSIX).
+- `minSchemaVersion`: optional positive integer declaring the minimum `tsubasa export` schema version (currently `1`). Values above the current CLI schema version fail validation.
+- `tsubasa ext list` scans subdirectories (including symlinks to directories) under `<home>/extensions/` and reports both valid extensions and `invalid` entries covering missing `manifest.json`, malformed JSON, invalid fields, unsupported `minSchemaVersion`, and invalid or missing entry files.
 
 > **Database boundary:** Extensions must never open or write to `data/tsubasa.db` directly. Read catalog data via `tsubasa export` (JSON, streaming JSONL, or CSV) and run mutations through `tsubasa` CLI commands.
 
@@ -49,16 +50,17 @@ Each extension requires `extensions/<name>/manifest.json`:
 | `TSUBASA_POOL` | Set when `--pool` or `TSUBASA_POOL` is active. |
 | `TSUBASA_API_URL` | Set only in `http` mode; unset in `local` mode. |
 
-## Runtime and exit codes
+## Runtime, Python 3 detection, and error contracts
 
-- Children spawn with `shell: false`, inherit stdio, and receive forwarded `SIGINT` and `SIGTERM` signals.
-- For `runtime: "python"`, Tsubasa checks `--version` in order and picks the first exit `0`: `TSUBASA_PYTHON` (if set), then `py -3`, `python3`, `python` on Windows, or `python3`, `python` on POSIX.
+- **Subprocess execution.** Children spawn with `shell: false` in the caller's working directory, inherit stdio, and receive forwarded `SIGINT` and `SIGTERM` signals.
+- **Python 3 detection.** For `runtime: "python"`, Tsubasa probes candidates with `--version` (`shell: false`) in order: `TSUBASA_PYTHON` when set, then `py -3`, `python3`, `python` on Windows, or `python3`, `python` on POSIX. A candidate matches only when it exits `0` without a spawn error and prints a line matching `/^Python 3\.\d+/` on stdout or stderr; Tsubasa skips Python 2 binaries and non-Python shims.
+- **Pre-spawn error contract.** Validation, lookup, Python 3 probe, and spawn failures, including synchronous `spawn()` throws and child `error` events such as `ENOENT` or `EACCES`, write the CLI error format to stderr, or `{ ok: false, error: { code, message, exitCode, details, hint } }` when `--json` precedes `<name>`. Missing Python 3 and spawn failures return `RUNTIME_ERROR` (exit `1`) with `details` fields `extension`, `runtime`, `command`, `argv`, `entryPath`, and `errorCode`. Failed Python 3 probes also include `probedInterpreters` with each attempted `command`, `args`, `status`, `errorCode`, and `version`. Once the child starts, stdio passes through unchanged.
 
 | Condition | Exit code |
 |---|---|
 | Child process exited normally | Child exit code |
 | Child terminated by `SIGINT` / `SIGTERM` / other signal | `130` / `143` / `1` |
-| Missing Python 3 interpreter or spawn error | `1` |
-| Invalid name or manifest, missing `entry`, or `--server` / `TSUBASA_API_URL` with `--local` | `2` |
-| Explicit `--server` or `TSUBASA_API_URL` unreachable | `5` |
-| Missing `manifest.json` | `6` |
+| Missing Python 3 interpreter or spawn error (`RUNTIME_ERROR`) | `1` |
+| Invalid name, malformed or invalid manifest, unsupported `minSchemaVersion`, invalid or missing `entry` (`VALIDATION_ERROR`), or `--server` / `TSUBASA_API_URL` with `--local` | `2` |
+| Explicit `--server` or `TSUBASA_API_URL` unreachable (`SERVER_UNREACHABLE`) | `5` |
+| Missing `manifest.json` (`NOT_FOUND`) | `6` |

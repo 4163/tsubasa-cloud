@@ -52,13 +52,54 @@ Requires [Node.js](https://nodejs.org/) with `npm`. Run `npm install` first.
 
 ```bash
 npm run dev          # API (:28300) + Vite UI (:28301) via dev:server and dev:web
+npm run dev:server   # Watch-mode Hono server on :28300
+npm run dev:web      # Vite frontend dev server on :28301
 npm run dev:electron # Build web, server, and Electron shell, then launch desktop app
-npm run build        # Typecheck, build frontend, and compile server into dist/
-npm start            # Serve compiled dist/ on :28300 in browser mode (no Vite/Electron)
-npm run typecheck    # TypeScript check without emitting files
-npm run package:win  # Build all targets (incl. CLI) and package NSIS + portable zip in release/
-npm run sync:demo    # Build static demo bundle and mirror it into site/public/demo/
+npm run build        # Typecheck src/ and vite.config.ts, build frontend, and compile server into dist/
+npm start            # Serve compiled dist/ on :28300 in browser mode (requires build)
+npm run preview      # Vite preview server for the built frontend
+npm run package:win  # Typecheck, build web/server/electron/CLI, and package NSIS + portable zip in release/
+npm run sync:demo    # Build demo bundle and mirror dist/demo/ into site/public/demo/
 ```
+
+Individual build targets: `build:web`, `build:server`, `build:cli`, `build:electron`, and `build:demo`. Drizzle Kit scripts (`db:generate`, `db:migrate`) target `src/server/db/schema.ts`, while runtime DDL and migrations live in `src/server/db/init.ts`.
+
+### Static checks
+
+```bash
+npm run typecheck        # TypeScript check for src/ and vite.config.ts (tsconfig.json)
+npm run typecheck:all    # TypeScript check across all six root tsconfigs + site/tsconfig.json when present
+npm run lint             # oxlint over src/, scripts/, site/src/, test/, and playwright.config.ts
+npm run check:deps       # dependency-cruiser layer boundaries (.dependency-cruiser.cjs)
+npm run check:guardrails # AST guardrails (imports, process.cwd(), route SQL, inline styles, timers, comments)
+```
+
+### Tests
+
+| Script | Scope | Prerequisites |
+|---|---|---|
+| `npm run test:helpers` | Fake Drive server and isolated SQLite/server test helpers (`test/helpers/`) | None |
+| `npm run test:server-core` | SQLite schema/migrations, locks, paths, quota/placement, HTTP routes (`test/server-core/`) | None |
+| `npm run test:drive` | Delta sync, outbox, discrepancies, resumable uploads, persisted jobs, ZIP64 (`test/drive/`) | None |
+| `npm run test:cli` | CLI contracts, transfers, jobs, transport/locks, extensions (`test/cli/`) | `npm run build:cli` |
+| `npm run test:client` | Pure client logic, demo/server parity, demo build isolation, tab locks (`test/client/`) | None |
+| `npm run test:desktop-build` | Multi-tsconfig checks, Electron `.cjs` preloads, packaging inputs, scripts, `site/` build (`test/desktop/`) | `npm run build:web`, `npm run build:server` (`site/` checks require `site/` worktree) |
+| `npm run test:e2e:web` | Demo and live-server browser E2E (`test/e2e/web-demo.spec.ts`, `web-live.spec.ts`) | `npm run build:web`, `npm run build:demo` |
+| `npm run test:e2e:desktop` | Isolated Electron CDP smoke E2E (`test/e2e/electron-smoke.spec.ts`) | `npm run build:web`, `npm run build:server`, `npm run build:electron` |
+| `npm run test:e2e:site` | Static site preview and synced demo iframe E2E (`test/e2e/site-demo.spec.ts`) | `site/` worktree, `npm run sync:demo` |
+
+Playwright E2E suites require Chromium once via `npx playwright install chromium`.
+
+### Site worktree
+
+The static homepage lives on the standalone orphan `site` branch and is gitignored at `site/` on application branches. Mount it as a worktree before running `npm run sync:demo` (or `node scripts/sync-demo.mjs --check`), `npm run test:e2e:site`, or `site/` coverage in `typecheck:all`, `lint`, `check:deps`, `check:guardrails`, and `test:desktop-build`:
+
+```bash
+git worktree add site site
+npm --prefix site install
+```
+
+Without `site/` mounted, static checks still cover the main repository, and the `site/` suites in `test:desktop-build` and `test:e2e:site` skip cleanly.
 
 - Architecture and styling docs: [docs/roadmap.md](docs/roadmap.md), [docs/styling-guide.md](docs/styling-guide.md).
 - Static site, embedded live demo, and `site` branch docs: [site/README.md](https://github.com/4163/tsubasa-cloud/blob/site/README.md).
@@ -96,19 +137,21 @@ Each launch mode resolves one `<homeDir>` holding `.oauths/` and `data/tsubasa.d
 ```text
 tsubasa-cloud/
 ├─ src/
-│  ├─ client/             # React 19 + StyleX UI, virtualized table, Hono RPC client
+│  ├─ client/             # React 19 + StyleX UI, virtualized table, Hono RPC client, demo runtime
 │  ├─ electron/           # Electron main process, preload bridges, tray menu, server host
 │  ├─ server/
 │  │  ├─ db/              # SQLite WAL connection, Drizzle schema, runtime migrations
 │  │  ├─ drive/           # OAuth pool, delta sync, outbox, transfers, sharing, discrepancies
 │  │  ├─ routes/          # Hono API route modules
 │  │  └─ storage/         # Headroom math, folder-cohesion placement, catalog export
-│  └─ cli/                # tsubasa CLI commands, transport routing, extension runner
+│  ├─ shared/             # Cross-layer types, storage limits, desktop bridge, redaction, slug helpers
+│  └─ cli/                # tsubasa CLI commands, transport routing, extension runner (see src/cli/README.md)
+├─ test/                  # Test helpers, tsx suites (server-core, drive, cli, client, desktop), and Playwright e2e/
 ├─ site/ (orphan branch)  # Static homepage, data policy, and live demo (see site/README.md)
-├─ scripts/               # Dev runner, static start wrapper, Windows packaging script
+├─ scripts/               # Dev/start runners, static checks, demo sync, Windows packaging, verification helpers
 ├─ build/                 # Desktop icons and NSIS installer include
-├─ extensions/            # Extension contract docs and local subprocess extensions
-├─ docs/                  # Roadmap, styling guide, UI teardowns, brand assets
+├─ extensions/            # Extension contract docs and local subprocess extensions (see extensions/README.md)
+├─ docs/                  # Roadmap, styling guide, OAuth setup, UI teardowns, brand assets
 ├─ .oauths/               # OAuth client credentials and *.tokens.json (gitignored)
 ├─ data/                  # Local SQLite database and runtime state (gitignored)
 └─ package.json
@@ -116,10 +159,12 @@ tsubasa-cloud/
 
 ## Attributions
 
-- Brand filter: [Vayce Comic Book Effect (Manga Ink)](https://vayce.app/tools/comic-book-effect/?profile=manga-ink&finish=0&str=0)
-- Icons: [Lucide](https://lucide.dev) and [Material Icons](https://fonts.google.com/icons)
+- Architecture: based off of Lauren Tan's [All Code Is Slop (Except Mine)](https://www.youtube.com/watch?v=O_zcc6Xl12g)
+- Skills: adapted from [poteto - pstack](https://github.com/cursor/plugins/tree/main/pstack)
+- Subdomain: [moe.page](https://moe.page) (see [moepage/subdomain](https://github.com/moepage/subdomain))
+- Brand: filtered via [Vayce Comic Book Effect (Manga Ink)](https://vayce.app/tools/comic-book-effect/?profile=manga-ink&finish=0&str=0)
 - Fonts: [Montserrat](https://fonts.google.com/specimen/Montserrat) and [Pixelify Sans](https://fonts.google.com/specimen/Pixelify+Sans)
-- Subdomain: [moe.page](https://moe.page) ([moepage/subdomain](https://github.com/moepage/subdomain))
+- Icons: [Lucide](https://lucide.dev) and [Material Icons](https://fonts.google.com/icons)
 
 ## License
 

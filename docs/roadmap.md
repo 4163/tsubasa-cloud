@@ -4,12 +4,15 @@
 
 Tsubasa is a local file manager that combines personal Google Drive accounts into storage pools backed by a local SQLite WAL index (`data/tsubasa.db`). Each pool syncs its folder structure with Google Drive, files stay intact on single accounts, and all navigation, search, and directory queries hit indexed local tables. One Desktop app OAuth client (`installed`) can authorize multiple accounts across pools using loopback redirects without pre-registered redirect URIs. See [README.md](../README.md#stack) for the full technology stack.
 
+The `tsubasa` CLI routes to a running server over HTTP or falls back to in-process Hono, using `data/tsubasa.writer.lock` for standalone writes and migrations. `db backup` reads SQLite directly, and `ext` runs subprocesses that call back through `tsubasa` (see [src/cli/README.md](../src/cli/README.md)).
+
 ```mermaid
 graph TD
     UI["Vite + React + StyleX (Virtualized DOM)"]
-    CLI["tsubasa CLI & Subprocess Extensions"]
+    Ext["Subprocess Extensions"]
+    CLI["tsubasa CLI (HTTP or --local)"]
     RPC["Hono RPC Client (Type-Safe)"]
-    Hono["Hono Server (@hono/node-server)"]
+    Hono["Hono App (@hono/node-server / in-process)"]
     Cache[("SQLite WAL Index (Drizzle ORM)")]
     Engine["Storage Placement Engine (Folder-Cohesion Best-Fit)"]
     Stream["Zero-Copy Streaming Pipeline"]
@@ -23,7 +26,9 @@ graph TD
 
     UI --> RPC
     RPC --> Hono
-    CLI --> Hono
+    Ext -->|tsubasa CLI / export| CLI
+    CLI -->|HTTP or in-process app.fetch| Hono
+    CLI -.->|read-only db backup| Cache
     Hono <--> Cache
     Hono --> Engine
     Hono --> Stream
@@ -69,7 +74,7 @@ flowchart TD
     SizeCheck -- No --> HasParent{"Parent folder exists on account with headroom?"}
     HasParent -- Yes --> PlaceAffinity["Place on sibling account (folder affinity)"]
     HasParent -- No --> BatchCheck{"Multi-file folder upload?"}
-    BatchCheck -- Yes --> BottomUp["Size branches bottom-up.<br/>Best-fit whole branches.<br/>Split at subfolder level only when needed."]
+    BatchCheck -- Yes --> BottomUp["Size branches bottom-up; best-fit whole branches; split at subfolder level only when needed"]
     BatchCheck -- No --> SingleBestFit["Best-fit across accounts: min(Headroom - FileSize)"]
     BottomUp --> Mirror["Mirror path in _Tsubasa~ Pool N/"]
     SingleBestFit --> Mirror
@@ -80,19 +85,21 @@ flowchart TD
 2. **Folder affinity.** If the parent directory already has files on an account with enough headroom and daily transfer quota, new files land on that account.
 3. **Bottom-up branch sizing.** Folder uploads sum subtree sizes bottom-up, placing whole subfolders by best-fit and splitting at subfolder boundaries only when a branch exceeds single-account headroom.
 4. **Physical mirroring.** Directories mirror inside each account's `_Tsubasa~ Pool <N>` folder, or `_Tsubasa~ Pool share` for the Share Pool.
+5. **In-flight reservations.** Active uploads, copies, rebalances, and jobs reserve headroom and 24-hour transfer quota in memory before transfer and release them on finish, cancel, or failure. Chunked uploads deduct logged bytes to avoid double-counting, and resumed copies hold disk-only reservations until live Drive quota refreshes.
 
 ### 3.3 Transfers and persisted jobs
 
 - **Daily upload cap.** Google enforces a 750 GB rolling 24-hour upload limit per account, tracked in `transfer_logs` and shown per account in the sidebar and CLI.
-- **Upload paths.** Files up to 5 MiB use a verified single-shot multipart path with MD5 check before SQLite commit (`POST /api/files/upload`). Larger files stream via a single-PUT resumable session in the UI (`POST /api/files/upload`) and via persisted chunked resumable sessions with MD5 verification before commit in the CLI (`POST /api/transfers/upload`, `PUT /api/transfers/:jobId/chunk`).
+- **Upload paths.** Files up to 5 MiB use a verified single-shot multipart path with MD5 check before SQLite commit (`POST /api/files/upload`). Larger files stream via a single-PUT resumable session in the UI (`POST /api/files/upload`) and via persisted chunked resumable sessions (`32 MiB` aggregate chunk cap) with MD5 verification in the CLI (`POST /api/transfers/upload`, `PUT /api/transfers/:jobId/chunk`).
 - **Downloads.** Downloads stream with HTTP `Range` support. The CLI adds `.part` resume and hash verification.
-- **Persisted transfer jobs.** Long-running `upload`, `import_drive`, `cross_pool_move`, and `account_evacuate` jobs store state in `transfer_jobs`, `transfer_job_items`, and `transfer_job_shares` so interrupted transfers can resume or cancel cleanly.
+- **Persisted transfer jobs.** `upload`, `import_drive`, `cross_pool_move`, and `account_evacuate` jobs store state in `transfer_jobs`, `transfer_job_items`, and `transfer_job_shares`. `import_drive` pauses with `DAILY_TRANSFER_CAP` if all eligible accounts hit the 750 GB cap.
+- **Startup and resume recovery.** On server startup, any `running` job pauses with `SERVER_RESTART_RECOVERY` and unrevoked temporary shares or copy permissions are revoked. Paused uploads resume via `GET /api/transfers/:jobId/probe` (checking local size and `mtimeMs`, re-acquiring reservations, and syncing Drive's `308` offset or restarting expired `404`/`410` sessions); copy and import items reset to `pending` and reuse verified remote copies on `tsubasa job resume`.
 
 ### 3.4 Lifecycle and discrepancy handling
 
 - **Soft delete and purge.** Deleting marks files trashed in SQLite and enqueues `trashed: true` in `drive_outbox`. Quota reclaims only on permanent purge (`DELETE /api/trash/empty` or single-file purge).
 - **External changes.** The discrepancy scanner classifies five states: `overCeiling`, `conflicts`, `unindexed`, `modified`, and `missingRemote`. You can accept valid changes, resolve path conflicts, rebuild via cold sync, or rebalance over-ceiling accounts via cloud-to-cloud copy (`drive.files.copy`).
-- **Over-ceiling files.** Files over 14.5 GB inside `_Tsubasa~ Pool <N>` are rejected by `acceptExternalFile`, cold sync, and delta sync (`FileExceedsCeilingError`). Resolve them with **Move to root** (`POST /api/sync/resolve/move-to-root`), which moves the file to `My Drive` root with zero extra bytes, clears its Tsubasa `appProperties`, and removes it from SQLite.
+- **Over-ceiling files.** The discrepancy scanner flags files over 14.5 GB inside `_Tsubasa~ Pool <N>` under `overCeiling`. Cold sync and delta sync skip them without indexing or throwing, while explicit acceptance and conflict resolution reject them with `FileExceedsCeilingError`. Resolve them with **Move to root** (`POST /api/sync/resolve/move-to-root`), which moves the file to `My Drive` root with zero extra bytes, clears its Tsubasa `appProperties`, and removes any SQLite row.
 
 ### 3.5 Cold recovery
 
@@ -114,7 +121,8 @@ The public site ([tsubasa.moe.page](https://tsubasa.moe.page)) lives on the stan
 
 - **Client-only demo runtime (`src/client/demo/`).** `npm run build:demo` compiles the main React client (`vite build --mode demo`, `base: './'`) into `dist/demo/`. `createDemoFetch()` intercepts Hono RPC calls in-browser with zero network requests and stores metadata-only state in IndexedDB (`tsubasa-demo-v1`), never saving real file bytes.
 - **Build isolation.** Standard desktop and localhost builds (`npm run build:web`) strip demo modules via `stripDemoModulePlugin()` in `vite.config.ts`. Demo builds rewrite theme storage to `tsubasa-demo-theme-choice` and show `DemoWorkspaceBackdrop` while IndexedDB initializes or resets.
-- **Host/iframe contract.** `DemoWindow` embeds `public/demo/index.html` (`1280x720` desktop, `540px` mobile at `<= 768px`), masks host grain (`.grain-masked-none`) to avoid double-graining, covers the iframe until `DemoReadyGate` posts `tsubasa:demo-ready` (`250 ms` `onLoad` fallback), and forwards `/` theme changes via same-origin `tsubasa:site-theme-sync` `postMessage`. Receiving that message switches `/demo/` directly to explicit `'light'`/`'dark'` and persists `tsubasa-demo-theme-choice` (syncing popped-out `/demo/` tabs via `storage`), while `/demo/` `'auto'` mode follows OS `prefers-color-scheme`.
+- **Responsive demo frame.** `DemoWindow` embeds `public/demo/index.html` in a `16:9` frame up to `1280px` wide (`min-height: 640px`) on desktop, switching to a full-width `540px` frame at `<= 768px`. It masks host grain (`.grain-masked-none`) to avoid double-graining and pins `color-scheme: light dark` on the iframe so `/demo/` `'auto'` mode follows OS `prefers-color-scheme`.
+- **Ready gate and theme sync.** A themed `[data-demo-cover]` overlay covers the iframe until `DemoReadyGate` posts `tsubasa:demo-ready`, with a `250 ms` fallback timer starting on iframe `onLoad` or when a queued theme sync awaits ack. `/` forwards toggles and cross-tab theme syncs via same-origin `tsubasa:site-theme-sync`, switching `/demo/` to explicit `'light'` or `'dark'` and saving `tsubasa-demo-theme-choice` across tabs via `storage`. Pre-ready updates queue until `tsubasa:demo-ready`, resend `tsubasa:site-theme-sync`, and hold `[data-demo-cover]` until matching `tsubasa:site-theme-applied` or the `250 ms` fallback fires.
 - **Static sync and deployment.** `npm run sync:demo` (`scripts/sync-demo.mjs`) builds `dist/demo/` and mirrors it into `site/public/demo/`, committed on `site` so static hosts deploy without checking out `main`. `VITE_SITE_ORIGIN` rewrites canonical links, `robots.txt`, `sitemap.xml`, and asset base paths at build time.
 
 ## 5. Open roadmap (Phase 8+)
@@ -129,21 +137,33 @@ Remaining extension and export items after Phase 8:
 ## 6. Completed milestones (Phases 1 to 9)
 
 ```mermaid
-flowchart LR
-    P1["1. Foundations"] --> P2["2. Accounts & Sync"]
-    P2 --> P3["3. Pool & Placement"]
-    P3 --> P4["4. Transfers & Discrepancies"]
-    P4 --> P5["5. React + StyleX UI"]
-    P5 --> P6["6. Durability"]
-    P6 --> P7["7. Electron Desktop"]
-    P7 --> P8["8. CLI & Extensions"]
-    P8 --> P9["9. Site & Live Demo"]
+flowchart TD
+    subgraph S1["Core engine"]
+        direction LR
+        P1["1. Foundations"] --> P2["2. Accounts & Sync"]
+        P2 --> P3["3. Pool & Placement"]
+    end
+
+    subgraph S2["Transfers, UI & durability"]
+        direction LR
+        P4["4. Transfers & Discrepancies"] --> P5["5. React + StyleX UI"]
+        P5 --> P6["6. Durability"]
+    end
+
+    subgraph S3["Desktop, CLI & site"]
+        direction LR
+        P7["7. Electron Desktop"] --> P8["8. CLI & Extensions"]
+        P8 --> P9["9. Site & Live Demo"]
+    end
+
+    S1 --> S2
+    S2 --> S3
 ```
 
 | Phase | Shipped scope |
 |---|---|
 | **1. Foundations** | TypeScript, Vite, StyleX (`unplugin-stylex`), Hono (`@hono/node-server`), and SQLite WAL (`better-sqlite3`, Drizzle ORM, runtime migrations in `src/server/db/init.ts`). Tables include `pools`, `accounts`, `folders`, `files`, `drive_folder_paths`, `transfer_logs`, `share_links`, `pending_drive_sync`, `drive_outbox`, `transfer_jobs`, `transfer_job_items`, and `transfer_job_shares`. |
-| **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from mirrored folders and `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup documented in `README.md` (Desktop app client type and production consent screen, linking to `temp/` for the full walkthrough). |
+| **2. Accounts & sync** | `.oauths/` scanner, OAuth client pool with token refresh, `drive.about.get(fields="user,storageQuota")` hydration, `_Tsubasa~ Pool <N>` and `_Tsubasa~ Pool share` root folders, cold-start recovery from mirrored folders and `appProperties`, `drive.changes.list` delta sync, and Desktop app OAuth setup in `docs/oauth-setup/` covering Desktop app client type and production consent screen, linked from `README.md`. |
 | **3. Pool & placement** | Dynamic 512 MB reserve headroom calculator, `/.tsubasa` system storage accounting, Folder-Cohesion Best-Fit placement with bottom-up branch sizing, Drive directory mirroring, and 24-hour rolling `transfer_logs` aggregation for the 750 GB daily cap. |
 | **4. Transfers & discrepancies** | Streaming upload (`<= 5 MiB` verified single-shot multipart, `> 5 MiB` resumable streaming in UI and chunked persisted resumable in CLI) with 14.5 GB rejection, `Range`-capable download proxy, soft-trash/restore/purge (`DELETE /api/trash/empty`), discrepancy scanner (`overCeiling`, `conflicts`, `unindexed`, `modified`, `missingRemote`), Move to root for over-ceiling files, and cloud-to-cloud account rebalance. |
 | **5. React + StyleX UI** | Design teardowns (`docs/teardowns/`) and reference tokens (`docs/reference-tokens/`) for Google Drive, MEGA, Dropbox, Hanekawa, and QuiviT Sage Mint. Responsive workspace shell, multi-pool sidebar, Share Pool workflow, pooled storage and headroom cards with masked emails, 24-hour transfer gauges, TanStack Virtual file table, upload queue drawer, external changes drawer, buffer-breach alerts, and Trash view. |
