@@ -17,7 +17,11 @@ import {
   isDriveNotFoundError,
   withDriveRetry,
 } from '../core/errors.js';
-import { drainOutboxForAccount } from '../outbox/queue.js';
+import {
+  drainOutboxForAccount,
+  enqueuePoolMetaSyncForAccount,
+  enqueuePoolMetaSyncForPool,
+} from '../outbox/queue.js';
 import {
   checkRemoteRootFolderEmpty,
   ensureRootFolder,
@@ -85,7 +89,7 @@ export async function hydrateAccount(
       : (explicitPoolId ?? 1);
     const preferTargetWhenEmpty = !hasLocalFiles && existingAccount !== undefined;
 
-    const { rootFolderId, poolId } = await ensureRootFolder(
+    const { rootFolderId, poolId, metaSyncOutcome } = await ensureRootFolder(
       drive,
       targetPoolId,
       preferTargetWhenEmpty
@@ -121,6 +125,12 @@ export async function hydrateAccount(
           updatedAt: new Date(),
         },
       });
+
+    if (metaSyncOutcome === 'stale_remote') {
+      enqueuePoolMetaSyncForAccount(canonicalAccountId, poolId);
+    } else if (metaSyncOutcome === 'adopted') {
+      enqueuePoolMetaSyncForPool(poolId, canonicalAccountId);
+    }
 
     return {
       accountId: canonicalAccountId,
@@ -222,6 +232,7 @@ export async function switchAccountPool(
   }
 
   let resolvedRootFolderId = accountRecord.rootFolderId;
+  let switchMetaSyncOutcome: 'adopted' | 'stale_remote' | 'unchanged' | undefined;
 
   if (authRecord?.authorized) {
     const drive = getDriveClient(accountId);
@@ -263,6 +274,7 @@ export async function switchAccountPool(
         );
       }
       resolvedRootFolderId = ensured.rootFolderId;
+      switchMetaSyncOutcome = ensured.metaSyncOutcome;
     }
   } else if (accountRecord.poolId === targetPoolId) {
     authPool.setPreferredPool(accountId, targetPoolId);
@@ -281,6 +293,12 @@ export async function switchAccountPool(
     bumpPoolRevision(accountRecord.poolId);
   }
   bumpPoolRevision(targetPoolId);
+
+  if (switchMetaSyncOutcome === 'stale_remote') {
+    enqueuePoolMetaSyncForAccount(accountId, targetPoolId);
+  } else if (switchMetaSyncOutcome === 'adopted') {
+    enqueuePoolMetaSyncForPool(targetPoolId, accountId);
+  }
 
   authPool.setPreferredPool(accountId, targetPoolId);
 

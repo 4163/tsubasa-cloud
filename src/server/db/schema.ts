@@ -8,6 +8,8 @@ export const pools = sqliteTable('pools', {
   sortOrder: integer('sort_order').notNull().default(0),
   driveFolderName: text('drive_folder_name').notNull().unique(),
   isSharePool: integer('is_share_pool', { mode: 'boolean' }).notNull().default(false),
+  poolUid: text('pool_uid'),
+  metaUpdatedAt: integer('meta_updated_at').notNull().default(0),
   createdAt: integer('created_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
   updatedAt: integer('updated_at', { mode: 'timestamp' }).notNull().default(sql`(unixepoch())`),
 }, (table) => [

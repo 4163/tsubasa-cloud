@@ -5,6 +5,7 @@ import { sqlite } from '../../db/index.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { listBackgroundJobs, type TrackedBackgroundJob } from '../core/backgroundJobs.js';
 import { normalizeFolderPath } from '../core/pathHelpers.js';
+import { isSharePoolId } from '../core/poolRegistry.js';
 
 export type DriveOutboxOpType =
   | 'file_move'
@@ -17,7 +18,8 @@ export type DriveOutboxOpType =
   | 'folder_merge_account'
   | 'folder_trash_account'
   | 'folder_prune_account'
-  | 'clear_share_account';
+  | 'clear_share_account'
+  | 'pool_meta_sync';
 
 export interface FileMoveOutboxPayload {
   fileId: string;
@@ -117,6 +119,10 @@ export interface ClearShareAccountOutboxPayload {
   rootFolderId: string | null;
   batchFolderIds?: string[];
   batchFolderNames?: string[];
+}
+
+export interface PoolMetaSyncOutboxPayload {
+  poolId: number;
 }
 
 export interface EnqueueOutboxEntry {
@@ -277,6 +283,9 @@ let cachedStmts: {
   selectPendingDriveSyncCounts: SqliteStmt;
   selectPendingDriveSyncRecentFailures: SqliteStmt;
   selectAllActiveOutboxRows: SqliteStmt;
+  selectCoalesceablePoolMetaSync: SqliteStmt;
+  resetPoolMetaSyncRow: SqliteStmt;
+  selectPoolAccountIdsForMetaSync: SqliteStmt;
 } | null = null;
 
 export function getStmts() {
@@ -435,6 +444,20 @@ export function getStmts() {
        WHERE status IN ('pending', 'processing', 'failed', 'dead')
        ORDER BY account_id ASC, created_at ASC, rowid ASC`
     ),
+    selectCoalesceablePoolMetaSync: sqlite.prepare(
+      `SELECT id FROM drive_outbox
+       WHERE account_id = ? AND op_type = 'pool_meta_sync' AND status IN ('pending', 'failed')
+       ORDER BY created_at ASC, rowid ASC
+       LIMIT 1`
+    ),
+    resetPoolMetaSyncRow: sqlite.prepare(
+      `UPDATE drive_outbox
+       SET pool_id = ?, payload_json = ?, status = 'pending', next_retry_at = 0, last_error = NULL, updated_at = unixepoch()
+       WHERE id = ?`
+    ),
+    selectPoolAccountIdsForMetaSync: sqlite.prepare(
+      `SELECT id FROM accounts WHERE pool_id = ? ORDER BY id ASC`
+    ),
   };
 
   return cachedStmts;
@@ -522,6 +545,14 @@ function addNormalizedParentFolderTarget(folderPaths: string[], rawVirtualPath: 
 }
 
 export function extractOutboxTargets(row: OutboxRow): OutboxTargets {
+  if (row.op_type === 'pool_meta_sync') {
+    return {
+      driveIds: new Set<string>([`pool_meta:${row.account_id}`]),
+      folderPaths: [],
+      isGlobal: false,
+    };
+  }
+
   const driveIds = new Set<string>();
   const folderPaths: string[] = [];
   const isGlobal = row.op_type === 'clear_share_account';
@@ -794,6 +825,65 @@ export function insertOutboxEntries(entries: EnqueueOutboxEntry[]): string[] {
     for (const observe of enqueueObservers) observe(entry);
   }
   return ids;
+}
+
+function upsertCoalescedPoolMetaSync(accountId: string, poolId: number, payload: PoolMetaSyncOutboxPayload, payloadJson: string): void {
+  const stmts = getStmts();
+  const existing = stmts.selectCoalesceablePoolMetaSync.get(accountId) as { id: string } | undefined;
+  if (existing) {
+    stmts.resetPoolMetaSyncRow.run(poolId, payloadJson, existing.id);
+  } else {
+    insertOutboxEntries([
+      {
+        accountId,
+        poolId,
+        opType: 'pool_meta_sync',
+        driveFileId: null,
+        payload,
+      },
+    ]);
+  }
+}
+
+export function enqueuePoolMetaSyncForAccount(accountId: string, poolId: number): void {
+  if (isSharePoolId(poolId)) {
+    return;
+  }
+  const payload: PoolMetaSyncOutboxPayload = { poolId };
+  const payloadJson = JSON.stringify(payload);
+  sqlite
+    .transaction(() => {
+      upsertCoalescedPoolMetaSync(accountId, poolId, payload, payloadJson);
+    })
+    .immediate();
+  queueMicrotask(() => {
+    scheduleDrainTrigger?.(0);
+  });
+}
+
+export function enqueuePoolMetaSyncForPool(poolId: number, excludeAccountId?: string): void {
+  if (isSharePoolId(poolId)) {
+    return;
+  }
+  const accountRows = getStmts().selectPoolAccountIdsForMetaSync.all(poolId) as Array<{ id: string }>;
+  const targetAccountIds = excludeAccountId
+    ? accountRows.map((row) => row.id).filter((id) => id !== excludeAccountId)
+    : accountRows.map((row) => row.id);
+  if (targetAccountIds.length === 0) {
+    return;
+  }
+  const payload: PoolMetaSyncOutboxPayload = { poolId };
+  const payloadJson = JSON.stringify(payload);
+  sqlite
+    .transaction(() => {
+      for (const accountId of targetAccountIds) {
+        upsertCoalescedPoolMetaSync(accountId, poolId, payload, payloadJson);
+      }
+    })
+    .immediate();
+  queueMicrotask(() => {
+    scheduleDrainTrigger?.(0);
+  });
 }
 
 function assertNoDeadForAccount(accountId: string): void {

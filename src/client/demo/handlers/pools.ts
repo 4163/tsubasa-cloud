@@ -1,6 +1,7 @@
 import {
   deriveUniquePoolSlug,
   SHARE_POOL_RESERVE_ID,
+  validatePoolName,
   validatePoolSlug,
 } from '../../../shared/poolSlug.js';
 import type { PoolSummary } from '../../types.js';
@@ -79,7 +80,20 @@ export async function handleCreatePool(input: { name?: string; slug?: unknown })
       nextId += 1;
     }
 
-    const poolName = input.name?.trim() || `Pool ${nextId}`;
+    let explicitName: string | undefined;
+    if (input.name !== undefined) {
+      if (typeof input.name === 'string' && !input.name.trim()) {
+        explicitName = undefined;
+      } else {
+        const validatedName = validatePoolName(input.name);
+        if (!validatedName.ok) {
+          throw new DemoHttpError(400, validatedName.error, validatedName.code);
+        }
+        explicitName = validatedName.name;
+      }
+    }
+
+    const poolName = explicitName ?? `Pool ${nextId}`;
     const resolvedSlug = requestedSlug ?? deriveUniquePoolSlug(poolName, existingSlugs, nextId);
     const maxSort = state.pools
       .filter((p) => !p.isSharePool)
@@ -125,10 +139,11 @@ export async function handleCreatePool(input: { name?: string; slug?: unknown })
 
 export async function handleRenamePool(poolId: number, input: { name: string; slug?: unknown }) {
   return withDemoWriteLock(async () => {
-    const trimmedName = input.name?.trim();
-    if (!trimmedName) {
-      throw new DemoHttpError(400, 'name (string) is required');
+    const validatedName = validatePoolName(input.name);
+    if (!validatedName.ok) {
+      throw new DemoHttpError(400, validatedName.error, validatedName.code);
     }
+    const trimmedName = validatedName.name;
 
     const state = await loadDemoState();
     const existing = state.pools.find((p) => p.id === poolId);

@@ -839,6 +839,104 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         .get(p3.id) as { cnt: number };
       assert.equal(remainingFolders.cnt, 0);
     });
+
+    it('validates pool name UTF-8 byte cap and control chars, sets pool_uid/meta_updated_at, bumps revision, and enqueues coalesced pool_meta_sync', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+
+      const defaultPoolRes = await app.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert.equal(defaultPoolRes.status, 201);
+      const defaultPool = (await defaultPoolRes.json()) as { id: number };
+      const defaultRow = env.sqlite
+        .prepare('SELECT pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(defaultPool.id) as { poolUid: string | null; metaUpdatedAt: number };
+      assert.equal(defaultRow.poolUid, null);
+      assert.equal(defaultRow.metaUpdatedAt, 0);
+
+      const exact107Ascii = 'a'.repeat(107);
+      const exact107Utf8 = `${'あ'.repeat(35)}ab`;
+      const over108Ascii = 'a'.repeat(108);
+      const over108Utf8 = 'あ'.repeat(36);
+
+      for (const badName of [over108Ascii, over108Utf8, 'bad\nname', 'bad\x7fname', 42]) {
+        const res = await app.request('/api/pools', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: badName }),
+        });
+        assert.equal(res.status, 400);
+        assert.equal(((await res.json()) as { code: string }).code, 'INVALID_POOL_NAME');
+      }
+
+      const utf8OkRes = await app.request('/api/pools', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: exact107Utf8 }),
+      });
+      assert.equal(utf8OkRes.status, 201);
+      const utf8Pool = (await utf8OkRes.json()) as { id: number; name: string };
+      assert.equal(utf8Pool.name, exact107Utf8);
+      const createdMeta = env.sqlite
+        .prepare('SELECT pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(utf8Pool.id) as { poolUid: string | null; metaUpdatedAt: number };
+      assert.ok(typeof createdMeta.poolUid === 'string' && createdMeta.poolUid.length > 0);
+      assert.ok(createdMeta.metaUpdatedAt > 0);
+
+      seedAccount('acc-meta', 'meta@example.com', utf8Pool.id);
+
+      for (const badName of ['', '   ', over108Ascii, over108Utf8, 'bad\tname']) {
+        const res = await app.request(`/api/pools/${utf8Pool.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: badName }),
+        });
+        assert.equal(res.status, 400);
+        assert.equal(((await res.json()) as { code: string }).code, 'INVALID_POOL_NAME');
+      }
+
+      const revBefore = env.buildDebugState().serverCore.poolRevisions[utf8Pool.id] ?? 0;
+      const patch1Res = await app.request(`/api/pools/${utf8Pool.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: exact107Ascii }),
+      });
+      assert.equal(patch1Res.status, 200);
+      const meta1 = env.sqlite
+        .prepare('SELECT pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(utf8Pool.id) as { poolUid: string | null; metaUpdatedAt: number };
+      assert.equal(meta1.poolUid, createdMeta.poolUid);
+      assert.ok(meta1.metaUpdatedAt > createdMeta.metaUpdatedAt);
+      const revAfter = env.buildDebugState().serverCore.poolRevisions[utf8Pool.id] ?? 0;
+      assert.ok(revAfter > revBefore);
+
+      const patch2Res = await app.request(`/api/pools/${utf8Pool.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Final Name' }),
+      });
+      assert.equal(patch2Res.status, 200);
+      const meta2 = env.sqlite
+        .prepare('SELECT pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(utf8Pool.id) as { poolUid: string | null; metaUpdatedAt: number };
+      assert.equal(meta2.poolUid, createdMeta.poolUid);
+      assert.ok(meta2.metaUpdatedAt > meta1.metaUpdatedAt);
+
+      const outboxRows = env.sqlite
+        .prepare(
+          "SELECT account_id as accountId, pool_id as poolId, op_type as opType, drive_file_id as driveFileId FROM drive_outbox WHERE account_id = 'acc-meta' AND op_type = 'pool_meta_sync'"
+        )
+        .all() as Array<{ accountId: string; poolId: number; opType: string; driveFileId: string | null }>;
+      assert.equal(outboxRows.length, 1);
+      assert.deepEqual(outboxRows[0], {
+        accountId: 'acc-meta',
+        poolId: utf8Pool.id,
+        opType: 'pool_meta_sync',
+        driveFileId: null,
+      });
+    });
   });
 
   describe('/api/accounts/:id/quota/refresh mid-flight deletion guard', () => {

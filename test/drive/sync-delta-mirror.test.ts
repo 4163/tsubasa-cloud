@@ -1345,4 +1345,318 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       stopOutboxWorker();
     }
   });
+
+  it('recovers custom Pool 1 and Pool N names/slugs from root appProperties on cold start, deduplicates colliding slugs, and leaves legacy pools quiet', async () => {
+    const pool1Uid = '11111111-1111-4111-8111-111111111111';
+    const pool2Uid = '22222222-2222-4222-8222-222222222222';
+    const pool3Uid = '33333333-3333-4333-8333-333333333333';
+
+    const p1 = fakeDrive.addAccount({ accountId: 'cold-p1@example.com', email: 'cold-p1@example.com', quotaLimitBytes: QUOTA_15GB });
+    const p1Root = fakeDrive.seedFolder(p1.email, {
+      name: '_Tsubasa~ Pool 1',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '1',
+        tsubasa_pool_name: 'Primary Vault',
+        tsubasa_pool_slug: 'vault',
+        tsubasa_pool_meta_ts: '1700000001000',
+        tsubasa_pool_uid: pool1Uid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(p1.email, p1);
+
+    const p2 = fakeDrive.addAccount({ accountId: 'cold-p2@example.com', email: 'cold-p2@example.com', quotaLimitBytes: QUOTA_15GB });
+    fakeDrive.seedFolder(p2.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '2',
+        tsubasa_pool_name: 'Media Archive',
+        tsubasa_pool_slug: 'media-archive',
+        tsubasa_pool_meta_ts: '1700000002000',
+        tsubasa_pool_uid: pool2Uid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(p2.email, p2);
+
+    const p3 = fakeDrive.addAccount({ accountId: 'cold-p3@example.com', email: 'cold-p3@example.com', quotaLimitBytes: QUOTA_15GB });
+    fakeDrive.seedFolder(p3.email, {
+      name: '_Tsubasa~ Pool 3',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '3',
+        tsubasa_pool_name: 'Second Vault',
+        tsubasa_pool_slug: 'vault',
+        tsubasa_pool_meta_ts: '1700000003000',
+        tsubasa_pool_uid: pool3Uid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(p3.email, p3);
+
+    const p4 = fakeDrive.addAccount({ accountId: 'cold-p4@example.com', email: 'cold-p4@example.com', quotaLimitBytes: QUOTA_15GB });
+    const p4Root = fakeDrive.seedFolder(p4.email, {
+      name: '_Tsubasa~ Pool 4',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '4',
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(p4.email, p4);
+
+    try {
+      authPool.scan();
+      await hydrateAccount(p1.email);
+      await hydrateAccount(p2.email);
+      await hydrateAccount(p3.email);
+      await hydrateAccount(p4.email);
+
+      const pools = env.sqlite
+        .prepare('SELECT id, name, slug, drive_folder_name as driveFolderName, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools ORDER BY id ASC')
+        .all() as Array<{
+        id: number;
+        name: string;
+        slug: string;
+        driveFolderName: string;
+        poolUid: string | null;
+        metaUpdatedAt: number;
+      }>;
+
+      assert.deepEqual(pools, [
+        { id: 1, name: 'Primary Vault', slug: 'vault', driveFolderName: '_Tsubasa~ Pool 1', poolUid: pool1Uid, metaUpdatedAt: 1700000001000 },
+        { id: 2, name: 'Media Archive', slug: 'media-archive', driveFolderName: '_Tsubasa~ Pool 2', poolUid: pool2Uid, metaUpdatedAt: 1700000002000 },
+        { id: 3, name: 'Second Vault', slug: 'vault-2', driveFolderName: '_Tsubasa~ Pool 3', poolUid: pool3Uid, metaUpdatedAt: 1700000003000 },
+        { id: 4, name: 'Pool 4', slug: 'pool-4', driveFolderName: '_Tsubasa~ Pool 4', poolUid: null, metaUpdatedAt: 0 },
+      ]);
+      assert.equal(fakeDrive.getFile(p1Root.id)?.name, '_Tsubasa~ Pool 1');
+      assert.equal(fakeDrive.getFile(p4Root.id)?.name, '_Tsubasa~ Pool 4');
+      assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+      const pendingOutbox = env.sqlite.prepare("SELECT COUNT(*) as cnt FROM drive_outbox WHERE op_type = 'pool_meta_sync'").get() as { cnt: number };
+      assert.equal(pendingOutbox.cnt, 0);
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
+
+  it('converges staggered same-UID accounts via LWW with backfill, and preserves local pool metadata on Case B UID mismatch', async () => {
+    const sharedUid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const foreignUid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+    const older = fakeDrive.addAccount({ accountId: 'stagger-old@example.com', email: 'stagger-old@example.com', quotaLimitBytes: QUOTA_15GB });
+    const olderRoot = fakeDrive.seedFolder(older.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '2',
+        tsubasa_pool_name: 'Old Archive',
+        tsubasa_pool_slug: 'old-archive',
+        tsubasa_pool_meta_ts: '1700000010000',
+        tsubasa_pool_uid: sharedUid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(older.email, older);
+
+    const newer = fakeDrive.addAccount({ accountId: 'stagger-new@example.com', email: 'stagger-new@example.com', quotaLimitBytes: QUOTA_15GB });
+    const newerRoot = fakeDrive.seedFolder(newer.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '2',
+        tsubasa_pool_name: 'Videos',
+        tsubasa_pool_slug: 'videos',
+        tsubasa_pool_meta_ts: '1700000020000',
+        tsubasa_pool_uid: sharedUid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(newer.email, newer);
+
+    const foreign = fakeDrive.addAccount({ accountId: 'foreign-p2@example.com', email: 'foreign-p2@example.com', quotaLimitBytes: QUOTA_15GB });
+    const foreignRoot = fakeDrive.seedFolder(foreign.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '2',
+        tsubasa_pool_name: 'Vacation',
+        tsubasa_pool_slug: 'vacation',
+        tsubasa_pool_meta_ts: '1700000099000',
+        tsubasa_pool_uid: foreignUid,
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(foreign.email, foreign);
+
+    const missingUid = fakeDrive.addAccount({ accountId: 'missing-uid-p2@example.com', email: 'missing-uid-p2@example.com', quotaLimitBytes: QUOTA_15GB });
+    const missingUidRoot = fakeDrive.seedFolder(missingUid.email, {
+      name: '_Tsubasa~ Pool 2',
+      parents: ['root'],
+      appProperties: {
+        tsubasa_root: 'true',
+        tsubasa_pool_id: '2',
+        tsubasa_pool_name: 'Unstamped Remote',
+        tsubasa_pool_slug: 'unstamped',
+        tsubasa_pool_meta_ts: '1700000099500',
+      },
+      recordChange: false,
+    });
+    writeOauthFiles(missingUid.email, missingUid);
+
+    try {
+      authPool.scan();
+      await hydrateAccount(older.email);
+      let pool2 = env.sqlite
+        .prepare('SELECT name, slug, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = 2')
+        .get() as { name: string; slug: string; poolUid: string | null; metaUpdatedAt: number };
+      assert.deepEqual(pool2, { name: 'Old Archive', slug: 'old-archive', poolUid: sharedUid, metaUpdatedAt: 1700000010000 });
+
+      const revBefore = getPoolRevision(2);
+      await hydrateAccount(newer.email);
+      assert.ok(getPoolRevision(2) > revBefore, 'adopting newer same-UID metadata must bump pool revision');
+
+      pool2 = env.sqlite
+        .prepare('SELECT name, slug, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = 2')
+        .get() as { name: string; slug: string; poolUid: string | null; metaUpdatedAt: number };
+      assert.deepEqual(pool2, { name: 'Videos', slug: 'videos', poolUid: sharedUid, metaUpdatedAt: 1700000020000 });
+
+      const drain1 = await drainOutbox({ timeoutMs: 5_000 });
+      assert.equal(drain1.drained, true);
+      assert.equal(fakeDrive.getFile(olderRoot.id)?.appProperties.tsubasa_pool_name, 'Videos');
+      assert.equal(fakeDrive.getFile(olderRoot.id)?.appProperties.tsubasa_pool_slug, 'videos');
+      assert.equal(fakeDrive.getFile(olderRoot.id)?.appProperties.tsubasa_pool_meta_ts, '1700000020000');
+      assert.equal(fakeDrive.getFile(olderRoot.id)?.appProperties.tsubasa_pool_uid, sharedUid);
+      assert.equal(
+        fakeDrive.getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${newerRoot.id}` }).length,
+        0,
+        'adopting metadata from newer account must not write back onto newer account itself'
+      );
+
+      await hydrateAccount(foreign.email);
+      await hydrateAccount(missingUid.email);
+
+      pool2 = env.sqlite
+        .prepare('SELECT name, slug, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = 2')
+        .get() as { name: string; slug: string; poolUid: string | null; metaUpdatedAt: number };
+      assert.deepEqual(pool2, { name: 'Videos', slug: 'videos', poolUid: sharedUid, metaUpdatedAt: 1700000020000 });
+
+      const drain2 = await drainOutbox({ timeoutMs: 5_000 });
+      assert.equal(drain2.drained, true);
+      for (const rootId of [foreignRoot.id, missingUidRoot.id]) {
+        const props = fakeDrive.getFile(rootId)?.appProperties;
+        assert.equal(props?.tsubasa_pool_name, 'Videos');
+        assert.equal(props?.tsubasa_pool_slug, 'videos');
+        assert.equal(props?.tsubasa_pool_meta_ts, '1700000020000');
+        assert.equal(props?.tsubasa_pool_uid, sharedUid);
+      }
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
+
+  it('stamps metadata on switchAccountPool, clears metadata on Share Pool switch, and reconciles delta root changes without evicting folder cache', async () => {
+    const app = env.createApp({ enableHttpLogger: false });
+
+    const createRes = await app.request('/api/pools', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Design Assets', slug: 'design-assets' }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdPool = (await createRes.json()) as { id: number };
+
+    const accA = fakeDrive.addAccount({ accountId: 'switch-a@example.com', email: 'switch-a@example.com', quotaLimitBytes: QUOTA_15GB });
+    writeOauthFiles(accA.email, accA);
+    const accB = fakeDrive.addAccount({ accountId: 'switch-b@example.com', email: 'switch-b@example.com', quotaLimitBytes: QUOTA_15GB });
+    writeOauthFiles(accB.email, accB);
+
+    try {
+      authPool.scan();
+      const hydA = await hydrateAccount(accA.email, 1);
+      const hydB = await hydrateAccount(accB.email, createdPool.id);
+
+      const createdMeta = env.sqlite
+        .prepare('SELECT pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(createdPool.id) as { poolUid: string; metaUpdatedAt: number };
+      assert.ok(createdMeta.poolUid);
+      assert.ok(createdMeta.metaUpdatedAt > 0);
+
+      assert.equal(fakeDrive.getFile(hydB.rootFolderId)?.appProperties.tsubasa_pool_name, 'Design Assets');
+      assert.equal(fakeDrive.getFile(hydB.rootFolderId)?.appProperties.tsubasa_pool_slug, 'design-assets');
+      assert.equal(fakeDrive.getFile(hydB.rootFolderId)?.appProperties.tsubasa_pool_uid, createdMeta.poolUid);
+
+      const switched = await switchAccountPool(accA.email, createdPool.id);
+      assert.equal(switched.poolId, createdPool.id);
+      assert.equal(fakeDrive.getFile(hydA.rootFolderId)?.name, `_Tsubasa~ Pool ${createdPool.id}`);
+      assert.equal(fakeDrive.getFile(hydA.rootFolderId)?.appProperties.tsubasa_pool_name, 'Design Assets');
+      assert.equal(fakeDrive.getFile(hydA.rootFolderId)?.appProperties.tsubasa_pool_slug, 'design-assets');
+      assert.equal(fakeDrive.getFile(hydA.rootFolderId)?.appProperties.tsubasa_pool_uid, createdMeta.poolUid);
+
+      await runColdReconciliation(accA.email);
+      const remoteSubfolder = fakeDrive.seedFolder(accA.email, {
+        name: 'icons',
+        parents: [hydA.rootFolderId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      setCachedRemoteFolder(hydA.rootFolderId, '/icons', remoteSubfolder.id);
+      assert.equal(getCachedVirtualPathByDriveId(hydA.rootFolderId, remoteSubfolder.id), '/icons');
+
+      const nextTs = createdMeta.metaUpdatedAt + 5_000;
+      fakeDrive.mutateFile(accA.email, hydA.rootFolderId, {
+        appProperties: {
+          tsubasa_pool_name: 'Brand Assets',
+          tsubasa_pool_slug: 'brand-assets',
+          tsubasa_pool_meta_ts: String(nextTs),
+          tsubasa_pool_uid: createdMeta.poolUid,
+        },
+      });
+      fakeDrive.clearRequests();
+
+      await runIncrementalSync(accA.email);
+
+      assert.equal(
+        getCachedVirtualPathByDriveId(hydA.rootFolderId, remoteSubfolder.id),
+        '/icons',
+        'delta root folder metadata change must not evict cached pool folders'
+      );
+      const updatedPool = env.sqlite
+        .prepare('SELECT name, slug, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?')
+        .get(createdPool.id) as { name: string; slug: string; metaUpdatedAt: number };
+      assert.deepEqual(updatedPool, { name: 'Brand Assets', slug: 'brand-assets', metaUpdatedAt: nextTs });
+
+      const drainRes = await drainOutbox({ timeoutMs: 5_000 });
+      assert.equal(drainRes.drained, true);
+      assert.equal(
+        fakeDrive.getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${hydA.rootFolderId}` }).length,
+        0,
+        'delta adoption must not write back onto the source account'
+      );
+      assert.equal(fakeDrive.getFile(hydB.rootFolderId)?.appProperties.tsubasa_pool_name, 'Brand Assets');
+      assert.equal(fakeDrive.getFile(hydB.rootFolderId)?.appProperties.tsubasa_pool_slug, 'brand-assets');
+
+      await switchAccountPool(accA.email, SHARE_POOL_RESERVE_ID);
+      const shareProps = fakeDrive.getFile(hydA.rootFolderId)?.appProperties;
+      assert.equal(shareProps?.tsubasa_root, 'true');
+      assert.equal(shareProps?.tsubasa_pool_id, String(SHARE_POOL_RESERVE_ID));
+      assert.equal(shareProps?.tsubasa_pool_name, undefined);
+      assert.equal(shareProps?.tsubasa_pool_slug, undefined);
+      assert.equal(shareProps?.tsubasa_pool_meta_ts, undefined);
+      assert.equal(shareProps?.tsubasa_pool_uid, undefined);
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
 });

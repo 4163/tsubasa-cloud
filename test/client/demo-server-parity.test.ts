@@ -597,6 +597,42 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'PATCH /api/pools/:id'
     );
 
+    const exact107Utf8 = `${'あ'.repeat(35)}ab`;
+    const over108Utf8 = 'あ'.repeat(36);
+    const [srvUtf8Ok, demoUtf8Ok] = await Promise.all([
+      serverApp.request(`/api/pools/${srvCreatedPool.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: exact107Utf8 }),
+      }),
+      demoFetch(`/api/pools/${demoCreatedPool.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: exact107Utf8 }),
+      }),
+    ]);
+    assert.equal(srvUtf8Ok.status, 200);
+    assert.equal(demoUtf8Ok.status, 200);
+
+    for (const invalidName of [over108Utf8, 'bad\x07name']) {
+      const [srvBad, demoBad] = await Promise.all([
+        serverApp.request(`/api/pools/${srvCreatedPool.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: invalidName }),
+        }),
+        demoFetch(`/api/pools/${demoCreatedPool.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: invalidName }),
+        }),
+      ]);
+      assert.equal(srvBad.status, 400);
+      assert.equal(demoBad.status, 400);
+      assert.equal(((await srvBad.json()) as { code: string }).code, 'INVALID_POOL_NAME');
+      assert.equal(((await demoBad.json()) as { code: string }).code, 'INVALID_POOL_NAME');
+    }
+
     const [srvDeletePoolRes, demoDeletePoolRes] = await Promise.all([
       serverApp.request(`/api/pools/${srvCreatedPool.id}`, { method: 'DELETE' }),
       demoFetch(`/api/pools/${demoCreatedPool.id}`, { method: 'DELETE' }),

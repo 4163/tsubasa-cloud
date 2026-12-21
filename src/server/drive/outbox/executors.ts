@@ -11,9 +11,12 @@ import {
   markAccountQuotaDecreased,
 } from '../core/client.js';
 import {
+  buildPoolMetaAppProperties,
   buildTsubasaAppProperties,
   getClearedAppPropertiesRequest,
+  getClearedPoolMetaAppPropertiesRequest,
 } from '../core/appProperties.js';
+import { getPoolMetaSnapshot } from '../core/poolRegistry.js';
 import { getAccountRootFolderId, resolveRemoteFolderTree } from '../core/remoteTree.js';
 import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from '../core/errors.js';
 import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from '../core/mirror.js';
@@ -36,6 +39,7 @@ import {
   type FolderRenameAccountOutboxPayload,
   type FolderTrashAccountOutboxPayload,
   type OutboxRow,
+  type PoolMetaSyncOutboxPayload,
 } from './queue.js';
 
 export async function deleteRemoteFileIgnoreNotFound(
@@ -640,6 +644,42 @@ export async function executeOutboxItem(row: OutboxRow): Promise<void> {
       }
 
       markAccountQuotaDecreased(row.account_id);
+      return;
+    }
+
+    case 'pool_meta_sync': {
+      const p = payload as PoolMetaSyncOutboxPayload;
+      const accountRow = sqlite
+        .prepare('SELECT pool_id as poolId, root_folder_id as rootFolderId FROM accounts WHERE id = ? LIMIT 1')
+        .get(row.account_id) as { poolId: number; rootFolderId: string | null } | undefined;
+      if (!accountRow || !accountRow.rootFolderId || accountRow.poolId !== p.poolId) {
+        return;
+      }
+      const poolMeta = getPoolMetaSnapshot(accountRow.poolId);
+      if (!poolMeta || poolMeta.isSharePool || poolMeta.metaUpdatedAt <= 0) {
+        return;
+      }
+      const metaAppProperties = buildPoolMetaAppProperties(poolMeta);
+      if (Object.keys(metaAppProperties).length === 0) {
+        return;
+      }
+      try {
+        await withDriveRetry(() =>
+          drive.files.update({
+            fileId: accountRow.rootFolderId!,
+            requestBody: {
+              appProperties: {
+                ...getClearedPoolMetaAppPropertiesRequest(),
+                ...metaAppProperties,
+              },
+            },
+            supportsAllDrives: false,
+          })
+        );
+      } catch (err) {
+        if (isDriveNotFoundError(err)) return;
+        throw err;
+      }
       return;
     }
   }

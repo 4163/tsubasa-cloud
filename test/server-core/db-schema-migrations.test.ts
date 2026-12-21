@@ -460,6 +460,62 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       ]);
     });
 
+    it('migrates v8 pools to v9 with nullable pool_uid and meta_updated_at defaulting to 0', () => {
+      dropAllAppTables(8);
+      env.sqlite.exec(`
+        CREATE TABLE pools (
+          id INTEGER PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          drive_folder_name TEXT NOT NULL UNIQUE,
+          is_share_pool INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE UNIQUE INDEX pools_slug_idx ON pools(slug);
+        INSERT INTO pools (id, name, slug, sort_order, drive_folder_name)
+        VALUES (1, 'Pool 1', 'pool-1', 1, '_Tsubasa~ Pool 1'),
+               (2, 'Archive', 'archive', 2, '_Tsubasa~ Pool 2');
+      `);
+
+      initMod.initializeDatabase();
+
+      assert.equal(
+        Number(env.sqlite.pragma('user_version', { simple: true })),
+        initMod.CURRENT_SCHEMA_VERSION
+      );
+      const cols = env.sqlite.pragma('table_info(pools)') as PragmaTableInfoRow[];
+      const poolUidCol = cols.find((c) => c.name === 'pool_uid');
+      const metaUpdatedAtCol = cols.find((c) => c.name === 'meta_updated_at');
+      assert.ok(poolUidCol);
+      assert.equal(poolUidCol.notnull, 0);
+      assert.ok(metaUpdatedAtCol);
+      assert.equal(metaUpdatedAtCol.notnull, 1);
+      assert.equal(metaUpdatedAtCol.dflt_value, '0');
+
+      const rows = env.sqlite
+        .prepare('SELECT id, name, slug, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools ORDER BY id')
+        .all();
+      assert.deepEqual(rows, [
+        { id: 1, name: 'Pool 1', slug: 'pool-1', poolUid: null, metaUpdatedAt: 0 },
+        { id: 2, name: 'Archive', slug: 'archive', poolUid: null, metaUpdatedAt: 0 },
+      ]);
+
+      dropAllAppTables(0);
+      initMod.initializeDatabase();
+      const freshPool1 = env.sqlite
+        .prepare('SELECT id, name, slug, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = 1')
+        .get();
+      assert.deepEqual(freshPool1, {
+        id: 1,
+        name: 'Pool 1',
+        slug: 'pool-1',
+        poolUid: null,
+        metaUpdatedAt: 0,
+      });
+    });
+
     it('rewrites legacy low-ID Share Pool into reserved ID 1_000_000 across all referencing tables', () => {
       env.sqlite.pragma('user_version = 5');
       env.sqlite

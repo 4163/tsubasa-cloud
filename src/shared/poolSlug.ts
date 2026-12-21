@@ -6,6 +6,54 @@ export const POOL_SLUG_MIN_LENGTH = 2;
 export const POOL_SLUG_MAX_LENGTH = 63;
 export const POOL_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]{1,62}$/;
 export const RESERVED_POOL_SLUGS: ReadonlySet<string> = new Set(['share', 'all']);
+export const POOL_NAME_APP_PROPERTY_KEY = 'tsubasa_pool_name';
+export const POOL_SLUG_APP_PROPERTY_KEY = 'tsubasa_pool_slug';
+export const POOL_META_TS_APP_PROPERTY_KEY = 'tsubasa_pool_meta_ts';
+export const POOL_UID_APP_PROPERTY_KEY = 'tsubasa_pool_uid';
+export const POOL_NAME_MAX_BYTES = 107;
+
+export type PoolNameValidationResult =
+  | { ok: true; name: string }
+  | { ok: false; code: 'INVALID_POOL_NAME'; error: string };
+
+const utf8Encoder = new TextEncoder();
+
+export function validatePoolName(raw: unknown): PoolNameValidationResult {
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      code: 'INVALID_POOL_NAME',
+      error: 'Pool name must be a string',
+    };
+  }
+
+  const name = raw.trim();
+  if (!name) {
+    return {
+      ok: false,
+      code: 'INVALID_POOL_NAME',
+      error: 'Pool name cannot be empty',
+    };
+  }
+
+  if (/[\x00-\x1f\x7f]/.test(name)) {
+    return {
+      ok: false,
+      code: 'INVALID_POOL_NAME',
+      error: 'Pool name contains invalid control characters',
+    };
+  }
+
+  if (utf8Encoder.encode(name).length > POOL_NAME_MAX_BYTES) {
+    return {
+      ok: false,
+      code: 'INVALID_POOL_NAME',
+      error: `Pool name must be at most ${POOL_NAME_MAX_BYTES} UTF-8 bytes`,
+    };
+  }
+
+  return { ok: true, name };
+}
 
 export interface ValidatePoolSlugOptions {
   allowReservedShare?: boolean;

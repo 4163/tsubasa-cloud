@@ -1206,4 +1206,88 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     assert.equal(fakeDrive.getFile(remote.id)?.name, 'final.txt');
   });
 
+  it('coalesces pool_meta_sync, wakes failed retries, reads latest pool state, and stays isolated from file/folder ops', async () => {
+    const {
+      enqueuePoolMetaSyncForAccount,
+      enqueuePoolMetaSyncForPool,
+      getPendingOutboxDriveIds,
+      getPendingOutboxSuppressedFolderPaths,
+    } = await import('../../src/server/drive/outbox/queue.js');
+
+    const acc = registerAccount('acc-pool-meta', 'pool-meta@example.com');
+    const poolRoot = fakeDrive.seedFolder(acc.email, {
+      name: '_Tsubasa~ Pool 1',
+      parents: ['root'],
+      appProperties: { tsubasa_root: 'true', tsubasa_pool_id: '1' },
+      recordChange: false,
+    });
+    env.sqlite
+      .prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?')
+      .run(poolRoot.id, acc.accountId);
+    const blockedFile = fakeDrive.seedFile(acc.email, {
+      name: 'stuck.txt',
+      parents: [poolRoot.id],
+      content: 'stuck',
+    });
+
+    const poolUid = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    env.sqlite
+      .prepare("UPDATE pools SET name = 'First Name', slug = 'first-name', pool_uid = ?, meta_updated_at = 1700000100000 WHERE id = 1")
+      .run(poolUid);
+
+    const [deadFileOutboxId] = insertOutboxEntries([
+      {
+        accountId: acc.accountId,
+        poolId: 1,
+        opType: 'file_rename',
+        driveFileId: blockedFile.id,
+        payload: {
+          fileId: 'stuck-file',
+          driveFileId: blockedFile.id,
+          newName: 'stuck-renamed.txt',
+          newVirtualPath: '/stuck-renamed.txt',
+        },
+      },
+    ]);
+    env.sqlite.prepare("UPDATE drive_outbox SET status = 'dead', attempts = ? WHERE id = ?").run(MAX_OUTBOX_ATTEMPTS, deadFileOutboxId);
+
+    enqueuePoolMetaSyncForPool(1);
+    const firstRow = env.sqlite
+      .prepare("SELECT id, status, next_retry_at FROM drive_outbox WHERE account_id = ? AND op_type = 'pool_meta_sync'")
+      .all(acc.accountId) as Array<{ id: string; status: string; next_retry_at: number }>;
+    assert.equal(firstRow.length, 1);
+
+    env.sqlite
+      .prepare("UPDATE drive_outbox SET status = 'failed', next_retry_at = ?, last_error = 'transient' WHERE id = ?")
+      .run(Date.now() + 60_000, firstRow[0].id);
+
+    env.sqlite
+      .prepare("UPDATE pools SET name = 'Latest Name', slug = 'latest-name', meta_updated_at = 1700000200000 WHERE id = 1")
+      .run();
+    enqueuePoolMetaSyncForAccount(acc.accountId, 1);
+
+    const coalescedRows = env.sqlite
+      .prepare("SELECT id, status, next_retry_at, drive_file_id FROM drive_outbox WHERE account_id = ? AND op_type = 'pool_meta_sync'")
+      .all(acc.accountId) as Array<{ id: string; status: string; next_retry_at: number; drive_file_id: string | null }>;
+    assert.equal(coalescedRows.length, 1);
+    assert.equal(coalescedRows[0].id, firstRow[0].id);
+    assert.equal(coalescedRows[0].status, 'pending');
+    assert.equal(coalescedRows[0].next_retry_at, 0);
+    assert.equal(coalescedRows[0].drive_file_id, null);
+
+    assert.equal(getPendingOutboxDriveIds(acc.accountId).has(poolRoot.id), false);
+    assert.equal(getPendingOutboxSuppressedFolderPaths(1, acc.accountId).size, 0);
+
+    const drainRes = await drainOutbox({ timeoutMs: 5_000 });
+    assert.equal(drainRes.drained, true);
+    assert.equal(drainRes.dead, 1);
+
+    const rootProps = fakeDrive.getFile(poolRoot.id)?.appProperties;
+    assert.equal(rootProps?.tsubasa_pool_name, 'Latest Name');
+    assert.equal(rootProps?.tsubasa_pool_slug, 'latest-name');
+    assert.equal(rootProps?.tsubasa_pool_meta_ts, '1700000200000');
+    assert.equal(rootProps?.tsubasa_pool_uid, poolUid);
+    assert.equal(fakeDrive.getFile(blockedFile.id)?.name, 'stuck.txt');
+  });
+
 });

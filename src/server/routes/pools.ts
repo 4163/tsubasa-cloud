@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { validatePoolSlug } from '../../shared/poolSlug.js';
+import { validatePoolName, validatePoolSlug } from '../../shared/poolSlug.js';
 import { bumpPoolRevision } from '../db/index.js';
 import {
+  enqueuePoolMetaSyncForPool,
   getPoolDriveFolderName,
   executeAutoRebalance,
   planAccountRebalance,
@@ -33,7 +34,18 @@ const router = new Hono()
     '/api/pools',
     validator('json', (value, c): { name?: string; slug?: string } | Response => {
       const body = value as Record<string, unknown> | null | undefined;
-      const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : undefined;
+      let name: string | undefined;
+      if (body?.name !== undefined) {
+        if (typeof body.name === 'string' && !body.name.trim()) {
+          name = undefined;
+        } else {
+          const validatedName = validatePoolName(body.name);
+          if (!validatedName.ok) {
+            return c.json({ error: validatedName.error, code: validatedName.code }, 400);
+          }
+          name = validatedName.name;
+        }
+      }
       let slug: string | undefined;
       if (body?.slug !== undefined) {
         const validated = validatePoolSlug(body.slug);
@@ -72,8 +84,9 @@ const router = new Hono()
     '/api/pools/:id',
     validator('json', (value, c): { name: string; slug?: string } | Response => {
       const body = value as Record<string, unknown> | null | undefined;
-      if (typeof body?.name !== 'string' || !body.name.trim()) {
-        return c.json({ error: 'name (string) is required' }, 400);
+      const validatedName = validatePoolName(body?.name);
+      if (!validatedName.ok) {
+        return c.json({ error: validatedName.error, code: validatedName.code }, 400);
       }
       let slug: string | undefined;
       if (body?.slug !== undefined) {
@@ -83,7 +96,7 @@ const router = new Hono()
         }
         slug = validated.slug;
       }
-      return { name: body.name.trim(), slug };
+      return { name: validatedName.name, slug };
     }),
     async (c) => {
       const poolId = parseStrictPoolId(c.req.param('id'));
@@ -105,6 +118,9 @@ const router = new Hono()
       if (result.status === 'slug_conflict') {
         return c.json({ error: `Pool slug '${slug}' is already in use`, code: 'ITEM_EXISTS' }, 409);
       }
+
+      bumpPoolRevision(poolId);
+      enqueuePoolMetaSyncForPool(poolId);
 
       return c.json({
         id: result.id,

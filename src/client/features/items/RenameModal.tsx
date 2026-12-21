@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { IconEdit } from '../../primitives/Icons.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
+import { validatePoolName } from '../../../shared/poolSlug.js';
 import { getItemNameError } from '../../utils/virtualPath.js';
 import type { RenameTarget } from '../../types.js';
 
@@ -66,7 +67,13 @@ export function RenameModal({
     if (submittingRef.current || isSubmitting || !item) return;
 
     const trimmed = name.trim();
-    const validationError = getItemNameError(trimmed, 'Name');
+    const validationError = (() => {
+      if (item.kind === 'pool') {
+        const validated = validatePoolName(trimmed);
+        return validated.ok ? null : validated.error;
+      }
+      return getItemNameError(trimmed, 'Name');
+    })();
     if (validationError) {
       setError(validationError);
       return;

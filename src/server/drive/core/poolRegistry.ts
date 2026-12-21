@@ -1,17 +1,119 @@
-import { sqlite } from '../../db/index.js';
+import { bumpPoolRevision, sqlite } from '../../db/index.js';
 import {
   SHARE_POOL_FOLDER_NAME,
   SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
   SHARE_POOL_SORT_ORDER,
+  deduplicatePoolSlug,
   deriveUniquePoolSlug,
+  slugifyPoolName,
 } from '../../../shared/poolSlug.js';
+import { parsePoolMetaAppProperties } from './appProperties.js';
 
 export { SHARE_POOL_FOLDER_NAME, SHARE_POOL_RESERVE_ID };
 
 export interface PoolFolderDescriptor {
   kind: 'share' | 'standard';
   poolNumber: number | null;
+}
+
+export interface PoolMetaSnapshot {
+  id: number;
+  name: string;
+  slug: string;
+  isSharePool: boolean;
+  poolUid: string | null;
+  metaUpdatedAt: number;
+}
+
+export type PoolMetaReconcileOutcome = 'adopted' | 'stale_remote' | 'unchanged';
+
+export function getPoolMetaSnapshot(poolId: number): PoolMetaSnapshot | undefined {
+  const row = sqlite
+    .prepare(
+      `SELECT id, name, slug, is_share_pool as isSharePool, pool_uid as poolUid, meta_updated_at as metaUpdatedAt
+       FROM pools
+       WHERE id = ?
+       LIMIT 1`
+    )
+    .get(poolId) as
+    | {
+        id: number;
+        name: string;
+        slug: string;
+        isSharePool: number;
+        poolUid: string | null;
+        metaUpdatedAt: number;
+      }
+    | undefined;
+  if (!row) {
+    return undefined;
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    isSharePool: Boolean(row.isSharePool),
+    poolUid: row.poolUid ?? null,
+    metaUpdatedAt: Number(row.metaUpdatedAt ?? 0),
+  };
+}
+
+export function reconcilePoolMetaFromRemote(
+  poolId: number,
+  remoteAppProperties?: Record<string, string> | null
+): PoolMetaReconcileOutcome {
+  if (poolId === SHARE_POOL_RESERVE_ID) {
+    return 'unchanged';
+  }
+  const remote = parsePoolMetaAppProperties(remoteAppProperties);
+  const outcome = sqlite
+    .transaction((): PoolMetaReconcileOutcome => {
+      const local = getPoolMetaSnapshot(poolId);
+      if (!local || local.isSharePool) {
+        return 'unchanged';
+      }
+
+      if (!remote) {
+        return local.metaUpdatedAt > 0 ? 'stale_remote' : 'unchanged';
+      }
+
+      if (local.metaUpdatedAt > 0) {
+        if (!local.poolUid || remote.poolUid !== local.poolUid) {
+          return 'stale_remote';
+        }
+        if (remote.metaUpdatedAt < local.metaUpdatedAt) {
+          return 'stale_remote';
+        }
+        if (remote.metaUpdatedAt === local.metaUpdatedAt) {
+          return 'unchanged';
+        }
+      }
+
+      const otherSlugs = (
+        sqlite
+          .prepare('SELECT slug FROM pools WHERE id != ? AND slug IS NOT NULL')
+          .all(poolId) as Array<{ slug: string }>
+      ).map((row) => row.slug);
+      const preferredSlug = remote.slug ?? slugifyPoolName(remote.name, poolId);
+      const nextSlug = deduplicatePoolSlug(preferredSlug, otherSlugs);
+
+      sqlite
+        .prepare(
+          `UPDATE pools
+           SET name = ?, slug = ?, pool_uid = ?, meta_updated_at = ?, updated_at = unixepoch()
+           WHERE id = ?`
+        )
+        .run(remote.name, nextSlug, remote.poolUid ?? local.poolUid, remote.metaUpdatedAt, poolId);
+
+      return 'adopted';
+    })
+    .immediate();
+
+  if (outcome === 'adopted') {
+    bumpPoolRevision(poolId);
+  }
+  return outcome;
 }
 
 export function getPoolDriveFolderName(poolId: number): string {

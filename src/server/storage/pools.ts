@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { deriveUniquePoolSlug } from '../../shared/poolSlug.js';
 import { sqlite } from '../db/index.js';
 
@@ -122,12 +123,15 @@ export function createPool(input: {
         .prepare('SELECT MAX(sort_order) as maxSort FROM pools WHERE is_share_pool = 0')
         .get() as { maxSort: number | null } | undefined;
       const sortOrder = (maxSortRow?.maxSort ?? 0) + 1;
+      const hasExplicitMetadata = name !== undefined || slug !== undefined;
+      const poolUid = hasExplicitMetadata ? randomUUID() : null;
+      const metaUpdatedAt = hasExplicitMetadata ? Math.max(Date.now(), 1) : 0;
 
       sqlite
         .prepare(
-          'INSERT INTO pools (id, name, slug, sort_order, drive_folder_name) VALUES (?, ?, ?, ?, ?)'
+          'INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, pool_uid, meta_updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
         )
-        .run(nextId, poolName, resolvedSlug, sortOrder, driveFolderName);
+        .run(nextId, poolName, resolvedSlug, sortOrder, driveFolderName, poolUid, metaUpdatedAt);
 
       return {
         conflict: false as const,
@@ -150,7 +154,7 @@ export function updatePool(
     .transaction(() => {
       const existing = sqlite
         .prepare(
-          'SELECT id, name, slug, sort_order as sortOrder, drive_folder_name as driveFolderName, is_share_pool as isSharePool FROM pools WHERE id = ?'
+          'SELECT id, name, slug, sort_order as sortOrder, drive_folder_name as driveFolderName, is_share_pool as isSharePool, pool_uid as poolUid, meta_updated_at as metaUpdatedAt FROM pools WHERE id = ?'
         )
         .get(poolId) as
         | {
@@ -160,6 +164,8 @@ export function updatePool(
             sortOrder: number;
             driveFolderName: string;
             isSharePool: number;
+            poolUid: string | null;
+            metaUpdatedAt: number;
           }
         | undefined;
 
@@ -171,6 +177,8 @@ export function updatePool(
       }
 
       const nextSlug = slug ?? existing.slug;
+      const nextPoolUid = existing.poolUid ?? randomUUID();
+      const nextMetaUpdatedAt = Math.max(Date.now(), existing.metaUpdatedAt + 1);
       if (slug !== undefined && slug !== existing.slug) {
         const conflict = sqlite
           .prepare('SELECT id FROM pools WHERE slug = ? AND id != ? LIMIT 1')
@@ -179,12 +187,16 @@ export function updatePool(
           return { status: 'slug_conflict' as const };
         }
         sqlite
-          .prepare('UPDATE pools SET name = ?, slug = ?, updated_at = unixepoch() WHERE id = ?')
-          .run(name, nextSlug, poolId);
+          .prepare(
+            'UPDATE pools SET name = ?, slug = ?, pool_uid = ?, meta_updated_at = ?, updated_at = unixepoch() WHERE id = ?'
+          )
+          .run(name, nextSlug, nextPoolUid, nextMetaUpdatedAt, poolId);
       } else {
         sqlite
-          .prepare('UPDATE pools SET name = ?, updated_at = unixepoch() WHERE id = ?')
-          .run(name, poolId);
+          .prepare(
+            'UPDATE pools SET name = ?, pool_uid = ?, meta_updated_at = ?, updated_at = unixepoch() WHERE id = ?'
+          )
+          .run(name, nextPoolUid, nextMetaUpdatedAt, poolId);
       }
 
       return {

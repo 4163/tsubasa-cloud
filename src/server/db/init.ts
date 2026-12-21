@@ -8,7 +8,7 @@ import {
   SHARE_POOL_SORT_ORDER,
 } from '../../shared/poolSlug.js';
 
-export const CURRENT_SCHEMA_VERSION = 8;
+export const CURRENT_SCHEMA_VERSION = 9;
 
 export function initializeDatabase(): void {
   const currentVersion = sqlite.pragma('user_version', { simple: true }) as number;
@@ -32,6 +32,9 @@ export function initializeDatabase(): void {
       if (currentVersion < 8) {
         migrateToVersion8();
       }
+      if (currentVersion < 9) {
+        migrateToVersion9();
+      }
 
       if (fkWasEnabled) {
         const fkViolations = sqlite.pragma('foreign_key_check') as Array<unknown>;
@@ -46,6 +49,16 @@ export function initializeDatabase(): void {
     }).immediate();
   } finally {
     sqlite.pragma(`foreign_keys = ${fkWasEnabled ? 'ON' : 'OFF'}`);
+  }
+}
+
+function migrateToVersion9(): void {
+  const poolColumns = sqlite.pragma('table_info(pools)') as Array<{ name: string }>;
+  if (!poolColumns.some((col) => col.name === 'pool_uid')) {
+    sqlite.exec('ALTER TABLE pools ADD COLUMN pool_uid TEXT;');
+  }
+  if (!poolColumns.some((col) => col.name === 'meta_updated_at')) {
+    sqlite.exec('ALTER TABLE pools ADD COLUMN meta_updated_at INTEGER NOT NULL DEFAULT 0;');
   }
 }
 
@@ -78,6 +91,8 @@ function migrateToVersion6(): void {
       sort_order INTEGER NOT NULL DEFAULT 0,
       drive_folder_name TEXT NOT NULL UNIQUE,
       is_share_pool INTEGER NOT NULL DEFAULT 0,
+      pool_uid TEXT,
+      meta_updated_at INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );

@@ -8,6 +8,7 @@ import {
   refreshAccountLiveQuota,
 } from '../core/client.js';
 import { runBoundedConcurrency, withDriveRetry } from '../core/errors.js';
+import { reconcilePoolMetaFromRemote } from '../core/poolRegistry.js';
 import { resolveRemoteParentPath } from '../core/remoteTree.js';
 import {
   extractFolderPaths,
@@ -39,7 +40,11 @@ import {
   removeDriveFolderSubtree,
   setDriveFolderPath,
 } from '../../db/driveFolderPaths.js';
-import { isFolderPathSuppressed } from '../outbox/queue.js';
+import {
+  enqueuePoolMetaSyncForAccount,
+  enqueuePoolMetaSyncForPool,
+  isFolderPathSuppressed,
+} from '../outbox/queue.js';
 import { watchLocalWrites } from './localWrites.js';
 import { accounts } from '../../db/schema.js';
 import { eq } from 'drizzle-orm';
@@ -570,6 +575,18 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         if (!file) continue;
 
         if (file.mimeType === 'application/vnd.google-apps.folder') {
+          if (change.fileId === rootFolderId) {
+            if (!file.trashed) {
+              const outcome = reconcilePoolMetaFromRemote(poolId, file.appProperties);
+              if (outcome === 'stale_remote') {
+                enqueuePoolMetaSyncForAccount(accountId, poolId);
+              } else if (outcome === 'adopted') {
+                enqueuePoolMetaSyncForPool(poolId, accountId);
+              }
+            }
+            continue;
+          }
+
           const isManagedFolder = file.appProperties?.tsubasa_managed === 'true';
           if (!isManagedFolder) {
             folderPathCache.delete(change.fileId);

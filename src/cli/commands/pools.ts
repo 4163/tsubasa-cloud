@@ -13,7 +13,18 @@ import {
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import { maskEmail, toAccountRef } from '../lib/redact.js';
+import { validatePoolName } from '../../shared/poolSlug.js';
 import { slugifyPoolName, validatePoolSlug } from '../lib/selectors.js';
+
+function assertValidPoolName(rawName: string): string {
+  const checked = validatePoolName(rawName);
+  if (!checked.ok) {
+    throw new CliError('VALIDATION_ERROR', checked.error, {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+  return checked.name;
+}
 
 function assertValidSlug(rawSlug: string): string {
   const checked = validatePoolSlug(rawSlug);
@@ -169,7 +180,7 @@ export async function handlePoolCreate(ctx: CliContext, args: string[]): Promise
     });
   }
 
-  const name = positionals[0].trim();
+  const name = assertValidPoolName(positionals[0]);
 
   if (ctx.flags.dryRun) {
     const res = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
@@ -235,7 +246,7 @@ export async function handlePoolRename(ctx: CliContext, args: string[]): Promise
   }
 
   const selector = positionals[0];
-  const newName = positionals[1].trim();
+  const newName = assertValidPoolName(positionals[1]);
   const pool = await resolvePoolArg(ctx, selector);
 
   if (ctx.flags.dryRun) {

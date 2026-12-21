@@ -15,6 +15,8 @@ export * from './core/pathHelpers.js';
 export {
   deleteOutboxEntry,
   drainOutboxForAccount,
+  enqueuePoolMetaSyncForAccount,
+  enqueuePoolMetaSyncForPool,
   extractOutboxTargets,
   getBlockedOutboxTargetsSnapshot,
   getOutboxStatusSummary,
@@ -53,6 +55,7 @@ export {
   type OutboxTargets,
   type PendingDriveSyncRow,
   type PendingDriveSyncSummary,
+  type PoolMetaSyncOutboxPayload,
 } from './outbox/queue.js';
 export * from './outbox/executors.js';
 export * from './outbox/worker.js';

@@ -4,11 +4,18 @@ import { db, sqlite } from '../../db/index.js';
 import { accounts } from '../../db/schema.js';
 import { getDriveClient } from './client.js';
 import {
+  buildPoolMetaAppProperties,
+  getClearedPoolMetaAppPropertiesRequest,
+} from './appProperties.js';
+import {
   ensurePoolExistsInDb,
   ensureSharePoolExistsInDb,
+  getPoolMetaSnapshot,
   parsePoolFolderDescriptor,
+  reconcilePoolMetaFromRemote,
   resolvePoolDriveFolderName,
   SHARE_POOL_RESERVE_ID,
+  type PoolMetaReconcileOutcome,
 } from './poolRegistry.js';
 import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from './errors.js';
 import {
@@ -286,12 +293,20 @@ export async function retargetRemoteRootFolder(
     }
   }
 
+  const targetPoolMeta = getPoolMetaSnapshot(targetPoolId);
+  const metaAppProperties =
+    targetPoolMeta && !targetPoolMeta.isSharePool && targetPoolMeta.metaUpdatedAt > 0
+      ? buildPoolMetaAppProperties(targetPoolMeta)
+      : {};
+
   await withDriveRetry(() =>
     drive.files.update({
       fileId: rootFolderId,
       requestBody: {
         name: resolvePoolDriveFolderName(targetPoolId),
         appProperties: {
+          ...getClearedPoolMetaAppPropertiesRequest(),
+          ...metaAppProperties,
           tsubasa_root: 'true',
           tsubasa_pool_id: String(targetPoolId),
         },
@@ -305,11 +320,17 @@ export async function retargetRemoteRootFolder(
 
 let ensureRootFolderQueues = new WeakMap<drive_v3.Drive, Promise<unknown>>();
 
+export interface EnsureRootFolderResult {
+  rootFolderId: string;
+  poolId: number;
+  metaSyncOutcome?: PoolMetaReconcileOutcome;
+}
+
 export function ensureRootFolder(
   drive: drive_v3.Drive,
   preferredPoolId = 1,
   preferTargetWhenEmpty = false
-): Promise<{ rootFolderId: string; poolId: number }> {
+): Promise<EnsureRootFolderResult> {
   const prev = ensureRootFolderQueues.get(drive) ?? Promise.resolve();
   const next = prev
     .catch(() => undefined)
@@ -322,7 +343,7 @@ async function ensureRootFolderInternal(
   drive: drive_v3.Drive,
   preferredPoolId = 1,
   preferTargetWhenEmpty = false
-): Promise<{ rootFolderId: string; poolId: number }> {
+): Promise<EnsureRootFolderResult> {
   const query = `mimeType = 'application/vnd.google-apps.folder' and name contains '_Tsubasa~ Pool ' and 'root' in parents and trashed = false`;
   const listedFiles: drive_v3.Schema$File[] = [];
   let pageToken: string | undefined = undefined;
@@ -346,6 +367,7 @@ async function ensureRootFolderInternal(
     name: string;
     poolId: number | null;
     isSharePool: boolean;
+    appProperties: Record<string, string> | null;
   }> = [];
 
   for (const f of listedFiles) {
@@ -353,13 +375,20 @@ async function ensureRootFolderInternal(
       const descriptor = parsePoolFolderDescriptor(f.name);
       if (!descriptor) continue;
       if (descriptor.kind === 'share') {
-        matchingFolders.push({ id: f.id, name: f.name, poolId: null, isSharePool: true });
+        matchingFolders.push({
+          id: f.id,
+          name: f.name,
+          poolId: null,
+          isSharePool: true,
+          appProperties: f.appProperties ?? null,
+        });
       } else if (descriptor.poolNumber !== null && descriptor.poolNumber > 0) {
         matchingFolders.push({
           id: f.id,
           name: f.name,
           poolId: descriptor.poolNumber,
           isSharePool: false,
+          appProperties: f.appProperties ?? null,
         });
       }
     }
@@ -383,7 +412,7 @@ async function ensureRootFolderInternal(
           ? ensureSharePoolExistsInDb()
           : (ensurePoolExistsInDb(preferredPoolId), preferredPoolId);
         await retargetRemoteRootFolder(drive, matchingFolders[0].id, resolvedPoolId);
-        return { rootFolderId: matchingFolders[0].id, poolId: resolvedPoolId };
+        return { rootFolderId: matchingFolders[0].id, poolId: resolvedPoolId, metaSyncOutcome: 'unchanged' };
       }
     }
 
@@ -391,17 +420,23 @@ async function ensureRootFolderInternal(
 
     if (chosen.isSharePool) {
       const sharePoolId = ensureSharePoolExistsInDb();
-      return { rootFolderId: chosen.id, poolId: sharePoolId };
+      return { rootFolderId: chosen.id, poolId: sharePoolId, metaSyncOutcome: 'unchanged' };
     }
 
     ensurePoolExistsInDb(chosen.poolId!);
-    return { rootFolderId: chosen.id, poolId: chosen.poolId! };
+    const metaSyncOutcome = reconcilePoolMetaFromRemote(chosen.poolId!, chosen.appProperties);
+    return { rootFolderId: chosen.id, poolId: chosen.poolId!, metaSyncOutcome };
   }
 
   const resolvedPoolId = isPreferredSharePool
     ? ensureSharePoolExistsInDb()
     : (ensurePoolExistsInDb(preferredPoolId), preferredPoolId);
   const folderName = resolvePoolDriveFolderName(resolvedPoolId);
+  const poolMeta = getPoolMetaSnapshot(resolvedPoolId);
+  const metaAppProperties =
+    poolMeta && !poolMeta.isSharePool && poolMeta.metaUpdatedAt > 0
+      ? buildPoolMetaAppProperties(poolMeta)
+      : {};
   const createRes = await withDriveRetry(() =>
     drive.files.create({
       requestBody: {
@@ -409,6 +444,7 @@ async function ensureRootFolderInternal(
         mimeType: 'application/vnd.google-apps.folder',
         parents: ['root'],
         appProperties: {
+          ...metaAppProperties,
           tsubasa_root: 'true',
           tsubasa_pool_id: String(resolvedPoolId),
         },
@@ -422,7 +458,7 @@ async function ensureRootFolderInternal(
     throw new Error(`Failed to create ${folderName} root folder in Google Drive`);
   }
 
-  return { rootFolderId: createRes.data.id, poolId: resolvedPoolId };
+  return { rootFolderId: createRes.data.id, poolId: resolvedPoolId, metaSyncOutcome: 'unchanged' };
 }
 
 const inFlightRootFolderIds = new Map<string, Promise<string>>();
