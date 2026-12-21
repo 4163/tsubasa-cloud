@@ -1,15 +1,37 @@
-# Frontend audit annotator
+# Frontend audit capture and annotator
 
-Local review server for inspecting frontend UI screenshots, drawing numbered marquee regions, and exporting structured markdown feedback.
+Local screenshot capture via `scripts/capture-frontend-audit.mjs` and review UI via `.agents/frontend-audit/server.mjs` for inspecting frontend states, drawing numbered marquee regions, and exporting markdown feedback.
 
-## Where screenshots live
+## Prerequisites
 
-By default, the server scans subdirectories inside `.agents/frontend-audit/`. Keep each view, component, or flow in its own subdirectory, and name image files with the breakpoint and optional dark suffix that the viewer toggles expect.
+- **Node.js 22+.** Required by both scripts.
+- **Playwright Chromium.** Run `npm install` and `npx playwright install chromium`. If bundled Chromium is missing, capture falls back to local `chrome` or `msedge` channels.
+- **Target app.** Run `npm run build:demo` for the default `dist/demo/` target, or pass `--url` for a running dev, demo, or `TSUBASA_DEBUG=1` app.
+
+## Capturing screenshots
+
+Run commands from the repository root. By default, `scripts/capture-frontend-audit.mjs` serves `dist/demo/` on an ephemeral `127.0.0.1` port and writes 12 PNGs across 3 surfaces, 2 viewports, and 2 themes into `.agents/frontend-audit/`.
+
+```powershell
+npm run build:demo
+node scripts/capture-frontend-audit.mjs
+```
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--url <url>` | None, serves `--dist` | Target a running dev, demo, or `TSUBASA_DEBUG=1` app that exposes `window.__tsubasaDebug` |
+| `--dist <dir>` | `dist/demo` | Static bundle directory served when `--url` is omitted; resolved from repo root and requires `index.html` |
+| `--out <dir>` | `.agents/frontend-audit` | Output directory for `<SurfaceName>/` folders; resolved from repo root |
+| `--surfaces <list>` | All built-in surfaces | Comma-separated subset of `Workspace/main`, `Trash/view`, `NewFolder/modal`; matches `<Surface>` or `<Surface>/<state>` case-insensitively |
+
+The run aborts before writing the current screenshot on any `pageerror`, `console.error`, or HTTP `>= 500` response.
+
+## Output conventions
+
+Captures follow the layout and naming contract that `.agents/frontend-audit/server.mjs` scans:
 
 ```text
-.agents/frontend-audit/
-  server.mjs
-  README.md
+<outDir>/
   <SurfaceName>/
     <state>--desktop-16x9.png
     <state>--desktop-16x9--dark.png
@@ -17,38 +39,37 @@ By default, the server scans subdirectories inside `.agents/frontend-audit/`. Ke
     <state>--mobile--dark.png
 ```
 
-Standard capture viewports:
+- `desktop-16x9`: `1366x768`, desktop `> 768px`
+- `mobile`: `390x844`, mobile `<= 768px`
 
-- `desktop-16x9`: `1366x768` (standard 16:9 desktop viewport, satisfies the `>= 1024px` desktop layout breakpoint)
-- `mobile`: `390x844` (standard mobile viewport, satisfies the `< 768px` mobile layout breakpoint)
+Only PNGs inside subdirectories matching `*--desktop-16x9.png` or `*--mobile.png` appear in the annotator sidebar. The annotator ignores files placed directly in the audit root and swaps in matching `*--dark.png` variants when you switch to `Theme: Dark`.
 
-Only PNG files matching `*--desktop-16x9.png` or `*--mobile.png` appear by default when switching views, and `--dark` variants switch automatically when you toggle `Theme: Dark`. Files placed directly in the audit root are ignored because only subdirectories are scanned.
+## Handoff to the annotator
 
-## Starting the server
-
-Run the script with Node 22 or newer from the repository root.
+With the default `.agents/frontend-audit` output path, start the annotator with no extra flags:
 
 ```powershell
 node .agents/frontend-audit/server.mjs
 ```
 
-Open `http://localhost:28309` in a browser.
+Open `http://localhost:28309` in a browser. The server binds to `127.0.0.1` and uses Node built-in modules only.
 
-Pass `--dir` or `AUDIT_ROOT` to inspect screenshots stored in another folder, and pass `--port` or `PORT` to change the listening port.
+When capturing into a custom `--out` directory, pass the same path via `--dir` or `AUDIT_ROOT`, and optionally change the port with `--port` or `PORT`:
 
 ```powershell
-node .agents/frontend-audit/server.mjs --dir "D:\path\to\captures" --port 28310
+node scripts/capture-frontend-audit.mjs --out tmp/audit
+node .agents/frontend-audit/server.mjs --dir tmp/audit --port 28310
 ```
 
-The server binds to `127.0.0.1` and uses Node built-in modules only.
+Reload the annotator tab after re-capturing so `/api/screenshots` refreshes the file list. Saved notes in `audit-notes.json` stay linked to matching `<SurfaceName>/<state>--<breakpoint>` keys.
 
 ## Reviewing and annotating
 
-1. Pick a screenshot from the left sidebar, or switch between `Breakpoint: desktop-16x9 (1366x768)`, `Breakpoint: mobile (390x844)`, `Theme: Light`, and `Theme: Dark` in the top bar.
-2. Drag across the screenshot canvas to draw a marquee box. Drags smaller than 1.5% in width or height are ignored so accidental clicks do not create empty boxes.
-3. Type feedback for each numbered box in the right panel, along with per-screen general notes or global notes that apply across the whole pass.
-4. Click `Copy Markdown Summary` to copy the formatted report, coordinates, and note counts to the clipboard.
+1. Pick a screenshot from the left sidebar, or toggle `Breakpoint: desktop-16x9 (1366x768)`, `Breakpoint: mobile (390x844)`, `Theme: Light`, and `Theme: Dark` in the top bar.
+2. Drag across the screenshot canvas to draw a numbered marquee box. The canvas ignores drags smaller than 1.5% in width or height so accidental clicks do not create empty boxes.
+3. Type feedback for each numbered box in the right panel, along with per-screen general notes or global notes that apply across the pass.
+4. Click `Copy Markdown Summary` to copy the markdown report with notes and box coordinates to the clipboard.
 
 ## Persistence and cleanup
 
-Notes save automatically per screenshot and breakpoint (`--desktop-16x9` and `--mobile`) on input and marquee changes to `audit-notes.json` inside the active audit directory. Remove the generated screenshot subdirectories and `audit-notes.json` once an audit pass finishes.
+Notes save automatically on input and marquee changes to `audit-notes.json` inside the active audit directory, keyed by `<SurfaceName>/<state>--desktop-16x9` and `<SurfaceName>/<state>--mobile`. Delete generated screenshot subdirectories and `audit-notes.json` once an audit pass ends.
