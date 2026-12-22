@@ -86,7 +86,10 @@ const styles = stylex.create({
     },
   },
   brandHeader: {
-    padding: spacing.space6,
+    paddingTop: spacing.space6,
+    paddingBottom: spacing.space6,
+    paddingLeft: spacing.space4,
+    paddingRight: spacing.space4,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
