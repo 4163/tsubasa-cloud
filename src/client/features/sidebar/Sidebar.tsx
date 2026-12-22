@@ -686,9 +686,12 @@ export function Sidebar({
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = isImporting ? 'none' : 'copy';
-    if (!isImporting) {
-      setIsDragOverOAuth(true);
-    }
+    if (isImporting || isDragOverOAuth) return;
+    setIsDragOverOAuth(true);
+    accountsScrollRef.current?.scrollTo({
+      top: 0,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    });
   };
 
   const handleSidebarDragLeave = (e: React.DragEvent<HTMLElement>) => {

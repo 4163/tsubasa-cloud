@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography } from '../../tokens.stylex.js';
@@ -108,6 +108,14 @@ type TableItem =
   | { kind: 'folder'; data: ClientFolder }
   | { kind: 'file'; data: ClientFileRecord }
   | { kind: 'trash'; data: ClientFileRecord };
+
+type UploadDragTarget = 'gutter' | 'zone' | null;
+
+function getUploadDragTarget(target: EventTarget | null): UploadDragTarget {
+  if (!(target instanceof Element)) return null;
+  if (target.matches('[data-marquee-gutter], [data-file-table-track]')) return 'gutter';
+  return target.closest('[data-upload-drop-zone]') ? 'zone' : null;
+}
 
 const styles = stylex.create({
   container: {
@@ -315,7 +323,8 @@ export function FileTable({
 }: FileTableProps) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
-  const [isDropZoneActive, setIsDropZoneActive] = useState(false);
+  const [uploadDragTarget, setUploadDragTarget] = useState<UploadDragTarget>(null);
+  const isDropZoneActive = uploadDragTarget !== null;
   const [dragOverRowId, setDragOverRowId] = useState<string | null>(null);
   const { copiedKey: copiedBatchId, markCopied: markCopiedBatch } = useCopiedFeedback<string>();
   const lastSelectedIdRef = useRef<string | null>(null);
@@ -408,7 +417,7 @@ export function FileTable({
       e.stopPropagation();
       markDropHandled(e);
       setActiveInternalDragPayload(null);
-      setIsDropZoneActive(false);
+      setUploadDragTarget(null);
       setDragOverRowId(null);
 
       if (!e.dataTransfer) return;
@@ -444,6 +453,26 @@ export function FileTable({
     (e: React.DragEvent) => processDropTarget(e, cleanPath),
     [processDropTarget, cleanPath]
   );
+
+  const handleUploadDrag = (e: React.DragEvent<HTMLDivElement>) => {
+    if (isTrashView || isSharePoolActive || !isExternalFileDrag(e)) return;
+    const target = getUploadDragTarget(e.target);
+    if (target !== uploadDragTarget) setUploadDragTarget(target);
+    if (!target) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  useLayoutEffect(() => {
+    if (uploadDragTarget !== 'gutter') return;
+    const viewport = parentRef.current;
+    if (!viewport || viewport.scrollHeight <= viewport.clientHeight) return;
+    viewport.scrollTo({
+      top: viewport.scrollHeight,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+    });
+  }, [uploadDragTarget]);
 
   const handleRowDrop = useCallback(
     (e: React.DragEvent, targetVirtualPath: string) => processDropTarget(e, targetVirtualPath),
@@ -635,7 +664,7 @@ export function FileTable({
   useEffect(() => {
     const handleGlobalDragEnd = () => {
       setActiveInternalDragPayload(null);
-      setIsDropZoneActive(false);
+      setUploadDragTarget(null);
       setDragOverRowId(null);
       hideMarqueeBox();
     };
@@ -862,6 +891,14 @@ export function FileTable({
       aria-rowcount={items.length + 1}
       aria-label={isTrashView ? 'Trash files' : 'Files'}
       aria-multiselectable="true"
+      onDragEnterCapture={handleUploadDrag}
+      onDragOverCapture={handleUploadDrag}
+      onDragLeave={(e) => {
+        if (isDropZoneActive && !getUploadDragTarget(e.relatedTarget)) setUploadDragTarget(null);
+      }}
+      onDrop={(e) => {
+        if (isExternalFileDrag(e) && getUploadDragTarget(e.target) === 'gutter') handleDrop(e);
+      }}
       {...stylex.props(styles.container)}
       aria-busy={isLoading ? 'true' : undefined}
     >
@@ -930,35 +967,8 @@ export function FileTable({
               styles.emptyState,
               isDropZoneActive && !isTrashView && !isSharePoolActive && styles.emptyStateDragOver
             )}
-            onDragEnter={(e) => {
-              if (isTrashView || isSharePoolActive || !isExternalFileDrag(e)) return;
-              e.preventDefault();
-              e.stopPropagation();
-              setIsDropZoneActive(true);
-            }}
-            onDragOver={(e) => {
-              if (isTrashView || isSharePoolActive || !isExternalFileDrag(e)) {
-                if (isDropZoneActive) setIsDropZoneActive(false);
-                return;
-              }
-              e.preventDefault();
-              e.stopPropagation();
-              if (e.dataTransfer) {
-                e.dataTransfer.dropEffect = 'copy';
-              }
-              if (!isDropZoneActive) {
-                setIsDropZoneActive(true);
-              }
-            }}
-            onDragLeave={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              setIsDropZoneActive(false);
-            }}
-            onDrop={(e) => {
-              setIsDropZoneActive(false);
-              handleDrop(e);
-            }}
+            data-upload-drop-zone="true"
+            onDrop={handleDrop}
           >
             {isDropZoneActive && !isTrashView && !isSharePoolActive ? (
               <div {...stylex.props(styles.dropBox)}>
@@ -1017,6 +1027,7 @@ export function FileTable({
             )}
           >
             <div
+              data-file-table-track="true"
               {...stylex.props(styles.virtualTrack)}
               style={{ height: `${rowVirtualizer.getTotalSize()}px` }}
             >
@@ -1145,41 +1156,8 @@ export function FileTable({
 
             <div
               {...stylex.props(styles.emptyDropZone)}
-              onDragEnter={(e) => {
-                if (isTrashView || isSharePoolActive || !isExternalFileDrag(e)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                setIsDropZoneActive(true);
-              }}
-              onDragOver={(e) => {
-                if (isTrashView || isSharePoolActive) return;
-                const isInternalCopy =
-                  isInternalItemDrag(e) && (e.ctrlKey || e.altKey) && Boolean(onCopyItems);
-                if (!isExternalFileDrag(e) && !isInternalCopy) {
-                  if (isDropZoneActive) setIsDropZoneActive(false);
-                  return;
-                }
-                if (isInternalCopy && rejectInvalidInternalDragOver(e, cleanPath, undefined, true)) {
-                  return;
-                }
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.dataTransfer) {
-                  e.dataTransfer.dropEffect = 'copy';
-                }
-                if (!isInternalCopy && !isDropZoneActive) {
-                  setIsDropZoneActive(true);
-                }
-              }}
-              onDragLeave={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                setIsDropZoneActive(false);
-              }}
-              onDrop={(e) => {
-                setIsDropZoneActive(false);
-                handleDrop(e);
-              }}
+              data-upload-drop-zone="true"
+              onDrop={handleDrop}
             >
               {isDropZoneActive && !isTrashView && !isSharePoolActive && (
                 <div {...stylex.props(styles.dropBox)}>
