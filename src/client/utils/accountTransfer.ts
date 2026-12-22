@@ -1,4 +1,5 @@
 import { DAILY_UPLOAD_LIMIT_BYTES } from '../../shared/storageLimits.js';
+import { formatStorageSize } from '../../shared/storageFormat.js';
 
 export { DAILY_UPLOAD_LIMIT_BYTES };
 
@@ -29,10 +30,6 @@ export interface AccountTransferEvaluationResult {
   optionLabel: string;
 }
 
-export function formatGbCompact(bytes: number): string {
-  return (bytes / (1024 * 1024 * 1024)).toFixed(1);
-}
-
 function getCandidateLabelSuffix(
   acc: AccountTransferCandidateInput,
   requiredBytes: number,
@@ -51,7 +48,7 @@ function getCandidateLabelSuffix(
   if (!flags.hasHeadroom) {
     return options?.compactHeadroomLabel
       ? ' (No headroom)'
-      : ` (No headroom: needs ${formatGbCompact(requiredBytes)} GB)`;
+      : ` (No headroom: needs ${formatStorageSize(requiredBytes, 1)})`;
   }
   if (!flags.hasTransferBudget) {
     return options?.compactHeadroomLabel
@@ -60,7 +57,7 @@ function getCandidateLabelSuffix(
   }
   if (options?.isAutoSelected) return ' (Auto)';
   if (options?.compactHeadroomLabel) return '';
-  return ` (${formatGbCompact(acc.headroomBytes)} GB free)`;
+  return ` (${formatStorageSize(acc.headroomBytes, 1)} free)`;
 }
 
 export function evaluateAccountTransferCandidate(

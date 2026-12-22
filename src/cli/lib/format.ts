@@ -120,18 +120,32 @@ export function formatBytes(bytes: number, decimals = 1): string {
     return '0 B';
   }
   const sign = bytes < 0 ? '-' : '';
-  const abs = Math.abs(bytes);
-  if (abs < 1024) {
-    return `${sign}${Math.round(abs)} B`;
+  const precision = Math.max(0, Math.trunc(decimals));
+  let scaled = Math.abs(bytes);
+  let unitIndex = 0;
+
+  if (scaled < 1024) {
+    const roundedBytes = Math.round(scaled);
+    if (roundedBytes < 1024) {
+      return roundedBytes === 0 ? '0 B' : `${sign}${roundedBytes} B`;
+    }
+    scaled = roundedBytes / 1024;
+    unitIndex = 1;
+  } else {
+    while (unitIndex < BINARY_UNITS.length - 1 && scaled >= 1024) {
+      scaled /= 1024;
+      unitIndex += 1;
+    }
   }
 
-  const unitIndex = Math.min(
-    Math.floor(Math.log(abs) / Math.log(1024)),
-    BINARY_UNITS.length - 1,
-  );
-  const scaled = abs / 1024 ** unitIndex;
-  const precision = Math.max(0, Math.trunc(decimals));
-  return `${sign}${scaled.toFixed(precision)} ${BINARY_UNITS[unitIndex]}`;
+  let formatted = scaled.toFixed(precision);
+  if (unitIndex < BINARY_UNITS.length - 1 && Number(formatted) >= 1024) {
+    scaled /= 1024;
+    unitIndex += 1;
+    formatted = scaled.toFixed(precision);
+  }
+
+  return `${sign}${formatted} ${BINARY_UNITS[unitIndex]}`;
 }
 
 function pad2(n: number): string {

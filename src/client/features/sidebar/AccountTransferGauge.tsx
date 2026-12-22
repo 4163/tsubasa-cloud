@@ -1,7 +1,8 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, typography } from '../../tokens.stylex.js';
 import { IconClock } from '../../primitives/Icons.js';
-import { DAILY_UPLOAD_LIMIT_BYTES, formatGbCompact } from '../../utils/accountTransfer.js';
+import { DAILY_UPLOAD_LIMIT_BYTES } from '../../utils/accountTransfer.js';
+import { formatStorageRatio } from '../../../shared/storageFormat.js';
 import { useRollingWindowExpiry } from '../../hooks/useRollingWindowExpiry.js';
 import type { AccountTransferStats } from '../../types.js';
 
@@ -84,7 +85,11 @@ export function AccountTransferGauge({ stats, onTimerExpired }: AccountTransferG
   }
 
   const pct = Math.min(100, Math.max(0, Math.round((uploaded / DAILY_UPLOAD_LIMIT_BYTES) * 100)));
-  const uploadedGb = formatGbCompact(uploaded);
+  const transferRatio = formatStorageRatio(uploaded, DAILY_UPLOAD_LIMIT_BYTES, {
+    usedDecimals: 1,
+    totalDecimals: 1,
+    totalGbDecimals: 0,
+  });
 
   return (
     <div {...stylex.props(styles.transferSection)}>
@@ -94,7 +99,7 @@ export function AccountTransferGauge({ stats, onTimerExpired }: AccountTransferG
           24h quota
         </span>
         <span {...stylex.props(styles.transferValueText)}>
-          {uploadedGb} / 750 GB ({pct}%)
+          {transferRatio} ({pct}%)
         </span>
       </div>
 

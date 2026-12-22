@@ -18,6 +18,7 @@ import {
   EXIT_CODES,
 } from '../../src/cli/lib/errors.js';
 import { resolveContainedEntryPath } from '../../src/cli/lib/extensions.js';
+import { formatBytes } from '../../src/cli/lib/format.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
 import { parseRemoteSelector } from '../../src/cli/lib/selectors.js';
@@ -950,5 +951,22 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     } finally {
       await server.close();
     }
+  });
+});
+
+describe('CLI formatBytes unit promotion', () => {
+  const GIB = 1024 ** 3;
+  const PIB = 1024 ** 5;
+
+  it('promotes values past 1024 rounding boundaries across KiB to PiB', () => {
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(Number.NaN), '0 B');
+    assert.equal(formatBytes(-0.2), '0 B');
+    assert.equal(formatBytes(1023), '1023 B');
+    assert.equal(formatBytes(1023.6), '1.0 KiB');
+    assert.equal(formatBytes(1023.96 * GIB), '1.0 TiB');
+    assert.equal(formatBytes(5141.8 * GIB), '5.0 TiB');
+    assert.equal(formatBytes(PIB), '1.0 PiB');
+    assert.equal(formatBytes(-1023.96 * GIB), '-1.0 TiB');
   });
 });

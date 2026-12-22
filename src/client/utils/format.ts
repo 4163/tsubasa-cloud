@@ -2,11 +2,25 @@ import { SHARE_POOL_RESERVE_ID } from '../../shared/poolSlug.js';
 
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const rawIndex = Math.floor(Math.log(Math.abs(bytes)) / Math.log(k));
-  const i = Math.max(0, Math.min(sizes.length - 1, rawIndex));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
+  const sign = bytes < 0 ? '-' : '';
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
+  let scaled = Math.abs(bytes);
+  let unitIndex = 0;
+
+  while (unitIndex < sizes.length - 1 && scaled >= 1024) {
+    scaled /= 1024;
+    unitIndex += 1;
+  }
+
+  let rounded = Number(scaled.toFixed(1));
+  if (unitIndex < sizes.length - 1 && rounded >= 1024) {
+    scaled /= 1024;
+    unitIndex += 1;
+    rounded = Number(scaled.toFixed(1));
+  }
+
+  if (rounded === 0) return '0 B';
+  return `${sign}${rounded} ${sizes[unitIndex]}`;
 }
 
 export function formatSignedBytes(bytes: number): string {

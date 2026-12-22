@@ -10,7 +10,7 @@ import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.j
 import { sortPools } from '../../utils/format.js';
 import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../../utils/virtualPath.js';
-import { formatGbCompact } from '../../utils/accountTransfer.js';
+import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
 import brandLogo from '../../assets/svg-r44.svg';
 import type {
@@ -731,15 +731,13 @@ export function Sidebar({
     e.target.value = '';
   };
 
-  const formatGb = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(2);
-
   const authorizedAccounts = accounts.filter((a) => a.authorized);
   const authorizedCount = authorizedAccounts.length;
 
   const poolCapacityBytes = tsubasaUsedBytes + poolHeadroomBytes;
-  const tsubasaUsedGb = formatGb(tsubasaUsedBytes);
-  const poolCapacityGb = formatGb(poolCapacityBytes);
-  const poolHeadroomGb = formatGb(poolHeadroomBytes);
+  const tsubasaUsedDisplay = formatStorageSize(tsubasaUsedBytes);
+  const poolCapacityDisplay = formatStorageSize(poolCapacityBytes);
+  const poolHeadroomDisplay = formatStorageSize(poolHeadroomBytes);
 
   const poolPercentage = poolCapacityBytes > 0
     ? Math.min(100, Math.round((tsubasaUsedBytes / poolCapacityBytes) * 100))
@@ -985,14 +983,14 @@ export function Sidebar({
             />
           </div>
           <div {...stylex.props(styles.footerStats)}>
-            {tsubasaUsedGb} GB used of {poolCapacityGb} GB ({poolPercentage}%)
+            {tsubasaUsedDisplay} used of {poolCapacityDisplay} ({poolPercentage}%)
           </div>
           <div {...stylex.props(styles.footerHeadroom)}>
-            {poolHeadroomGb} GB free across {authorizedCount} {authorizedCount === 1 ? 'account' : 'accounts'} (each account has a safety buffer of {SAFETY_BUFFER_LABEL})
+            {poolHeadroomDisplay} free across {authorizedCount} {authorizedCount === 1 ? 'account' : 'accounts'} (each account has a safety buffer of {SAFETY_BUFFER_LABEL})
           </div>
           {clusterTransfer && clusterTransfer.totalUploadedBytes24h > 0 && (
             <div {...stylex.props(styles.footerTransfer)}>
-              24h cluster transfers: {formatGbCompact(clusterTransfer.totalUploadedBytes24h)} / {(clusterTransfer.dailyUploadLimitBytes / (1024 * 1024 * 1024)).toFixed(0)} GB ({Math.round((clusterTransfer.totalUploadedBytes24h / clusterTransfer.dailyUploadLimitBytes) * 100)}%)
+              24h cluster transfers: {formatStorageRatio(clusterTransfer.totalUploadedBytes24h, clusterTransfer.dailyUploadLimitBytes, { usedDecimals: 1, totalDecimals: 1, totalGbDecimals: 0 })} ({Math.round((clusterTransfer.totalUploadedBytes24h / clusterTransfer.dailyUploadLimitBytes) * 100)}%)
             </div>
           )}
         </div>

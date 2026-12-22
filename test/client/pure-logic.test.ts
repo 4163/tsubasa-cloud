@@ -8,6 +8,13 @@ import type {
   ExistingPoolFile,
 } from '../../src/client/types.js';
 import {
+  formatStorageRatio,
+  formatStorageSize,
+  splitStorageSize,
+} from '../../src/shared/storageFormat.js';
+import { evaluateAccountTransferCandidate } from '../../src/client/utils/accountTransfer.js';
+import { formatBytes, formatSignedBytes } from '../../src/client/utils/format.js';
+import {
   applyMoveProgressEvent,
   parseMoveProgressLine,
   readNdjsonEvents,
@@ -554,5 +561,76 @@ describe('moveProgress NDJSON and state reducer', () => {
       movedBytes: 1000,
     });
     assert.equal(allDone.status, 'done');
+  });
+});
+
+describe('storageFormat and accountTransfer unit formatting', () => {
+  const GIB = 1024 ** 3;
+  const TIB = 1024 ** 4;
+  const PIB = 1024 ** 5;
+
+  it('formats GB values below 1 TB and promotes to TB and PB without 1024.00 GB drift', () => {
+    assert.equal(formatStorageSize(0), '0.00 GB');
+    assert.equal(formatStorageSize(-0), '0.00 GB');
+    assert.equal(formatStorageSize(Number.NaN), '0.00 GB');
+    assert.equal(formatStorageSize(Number.POSITIVE_INFINITY), '0.00 GB');
+    assert.equal(formatStorageSize(-1024), '0.00 GB');
+    assert.equal(formatStorageSize(14.5 * GIB), '14.50 GB');
+    assert.equal(formatStorageSize(21.78 * GIB), '21.78 GB');
+    assert.equal(formatStorageSize(1023.994 * GIB), '1023.99 GB');
+    assert.equal(formatStorageSize(1023.996 * GIB), '1.00 TB');
+    assert.equal(formatStorageSize(1024 * GIB), '1.00 TB');
+    assert.equal(formatStorageSize(5141.8 * GIB), '5.02 TB');
+    assert.equal(formatStorageSize(2 * TIB - 512 * 1024 ** 2), '2.00 TB');
+    assert.equal(formatStorageSize(PIB), '1.00 PB');
+    assert.equal(formatStorageSize(-2 * TIB), '-2.00 TB');
+    assert.deepEqual(splitStorageSize(5141.8 * GIB, 1), { value: '5.0', unit: 'TB' });
+  });
+
+  it('formats same-unit and mixed-unit storage ratios and 24h transfer limits', () => {
+    assert.equal(formatStorageRatio(2.15 * GIB, 14.5 * GIB), '2.15 / 14.50 GB');
+    assert.equal(formatStorageRatio(21.78 * GIB, 5119.5 * GIB), '21.78 GB / 5.00 TB');
+    assert.equal(formatStorageRatio(1.25 * TIB, 2 * TIB), '1.25 / 2.00 TB');
+
+    const transferOpts = { usedDecimals: 1, totalDecimals: 1, totalGbDecimals: 0 };
+    assert.equal(formatStorageRatio(2.4 * GIB, 750 * GIB, transferOpts), '2.4 / 750 GB');
+    assert.equal(formatStorageRatio(2.4 * GIB, 1500 * GIB, transferOpts), '2.4 GB / 1.5 TB');
+    assert.equal(formatStorageRatio(1200 * GIB, 52500 * GIB, transferOpts), '1.2 / 51.3 TB');
+    assert.equal(formatStorageRatio(10 * GIB, 1023.9 * GIB, transferOpts), '10.0 / 1023.9 GB');
+    assert.equal(formatStorageRatio(10 * GIB, 1023.99 * GIB, transferOpts), '10.0 GB / 1.0 TB');
+  });
+
+  it('uses TB labels in account transfer candidate options for large headroom and batches', () => {
+    const largeAccount = makeAccount('acc-tb', {
+      displayName: 'Google One 5TB',
+      headroomBytes: 5119.5 * GIB,
+      remainingUploadBytes24h: 750 * GIB,
+    });
+    const smallAccount = makeAccount('acc-small', {
+      displayName: 'Free 15GB',
+      headroomBytes: 14.5 * GIB,
+      remainingUploadBytes24h: 750 * GIB,
+    });
+
+    assert.equal(
+      evaluateAccountTransferCandidate(largeAccount, 10 * GIB).optionLabel,
+      'Google One 5TB (5.0 TB free)'
+    );
+    assert.equal(
+      evaluateAccountTransferCandidate(smallAccount, 1.5 * TIB).optionLabel,
+      'Free 15GB (No headroom: needs 1.5 TB)'
+    );
+  });
+
+  it('promotes client formatBytes past 1024 rounding boundaries and supports PB', () => {
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(Number.NaN), '0 B');
+    assert.equal(formatBytes(-0.01), '0 B');
+    assert.equal(formatBytes(1023), '1023 B');
+    assert.equal(formatBytes(1023.95), '1 KB');
+    assert.equal(formatBytes(1023.96 * GIB), '1 TB');
+    assert.equal(formatBytes(5141.8 * GIB), '5 TB');
+    assert.equal(formatBytes(PIB), '1 PB');
+    assert.equal(formatSignedBytes(-1023.96 * GIB), '-1 TB');
   });
 });

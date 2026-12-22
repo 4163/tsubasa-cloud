@@ -7,6 +7,7 @@ import { IconFolder, IconFunnel, IconFunnelX, IconRefreshCw } from '../../primit
 import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
+import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
 
 export interface SidebarAccountCardProps {
   account: AccountItem;
@@ -32,8 +33,6 @@ export interface SidebarAccountCardProps {
   onDisableAccount?: (account: AccountItem) => void;
   onRemoveAccount?: (account: AccountItem) => void;
 }
-
-const formatGb = (bytes: number) => (bytes / (1024 * 1024 * 1024)).toFixed(2);
 
 const styles = stylex.create({
   accountCard: {
@@ -516,12 +515,11 @@ export function SidebarAccountCard({
 }: SidebarAccountCardProps) {
   const tsubasaUsedBytes = acc.tsubasaUsedBytes ?? 0;
   const accountCapacityBytes = tsubasaUsedBytes + acc.headroomBytes;
-  const tsubasaUsedGb = formatGb(tsubasaUsedBytes);
-  const capacityGb = formatGb(accountCapacityBytes);
-  const headroomGb = formatGb(acc.headroomBytes);
-  const driveUsedGb = formatGb(acc.quotaUsedBytes);
+  const storageRatioDisplay = formatStorageRatio(tsubasaUsedBytes, accountCapacityBytes);
+  const headroomDisplay = formatStorageSize(acc.headroomBytes);
+  const driveUsedDisplay = formatStorageSize(acc.quotaUsedBytes);
   const nonTsubasaBytes = Math.max(0, acc.quotaUsedBytes - tsubasaUsedBytes);
-  const nonTsubasaGb = formatGb(nonTsubasaBytes);
+  const nonTsubasaDisplay = formatStorageSize(nonTsubasaBytes);
   const hasNonTsubasaData = nonTsubasaBytes > 10 * 1024 * 1024;
   const isBreached = acc.quotaUsedBytes > acc.usableLimitBytes;
   const hasPoolFiles = tsubasaUsedBytes > 0;
@@ -710,9 +708,9 @@ export function SidebarAccountCard({
               </span>
               <span
                 {...stylex.props(styles.storageValueText)}
-                title={`${headroomGb} GB free · ${driveUsedGb} GB total in Drive`}
+                title={`${headroomDisplay} free · ${driveUsedDisplay} total in Drive`}
               >
-                {tsubasaUsedGb} / {capacityGb} GB ({usedPct}%)
+                {storageRatioDisplay} ({usedPct}%)
               </span>
             </div>
 
@@ -729,7 +727,7 @@ export function SidebarAccountCard({
             {hasNonTsubasaData && (
               <div {...stylex.props(styles.externalDriveRow)}>
                 <span {...stylex.props(styles.externalDriveText)}>
-                  ({nonTsubasaGb} GB already used in Drive)
+                  ({nonTsubasaDisplay} already used in Drive)
                 </span>
               </div>
             )}
@@ -802,7 +800,7 @@ export function SidebarAccountCard({
 
           {isBreached && hasPoolFiles && (
             <div {...stylex.props(styles.breachNotice)}>
-              {SAFETY_BUFFER_LABEL} buffer breached ({driveUsedGb} GB).
+              {SAFETY_BUFFER_LABEL} buffer breached ({driveUsedDisplay}).
             </div>
           )}
         </>

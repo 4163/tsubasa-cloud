@@ -17,6 +17,7 @@ import {
   type AccountTransferStats,
 } from './quota.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { formatStorageSize } from '../../shared/storageFormat.js';
 
 export {
   getInFlightAccountReservationsSnapshot,
@@ -26,8 +27,7 @@ export {
 
 export class FileExceedsCeilingError extends Error {
   constructor(sizeBytes: number) {
-    const sizeGb = (sizeBytes / (1024 * 1024 * 1024)).toFixed(2);
-    super(`File size (${sizeGb} GB) exceeds single-account ceiling of ${MAX_SINGLE_FILE_LABEL}`);
+    super(`File size (${formatStorageSize(sizeBytes)}) exceeds single-account ceiling of ${MAX_SINGLE_FILE_LABEL}`);
     this.name = 'FileExceedsCeilingError';
   }
 }
@@ -809,13 +809,13 @@ function validateAccountCapacity(
 
   if (headroom < sizeBytes) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" has insufficient headroom (${(headroom / (1024 * 1024 * 1024)).toFixed(2)} GB available, needs ${(sizeBytes / (1024 * 1024 * 1024)).toFixed(2)} GB to preserve ${SAFETY_BUFFER_LABEL} reserve ceiling)`
+      `Drive "${account.displayName || accountId}" has insufficient headroom (${formatStorageSize(headroom)} available, needs ${formatStorageSize(sizeBytes)} to preserve ${SAFETY_BUFFER_LABEL} reserve ceiling)`
     );
   }
 
   if (transferStats.remainingUploadBytes24h < sizeBytes - loggedBytes) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" has exhausted its Google 750 GB daily transfer quota (${(transferStats.remainingUploadBytes24h / (1024 * 1024 * 1024)).toFixed(2)} GB remaining)`
+      `Drive "${account.displayName || accountId}" has exhausted its Google 750 GB daily transfer quota (${formatStorageSize(transferStats.remainingUploadBytes24h)} remaining)`
     );
   }
 
