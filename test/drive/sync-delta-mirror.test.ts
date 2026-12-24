@@ -37,6 +37,8 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
   let syncAllAccounts: typeof import('../../src/server/drive/sync/pool.js').syncAllAccounts;
   let hydrateAccount: typeof import('../../src/server/drive/accounts/hydration.js').hydrateAccount;
   let switchAccountPool: typeof import('../../src/server/drive/accounts/hydration.js').switchAccountPool;
+  let moveAccountWithFiles: typeof import('../../src/server/drive/sync/accountMove.js').moveAccountWithFiles;
+  let AccountPoolLockedError: typeof import('../../src/server/drive/core/errors.js').AccountPoolLockedError;
   let SHARE_POOL_RESERVE_ID: number;
   let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
   let getCachedDiscrepancyReport: typeof import('../../src/server/drive/discrepancies/cache.js').getCachedDiscrepancyReport;
@@ -66,6 +68,8 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       cacheMod,
       poolSyncMod,
       hydrationMod,
+      accountMoveMod,
+      errorsMod,
       poolRegistryMod,
     ] = await Promise.all([
       import('../../src/server/db/index.js'),
@@ -82,6 +86,8 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       import('../../src/server/drive/discrepancies/cache.js'),
       import('../../src/server/drive/sync/pool.js'),
       import('../../src/server/drive/accounts/hydration.js'),
+      import('../../src/server/drive/sync/accountMove.js'),
+      import('../../src/server/drive/core/errors.js'),
       import('../../src/server/drive/core/poolRegistry.js'),
     ]);
 
@@ -109,6 +115,8 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     syncAllAccounts = poolSyncMod.syncAllAccounts;
     hydrateAccount = hydrationMod.hydrateAccount;
     switchAccountPool = hydrationMod.switchAccountPool;
+    moveAccountWithFiles = accountMoveMod.moveAccountWithFiles;
+    AccountPoolLockedError = errorsMod.AccountPoolLockedError;
     SHARE_POOL_RESERVE_ID = poolRegistryMod.SHARE_POOL_RESERVE_ID;
   });
 
@@ -1654,6 +1662,280 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       assert.equal(shareProps?.tsubasa_pool_slug, undefined);
       assert.equal(shareProps?.tsubasa_pool_meta_ts, undefined);
       assert.equal(shareProps?.tsubasa_pool_uid, undefined);
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
+
+  it('moveAccountWithFiles prunes top-level and nested source-pool folders while preserving shared ancestors, trashed-file parents, and local-only empty folders', async () => {
+    env.sqlite
+      .prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')")
+      .run();
+
+    const acc1 = registerPoolAccount('move-prune-1@example.com', 'move-prune-1@example.com', 1);
+    const acc2 = registerPoolAccount('move-prune-2@example.com', 'move-prune-2@example.com', 1);
+
+    const seedManagedPath = (
+      email: string,
+      rootId: string,
+      folderSegments: string[]
+    ): string => {
+      let parentId = rootId;
+      for (const segment of folderSegments) {
+        parentId = fakeDrive.seedFolder(email, {
+          name: segment,
+          parents: [parentId],
+          appProperties: { tsubasa_managed: 'true' },
+          recordChange: false,
+        }).id;
+      }
+      return parentId;
+    };
+
+    const seedRemoteManagedFile = (
+      email: string,
+      rootId: string,
+      folderSegments: string[],
+      name: string,
+      virtualId: string,
+      trashed = false
+    ) => {
+      const parentId = seedManagedPath(email, rootId, folderSegments);
+      return fakeDrive.seedFile(email, {
+        name,
+        content: `content-${virtualId}`,
+        parents: [parentId],
+        trashed,
+        appProperties: {
+          tsubasa_managed: 'true',
+          tsubasa_virtual_id: virtualId,
+        },
+        recordChange: false,
+      });
+    };
+
+    try {
+      seedRemoteManagedFile(acc1.handle.email, acc1.poolRootId, ['amq', 'deep', 'sub'], 'clip.bin', 'f-amq');
+      seedRemoteManagedFile(acc1.handle.email, acc1.poolRootId, ['solo'], 'only.bin', 'f-solo');
+      seedRemoteManagedFile(acc1.handle.email, acc1.poolRootId, ['trash-only'], 'old.bin', 'f-trash-only', true);
+      seedRemoteManagedFile(acc1.handle.email, acc1.poolRootId, ['shared', 'nested'], 'a.bin', 'f-shared-a');
+      seedRemoteManagedFile(acc1.handle.email, acc1.poolRootId, ['trashed-shared'], 'active.bin', 'f-tr-active');
+      seedManagedPath(acc1.handle.email, acc1.poolRootId, ['managed', 'sub']);
+
+      seedRemoteManagedFile(acc2.handle.email, acc2.poolRootId, ['shared'], 'keep.bin', 'f-shared-keep');
+      const siblingTrashedParentId = seedManagedPath(acc2.handle.email, acc2.poolRootId, ['trashed-shared']);
+      fakeDrive.seedFile(acc2.handle.email, {
+        name: 'sibling-trash.bin',
+        content: 'sibling-trashed-content',
+        parents: [siblingTrashedParentId],
+        trashed: true,
+        appProperties: {
+          tsubasa_managed: 'true',
+          tsubasa_virtual_id: 'f-tr-sibling',
+        },
+        recordChange: false,
+      });
+
+      await runColdReconciliation(acc1.handle.email);
+      await runColdReconciliation(acc2.handle.email);
+
+      env.sqlite
+        .prepare("INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id) VALUES ('1:/local-empty', 1, '/local-empty', 'local-empty', NULL)")
+        .run();
+
+      const listPoolFolders = (poolId: number) =>
+        (env.sqlite.prepare('SELECT virtual_path FROM folders WHERE pool_id = ? ORDER BY virtual_path ASC').all(poolId) as Array<{ virtual_path: string }>)
+          .map((row) => row.virtual_path);
+
+      await moveAccountWithFiles(acc1.handle.email, 2);
+
+      assert.deepEqual(listPoolFolders(1), ['/local-empty', '/shared', '/trashed-shared']);
+      assert.deepEqual(listPoolFolders(2), [
+        '/amq',
+        '/amq/deep',
+        '/amq/deep/sub',
+        '/managed',
+        '/managed/sub',
+        '/shared',
+        '/shared/nested',
+        '/solo',
+        '/trash-only',
+        '/trashed-shared',
+      ]);
+      assert.equal(fakeDrive.getFile(siblingTrashedParentId)?.trashed, false);
+
+      await runColdReconciliation(acc2.handle.email);
+      const siblingTrashedRow = env.sqlite
+        .prepare('SELECT pool_id, is_trashed FROM files WHERE id = ?')
+        .get('f-tr-sibling') as { pool_id: number; is_trashed: number } | undefined;
+      assert.deepEqual(siblingTrashedRow, { pool_id: 1, is_trashed: 1 });
+
+      await moveAccountWithFiles(acc2.handle.email, 2);
+
+      assert.deepEqual(listPoolFolders(1), ['/local-empty']);
+      assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM files WHERE pool_id = 1').get() as { cnt: number }).cnt, 0);
+
+      await runColdReconciliation(acc1.handle.email);
+      await runIncrementalSync(acc1.handle.email);
+      await runColdReconciliation(acc2.handle.email);
+      await runIncrementalSync(acc2.handle.email);
+
+      assert.deepEqual(listPoolFolders(1), ['/local-empty']);
+      assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM files WHERE pool_id = 2').get() as { cnt: number }).cnt, 7);
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
+
+  it('moveAccountWithFiles targets folder_prune_account only to remaining accounts with mirrored folders and drains pending prunes on sequential moves', async () => {
+    env.sqlite
+      .prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')")
+      .run();
+
+    const acc1 = registerPoolAccount('prune-seq-1@example.com', 'prune-seq-1@example.com', 1);
+    const acc2 = registerPoolAccount('prune-seq-2@example.com', 'prune-seq-2@example.com', 1);
+    const acc3 = registerPoolAccount('prune-seq-3@example.com', 'prune-seq-3@example.com', 1);
+
+    try {
+      const acc1A = fakeDrive.seedFolder(acc1.handle.email, {
+        name: 'alpha',
+        parents: [acc1.poolRootId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      const acc1B = fakeDrive.seedFolder(acc1.handle.email, {
+        name: 'beta',
+        parents: [acc1A.id],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      fakeDrive.seedFile(acc1.handle.email, {
+        name: 'clip.bin',
+        content: 'acc1-clip',
+        parents: [acc1B.id],
+        appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-seq-1' },
+        recordChange: false,
+      });
+
+      const acc2A = fakeDrive.seedFolder(acc2.handle.email, {
+        name: 'alpha',
+        parents: [acc2.poolRootId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      const acc2B = fakeDrive.seedFolder(acc2.handle.email, {
+        name: 'beta',
+        parents: [acc2A.id],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      const acc2Keep = fakeDrive.seedFolder(acc2.handle.email, {
+        name: 'keep2',
+        parents: [acc2.poolRootId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      fakeDrive.seedFile(acc2.handle.email, {
+        name: 'stay.bin',
+        content: 'acc2-stay',
+        parents: [acc2Keep.id],
+        appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-seq-2' },
+        recordChange: false,
+      });
+
+      const acc3Keep = fakeDrive.seedFolder(acc3.handle.email, {
+        name: 'keep3',
+        parents: [acc3.poolRootId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+      fakeDrive.seedFile(acc3.handle.email, {
+        name: 'other.bin',
+        content: 'acc3-other',
+        parents: [acc3Keep.id],
+        appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-seq-3' },
+        recordChange: false,
+      });
+
+      await runColdReconciliation(acc1.handle.email);
+      await runColdReconciliation(acc2.handle.email);
+      await runColdReconciliation(acc3.handle.email);
+
+      stopOutboxWorker();
+      await moveAccountWithFiles(acc1.handle.email, 2);
+
+      const queuedAccounts = (
+        env.sqlite
+          .prepare("SELECT account_id, op_type FROM drive_outbox WHERE status = 'pending' ORDER BY account_id ASC")
+          .all() as Array<{ account_id: string; op_type: string }>
+      );
+      assert.deepEqual(queuedAccounts, [{ account_id: acc2.handle.email, op_type: 'folder_prune_account' }]);
+
+      startOutboxWorker();
+      await moveAccountWithFiles(acc2.handle.email, 2);
+      assert.equal(fakeDrive.getFile(acc2B.id)?.trashed, true);
+      assert.equal(fakeDrive.getFile(acc2A.id)?.trashed, true);
+      assert.equal(
+        (env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(acc2.handle.email) as { pool_id: number }).pool_id,
+        2
+      );
+
+      insertOutboxEntries([
+        {
+          accountId: acc3.handle.email,
+          poolId: 1,
+          opType: 'file_rename',
+          driveFileId: 'fake-drive-id',
+          payload: { fileId: 'f-seq-3', driveFileId: 'fake-drive-id', newName: 'x.bin', newVirtualPath: '/keep3/x.bin' },
+        },
+      ]);
+      await assert.rejects(
+        () => moveAccountWithFiles(acc3.handle.email, 2),
+        (err: unknown) => err instanceof AccountPoolLockedError
+      );
+    } finally {
+      authPool.stopWatching();
+      stopOutboxWorker();
+    }
+  });
+
+  it('switchAccountPool clears drive_folder_paths via retarget trigger so destination sync does not prune destination folders', async () => {
+    env.sqlite
+      .prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')")
+      .run();
+
+    const acc = registerPoolAccount('empty-switch@example.com', 'empty-switch@example.com', 1);
+
+    try {
+      const oldSub = fakeDrive.seedFolder(acc.handle.email, {
+        name: 'shared',
+        parents: [acc.poolRootId],
+        appProperties: { tsubasa_managed: 'true' },
+        recordChange: false,
+      });
+
+      await runColdReconciliation(acc.handle.email);
+
+      env.sqlite
+        .prepare("INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id) VALUES ('2:/shared', 2, '/shared', 'shared', NULL)")
+        .run();
+
+      await switchAccountPool(acc.handle.email, 2);
+
+      const remainingPaths = env.sqlite
+        .prepare('SELECT drive_folder_id, virtual_path FROM drive_folder_paths WHERE account_id = ?')
+        .all(acc.handle.email) as Array<{ drive_folder_id: string; virtual_path: string }>;
+      assert.deepEqual(remainingPaths, []);
+      assert.equal(fakeDrive.getFile(oldSub.id)?.trashed, true);
+
+      await runIncrementalSync(acc.handle.email);
+
+      assert.ok(
+        env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 2 AND virtual_path = '/shared'").get(),
+        'destination pool folder must survive delta sync after empty account switch'
+      );
     } finally {
       authPool.stopWatching();
       stopOutboxWorker();

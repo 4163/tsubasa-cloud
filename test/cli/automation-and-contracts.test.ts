@@ -849,6 +849,9 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.ok(findSubFlags('outbox', 'drop').includes('--account'));
     assert.ok(findSubFlags('sync', 'delta').includes('--account'));
     assert.ok(findSubFlags('sync', 'cold').includes('--account'));
+    const movePoolFlags = findSubFlags('account', 'move-pool');
+    assert.ok(movePoolFlags.includes('--from-pool'));
+    assert.ok(movePoolFlags.includes('--stdin'));
     const importDriveFlags = findSubFlags('import', 'drive');
     assert.ok(importDriveFlags.includes('--wait'));
     assert.ok(importDriveFlags.includes('--clear-source-tokens'));

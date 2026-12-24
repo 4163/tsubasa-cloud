@@ -30,6 +30,7 @@ function prepareFolderPathStatements() {
     `).raw(),
     remove: sqlite.prepare(`DELETE FROM drive_folder_paths WHERE ${byId}`),
     removeSubtree: sqlite.prepare(`DELETE FROM drive_folder_paths WHERE ${subtree}`),
+    hasSubtree: sqlite.prepare(`SELECT 1 FROM drive_folder_paths WHERE ${subtree} LIMIT 1`),
     moveSubtree: sqlite.prepare(`
       UPDATE drive_folder_paths
       SET virtual_path = @destination || substr(virtual_path, length(@path) + 1)
@@ -86,4 +87,17 @@ export function moveDriveFolderSubtree(
   getStatements().moveSubtree.run({
     accountId, rootFolderId, path, destination, ...buildDirectoryPrefixBounds(path),
   });
+}
+
+export function hasDriveFolderPathInSubtrees(
+  accountId: string, rootFolderId: string, virtualPaths: readonly string[]
+): boolean {
+  const stmt = getStatements().hasSubtree;
+  for (const folderPath of virtualPaths) {
+    if (folderPath === '/') continue;
+    if (stmt.get({ accountId, rootFolderId, path: folderPath, ...buildDirectoryPrefixBounds(folderPath) })) {
+      return true;
+    }
+  }
+  return false;
 }

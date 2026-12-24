@@ -29,6 +29,15 @@ export interface AccountPoolMovePlan {
   totalBytes: number;
 }
 
+export interface AccountPoolMovePlanItem extends AccountPoolMovePlan {
+  accountId: string;
+  fromPoolId: number | null;
+}
+
+export interface BatchAccountPoolMovePlan extends AccountPoolMovePlan {
+  accounts: AccountPoolMovePlanItem[];
+}
+
 export interface AccountStorageSummary {
   id: string;
   email: string;

@@ -51,6 +51,32 @@ async function fetchStorageByAccount(
   return map;
 }
 
+type AccountMovePoolMode = 'empty' | 'with-files' | 'share-pool' | 'requires-auth';
+
+function deriveMovePoolMode(acc: {
+  canSwitchPool: boolean;
+  authorized: boolean;
+  isSharePool: boolean;
+}): AccountMovePoolMode {
+  if (acc.canSwitchPool) return 'empty';
+  if (acc.isSharePool) return 'share-pool';
+  if (!acc.authorized) return 'requires-auth';
+  return 'with-files';
+}
+
+function formatMovePoolDetail(mode: AccountMovePoolMode): string {
+  switch (mode) {
+    case 'empty':
+      return 'empty (direct)';
+    case 'with-files':
+      return 'with-files (pass --with-files or --evacuate; preview with --dry-run)';
+    case 'share-pool':
+      return 'share-pool (populated Share Pool accounts cannot use --with-files)';
+    case 'requires-auth':
+      return 'requires-auth (authorize and sync before --with-files)';
+  }
+}
+
 export async function handleAccountList(ctx: CliContext, args: string[]): Promise<void> {
   if (args.length > 0) {
     throw new CliError('USAGE_ERROR', `Unexpected argument '${args[0]}' for account list.`, {
@@ -82,6 +108,11 @@ export async function handleAccountList(ctx: CliContext, args: string[]): Promis
       authorized: acc.authorized,
       isDisabled: acc.isDisabled,
       canSwitchPool: acc.canSwitchPool,
+      movePoolMode: deriveMovePoolMode({
+        canSwitchPool: acc.canSwitchPool,
+        authorized: acc.authorized,
+        isSharePool: Boolean(pool?.isSharePool),
+      }),
       syncState: st?.syncState ?? (acc.authorized ? 'unhydrated' : 'unauthorized'),
       quotaLimitBytes: st?.quotaLimitBytes ?? 0,
       quotaUsedBytes: st?.quotaUsedBytes ?? 0,
@@ -128,6 +159,10 @@ export async function handleAccountList(ctx: CliContext, args: string[]): Promis
         header: 'EMPTY',
         format: (r) => (r.canSwitchPool ? 'yes' : 'no'),
       },
+      {
+        key: 'movePoolMode',
+        header: 'MOVE',
+      },
     ],
     { emptyMessage: 'No accounts found.' }
   );
@@ -172,6 +207,11 @@ export async function handleAccountShow(ctx: CliContext, args: string[]): Promis
     authorized: acc.authorized,
     isDisabled: acc.isDisabled,
     canSwitchPool: acc.canSwitchPool,
+    movePoolMode: deriveMovePoolMode({
+      canSwitchPool: acc.canSwitchPool,
+      authorized: acc.authorized,
+      isSharePool: Boolean(pool?.isSharePool),
+    }),
     sourceFile: acc.sourceFile,
     syncState: st?.syncState ?? (acc.authorized ? 'unhydrated' : 'unauthorized'),
     quotaLimitBytes: st?.quotaLimitBytes ?? 0,
@@ -192,6 +232,7 @@ export async function handleAccountShow(ctx: CliContext, args: string[]): Promis
     `Enabled:        ${payload.isDisabled ? 'no (disabled)' : 'yes'}`,
     `Sync State:     ${payload.syncState}`,
     `Empty (Switch): ${payload.canSwitchPool ? 'yes' : 'no'}`,
+    `Move Pool:      ${formatMovePoolDetail(payload.movePoolMode)}`,
     `Quota Used:     ${formatBytes(payload.quotaUsedBytes)} / ${formatBytes(payload.quotaLimitBytes)}`,
     `Usable Limit:   ${formatBytes(payload.usableLimitBytes)} (${SAFETY_BUFFER_LABEL} reserve)`,
     `Headroom:       ${formatBytes(payload.headroomBytes)}`,

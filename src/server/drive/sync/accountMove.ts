@@ -1,8 +1,12 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { AccountPoolMovePlan } from '../../../shared/domainTypes.js';
+import type {
+  AccountPoolMovePlan,
+  AccountPoolMovePlanItem,
+  BatchAccountPoolMovePlan,
+} from '../../../shared/domainTypes.js';
 import { buildDirectoryPrefixBounds, bumpPoolRevision, sqlite } from '../../db/index.js';
-import { setDriveFolderPath } from '../../db/driveFolderPaths.js';
+import { hasDriveFolderPathInSubtrees, setDriveFolderPath } from '../../db/driveFolderPaths.js';
 import {
   getInFlightAccountReservation,
   invalidatePooledStorageOverview,
@@ -28,6 +32,8 @@ import {
   scanMirroredFiles,
 } from '../core/remoteTree.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
+import { drainOutboxForAccount, type FolderPruneAccountOutboxPayload } from '../outbox/queue.js';
+import { enqueueDriveOutbox } from '../outbox/worker.js';
 
 interface IndexedFile {
   id: string;
@@ -52,13 +58,26 @@ function checkAccount(accountId: string, targetPoolId: number, files: IndexedFil
     SELECT pool_id AS poolId, root_folder_id AS rootFolderId, sync_state AS syncState
     FROM accounts WHERE id = ?
   `).get(accountId) as { poolId: number; rootFolderId: string | null; syncState: string } | undefined;
-  if (!account) throw new ItemNotFoundError('Account not found.');
+  let authRecord = authPool.getRecord(accountId);
+  if (!account && !authRecord) {
+    authPool.ensureScanned();
+    authRecord = authPool.getRecord(accountId);
+  }
+  if (!account) {
+    if (!authRecord) throw new ItemNotFoundError('Account not found.');
+    const preferredPoolId = authPool.getPreferredPool(accountId) ?? 1;
+    if (isSharePoolId(preferredPoolId) || isSharePoolId(targetPoolId)) {
+      throw new AccountPoolLockedError('Moving an account with files requires two standard pools. The Share Pool is excluded.');
+    }
+    if (!getPoolMetaSnapshot(targetPoolId)) throw new ItemNotFoundError('Destination pool not found.');
+    throw new AccountPoolLockedError('Authorize and sync this account before moving it with files.');
+  }
   if (isSharePoolId(account.poolId) || isSharePoolId(targetPoolId)) {
     throw new AccountPoolLockedError('Moving an account with files requires two standard pools. The Share Pool is excluded.');
   }
   const target = getPoolMetaSnapshot(targetPoolId);
   if (!target) throw new ItemNotFoundError('Destination pool not found.');
-  if (!authPool.getRecord(accountId)?.authorized || !account.rootFolderId) {
+  if (!authRecord?.authorized || !account.rootFolderId) {
     throw new AccountPoolLockedError('Authorize and sync this account before moving it with files.');
   }
   if (account.syncState !== 'idle' || files.some((file) => file.poolId !== account.poolId)) {
@@ -174,10 +193,83 @@ function rebindFiles(targetPoolId: number, files: IndexedFile[], folders: Set<st
   }
 }
 
+function pruneSourcePoolFolders(sourcePoolId: number, movedFolders: Set<string>) {
+  const candidates = Array.from(movedFolders)
+    .filter((folderPath) => folderPath !== '/')
+    .sort((a, b) => b.length - a.length || a.localeCompare(b));
+  if (candidates.length === 0) return;
+
+  const hasRemainingFile = sqlite.prepare(`
+    SELECT 1 FROM files
+    WHERE pool_id = ? AND ((virtual_path >= ? AND virtual_path < ?) OR folder_id = ?)
+    LIMIT 1
+  `);
+  const hasRemainingSubfolder = sqlite.prepare(`
+    SELECT 1 FROM folders
+    WHERE pool_id = ? AND virtual_path >= ? AND virtual_path < ?
+    LIMIT 1
+  `);
+  const deleteFolder = sqlite.prepare('DELETE FROM folders WHERE pool_id = ? AND virtual_path = ?');
+
+  const pruned: string[] = [];
+  for (const folderPath of candidates) {
+    const { lower, upper } = buildDirectoryPrefixBounds(folderPath);
+    const folderId = formatFolderId(sourcePoolId, folderPath);
+    if (hasRemainingFile.get(sourcePoolId, lower, upper, folderId)) continue;
+    if (hasRemainingSubfolder.get(sourcePoolId, lower, upper)) continue;
+    const result = deleteFolder.run(sourcePoolId, folderPath);
+    if (result.changes > 0) {
+      pruned.push(folderPath);
+    }
+  }
+
+  if (pruned.length === 0) return;
+
+  const remainingAccounts = sqlite.prepare(`
+    SELECT id, root_folder_id AS rootFolderId
+    FROM accounts
+    WHERE pool_id = ? AND root_folder_id IS NOT NULL
+    ORDER BY id ASC
+  `).all(sourcePoolId) as Array<{ id: string; rootFolderId: string }>;
+
+  const outboxEntries = remainingAccounts
+    .filter((acc) => hasDriveFolderPathInSubtrees(acc.id, acc.rootFolderId, pruned))
+    .map((acc) => ({
+      accountId: acc.id,
+      poolId: sourcePoolId,
+      opType: 'folder_prune_account' as const,
+      payload: {
+        sourceFolderPathsToPrune: pruned,
+      } satisfies FolderPruneAccountOutboxPayload,
+    }));
+
+  if (outboxEntries.length > 0) {
+    enqueueDriveOutbox(outboxEntries);
+  }
+}
+
+async function drainPendingFolderPrunesForAccount(accountId: string) {
+  const rows = sqlite.prepare(`
+    SELECT op_type AS opType, status
+    FROM drive_outbox
+    WHERE account_id = ?
+  `).all(accountId) as Array<{ opType: string; status: string }>;
+  if (rows.length === 0) return;
+  const onlyActiveFolderPrunes = rows.every(
+    (row) => row.opType === 'folder_prune_account' && (row.status === 'pending' || row.status === 'processing')
+  );
+  if (!onlyActiveFolderPrunes) return;
+  try {
+    await drainOutboxForAccount(accountId);
+  } catch {}
+}
+
 async function prepareMove(accountId: string, targetPoolId: number, files: IndexedFile[]) {
   const snapshot = checkAccount(accountId, targetPoolId, files);
   const { poolId, rootFolderId } = snapshot;
-  if (poolId === targetPoolId) return { rootFolderId, commit: async () => {} };
+  if (poolId === targetPoolId) {
+    return { poolId, rootFolderId, folders: new Set<string>(), commit: async () => {} };
+  }
   const folders = new Set(files.flatMap((file) => extractFolderPaths(file.virtualPath)));
   checkPaths(targetPoolId, files, folders);
   const tree = await inspectDrive(accountId, poolId, rootFolderId, targetPoolId, files);
@@ -204,6 +296,7 @@ async function prepareMove(accountId: string, targetPoolId: number, files: Index
         recheck();
         sqlite.prepare('UPDATE accounts SET pool_id = ?, updated_at = unixepoch() WHERE id = ?').run(targetPoolId, accountId);
         rebindFiles(targetPoolId, files, folders);
+        pruneSourcePoolFolders(poolId, folders);
         for (const [id, folder] of tree.folderPathById) {
           setDriveFolderPath(accountId, rootFolderId, id, folder);
         }
@@ -223,7 +316,35 @@ async function prepareMove(accountId: string, targetPoolId: number, files: Index
     }
     invalidateDiscrepancyCache();
   }
-  return { rootFolderId, commit };
+  return { poolId, rootFolderId, folders, commit };
+}
+
+function readAccountPoolId(accountId: string): number | null {
+  const row = sqlite.prepare('SELECT pool_id AS poolId FROM accounts WHERE id = ?').get(accountId) as
+    | { poolId: number }
+    | undefined;
+  if (row) return row.poolId;
+  authPool.ensureScanned();
+  return authPool.getRecord(accountId) ? (authPool.getPreferredPool(accountId) ?? 1) : null;
+}
+
+function findBatchPathConflict(
+  files: IndexedFile[],
+  folders: Set<string>,
+  claimedFiles: Set<string>,
+  claimedFolders: Set<string>
+): string | null {
+  for (const { virtualPath } of files) {
+    if (claimedFiles.has(virtualPath) || claimedFolders.has(virtualPath)) {
+      return `Path conflict at ${virtualPath} with another account in this move.`;
+    }
+  }
+  for (const folder of folders) {
+    if (claimedFiles.has(folder)) {
+      return `A file on another account in this move blocks the folder ${folder}.`;
+    }
+  }
+  return null;
 }
 
 function summarize(files: IndexedFile[], blockedReason: string | null): AccountPoolMovePlan {
@@ -247,8 +368,56 @@ export async function planAccountPoolMove(accountId: string, poolId: number): Pr
   }
 }
 
+export async function planAccountsPoolMove(
+  accountIds: readonly string[],
+  poolId: number
+): Promise<BatchAccountPoolMovePlan> {
+  if (!getPoolMetaSnapshot(poolId)) {
+    throw new ItemNotFoundError('Destination pool not found.');
+  }
+
+  const claimedFiles = new Set<string>();
+  const claimedFolders = new Set<string>();
+  const items: AccountPoolMovePlanItem[] = [];
+
+  for (const accountId of accountIds) {
+    const files = readFiles(accountId);
+    const fromPoolId = readAccountPoolId(accountId);
+    try {
+      const prepared = await prepareMove(accountId, poolId, files);
+      if (prepared.poolId !== poolId) {
+        const batchConflict = findBatchPathConflict(files, prepared.folders, claimedFiles, claimedFolders);
+        if (batchConflict) {
+          items.push({ accountId, fromPoolId, ...summarize(files, batchConflict) });
+          continue;
+        }
+        for (const file of files) claimedFiles.add(file.virtualPath);
+        for (const folder of prepared.folders) claimedFolders.add(folder);
+      }
+      items.push({ accountId, fromPoolId, ...summarize(files, null) });
+    } catch (err) {
+      if (err instanceof AccountPoolLockedError) {
+        items.push({ accountId, fromPoolId, ...summarize(files, err.message) });
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  const firstBlocked = items.find((item) => !item.canMove);
+  return {
+    canMove: !firstBlocked,
+    blockedReason: firstBlocked?.blockedReason ?? null,
+    fileCount: items.reduce((sum, item) => sum + item.fileCount, 0),
+    trashedFileCount: items.reduce((sum, item) => sum + item.trashedFileCount, 0),
+    totalBytes: items.reduce((sum, item) => sum + item.totalBytes, 0),
+    accounts: items,
+  };
+}
+
 export function moveAccountWithFiles(accountId: string, poolId: number) {
   return runWithAccountSyncLock(accountId, async () => {
+    await drainPendingFolderPrunesForAccount(accountId);
     const files = readFiles(accountId);
     const move = await prepareMove(accountId, poolId, files);
     await move.commit();

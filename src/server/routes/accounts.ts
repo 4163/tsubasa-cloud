@@ -10,6 +10,7 @@ import {
   runColdReconciliation,
   switchAccountPool,
   planAccountPoolMove,
+  planAccountsPoolMove,
   moveAccountWithFiles,
   isSharePoolId,
   startBackgroundJob,
@@ -56,6 +57,37 @@ const validatePoolMove = validator('json', (value, c): { poolId: number; withFil
   }
   return { poolId, withFiles: body.withFiles === true };
 });
+
+const validateBatchPoolMove = validator(
+  'json',
+  (value, c): { accountIds: string[]; poolId: number; withFiles: boolean } | Response => {
+    const body = value as Record<string, unknown>;
+    const poolId = parseStrictPoolId(body?.poolId);
+    if (poolId === null) {
+      return c.json({ error: INVALID_POOL_ID_ERROR, code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (body?.withFiles !== undefined && typeof body.withFiles !== 'boolean') {
+      return c.json({ error: 'withFiles must be a boolean', code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (!Array.isArray(body?.accountIds) || body.accountIds.length === 0) {
+      return c.json({ error: 'accountIds must be a non-empty array of account IDs', code: 'VALIDATION_ERROR' }, 400);
+    }
+    const accountIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of body.accountIds) {
+      if (typeof rawId !== 'string' || !rawId.trim()) {
+        return c.json({ error: 'Each accountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+      }
+      const trimmed = rawId.trim();
+      if (seen.has(trimmed)) {
+        return c.json({ error: `Duplicate accountId '${trimmed}' in accountIds`, code: 'VALIDATION_ERROR' }, 400);
+      }
+      seen.add(trimmed);
+      accountIds.push(trimmed);
+    }
+    return { accountIds, poolId, withFiles: body.withFiles === true };
+  }
+);
 
 export interface AccountsRouterOptions {
   serveStatic?: boolean;
@@ -227,6 +259,17 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         { error: err instanceof Error ? err.message : String(err), code: 'UPSTREAM_ERROR' },
         502
       );
+    }
+  })
+  .post('/api/accounts/pool/plan', validateBatchPoolMove, async (c) => {
+    const { accountIds, poolId, withFiles } = c.req.valid('json');
+    if (!withFiles) {
+      return c.json({ error: 'Set withFiles to true to plan this move.', code: 'VALIDATION_ERROR' }, 400);
+    }
+    try {
+      return c.json(await planAccountsPoolMove(accountIds, poolId));
+    } catch (err) {
+      return poolMoveError(c, err);
     }
   })
   .post('/api/accounts/:id/pool/plan', validatePoolMove, async (c) => {

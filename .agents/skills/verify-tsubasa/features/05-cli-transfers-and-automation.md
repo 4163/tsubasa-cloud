@@ -7,7 +7,7 @@
 - Downloads (`src/cli/commands/download.ts`): client-side `.part` + `.part.meta.json` HTTP 206 Range resume, bounded stream retries, verified destination skips, `--verify-only`, and stdout streaming (`-`).
 - Canonical catalog export (`src/cli/commands/export.ts`) in `json`, `jsonl`, and `csv` with `--entity` and `--fields`.
 - Non-TTY `--yes` destructive guards, writer-lock conflict handling, explicit `--server` failure, deterministic email masking (`--show-emails` opt-in), and exit codes `0..6`.
-- Account pool moves with `--with-files` and source-pool capacity checks with `--evacuate`.
+- Account move eligibility (`movePoolMode` alongside `canSwitchPool`), single and bulk pool moves (`<account...>`, `--from-pool`, `--stdin`) with `--with-files` folder pruning, and source-pool capacity checks with `--evacuate`.
 
 ## How to get to it (user POV)
 
@@ -19,7 +19,8 @@
    - `upload <local-path|-> <remote-path> [--size <bytes>] [--conflict <reject|replace|keep_both|skip>] [--chunk-size <bytes>] [--progress-interval <ms|s>]`
    - `download <remote-path> [local-path|-] [--verify-only] [--progress-interval <ms|s>]`
    - `export --format <json|jsonl|csv> [--entity <name>] [--fields <cols>] [--trashed <exclude|include|only>]`
-   - `account move-pool <account> --to <pool> [--with-files|--evacuate] [--dry-run]`
+   - `account list --json` / `account show <account> --json` (check `canSwitchPool` alongside `movePoolMode`)
+   - `account move-pool <account...> | --from-pool <pool> | --stdin --to <pool> [--with-files|--evacuate] [--dry-run]`
    - `rm --permanent <path>` (requires `--yes` in non-TTY mode; exits `2` without it)
    - Global flags: `--pool <id|slug|name>`, `--server <url>`, `--local`, `--home <dir>`, `--json`, `--dry-run`, `--yes`, `--quiet`, `--show-emails`, `--no-wait-outbox`.
 
@@ -49,10 +50,10 @@
    - `GET <urls.fakeDrive>/_control/state` holds uploaded files with matching byte sizes and MD5 hashes.
    - Save command transcripts (argv, stdout, stderr, exit codes) and `/api/debug/state` JSON under `.agents/verification-evidence/<run-id>-05-cli/`.
 7. Account pool moves
-   - Before uploading, call `POST <urls.server>/api/accounts/hydrate/<seeded-account-id>` for each seeded account to establish its pool root. Use the returned `accountId`. Create a second standard pool. Upload two files to one source account and trash one.
+   - Before uploading, call `POST <urls.server>/api/accounts/hydrate/<seeded-account-id>` for each seeded account to establish its pool root. Use the returned `accountId`. Create a second standard pool. Upload two files to one source account (including one inside a nested folder) and trash one. Confirm `account list --json` and `account show <account> --json` report `canSwitchPool: false` alongside `movePoolMode: "with-files"`.
    - Preview each mode with `--dry-run --json`. Confirm both pools stay unchanged. A blocked plan exits `0` with `canMove: false` and a `blockedReason`.
-   - For `--evacuate`, check `evacuation` for receiving accounts and daily budget. Insufficient capacity in the source pool must block the move and set `willEvacuateFirst: false`. Check that human output explains where files stay and which account gets disabled.
-   - For `--with-files`, check `fileCount`, `trashedFileCount` and `totalBytes`. A path conflict must leave both pools unchanged. Execute a valid move and verify Drive IDs, paths, bytes and trash state. Matching folders merge. Managed empty folders and required ancestors appear in the catalog. Unmanaged empty folders stay unindexed.
+   - For `--evacuate`, check `evacuation` for receiving accounts and daily budget. Insufficient capacity or targeting every active account in a populated source pool must block the move and set `willEvacuateFirst: false`. Check that human output explains where files stay and which account gets disabled.
+   - For `--with-files`, check `fileCount`, `trashedFileCount` and `totalBytes`. A path conflict (single or cross-account batch via `--from-pool`, multi-positional, or `--stdin`) must leave both pools unchanged. Execute a valid move and verify Drive IDs, paths, bytes and trash state. Matching folders merge, emptied source-pool folders and nested subfolders are pruned while shared ancestors remain, managed empty folders and required ancestors appear in the destination catalog, and unmanaged empty folders stay unindexed.
    - Both flags together exit `2`. Either flag targeting the current pool returns `unchanged: true` without changing files or account status. A Share Pool destination remains blocked.
 
 ## Gotchas

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
   createServerTestEnv,
@@ -1285,6 +1287,223 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const missingJobRes = await app.request('/api/jobs/does-not-exist');
       assert.equal(missingJobRes.status, 404);
+    });
+  });
+
+  describe('POST /api/accounts/pool/plan batch move-pool planner', () => {
+    function writeAccountOauth(
+      accountId: string,
+      clientId: string,
+      clientSecret: string,
+      tokens?: { accessToken: string; refreshToken: string }
+    ) {
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      fs.mkdirSync(oauthDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(oauthDir, `${accountId}.json`),
+        JSON.stringify({
+          installed: {
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uris: ['http://localhost:3001/api/auth/callback'],
+          },
+        }),
+        'utf8'
+      );
+      if (tokens) {
+        fs.writeFileSync(
+          path.join(oauthDir, `${accountId}.tokens.json`),
+          JSON.stringify({
+            access_token: tokens.accessToken,
+            refresh_token: tokens.refreshToken,
+            expiry_date: Date.now() + 3_600_000,
+          }),
+          'utf8'
+        );
+      }
+    }
+
+    function registerManagedDriveAccount(accountId: string, poolId: number) {
+      const handle = fakeDrive.addAccount({
+        accountId,
+        email: accountId,
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      const rootFolder = fakeDrive.seedFolder(handle.email, {
+        name: `_Tsubasa~ Pool ${poolId}`,
+        parents: ['root'],
+        appProperties: { tsubasa_root: 'true', tsubasa_pool_id: String(poolId) },
+        recordChange: false,
+      });
+      writeAccountOauth(accountId, handle.clientId, handle.clientSecret, {
+        accessToken: handle.accessToken,
+        refreshToken: handle.refreshToken,
+      });
+      authPool.scan();
+      env.sqlite
+        .prepare(
+          `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state)
+           VALUES (?, ?, ?, ?, ?, 0, ?, 'idle')`
+        )
+        .run(accountId, handle.email, handle.displayName, poolId, QUOTA_15GB, rootFolder.id);
+      return { handle, rootFolderId: rootFolder.id };
+    }
+
+    function seedManagedFile(opts: {
+      accountId: string;
+      rootFolderId: string;
+      poolId: number;
+      fileId: string;
+      virtualPath: string;
+      content: string;
+    }) {
+      const segments = opts.virtualPath.split('/').filter(Boolean);
+      const fileName = segments.pop()!;
+      let parentId = opts.rootFolderId;
+      let folderPath = '';
+      let parentFolderId: string | null = null;
+      for (const segment of segments) {
+        folderPath += `/${segment}`;
+        parentFolderId = seedFolder(opts.poolId, folderPath, parentFolderId);
+        parentId = fakeDrive.seedFolder(opts.accountId, {
+          name: segment,
+          parents: [parentId],
+          appProperties: { tsubasa_managed: 'true' },
+          recordChange: false,
+        }).id;
+      }
+      const remote = fakeDrive.seedFile(opts.accountId, {
+        name: fileName,
+        content: opts.content,
+        parents: [parentId],
+        appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: opts.fileId },
+        recordChange: false,
+      });
+      seedFile({
+        id: opts.fileId,
+        poolId: opts.poolId,
+        virtualPath: opts.virtualPath,
+        sizeBytes: Buffer.byteLength(opts.content),
+        accountId: opts.accountId,
+        driveFileId: remote.id,
+        folderId: parentFolderId,
+      });
+    }
+
+    it('validates payloads, handles unknown/unhydrated accounts, and detects cross-source-pool file and folder collisions', async () => {
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      fs.rmSync(oauthDir, { recursive: true, force: true });
+      fs.mkdirSync(oauthDir, { recursive: true });
+
+      try {
+        env.sqlite
+          .prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Pool 2', 'pool-2', '_Tsubasa~ Pool 2'), (3, 'Pool 3', 'pool-3', '_Tsubasa~ Pool 3')")
+          .run();
+        seedSharePool();
+
+      const app = env.createApp({ enableHttpLogger: false });
+
+      const postPlan = (body: Record<string, unknown>) =>
+        app.request('/api/accounts/pool/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+
+      assert.equal((await postPlan({ accountIds: [], poolId: 3, withFiles: true })).status, 400);
+      assert.equal((await postPlan({ accountIds: ['a', 'a'], poolId: 3, withFiles: true })).status, 400);
+      assert.equal((await postPlan({ accountIds: ['a'], poolId: 3, withFiles: false })).status, 400);
+      assert.equal((await postPlan({ accountIds: ['a'], poolId: 0, withFiles: true })).status, 400);
+      assert.equal((await postPlan({ accountIds: ['missing@example.com'], poolId: 999, withFiles: true })).status, 404);
+      assert.equal((await postPlan({ accountIds: ['missing@example.com'], poolId: 3, withFiles: true })).status, 404);
+
+      const unhydratedId = 'unhydrated@example.com';
+      writeAccountOauth(unhydratedId, 'cid-unhyd', 'sec-unhyd');
+      authPool.scan();
+      authPool.setPreferredPool(unhydratedId, 2);
+
+      const unhydratedRes = await postPlan({ accountIds: [unhydratedId], poolId: 3, withFiles: true });
+      assert.equal(unhydratedRes.status, 200);
+      const unhydratedBody = (await unhydratedRes.json()) as {
+        canMove: boolean;
+        blockedReason: string | null;
+        accounts: Array<{ accountId: string; fromPoolId: number | null; canMove: boolean; blockedReason: string | null }>;
+      };
+      assert.equal(unhydratedBody.canMove, false);
+      assert.equal(unhydratedBody.accounts[0]?.fromPoolId, 2);
+      assert.match(unhydratedBody.accounts[0]?.blockedReason ?? '', /Authorize and sync/i);
+
+      const accA = registerManagedDriveAccount('batch-a@example.com', 1);
+      const accB = registerManagedDriveAccount('batch-b@example.com', 2);
+      seedManagedFile({ accountId: accA.handle.email, rootFolderId: accA.rootFolderId, poolId: 1, fileId: 'ba-1', virtualPath: '/shared/a.txt', content: 'aaa' });
+      seedManagedFile({ accountId: accB.handle.email, rootFolderId: accB.rootFolderId, poolId: 2, fileId: 'bb-1', virtualPath: '/shared/b.txt', content: 'bbbb' });
+
+      const cleanRes = await postPlan({ accountIds: [accA.handle.email, accB.handle.email], poolId: 3, withFiles: true });
+      assert.equal(cleanRes.status, 200);
+      const cleanBody = (await cleanRes.json()) as {
+        canMove: boolean;
+        fileCount: number;
+        totalBytes: number;
+        accounts: Array<{ accountId: string; fromPoolId: number | null; canMove: boolean }>;
+      };
+      assert.equal(cleanBody.canMove, true);
+      assert.equal(cleanBody.fileCount, 2);
+      assert.equal(cleanBody.totalBytes, 7);
+      assert.deepEqual(
+        cleanBody.accounts.map((a) => ({ accountId: a.accountId, fromPoolId: a.fromPoolId, canMove: a.canMove })),
+        [
+          { accountId: accA.handle.email, fromPoolId: 1, canMove: true },
+          { accountId: accB.handle.email, fromPoolId: 2, canMove: true },
+        ]
+      );
+
+      seedManagedFile({ accountId: accA.handle.email, rootFolderId: accA.rootFolderId, poolId: 1, fileId: 'ba-dup', virtualPath: '/docs/dup.txt', content: 'x' });
+      seedManagedFile({ accountId: accB.handle.email, rootFolderId: accB.rootFolderId, poolId: 2, fileId: 'bb-dup', virtualPath: '/docs/dup.txt', content: 'y' });
+      const fileDupRes = await postPlan({ accountIds: [accA.handle.email, accB.handle.email], poolId: 3, withFiles: true });
+      assert.equal(fileDupRes.status, 200);
+      const fileDupBody = (await fileDupRes.json()) as {
+        canMove: boolean;
+        blockedReason: string | null;
+        accounts: Array<{ canMove: boolean; blockedReason: string | null }>;
+      };
+      assert.equal(fileDupBody.canMove, false);
+      assert.equal(fileDupBody.accounts[0]?.canMove, true);
+      assert.equal(fileDupBody.accounts[1]?.canMove, false);
+      assert.match(fileDupBody.accounts[1]?.blockedReason ?? '', /\/docs\/dup\.txt/);
+
+      const accC = registerManagedDriveAccount('batch-c@example.com', 1);
+      const accD = registerManagedDriveAccount('batch-d@example.com', 2);
+      seedManagedFile({ accountId: accC.handle.email, rootFolderId: accC.rootFolderId, poolId: 1, fileId: 'bc-file', virtualPath: '/collide', content: 'file' });
+      seedManagedFile({ accountId: accD.handle.email, rootFolderId: accD.rootFolderId, poolId: 2, fileId: 'bd-child', virtualPath: '/collide/child.txt', content: 'child' });
+
+      const fileBlocksFolder = (await (await postPlan({ accountIds: [accC.handle.email, accD.handle.email], poolId: 3, withFiles: true })).json()) as {
+        canMove: boolean;
+        accounts: Array<{ canMove: boolean; blockedReason: string | null }>;
+      };
+      assert.equal(fileBlocksFolder.canMove, false);
+      assert.equal(fileBlocksFolder.accounts[0]?.canMove, true);
+      assert.equal(fileBlocksFolder.accounts[1]?.canMove, false);
+      assert.match(fileBlocksFolder.accounts[1]?.blockedReason ?? '', /\/collide/);
+
+      const folderBlocksFile = (await (await postPlan({ accountIds: [accD.handle.email, accC.handle.email], poolId: 3, withFiles: true })).json()) as {
+        canMove: boolean;
+        accounts: Array<{ canMove: boolean; blockedReason: string | null }>;
+      };
+      assert.equal(folderBlocksFile.canMove, false);
+      assert.equal(folderBlocksFile.accounts[0]?.canMove, true);
+      assert.equal(folderBlocksFile.accounts[1]?.canMove, false);
+      assert.match(folderBlocksFile.accounts[1]?.blockedReason ?? '', /\/collide/);
+
+        const shareBody = (await (await postPlan({ accountIds: [accC.handle.email], poolId: SHARE_POOL_ID, withFiles: true })).json()) as {
+          canMove: boolean;
+          blockedReason: string | null;
+        };
+        assert.equal(shareBody.canMove, false);
+        assert.match(shareBody.blockedReason ?? '', /Share Pool/i);
+      } finally {
+        fs.rmSync(oauthDir, { recursive: true, force: true });
+        authPool.scan();
+      }
     });
   });
 });

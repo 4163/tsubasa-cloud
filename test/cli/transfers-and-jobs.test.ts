@@ -1397,6 +1397,9 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(remaining.fileId) as { pool_id: number }).pool_id, 1);
     assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(targetFile.fileId) as { pool_id: number }).pool_id, 2);
     assert.ok(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 1 AND virtual_path = '/shared'").get());
+    for (const prunedPath of ['/shared/nested', '/trash', '/managed-parent', '/managed-parent/managed-empty']) {
+      assert.equal(env.sqlite.prepare('SELECT id FROM folders WHERE pool_id = 1 AND virtual_path = ?').get(prunedPath), undefined);
+    }
     assert.equal(fakeDrive.getRequests().filter((request) => request.method === 'DELETE' || request.path.includes('/copy') || request.path.includes('/upload/')).length, 0);
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
 
@@ -1415,7 +1418,215 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       assert.equal(row.drive_file_id, file.driveFileId);
     }
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM files WHERE pool_id = 1').get() as { count: number }).count, 0);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM folders WHERE pool_id = 1').get() as { count: number }).count, 0);
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
+  });
+
+  it('account list and show report movePoolMode while keeping canSwitchPool empty-only', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name, is_share_pool, sort_order) VALUES (2, 'Share Pool', 'share', '_Tsubasa~ Pool share', 1, 999)").run();
+    const emptyAcc = registerAccount('mode-empty', 'mode-empty@example.com', { poolId: 1 });
+    const populatedAcc = registerAccount('mode-populated', 'mode-populated@example.com', { poolId: 1 });
+    const unauthAcc = registerAccount('mode-unauth', 'mode-unauth@example.com', { poolId: 1 });
+    const shareAcc = registerAccount('mode-share', 'mode-share@example.com', { poolId: 2 });
+
+    seedAccountMoveFile({ account: populatedAcc, virtualPath: '/docs/a.bin', content: 'populated-file' });
+    seedAccountMoveFile({ account: unauthAcc, virtualPath: '/docs/b.bin', content: 'unauth-file' });
+    seedIndexedFile({ account: shareAcc, poolId: 2, virtualPath: '/shared/link.bin', content: 'share-file' });
+    fs.unlinkSync(path.join(env.homeDir, '.oauths', `${unauthAcc.accountId}.tokens.json`));
+    const { authPool } = await import('../../src/server/drive/core/auth.js');
+    authPool.scan();
+
+    const listJson = assertJsonCliContract<{
+      accounts: Array<{ accountId: string; canSwitchPool: boolean; movePoolMode: string }>;
+    }>(await runCliHttp(['account', 'list', '--json']), { expectExitCode: 0 });
+    const byId = new Map((listJson.stdoutJson?.accounts ?? []).map((row) => [row.accountId, row]));
+
+    assert.equal(byId.get(emptyAcc.accountId)?.canSwitchPool, true);
+    assert.equal(byId.get(emptyAcc.accountId)?.movePoolMode, 'empty');
+    assert.equal(byId.get(populatedAcc.accountId)?.canSwitchPool, false);
+    assert.equal(byId.get(populatedAcc.accountId)?.movePoolMode, 'with-files');
+    assert.equal(byId.get(unauthAcc.accountId)?.canSwitchPool, false);
+    assert.equal(byId.get(unauthAcc.accountId)?.movePoolMode, 'requires-auth');
+    assert.equal(byId.get(shareAcc.accountId)?.canSwitchPool, false);
+    assert.equal(byId.get(shareAcc.accountId)?.movePoolMode, 'share-pool');
+
+    const listText = await runCliHttp(['account', 'list']);
+    assert.equal(listText.exitCode, 0, listText.stderr);
+    assert.match(listText.stdout, /\bMOVE\b/);
+    assert.match(listText.stdout, /\bwith-files\b/);
+    assert.match(listText.stdout, /\brequires-auth\b/);
+    assert.match(listText.stdout, /\bshare-pool\b/);
+
+    const showJson = assertJsonCliContract<{
+      canSwitchPool: boolean;
+      movePoolMode: string;
+    }>(await runCliHttp(['account', 'show', populatedAcc.accountId, '--json']), { expectExitCode: 0 });
+    assert.equal(showJson.stdoutJson?.canSwitchPool, false);
+    assert.equal(showJson.stdoutJson?.movePoolMode, 'with-files');
+
+    const showText = await runCliHttp(['account', 'show', populatedAcc.accountId]);
+    assert.equal(showText.exitCode, 0, showText.stderr);
+    assert.match(showText.stdout, /Move Pool:\s+with-files \(pass --with-files or --evacuate; preview with --dry-run\)/);
+  });
+
+  it('account move-pool supports --from-pool, multi-positional, and --stdin bulk moves with pre-flight guards and fail-fast details', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name, is_share_pool, sort_order) VALUES (2, 'Recordings', 'recordings', '_Tsubasa~ Pool 2', 0, 2), (3, 'Staging', 'staging', '_Tsubasa~ Pool 3', 0, 3), (4, 'Empty Pool', 'empty-pool', '_Tsubasa~ Pool 4', 0, 4)").run();
+    const recA = registerAccount('bulk-rec-a', 'bulk-rec-a@example.com', { poolId: 2 });
+    const recB = registerAccount('bulk-rec-b', 'bulk-rec-b@example.com', { poolId: 2 });
+    const stageA = registerAccount('bulk-stage-a', 'bulk-stage-a@example.com', { poolId: 3 });
+    const stageB = registerAccount('bulk-stage-b', 'bulk-stage-b@example.com', { poolId: 3 });
+    for (const acc of [recA, recB]) {
+      fakeDrive.mutateFile(acc.email, acc.tsubasaRootFolderId, { name: '_Tsubasa~ Pool 2' });
+    }
+    for (const acc of [stageA, stageB]) {
+      fakeDrive.mutateFile(acc.email, acc.tsubasaRootFolderId, { name: '_Tsubasa~ Pool 3' });
+    }
+
+    const fileA = seedAccountMoveFile({ account: recA, poolId: 2, virtualPath: '/Shows/Alpha/ep1.bin', content: 'rec-a-ep1' });
+    const fileB = seedAccountMoveFile({ account: recB, poolId: 2, virtualPath: '/Shows/Beta/ep2.bin', content: 'rec-b-ep2', trashed: true });
+    seedAccountMoveFile({ account: stageA, poolId: 3, virtualPath: '/Shows/Alpha/ep1.bin', content: 'colliding-stage-a' });
+    seedAccountMoveFile({ account: stageB, poolId: 3, virtualPath: '/Clips/clip1.bin', content: 'stage-b-clip1' });
+
+    const comboPos = assertJsonCliContract(await runCliHttp(['account', 'move-pool', recA.accountId, '--from-pool', 'recordings', '--to', '1', '--json']), { expectExitCode: 2 });
+    assert.equal(comboPos.errorEnvelope?.error.code, 'USAGE_ERROR');
+    const comboStdin = assertJsonCliContract(await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--stdin', '--to', '1', '--json'], { stdin: `${recA.accountId}\n` }), { expectExitCode: 2 });
+    assert.equal(comboStdin.errorEnvelope?.error.code, 'USAGE_ERROR');
+    const emptyFrom = assertJsonCliContract(await runCliHttp(['account', 'move-pool', '--from-pool=', '--to', '1', '--json']), { expectExitCode: 2 });
+    assert.equal(emptyFrom.errorEnvelope?.error.code, 'USAGE_ERROR');
+    const emptyTo = assertJsonCliContract(await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--to=', '--json']), { expectExitCode: 2 });
+    assert.equal(emptyTo.errorEnvelope?.error.code, 'USAGE_ERROR');
+    const globalPoolOnly = assertJsonCliContract(await runCliHttp(['--pool', 'recordings', 'account', 'move-pool', '--to', '1', '--with-files', '--json']), { expectExitCode: 2 });
+    assert.equal(globalPoolOnly.errorEnvelope?.error.code, 'USAGE_ERROR');
+
+    const emptyPoolMove = assertJsonCliContract<{ totalCount: number; movedCount: number; accounts: unknown[] }>(
+      await runCliHttp(['account', 'move-pool', '--from-pool', 'empty-pool', '--to', '1', '--with-files', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(emptyPoolMove.stdoutJson?.totalCount, 0);
+    assert.equal(emptyPoolMove.stdoutJson?.movedCount, 0);
+    assert.deepEqual(emptyPoolMove.stdoutJson?.accounts, []);
+
+    const fullEvacDry = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(
+      await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--to', '1', '--evacuate', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(fullEvacDry.stdoutJson?.canMove, false);
+    assert.match(fullEvacDry.stdoutJson?.blockedReason ?? '', /no receiving account/i);
+    assertJsonCliContract(
+      await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--to', '1', '--evacuate', '--json']),
+      { expectExitCode: 4 }
+    );
+
+    const multiPoolEvacDry = assertJsonCliContract<{
+      canMove: boolean;
+      blockedCount: number;
+      accounts: Array<{ accountId: string; fromPoolId: number; canMove: boolean; willEvacuateFirst?: boolean; blockedReason: string | null }>;
+    }>(
+      await runCliHttp(['account', 'move-pool', recA.accountId, recB.accountId, stageA.accountId, stageB.accountId, '--to', '1', '--evacuate', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(multiPoolEvacDry.stdoutJson?.canMove, false);
+    assert.equal(multiPoolEvacDry.stdoutJson?.blockedCount, 4);
+    for (const entry of multiPoolEvacDry.stdoutJson?.accounts ?? []) {
+      assert.equal(entry.canMove, false);
+      assert.equal(entry.willEvacuateFirst, false);
+      assert.match(entry.blockedReason ?? '', new RegExp(`pool ${entry.fromPoolId}.*no receiving account`, 'i'));
+    }
+    const multiPoolEvacExec = assertJsonCliContract(
+      await runCliHttp(['account', 'move-pool', recA.accountId, recB.accountId, stageA.accountId, stageB.accountId, '--to', '1', '--evacuate', '--json']),
+      { expectExitCode: 4 }
+    );
+    assert.ok(multiPoolEvacExec.errorEnvelope);
+    const evacDetails = multiPoolEvacExec.errorEnvelope.error.details as {
+      blockedPools: Array<{ poolId: number }>;
+    };
+    assert.deepEqual(
+      evacDetails.blockedPools.map((p) => p.poolId).sort(),
+      [2, 3]
+    );
+
+    const crossCollisionDry = assertJsonCliContract<{
+      canMove: boolean;
+      blockedReason: string | null;
+      accounts: Array<{ accountId: string; canMove: boolean; blockedReason: string | null }>;
+    }>(
+      await runCliHttp(['account', 'move-pool', recA.accountId, stageA.accountId, '--to', '1', '--with-files', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(crossCollisionDry.stdoutJson?.canMove, false);
+    assert.match(crossCollisionDry.stdoutJson?.blockedReason ?? '', /\/Shows\/Alpha\/ep1\.bin/);
+    const crossCollisionExec = assertJsonCliContract(
+      await runCliHttp(['account', 'move-pool', recA.accountId, stageA.accountId, '--to', '1', '--with-files', '--json']),
+      { expectExitCode: 4 }
+    );
+    assert.equal(crossCollisionExec.errorEnvelope?.error.code, 'ACCOUNT_POOL_LOCKED');
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(recA.accountId) as { pool_id: number }).pool_id, 2);
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(stageA.accountId) as { pool_id: number }).pool_id, 3);
+
+    const dryFromPool = assertJsonCliContract<{
+      dryRun: boolean;
+      canMove: boolean;
+      totalCount: number;
+      movableCount: number;
+      unchangedCount: number;
+      blockedCount: number;
+      fileCount: number;
+      trashedFileCount: number;
+      totalBytes: number;
+      fromPoolId: number;
+      fromPoolSlug: string;
+    }>(
+      await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--to', '1', '--with-files', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(dryFromPool.stdoutJson?.dryRun, true);
+    assert.equal(dryFromPool.stdoutJson?.canMove, true);
+    assert.equal(dryFromPool.stdoutJson?.fromPoolId, 2);
+    assert.equal(dryFromPool.stdoutJson?.fromPoolSlug, 'recordings');
+    assert.equal(dryFromPool.stdoutJson?.totalCount, 2);
+    assert.equal(dryFromPool.stdoutJson?.movableCount, 2);
+    assert.equal(dryFromPool.stdoutJson?.unchangedCount, 0);
+    assert.equal(dryFromPool.stdoutJson?.blockedCount, 0);
+    assert.equal(dryFromPool.stdoutJson?.fileCount, 2);
+    assert.equal(dryFromPool.stdoutJson?.trashedFileCount, 1);
+    assert.equal(dryFromPool.stdoutJson?.totalBytes, fileA.sizeBytes + fileB.sizeBytes);
+
+    const fault = fakeDrive.addFault({ method: 'PATCH', pathPrefix: `/drive/v3/files/${recB.tsubasaRootFolderId}`, status: 503, message: 'Temporary Drive outage' });
+    try {
+      const failFast = assertJsonCliContract(
+        await runCliHttp(['account', 'move-pool', '--from-pool', 'recordings', '--to', '1', '--with-files', '--json']),
+        { expectExitCode: 5 }
+      );
+      const details = failFast.errorEnvelope?.error.details as {
+        moved: Array<{ accountId: string }>;
+        failed: { accountId: string };
+        remaining: Array<{ accountId: string }>;
+      };
+      assert.equal(details.moved.length, 1);
+      assert.equal(details.moved[0]?.accountId, recA.accountId);
+      assert.equal(details.failed.accountId, recB.accountId);
+      assert.deepEqual(details.remaining, []);
+    } finally {
+      fakeDrive.removeFault(fault);
+    }
+
+    const stdinMove = assertJsonCliContract<{
+      totalCount: number;
+      movedCount: number;
+      unchangedCount: number;
+    }>(
+      await runCliHttp(['account', 'move-pool', '--stdin', '--to', '1', '--with-files', '--json'], {
+        stdin: `${recA.accountId}\n${recB.accountId}\n${recB.accountId}\n${stageB.accountId}\n`,
+      }),
+      { expectExitCode: 0 }
+    );
+    assert.equal(stdinMove.stdoutJson?.totalCount, 3);
+    assert.equal(stdinMove.stdoutJson?.movedCount, 2);
+    assert.equal(stdinMove.stdoutJson?.unchangedCount, 1);
+
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM files WHERE pool_id = 2').get() as { count: number }).count, 0);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM folders WHERE pool_id = 2').get() as { count: number }).count, 0);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM folders WHERE pool_id = 3 AND virtual_path = ?').get('/Clips') as { count: number }).count, 0);
   });
 
   it('account move-pool --with-files refuses destination collisions and unfinished account work without mutation', async () => {
