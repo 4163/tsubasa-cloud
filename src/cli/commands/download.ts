@@ -10,8 +10,7 @@ import {
 import {
   downloadFileResumable,
   downloadToStdout,
-  metaMatches,
-  readPartMeta,
+  resumableBytes,
   type DownloadResultItem,
   type DownloadTask,
 } from '../lib/downloadEngine.js';
@@ -49,8 +48,17 @@ async function collectFolderFiles(
   return results;
 }
 
-export async function handleDownload(ctx: CliContext, args: string[]): Promise<void> {
+interface ParsedDownloadArgs {
+  useStdin: boolean;
+  verifyOnly: boolean;
+  progressIntervalOverrideMs?: number;
+  remotePaths: string[];
+  localArg?: string;
+}
+
+export function parseDownloadArgs(args: readonly string[]): ParsedDownloadArgs {
   let useStdin = false;
+  let verifyOnly = false;
   let progressIntervalOverrideMs: number | undefined;
   const positionals: string[] = [];
 
@@ -58,6 +66,10 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
     const token = args[i];
     if (token === '--stdin') {
       useStdin = true;
+      continue;
+    }
+    if (token === '--verify-only') {
+      verifyOnly = true;
       continue;
     }
     if (token === '-r' || token === '--recursive') {
@@ -86,34 +98,23 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
     positionals.push(token);
   }
 
-  const stdinLines = useStdin ? await readStdinLines() : [];
-  let remoteInputs: string[] = [];
-  let localArg: string | undefined;
-
-  if (useStdin) {
-    if (positionals.length > 1) {
-      throw new CliError('USAGE_ERROR', 'Usage: tsubasa download --stdin [local-dir]', {
-        exitCode: EXIT_CODES.USAGE,
-      });
-    }
-    remoteInputs = stdinLines;
-    localArg = positionals[0];
-  } else {
-    if (positionals.length === 0) {
-      throw new CliError('USAGE_ERROR', 'Usage: tsubasa download <remote-path> [local-path]', {
-        exitCode: EXIT_CODES.USAGE,
-      });
-    }
-    if (positionals.length === 1) {
-      remoteInputs = [positionals[0]];
-    } else if (positionals.length === 2) {
-      remoteInputs = [positionals[0]];
-      localArg = positionals[1];
-    } else {
-      remoteInputs = positionals.slice(0, -1);
-      localArg = positionals[positionals.length - 1];
-    }
+  if (useStdin && positionals.length > 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa download --stdin [local-dir]');
   }
+  if (!useStdin && positionals.length === 0) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa download <remote-path> [local-path]');
+  }
+  const localArg = useStdin || positionals.length > 1 ? positionals.pop() : undefined;
+  if (verifyOnly && localArg === '-') {
+    throw new CliError('USAGE_ERROR', '--verify-only requires a local file or directory.');
+  }
+  return { useStdin, verifyOnly, progressIntervalOverrideMs, remotePaths: positionals, localArg };
+}
+
+export async function handleDownload(ctx: CliContext, args: string[]): Promise<void> {
+  const { useStdin, verifyOnly, progressIntervalOverrideMs, remotePaths, localArg } =
+    parseDownloadArgs(args);
+  const remoteInputs = useStdin ? await readStdinLines() : remotePaths;
 
   if (remoteInputs.length === 0) {
     throw new CliError('USAGE_ERROR', 'At least one remote path is required for download.', {
@@ -179,6 +180,7 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
   const multipleSources = resolvedSources.length > 1;
   const resolvedLocalBase = localArg ? path.resolve(process.cwd(), localArg) : process.cwd();
   const localLooksLikeDir =
+    useStdin ||
     !localArg ||
     localArg.endsWith('/') ||
     localArg.endsWith('\\') ||
@@ -220,12 +222,6 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
 
   if (ctx.flags.dryRun) {
     const preview = tasks.map((t) => {
-      const partPath = `${t.destPath}.part`;
-      const meta = readPartMeta(`${t.destPath}.part.meta.json`);
-      const partSize =
-        meta && metaMatches(meta, t.file) && fs.existsSync(partPath)
-          ? fs.statSync(partPath).size
-          : 0;
       return {
         fileId: t.file.id,
         poolId: t.pool.id,
@@ -233,14 +229,15 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
         virtualPath: t.file.virtualPath,
         destPath: t.destPath,
         sizeBytes: t.file.sizeBytes,
-        resumeFromBytes: partSize > 0 && partSize <= t.file.sizeBytes ? partSize : 0,
+        resumeFromBytes: verifyOnly ? 0 : resumableBytes(t),
       };
     });
     const totalBytes = preview.reduce((sum, item) => sum + item.sizeBytes, 0);
+    const action = verifyOnly ? 'verify' : 'download';
     emitSuccess(
       ctx,
-      { dryRun: true, action: 'download', count: preview.length, totalBytes, files: preview },
-      `[dry-run] download ${preview.length} file(s) (${formatBytes(totalBytes)})`
+      { dryRun: true, action, count: preview.length, totalBytes, files: preview },
+      `[dry-run] ${action} ${preview.length} file(s) (${formatBytes(totalBytes)})`
     );
     return;
   }
@@ -251,7 +248,7 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
   );
   const downloaded: DownloadResultItem[] = [];
   for (const task of tasks) {
-    downloaded.push(await downloadFileResumable(ctx, task, progressIntervalMs));
+    downloaded.push(await downloadFileResumable(ctx, task, progressIntervalMs, verifyOnly));
   }
 
   const totalBytes = downloaded.reduce((sum, d) => sum + d.sizeBytes, 0);
@@ -260,9 +257,11 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
       ? downloaded[0]
       : { count: downloaded.length, totalBytes, files: downloaded };
 
-  emitSuccess(
-    ctx,
-    summaryPayload,
-    `Downloaded ${downloaded.length} file(s) (${formatBytes(totalBytes)}).`
-  );
+  const skipped = downloaded.filter((file) => file.skipped).length;
+  const summary = verifyOnly
+    ? `Verified ${downloaded.length} file(s) (${formatBytes(totalBytes)}).`
+    : skipped > 0
+      ? `Already present and verified ${skipped} file(s). Downloaded ${downloaded.length - skipped} file(s).`
+      : `Downloaded ${downloaded.length} file(s) (${formatBytes(totalBytes)}).`;
+  emitSuccess(ctx, summaryPayload, summary);
 }

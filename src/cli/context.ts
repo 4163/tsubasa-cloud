@@ -419,9 +419,21 @@ export function selectPoolFromList(pools: readonly PoolInfo[], selector?: string
     return bySlug;
   }
 
+  const byName = pools.filter((pool) => pool.name.toLowerCase() === lower);
+  if (byName.length === 1) {
+    return byName[0];
+  }
+  if (byName.length > 1) {
+    throw new CliError('AMBIGUOUS_POOL_SELECTOR', `Pool name '${trimmed}' matches multiple pools.`, {
+      exitCode: EXIT_CODES.USAGE,
+      details: { candidates: byName.map(({ id, name, slug }) => ({ id, name, slug })) },
+      hint: 'Pass a pool ID or slug to select one of these pools.',
+    });
+  }
+
   throw new CliError('POOL_NOT_FOUND', `Pool '${trimmed}' not found.`, {
     exitCode: EXIT_CODES.NOT_FOUND,
-    hint: 'Run `tsubasa pool list` to see available pool IDs and slugs.',
+    hint: 'Run `tsubasa pool list` to see available pool IDs, slugs, and names.',
   });
 }
 

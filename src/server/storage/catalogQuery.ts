@@ -102,6 +102,7 @@ export interface FindCatalogItem {
   name: string;
   sizeBytes: number | null;
   mimeType: string | null;
+  hash: string | null;
   accountId: string | null;
   updatedAt: number;
 }
@@ -143,6 +144,7 @@ interface FileFindRow {
   name: string;
   sizeBytes: number;
   mimeType: string;
+  hash: string | null;
   accountId: string;
   updatedAt: number;
 }
@@ -548,13 +550,13 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
     // the entire pool via files_pool_trashed_path_idx to avoid a small sort.
     fileStmt = sqlite.prepare<unknown[], FileFindRow>(
       targetFolderId !== null
-        ? `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
+        ? `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, hash, account_id as accountId, updated_at as updatedAt
            FROM files
            WHERE folder_id = ? AND +pool_id = ? AND is_trashed = 0
              ${accountId ? 'AND account_id = ?' : ''}
              ${afterPath ? 'AND virtual_path > ?' : ''}
            ORDER BY virtual_path ASC${limitClause}`
-        : `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
+        : `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, hash, account_id as accountId, updated_at as updatedAt
            FROM files
            WHERE pool_id = ? AND is_trashed = 0 AND folder_id IS NULL
              ${accountId ? 'AND account_id = ?' : ''}
@@ -592,7 +594,7 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
     }
 
     fileStmt = sqlite.prepare<unknown[], FileFindRow>(
-      `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
+      `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, hash, account_id as accountId, updated_at as updatedAt
        FROM files
        WHERE pool_id = ? AND is_trashed = 0 ${accountId ? 'AND account_id = ?' : ''} AND virtual_path ${cmp} ? AND virtual_path < ?
        ORDER BY virtual_path ASC${limitClause}`
@@ -616,7 +618,7 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
     }
 
     fileStmt = sqlite.prepare<unknown[], FileFindRow>(
-      `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, account_id as accountId, updated_at as updatedAt
+      `SELECT id, pool_id as poolId, virtual_path as virtualPath, name, size_bytes as sizeBytes, mime_type as mimeType, hash, account_id as accountId, updated_at as updatedAt
        FROM files
        WHERE pool_id = ? AND is_trashed = 0 ${accountId ? 'AND account_id = ?' : ''} ${afterPath ? 'AND virtual_path > ?' : ''}
        ORDER BY virtual_path ASC${limitClause}`
@@ -645,6 +647,7 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
           name: f.name,
           sizeBytes: null,
           mimeType: null,
+          hash: null,
           accountId: null,
           updatedAt: f.updatedAt,
         });
@@ -666,6 +669,7 @@ export function findCatalogItems(options: FindCatalogOptions): FindCatalogResult
         name: f.name,
         sizeBytes: f.sizeBytes,
         mimeType: f.mimeType,
+        hash: f.hash,
         accountId: f.accountId,
         updatedAt: f.updatedAt,
       });

@@ -690,6 +690,104 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.equal(remoteCheck.errorEnvelope?.error.code, 'POOL_NOT_FOUND');
   });
 
+  it('resolves pool display names safely and labels checksums across browse formats', async () => {
+    env.sqlite.prepare(
+      `INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
+       VALUES (2, 'Archive Pool', 'archive-two', 2, 'Archive_Two', 0),
+              (3, 'ARCHIVE POOL', 'archive-three', 3, 'Archive_Three', 0),
+              (4, 'archive-two', 'archive-four', 4, 'Archive_Four', 0),
+              (5, '2', 'archive-five', 5, 'Archive_Five', 0)`
+    ).run();
+    const acc = seedAccount('acc_checksums', 'checksum@example.com', 2);
+    env.sqlite.prepare(
+      `INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+       VALUES ('checksum-folder', 2, '/Docs', 'Docs', NULL)`
+    ).run();
+    const checksums = [
+      { name: 'md5.bin', hash: 'a'.repeat(32), hashAlgorithm: 'md5' },
+      { name: 'sha.bin', hash: 'b'.repeat(64), hashAlgorithm: 'sha256' },
+      { name: 'unknown.bin', hash: 'unrecognized', hashAlgorithm: null },
+      { name: 'missing.bin', hash: null, hashAlgorithm: null },
+    ];
+    const insertFile = env.sqlite.prepare(
+      `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, hash, account_id, drive_file_id, is_trashed)
+       VALUES (?, 2, ?, ?, 10, 'application/octet-stream', ?, ?, ?, 0)`
+    );
+    for (const item of checksums) {
+      insertFile.run(item.name, `/${item.name}`, item.name, item.hash, acc.accountId, `drive-${item.name}`);
+    }
+    env.sqlite.prepare(
+      `INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
+       VALUES ('checksum-download', ?, 'download', 1234, ?)`
+    ).run(acc.accountId, Date.now());
+    const server = await env.startServer();
+    const run = (args: string[], options: { stdin?: string; env?: Record<string, string> } = {}) =>
+      runCli(['--server', server.url, ...args], { homeDir: env.homeDir, mode: 'tsx', ...options });
+    try {
+      const ambiguous = assertJsonCliContract<never>(
+        await run(['--pool', 'archive pool', 'find', '--json']), { expectExitCode: 2 }
+      );
+      assert.equal(ambiguous.errorEnvelope?.error.code, 'AMBIGUOUS_POOL_SELECTOR');
+      assert.deepEqual(ambiguous.errorEnvelope?.error.details, {
+        candidates: [
+          { id: 2, name: 'Archive Pool', slug: 'archive-two' },
+          { id: 3, name: 'ARCHIVE POOL', slug: 'archive-three' },
+        ],
+      });
+      env.sqlite.prepare("UPDATE pools SET name = 'Cold Archive' WHERE id = 3").run();
+      for (const selector of ['2', 'ARCHIVE-TWO', 'aRcHiVe PoOl']) {
+        const found = assertJsonCliContract<{ poolId: number; items: Array<{
+          name: string; hash: string | null; hashAlgorithm: string | null;
+        }> }>(await run(['--pool', selector, 'find', '--json']), { expectExitCode: 0 });
+        assert.equal(found.stdoutJson?.poolId, 2);
+        for (const expected of checksums) {
+          const item: { hash: string | null; hashAlgorithm: string | null } | undefined =
+            found.stdoutJson?.items.find((candidate) => candidate.name === expected.name);
+          assert.ok(item);
+          assert.equal(item.hash, expected.hash);
+          assert.equal(item.hashAlgorithm, expected.hashAlgorithm);
+        }
+        const folder = found.stdoutJson?.items.find((item) => item.name === 'Docs');
+        assert.ok(folder);
+        assert.equal(folder.hash, null);
+        assert.equal(folder.hashAlgorithm, null);
+      }
+      const fromEnv = assertJsonCliContract<{ poolId: number }>(
+        await run(['find', '--json'], { env: { TSUBASA_POOL: 'Archive Pool' } }), { expectExitCode: 0 }
+      );
+      assert.equal(fromEnv.stdoutJson?.poolId, 2);
+      for (const command of ['find', 'ls']) {
+        const result = await run(['--pool', 'Archive Pool', command, '--format', 'jsonl']);
+        assert.equal(result.exitCode, 0, result.stderr);
+        const items = parseNdjsonLines(result.stdout) as Array<{ name: string; hashAlgorithm: string | null }>;
+        assert.equal(items.find((item) => item.name === 'md5.bin')?.hashAlgorithm, 'md5');
+        assert.equal(items.find((item) => item.name === 'sha.bin')?.hashAlgorithm, 'sha256');
+      }
+      const stat = assertJsonCliContract<{ item: { hash: string; hashAlgorithm: string } }>(
+        await run(['stat', 'archive-two:/md5.bin', '--json']), { expectExitCode: 0 }
+      );
+      assert.equal(stat.stdoutJson?.item.hash, 'a'.repeat(32));
+      assert.equal(stat.stdoutJson?.item.hashAlgorithm, 'md5');
+      const humanStat = await run(['stat', 'archive-two:/sha.bin']);
+      assert.equal(humanStat.exitCode, 0, humanStat.stderr);
+      assert.match(humanStat.stdout, /Hash:.*\(sha256\)/);
+      const account = await run(['account', 'show', acc.accountId]);
+      assert.equal(account.exitCode, 0, account.stderr);
+      assert.match(account.stdout, /24h Downloaded:\s+1\.2 KiB/);
+      const destination = path.join(allocTempDir('tsubasa-batch-preview-'), 'new-directory');
+      const batch = assertJsonCliContract<{ files: Array<{ destPath: string }> }>(
+        await run(['--pool', 'Archive Pool', 'download', '--stdin', destination, '--dry-run', '--json'],
+          { stdin: '/md5.bin\n/sha.bin\n' }), { expectExitCode: 0 }
+      );
+      assert.deepEqual(batch.stdoutJson?.files.map((file) => file.destPath), [
+        path.join(destination, 'md5.bin'), path.join(destination, 'sha.bin'),
+      ]);
+      assert.equal(fs.existsSync(destination), false);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('CLI_HELP_SCHEMA.commands has exact 1:1 parity with COMMAND_HANDLERS and valid --help --json output', async () => {
     const handlerNames = extractCommandHandlerKeysFromCliIndex().sort();
     const schemaNames = CLI_HELP_SCHEMA.commands.map((c) => c.name).sort();

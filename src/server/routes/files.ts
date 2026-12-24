@@ -13,6 +13,7 @@ import {
   isSharePoolId,
   executeVerifiedSmallUpload,
   UploadIntegrityError,
+  AccountAuthUnavailableError,
 } from '../drive/index.js';
 import {
   findActiveFileDownloadCandidate,
@@ -247,6 +248,14 @@ const router = new Hono()
         headers,
       });
     } catch (err) {
+      if (err instanceof AccountAuthUnavailableError) {
+        return c.json({
+          error: err.message,
+          code: err.code,
+          hint: err.hint,
+          details: { accountId: err.accountId, reason: 'auth_client_unavailable' },
+        }, err.status);
+      }
       if (err instanceof ItemNotFoundError) {
         return c.json({ error: err.message, code: 'NOT_FOUND' }, 404);
       }

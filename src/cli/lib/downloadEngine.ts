@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { CliContext, PoolInfo } from '../context.js';
 import { detectHashAlgorithm } from './chunks.js';
 import { CliError, EXIT_CODES, throwHttpError } from './errors.js';
@@ -13,7 +14,7 @@ import {
 import type { StatFileItem } from './remoteFiles.js';
 import { writeChunkToStream } from './streamWrite.js';
 
-export interface PartSidecarMeta {
+interface PartSidecarMeta {
   fileId: string;
   driveFileId: string;
   sizeBytes: number;
@@ -36,10 +37,45 @@ export interface DownloadResultItem {
   sizeBytes: number;
   hash: string | null;
   hashVerified: boolean;
+  hashAlgorithm: ReturnType<typeof detectHashAlgorithm>;
+  skipped: boolean;
   resumedFromBytes: number;
 }
 
-export function readPartMeta(metaPath: string): PartSidecarMeta | null {
+class HashMismatchError extends CliError {}
+class InterruptedDownload extends CliError {}
+
+const RETRY_DELAYS_MS = [250, 500];
+const INTERRUPTED_BODY_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
+
+function downloadResult(
+  { pool, file, destPath }: DownloadTask,
+  hashVerified: boolean,
+  resumedFromBytes: number,
+  skipped = false
+): DownloadResultItem {
+  return {
+    fileId: file.id,
+    poolId: pool.id,
+    poolSlug: pool.slug,
+    virtualPath: file.virtualPath,
+    destPath,
+    sizeBytes: file.sizeBytes,
+    hash: file.hash,
+    hashAlgorithm: detectHashAlgorithm(file.hash),
+    hashVerified,
+    skipped,
+    resumedFromBytes,
+  };
+}
+
+function readPartMeta(metaPath: string): PartSidecarMeta | null {
   if (!fs.existsSync(metaPath)) {
     return null;
   }
@@ -66,7 +102,7 @@ export function readPartMeta(metaPath: string): PartSidecarMeta | null {
   }
 }
 
-export function metaMatches(meta: PartSidecarMeta, file: StatFileItem): boolean {
+function metaMatches(meta: PartSidecarMeta, file: StatFileItem): boolean {
   return (
     meta.fileId === file.id &&
     meta.driveFileId === file.driveFileId &&
@@ -74,6 +110,13 @@ export function metaMatches(meta: PartSidecarMeta, file: StatFileItem): boolean 
     meta.hash === (file.hash ?? null) &&
     meta.poolId === file.poolId
   );
+}
+
+export function resumableBytes({ file, destPath }: DownloadTask): number {
+  const meta = readPartMeta(`${destPath}.part.meta.json`);
+  if (!meta || !metaMatches(meta, file)) return 0;
+  const part = fs.statSync(`${destPath}.part`, { throwIfNoEntry: false });
+  return part?.isFile() && part.size <= file.sizeBytes ? part.size : 0;
 }
 
 async function computeFileHash(
@@ -134,6 +177,7 @@ function emitProgress(
     currentBytes: number;
     totalBytes: number;
     speedBytesPerSec: number;
+    ts: number;
     done?: boolean;
   }
 ): void {
@@ -144,6 +188,7 @@ function emitProgress(
     ctx.stderr.write(
       formatStderrEvent({
         event: opts.done ? 'download_complete' : 'download_progress',
+        ts: opts.ts,
         fileId: opts.fileId,
         virtualPath: opts.virtualPath,
         destPath: opts.destPath,
@@ -303,6 +348,28 @@ function emitVerifyComplete(
   }
 }
 
+async function readDownloadChunk(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  file: StatFileItem
+) {
+  try {
+    return await reader.read();
+  } catch (err) {
+    if (!(err instanceof Error) || err.name === 'AbortError' || err instanceof CliError) throw err;
+    const cause = err.cause instanceof Error ? err.cause : err;
+    const code = 'code' in cause ? cause.code : undefined;
+    if (code ? !INTERRUPTED_BODY_CODES.has(String(code)) : err.message !== 'terminated') throw err;
+    throw new InterruptedDownload(
+      'UPSTREAM_ERROR',
+      `Connection lost while downloading '${file.virtualPath}'.`,
+      {
+        cause: err,
+        hint: 'Run the download again. Use a local destination to resume interrupted transfers.',
+      }
+    );
+  }
+}
+
 export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Promise<void> {
   const response = await ctx.transport.request(
     `/api/files/${encodeURIComponent(file.id)}/download?poolId=${file.poolId}`
@@ -334,7 +401,7 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
     const reader = response.body.getReader();
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await readDownloadChunk(reader, file);
         if (done) break;
         if (value && value.byteLength > 0) {
           actualBytes += value.byteLength;
@@ -342,6 +409,9 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
           await writeChunkToStream(ctx.stdout, value);
         }
       }
+    } catch (err) {
+      await reader.cancel().catch(() => {});
+      throw err;
     } finally {
       reader.releaseLock();
     }
@@ -371,7 +441,7 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
   }
 }
 
-async function verifyCompletedPart(
+async function verifyLocalFile(
   ctx: CliContext,
   destPath: string,
   partPath: string,
@@ -384,7 +454,7 @@ async function verifyCompletedPart(
   if (actualSize !== expectedSize) {
     throw new CliError(
       'RUNTIME_ERROR',
-      `Downloaded size mismatch for '${file.virtualPath}': expected ${expectedSize} bytes, got ${actualSize} bytes.`,
+      `Size mismatch for '${partPath}': expected ${expectedSize} bytes, got ${actualSize} bytes.`,
       { exitCode: EXIT_CODES.RUNTIME }
     );
   }
@@ -466,10 +536,10 @@ async function verifyCompletedPart(
         }
       : undefined
   );
-  if (actualHash !== expectedHash.toLowerCase()) {
-    throw new CliError(
+  if (actualHash !== expectedHash.trim().toLowerCase()) {
+    throw new HashMismatchError(
       'RUNTIME_ERROR',
-      `Hash mismatch for '${file.virtualPath}': expected ${expectedHash}, got ${actualHash}.`,
+      `Hash mismatch for '${partPath}': expected ${expectedHash}, got ${actualHash}.`,
       { exitCode: EXIT_CODES.RUNTIME }
     );
   }
@@ -493,57 +563,115 @@ async function verifyCompletedPart(
   return true;
 }
 
+async function checkDestination(
+  ctx: CliContext,
+  task: DownloadTask,
+  progressIntervalMs: number,
+  verifyOnly: boolean
+): Promise<DownloadResultItem | null> {
+  const { file, destPath } = task;
+  const dest = fs.statSync(destPath, { throwIfNoEntry: false });
+  if (!dest?.isFile()) {
+    if (!verifyOnly) return null;
+    throw new CliError('FILE_NOT_FOUND', `No local file at '${destPath}'.`);
+  }
+  if (!detectHashAlgorithm(file.hash)) {
+    if (!verifyOnly) return null;
+    throw new CliError(
+      'RUNTIME_ERROR',
+      `No supported checksum for '${file.virtualPath}'. Expected MD5 or SHA-256.`
+    );
+  }
+  if (!verifyOnly && dest.size !== file.sizeBytes) return null;
+  try {
+    await verifyLocalFile(ctx, destPath, destPath, file, file.sizeBytes, file.hash, progressIntervalMs);
+  } catch (err) {
+    if (!verifyOnly && err instanceof HashMismatchError) return null;
+    throw err;
+  }
+  return downloadResult(task, true, 0, true);
+}
+
 export async function downloadFileResumable(
+  ctx: CliContext,
+  task: DownloadTask,
+  progressIntervalMs: number,
+  verifyOnly = false
+): Promise<DownloadResultItem> {
+  const existing = await checkDestination(ctx, task, progressIntervalMs, verifyOnly);
+  if (existing) return existing;
+
+  const { file, destPath } = task;
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await downloadAttempt(ctx, task, progressIntervalMs);
+    } catch (err) {
+      if (
+        !(err instanceof InterruptedDownload) &&
+        !(err instanceof CliError && err.code === 'SERVER_UNREACHABLE')
+      ) {
+        throw err;
+      }
+      const resumedFromBytes = resumableBytes(task);
+      const details = {
+        fileId: file.id,
+        virtualPath: file.virtualPath,
+        destPath,
+        partPath: `${destPath}.part`,
+        totalBytes: file.sizeBytes,
+        resumedFromBytes,
+      };
+      const delayMs = RETRY_DELAYS_MS[attempt - 1];
+      if (delayMs === undefined) {
+        throw new CliError(
+          'UPSTREAM_ERROR',
+          `Download of '${file.virtualPath}' interrupted after ${attempt} attempts.`,
+          {
+            cause: err,
+            details: { ...details, attempts: attempt },
+            hint: resumedFromBytes > 0
+              ? `Saved ${resumedFromBytes} bytes in '${details.partPath}'. Run the same command to resume.`
+              : 'No partial data was saved. Check the connection and run the same command again.',
+          }
+        );
+      }
+      if (!ctx.flags.quiet) {
+        const maxAttempts = RETRY_DELAYS_MS.length + 1;
+        ctx.stderr.write(
+          ctx.flags.json
+            ? formatStderrEvent({
+                event: 'download_retry', ...details, attempt: attempt + 1, maxAttempts, delayMs,
+              })
+            : `Retrying '${file.virtualPath}' from byte ${resumedFromBytes} in ${delayMs} ms (attempt ${attempt + 1}/${maxAttempts}).\n`
+        );
+      }
+      await delay(delayMs);
+    }
+  }
+}
+
+async function downloadAttempt(
   ctx: CliContext,
   task: DownloadTask,
   progressIntervalMs: number
 ): Promise<DownloadResultItem> {
-  const { pool, file, destPath } = task;
-  const destDir = path.dirname(destPath);
-  fs.mkdirSync(destDir, { recursive: true });
-
+  const { file, destPath } = task;
   const partPath = `${destPath}.part`;
-  const metaPath = `${destPath}.part.meta.json`;
-
-  let resumeOffset = 0;
-  const existingMeta = readPartMeta(metaPath);
-  if (existingMeta && metaMatches(existingMeta, file) && fs.existsSync(partPath)) {
-    const partSize = fs.statSync(partPath).size;
-    if (file.sizeBytes > 0 && partSize > 0 && partSize < file.sizeBytes) {
-      resumeOffset = partSize;
-    } else if (file.sizeBytes > 0 && partSize === file.sizeBytes) {
-      let alreadyValid = false;
-      try {
-        const hashVerified = await verifyCompletedPart(
-          ctx,
-          destPath,
-          partPath,
-          file,
-          file.sizeBytes,
-          file.hash ?? null,
-          progressIntervalMs
-        );
-        alreadyValid = true;
-        fs.renameSync(partPath, destPath);
-        fs.rmSync(metaPath, { force: true });
-        return {
-          fileId: file.id,
-          poolId: pool.id,
-          poolSlug: pool.slug,
-          virtualPath: file.virtualPath,
-          destPath,
-          sizeBytes: file.sizeBytes,
-          hash: file.hash ?? null,
-          hashVerified,
-          resumedFromBytes: file.sizeBytes,
-        };
-      } catch (err) {
-        if (alreadyValid) {
-          throw err;
-        }
-        fs.rmSync(partPath, { force: true });
-        resumeOffset = 0;
-      }
+  const metaPath = `${partPath}.meta.json`;
+  let resumeOffset = resumableBytes(task);
+  if (resumeOffset > 0 && resumeOffset === file.sizeBytes) {
+    try {
+      const verified = await verifyLocalFile(
+        ctx, destPath, partPath, file, file.sizeBytes, file.hash, progressIntervalMs
+      );
+      fs.renameSync(partPath, destPath);
+      fs.rmSync(metaPath, { force: true });
+      return downloadResult(task, verified, resumeOffset);
+    } catch (err) {
+      if (!(err instanceof HashMismatchError)) throw err;
+      fs.rmSync(partPath);
+      resumeOffset = 0;
     }
   }
 
@@ -554,7 +682,6 @@ export async function downloadFileResumable(
     hash: file.hash ?? null,
     poolId: file.poolId,
   };
-  fs.writeFileSync(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`, 'utf8');
 
   const headers: Record<string, string> = {};
   // Skip Range header for 0-byte files so Drive never returns HTTP 416.
@@ -573,6 +700,7 @@ export async function downloadFileResumable(
 
   const headerFileId = response.headers.get('x-tsubasa-file-id')?.trim();
   if (headerFileId && headerFileId !== file.id) {
+    await response.body?.cancel().catch(() => {});
     throw new CliError(
       'RUNTIME_ERROR',
       `Server returned file ID '${headerFileId}' when requesting '${file.id}'.`,
@@ -585,10 +713,13 @@ export async function downloadFileResumable(
     headerSizeRaw && /^\d+$/.test(headerSizeRaw) ? Number(headerSizeRaw) : file.sizeBytes;
   const expectedHash = response.headers.get('x-tsubasa-hash')?.trim() || file.hash || null;
 
-  let effectiveOffset = resumeOffset;
-  let appendMode = false;
+  if (expectedSize !== file.sizeBytes || expectedHash?.toLowerCase() !== file.hash?.trim().toLowerCase()) {
+    await response.body?.cancel().catch(() => {});
+    throw new CliError('RUNTIME_ERROR', `Download metadata changed for '${file.virtualPath}'.`);
+  }
 
-  if (resumeOffset > 0 && response.status === 206) {
+  const appendMode = response.status === 206 && resumeOffset > 0;
+  if (appendMode) {
     const contentRange = response.headers.get('content-range')?.trim() ?? '';
     const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(contentRange);
     if (!match) {
@@ -606,7 +737,7 @@ export async function downloadFileResumable(
       !Number.isSafeInteger(rangeStart) ||
       !Number.isSafeInteger(rangeEnd) ||
       rangeStart !== resumeOffset ||
-      rangeEnd < rangeStart ||
+      rangeEnd !== expectedSize - 1 ||
       (rangeTotal !== null && rangeTotal !== expectedSize)
     ) {
       await response.body?.cancel().catch(() => {});
@@ -616,14 +747,7 @@ export async function downloadFileResumable(
         { exitCode: EXIT_CODES.RUNTIME }
       );
     }
-    appendMode = true;
-  } else if (resumeOffset > 0 && response.status === 200) {
-    if (fs.existsSync(partPath)) {
-      fs.truncateSync(partPath, 0);
-    }
-    effectiveOffset = 0;
-    appendMode = false;
-  } else if (resumeOffset > 0) {
+  } else if (response.status !== 200) {
     await response.body?.cancel().catch(() => {});
     throw new CliError(
       'RUNTIME_ERROR',
@@ -632,6 +756,7 @@ export async function downloadFileResumable(
     );
   }
 
+  const effectiveOffset = appendMode ? resumeOffset : 0;
   let currentBytes = effectiveOffset;
   const startedAt = Date.now();
   let lastProgressAt = startedAt;
@@ -645,107 +770,48 @@ export async function downloadFileResumable(
     resumedFromBytes: effectiveOffset,
   });
 
-  const writeStream = fs.createWriteStream(partPath, {
-    flags: appendMode ? 'a' : 'w',
-  });
-  let streamError: Error | null = null;
-  writeStream.on('error', (err) => {
-    streamError ??= err;
-  });
-
+  const reader = response.body?.getReader();
   try {
-    if (response.body) {
-      const reader = response.body.getReader();
-      try {
-        while (true) {
-          if (streamError) {
-            throw streamError;
-          }
-          const { done, value } = await reader.read();
-          if (streamError) {
-            throw streamError;
-          }
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            await writeChunkToStream(writeStream, value);
-            if (streamError) {
-              throw streamError;
-            }
-            currentBytes += value.byteLength;
-            if (progressIntervalMs > 0) {
-              const now = Date.now();
-              if (now - lastProgressAt >= progressIntervalMs) {
-                const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-                const speed = (currentBytes - effectiveOffset) / elapsedSec;
-                emitProgress(ctx, {
-                  fileId: file.id,
-                  virtualPath: file.virtualPath,
-                  destPath,
-                  partPath,
-                  label: file.name,
-                  currentBytes,
-                  totalBytes: expectedSize,
-                  speedBytesPerSec: speed,
-                });
-                lastProgressAt = now;
-              }
-            }
-          }
-        }
-      } finally {
-        reader.releaseLock();
+    const output = await fs.promises.open(partPath, appendMode ? 'a' : 'w');
+    try {
+      fs.writeFileSync(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`, 'utf8');
+      let lastProgressBytes = currentBytes;
+      while (reader) {
+        const { done, value } = await readDownloadChunk(reader, file);
+        if (done) break;
+        if (value.byteLength === 0) continue;
+        await output.writeFile(value);
+        currentBytes += value.byteLength;
+        if (progressIntervalMs === 0) continue;
+        const now = Date.now();
+        const intervalMs = now - lastProgressAt;
+        if (intervalMs < progressIntervalMs) continue;
+        emitProgress(ctx, {
+          fileId: file.id,
+          virtualPath: file.virtualPath,
+          destPath,
+          partPath,
+          label: file.name,
+          currentBytes,
+          totalBytes: expectedSize,
+          speedBytesPerSec: (currentBytes - lastProgressBytes) * 1000 / intervalMs,
+          ts: now,
+        });
+        lastProgressAt = now;
+        lastProgressBytes = currentBytes;
       }
+    } finally {
+      await output.close();
     }
-
-    if (streamError) {
-      throw streamError;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const cleanup = () => {
-        writeStream.off('error', onError);
-        writeStream.off('finish', onFinish);
-        writeStream.off('close', onClose);
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      const onFinish = () => {
-        if (streamError) {
-          cleanup();
-          reject(streamError);
-        }
-      };
-      const onClose = () => {
-        cleanup();
-        if (streamError) {
-          reject(streamError);
-          return;
-        }
-        if (!writeStream.writableFinished) {
-          reject(new Error(`Write stream for '${partPath}' closed before finishing.`));
-          return;
-        }
-        resolve();
-      };
-
-      if (writeStream.closed || writeStream.destroyed) {
-        onClose();
-        return;
-      }
-
-      writeStream.once('error', onError);
-      writeStream.once('finish', onFinish);
-      writeStream.once('close', onClose);
-      writeStream.end();
-    });
   } catch (err) {
-    writeStream.destroy();
+    await reader?.cancel().catch(() => {});
     throw err;
+  } finally {
+    reader?.releaseLock();
   }
 
-  const totalElapsedSec = Math.max(0.001, (Date.now() - startedAt) / 1000);
+  const completedAt = Date.now();
+  const totalElapsedSec = Math.max(0.001, (completedAt - startedAt) / 1000);
   emitProgress(ctx, {
     fileId: file.id,
     virtualPath: file.virtualPath,
@@ -755,31 +821,14 @@ export async function downloadFileResumable(
     currentBytes,
     totalBytes: expectedSize,
     speedBytesPerSec: (currentBytes - effectiveOffset) / totalElapsedSec,
+    ts: completedAt,
     done: true,
   });
 
-  const hashVerified = await verifyCompletedPart(
-    ctx,
-    destPath,
-    partPath,
-    file,
-    expectedSize,
-    expectedHash,
-    progressIntervalMs
+  const hashVerified = await verifyLocalFile(
+    ctx, destPath, partPath, file, expectedSize, expectedHash, progressIntervalMs
   );
-
   fs.renameSync(partPath, destPath);
   fs.rmSync(metaPath, { force: true });
-
-  return {
-    fileId: file.id,
-    poolId: pool.id,
-    poolSlug: pool.slug,
-    virtualPath: file.virtualPath,
-    destPath,
-    sizeBytes: expectedSize,
-    hash: expectedHash,
-    hashVerified,
-    resumedFromBytes: effectiveOffset,
-  };
+  return downloadResult(task, hashVerified, effectiveOffset);
 }

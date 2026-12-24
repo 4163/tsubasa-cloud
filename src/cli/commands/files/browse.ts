@@ -9,6 +9,7 @@ import {
   type CliContext,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
+import { detectHashAlgorithm } from '../../lib/chunks.js';
 import { formatAccountCell, formatBytes, renderTable } from '../../lib/format.js';
 import {
   statOptional,
@@ -16,6 +17,10 @@ import {
   type FindResponse,
 } from '../../lib/remoteFiles.js';
 import { parseRemoteSelector } from '../../lib/selectors.js';
+
+function withHashAlgorithm<T extends { hash: string | null }>(item: T) {
+  return { ...item, hashAlgorithm: detectHashAlgorithm(item.hash) };
+}
 
 export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
   let recursive = false;
@@ -114,6 +119,7 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
           name: itemStat.item.name,
           sizeBytes: itemStat.item.sizeBytes,
           mimeType: itemStat.item.mimeType,
+          hash: itemStat.item.hash,
           accountId: itemStat.item.accountId,
           updatedAt: itemStat.item.updatedAt,
         },
@@ -121,8 +127,9 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
     }
   }
 
+  const labeledItems = items.map(withHashAlgorithm);
   if (format === 'jsonl') {
-    emitJsonl(ctx, items);
+    emitJsonl(ctx, labeledItems);
     return;
   }
 
@@ -131,7 +138,7 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
     poolSlug: pool.slug,
     path: virtualPath,
     recursive,
-    items,
+    items: labeledItems,
     nextCursor: res.nextCursor,
     hasMore: res.hasMore,
   };
@@ -194,7 +201,9 @@ export async function handleStat(ctx: CliContext, args: string[]): Promise<void>
     kind: statRes.kind,
     poolId: pool.id,
     poolSlug: pool.slug,
-    item: statRes.item,
+    item: statRes.kind === 'file'
+      ? withHashAlgorithm(statRes.item)
+      : statRes.item,
   };
 
   let lines: string[];
@@ -208,7 +217,7 @@ export async function handleStat(ctx: CliContext, args: string[]): Promise<void>
       `ID:          ${f.id}`,
       `Size:        ${formatBytes(f.sizeBytes)} (${f.sizeBytes} bytes)`,
       `MIME Type:   ${f.mimeType}`,
-      `Hash:        ${f.hash ?? '-'}`,
+      `Hash:        ${f.hash ?? '-'}${f.hash ? ` (${detectHashAlgorithm(f.hash) ?? 'unknown algorithm'})` : ''}`,
       `Account:     ${formatAccountCell(f.accountId, ctx.flags.showEmails)}`,
       `Drive ID:    ${f.driveFileId}`,
       `Created:     ${formatTimestamp(f.createdAt)}`,
@@ -368,7 +377,7 @@ export async function handleFind(ctx: CliContext, args: string[]): Promise<void>
   if (cursor) params.set('afterPath', cursor);
 
   const res = await ctx.transport.requestJson<FindResponse>(`/api/items/find?${params.toString()}`);
-  const items = res.items ?? [];
+  const items = (res.items ?? []).map(withHashAlgorithm);
 
   if (format === 'jsonl') {
     emitJsonl(ctx, items);

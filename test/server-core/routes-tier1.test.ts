@@ -130,6 +130,49 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   }
 
   describe('virtual path normalization and glob search', () => {
+    it('returns stored hashes for every catalog listing path and null for folders', async () => {
+      seedAccount('hash-account', 'hash@example.com');
+      const folderId = seedFolder(1, '/docs');
+      const hash = 'd41d8cd98f00b204e9800998ecf8427e';
+      seedFile({ id: 'hash-root', virtualPath: '/root.txt', accountId: 'hash-account', hash });
+      seedFile({ id: 'hash-nested', virtualPath: '/docs/nested.txt', accountId: 'hash-account', folderId, hash });
+      seedFile({ id: 'hash-missing', virtualPath: '/docs/no-hash.txt', accountId: 'hash-account', folderId });
+      const app = env.createApp({ enableHttpLogger: false });
+
+      for (const query of [
+        'path=/&recursive=false',
+        'path=/docs&recursive=false',
+        'path=/&recursive=true',
+        'path=/docs&recursive=true',
+        'path=/&recursive=true&accountId=hash-account',
+      ]) {
+        const response = await app.request(`/api/items/find?${query}`);
+        assert.equal(response.status, 200);
+        const body = await response.json() as {
+          items: Array<{ kind: string; id: string; hash: string | null }>;
+        };
+        assert.ok(body.items.length > 0, query);
+        for (const item of body.items) {
+          assert.equal(item.hash, item.kind === 'folder' || item.id === 'hash-missing' ? null : hash, query);
+        }
+      }
+    });
+
+    it('classifies an unavailable download auth client without requesting Drive media', async () => {
+      seedAccount('unavailable@example.com', 'unavailable@example.com');
+      seedFile({ id: 'auth-missing', virtualPath: '/auth-missing.txt', accountId: 'unavailable@example.com' });
+      const app = env.createApp({ enableHttpLogger: false });
+      const response = await app.request('/api/files/auth-missing/download?poolId=1');
+      assert.equal(response.status, 401);
+      assert.deepEqual(await response.json(), {
+        error: 'Account unavailable@example.com is unavailable for Google Drive authentication.',
+        code: 'AUTH_ERROR',
+        hint: "Run 'tsubasa auth check <account>' to inspect local credentials and authorization.",
+        details: { accountId: 'unavailable@example.com', reason: 'auth_client_unavailable' },
+      });
+      assert.equal(fakeDrive.getRequests().length, 0);
+    });
+
     it('normalizes trailing slashes, backslashes, repeated slashes, dot segments, and traversal across dir, stat, find, folders, export, and zero-byte download', async () => {
       seedAccount('acc-1', 'alpha@example.com');
       const docsId = seedFolder(1, '/docs', null);

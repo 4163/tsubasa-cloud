@@ -11,6 +11,13 @@ npm run build:cli && npm link          # Compile dist/cli/index.js and install t
 tsubasa <command>
 ```
 
+In PowerShell, use `npm.cmd` or quote the npm argument separator so `npm.ps1` forwards flags before the command.
+
+```powershell
+"/file-a.bin", "/file-b.bin" | npm.cmd run --silent tsubasa -- --pool "Archive Pool" download --stdin 'E:\Downloads' --json
+npm run --silent tsubasa '--' --pool "Archive Pool" find --json
+```
+
 ## Commands
 
 | Group | Subcommands / verbs |
@@ -33,10 +40,11 @@ tsubasa <command>
 
 ## Global flags and selectors
 
-Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--no-wait-outbox`, `--pool <id|slug>`, `--server <url>`, `--local`, `--home <dir>`, `--help`/`-h`.
+Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--no-wait-outbox`, `--pool <id|slug|name>`, `--server <url>`, `--local`, `--home <dir>`, `--help`/`-h`.
 
-- **Remote paths.** Pass `--pool <id|slug>` or `<slug>:/path`. The prefix form requires 2+ characters so Windows drive letters (`C:\data\file.bin`) never match.
+- **Remote paths.** Pass `--pool <id|slug|name>` or `<slug>:/path`. The prefix form requires 2+ characters so Windows drive letters (`C:\data\file.bin`) never match. Display names with spaces use `--pool`.
 - **Pool resolution.** `<slug>:/path` or `--pool`, then `TSUBASA_POOL`, then the first standard pool (`sort_order ASC, id ASC`).
+- **Pool names.** Selectors match an ID first, then a case-insensitive slug, then a unique exact case-insensitive display name. Duplicate names exit `2` with candidate IDs and slugs.
 - **Account resolution.** `accountRef` (`acc_<8-hex>`), then exact `id` or `email`, then a unique case-insensitive email prefix. Ambiguous prefixes exit `2` with matching candidates.
 
 ## Automation and agent contract
@@ -61,13 +69,17 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 - **Account evacuation.** `account evacuate <account>` moves all files off an account and disables it by default. Pass `--to <account>` to target one active account in the same pool, `--keep-enabled` to keep the source enabled, or `--dry-run` to preview receiving headroom.
 - **Job inspection and retry.** `job status <job-id>` prints per-target account totals, failed items, and paginated rows via `--limit`, `--offset`, `--status`, `--failed`, and `--follow`. Run `job resume <job-id>` to retry failed or paused items.
 - **Account-scoped search.** `find --account <selector>` returns only files stored on that account and selects its pool automatically when `--pool` and `<slug>:/path` are omitted.
-- **Audits.** `audit --pool <id|slug>` isolates both `--local` and `--remote` checks to that pool. `--local` after `audit` selects local SQLite audit mode and works with `--server`; `--local` before `audit` (`tsubasa --local audit ...`) forces standalone transport.
+- **Checksums.** `stat` file metadata and `find`/`ls` JSON or JSONL items include `hash` and `hashAlgorithm`, labeled `md5`, `sha256`, or `null` when absent or unsupported.
+- **Account transfer stats.** `account show` includes 24-hour downloaded bytes. Quota counts and reset timestamps describe uploads. Direct CLI downloads do not create persisted jobs.
+- **Audits.** `audit --pool <id|slug|name>` isolates both `--local` and `--remote` checks to that pool. `--local` after `audit` selects local SQLite audit mode and works with `--server`; `--local` before `audit` (`tsubasa --local audit ...`) forces standalone transport.
 
 ## Transfers and external import
 
 - **Uploads.** Files `<= 5 MiB` use single-shot `POST /api/files/upload`. Larger files use resumable chunks (default `8 MiB`, `--chunk-size` in `256 KiB` multiples, `chunkSize * concurrency <= 32 MiB`) with MD5 verification. On `UPLOAD_SESSION_EXPIRED`, `JOB_NOT_ACTIVE`, or `SERVER_UNREACHABLE`, chunked uploads probe `GET /api/transfers/:jobId/probe` to sync the Drive offset or restart an expired `404`/`410` session from byte `0`, re-hashing the local prefix when the offset rewinds. If the local file changes size or `mtimeMs`, or shrinks mid-upload, the command exits `4` with `LOCAL_FILE_CHANGED`. Resume interrupted local upload jobs in the foreground via `job resume <job-id>`; `--detach` exits `2`. Single files can stream from stdin (`-`) with exact `--size <bytes>`, cannot be resumed, and cancel their job on mid-stream failure.
-- **Downloads.** Omitting `[local-path]` writes `./<filename>` or `./<folder-name>/`; an existing directory or trailing slash writes `<dir>/<filename>`. Transfers write `<dest>.part` and `<dest>.part.meta.json`, resume matching `.part` files via HTTP `Range` (skipped for 0-byte files), verify byte count and MD5/SHA-256, and atomically rename to `<dest>`, overwriting existing files. On resume, `HTTP 206` validates `Content-Range` start, end, and total before appending, `HTTP 200` truncates and restarts from byte `0`, and Tsubasa deletes and re-downloads a corrupt full-sized `.part`. Single files can stream to stdout (`-`) with byte-count and hash verification.
-- **Transfer progress.** `--progress-interval <ms|s>` tunes `download` and `upload` ticks (default `1000ms` with `--json`, `150ms` on TTY; `0` disables intermediate ticks). With `--json`, `download` emits NDJSON `download_*` and `verify_*` events on stderr with `destPath` and `partPath`.
+- **Downloads.** Omitting `[local-path]` writes `./<filename>` or `./<folder-name>/`. An existing directory, trailing slash, or `--stdin [local-dir]` writes into that directory. A full-sized destination with a matching MD5/SHA-256 skips the transfer. Other downloads write `<dest>.part` and `<dest>.part.meta.json`, resume matching partial files via HTTP `Range` (skipped for 0-byte files), verify size and hash, and atomically replace `<dest>`. `HTTP 206` validates `Content-Range` before appending. `HTTP 200` restarts from byte `0`. Corrupt full-sized partial files are re-downloaded.
+- **Download retries.** Transient network or stream drops retry twice after `250ms` and `500ms`, resuming settled partial bytes. Exhaustion exits `5` with `UPSTREAM_ERROR`, preserved partial-file details, and a rerun hint. Single files can stream to stdout (`-`) with size and hash verification. Stdout never retries.
+- **Local verification.** `download <remote-path> [local-path] --verify-only` checks existing local files without requesting media or writing directories or sidecars. It requires a supported indexed checksum. Missing local files exit `6`. Missing or unsupported checksums and size or hash mismatches exit `1`.
+- **Transfer progress.** `--progress-interval <ms|s>` tunes `download` and `upload` ticks (default `1000ms` with `--json`, `150ms` on TTY; `0` disables intermediate ticks). Download `speedBytesPerSec` measures the latest emitted interval. `download_complete` reports the final attempt average. JSON downloads emit NDJSON `download_*` and `verify_*` events on stderr with `destPath` and `partPath`. `download_retry` includes attempt, delay, and resume offset. Results include `skipped` and `hashAlgorithm`.
 - **External Drive import (`tsubasa import drive`).** Imports external Google Drive trees with `--source-auth <cred.json>` and caches source OAuth tokens in `data/source-tokens/` outside `.oauths/`. Default `--mode copy` uses temporary folder-level reader shares; `--mode stream` streams under 50 MB RAM with `drive.readonly` scope.
 
 ## Transport and locking
@@ -75,6 +87,7 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 - **Auto-discovery.** Probes `GET /api/health` (250 ms timeout) on the port recorded in `data/tsubasa.writer.lock` and on `http://127.0.0.1:${PORT:-28300}` (`PORT` checked first when set). Routes over HTTP when `service === "tsubasa-backend"` and `dbFingerprint` matches the local DB path hash, including Electron servers on ephemeral ports.
 - **Explicit server (`--server <url>` or `TSUBASA_API_URL`).** Probes with a 2 s timeout, skips `dbFingerprint`, and exits `5` if unreachable without local fallback. Cannot be combined with `--local` (exits `2`).
 - **Standalone (`--local`).** Skips HTTP probing and runs in-process against SQLite and Drive. For `audit`, place `--local` before the command (`tsubasa --local audit`).
+- **Download locking.** Standalone downloads take the writer lock because they record transferred bytes. `--verify-only` and `--dry-run` remain read-only.
 - **Home override (`--home <dir>` or `TSUBASA_HOME`).** Sets the root for `data/`, `.oauths/`, and `extensions/`. Defaults to the package root from `import.meta.url`, never `process.cwd()`.
 - **Write and migration locks.** Standalone writes acquire `data/tsubasa.writer.lock` atomically, re-probe `/api/health` once unless `--local` is set, and release the lock on exit, `SIGINT` (`130`), or `SIGTERM` (`143`). Standalone reads skip the lock unless SQLite `user_version` is behind the current schema version; when a migration is needed, they temporarily acquire `data/tsubasa.writer.lock` (re-probing HTTP first unless `--local` is set), run migrations, and release the lock before reading. Commands exit `4` with `WRITER_LOCK_HELD` when a live process holds the lock and no matching server answers, and reap stale locks from dead processes automatically. `db backup` runs locally via a read-only SQLite snapshot without probing HTTP or taking the writer lock, exiting `2` if combined with `--server`/`TSUBASA_API_URL` or if `<dest>` resolves to the active database.
 - **Outbox drain and warnings.** Before exiting, standalone writes drain newly queued `drive_outbox` rows for up to `30 s` unless `--no-wait-outbox` is passed. If the drain times out or leaves dead rows, stderr emits a warning unless `--quiet` is set: a warning line pointing to `tsubasa outbox list`, or an `outbox_drain_warning` NDJSON event with `timedOut`, `remaining`, `pending`, `failed`, and `dead` counts under `--json`.

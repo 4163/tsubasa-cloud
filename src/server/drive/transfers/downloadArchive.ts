@@ -466,7 +466,7 @@ async function prevalidateDownloadAccounts(entries: readonly DownloadArchiveEntr
         await getAccessToken(accountId);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        if (isAuthInvalidError(err) || message.includes('not registered in auth pool')) {
+        if (isAuthInvalidError(err)) {
           throw new DownloadAuthError(
             `Authorization expired or invalid for Drive account "${accountId}". Re-authorize it before downloading.`,
             401,

@@ -60,7 +60,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     { name: '--quiet', alias: '-q', description: 'Suppress non-essential progress and human status output.' },
     { name: '--show-emails', description: 'Display unmasked Google account email addresses in output.' },
     { name: '--no-wait-outbox', description: 'Skip draining queued Drive outbox operations before exiting standalone mode.' },
-    { name: '--pool', arg: '<id|slug>', description: 'Scope operation to a specific storage pool.' },
+    { name: '--pool', arg: '<id|slug|name>', description: 'Scope operation to a pool by ID, slug, or unique case-insensitive name.' },
     { name: '--server', arg: '<url>', description: 'Target a running Tsubasa HTTP server without local fallback.' },
     { name: '--local', description: 'Force direct local SQLite and Drive execution without probing HTTP.' },
     { name: '--home', arg: '<dir>', description: 'Override the Tsubasa home directory containing data/ and .oauths/.' },
@@ -96,6 +96,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       name: 'stat',
       usage: 'tsubasa stat <path>',
       description: 'Inspect indexed metadata for a virtual file or folder.',
+      notes: ['File metadata includes hash and hashAlgorithm (md5, sha256, or null when unavailable or unsupported).'],
     },
     {
       name: 'find',
@@ -112,6 +113,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       ],
       notes: [
         'Passing --account returns only files because folders have no owning account.',
+        'JSON and JSONL items include hash and hashAlgorithm (md5, sha256, or null when unavailable or unsupported).',
         'When --account is passed without --pool or <slug>:/path on --path, find targets that account\'s pool automatically.',
         'Passing --account with a different explicit --pool or <slug>:/path exits 2.',
       ],
@@ -130,7 +132,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       usage: 'tsubasa mv <src...> <dst>',
       description: 'Move or rename virtual files and folders within a pool or across pools.',
       flags: [
-        { name: '--to-pool', arg: '<id|slug>', description: 'Target pool for cross-pool moves.' },
+        { name: '--to-pool', arg: '<id|slug|name>', description: 'Target pool for cross-pool moves.' },
         { name: '--merge', description: 'Merge a single source folder directly into an existing destination folder instead of nesting.' },
         { name: '--conflict', arg: '<reject|skip|keep_both|overwrite>', description: 'Collision policy when moving items (default reject).' },
         { name: '--stdin', description: 'Read newline-delimited source paths from standard input.' },
@@ -185,6 +187,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       description: 'Download files or folders with client-side .part resume and hash verification.',
       flags: [
         { name: '--stdin', description: 'Read newline-delimited remote paths from standard input with an optional [local-dir].' },
+        { name: '--verify-only', description: 'Verify existing local files against indexed size and MD5/SHA-256 without downloading or writing sidecars.' },
         { name: '--progress-interval', arg: '<ms|s>', description: 'Progress tick interval in ms or s (default 1000ms with --json, 150ms on TTY; 0 disables intermediate ticks).' },
       ],
       notes: [
@@ -192,13 +195,17 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         'An existing directory, trailing / or \\, multiple sources, or --stdin [local-dir] treats the destination as a directory (default CWD), writing <dir>/<filename> or <dir>/<folder-name>/.',
         'A single non-directory [local-path] writes a file directly to that path or a folder\'s contents under <local-path>/.',
         'Folders download recursively by default (-r/--recursive is accepted as a no-op).',
-        'Writes <dest>.part and <dest>.part.meta.json, resumes matching .part files via HTTP Range, verifies byte count and MD5/SHA-256, then atomically renames to <dest> (overwriting any existing file).',
+        'A full-sized destination with a matching MD5/SHA-256 is skipped. Other downloads write <dest>.part and <dest>.part.meta.json, resume matching .part files via HTTP Range, verify size and hash, then atomically replace <dest>.',
+        'Interrupted file streams retry twice after 250ms and 500ms. Exhausted upstream failures exit 5 with preserved partial-file details and a rerun hint. Stdout streams do not retry.',
+        '--verify-only requires a supported indexed checksum and an existing local file. A missing file exits 6. Missing or unsupported checksums and size or hash mismatches exit 1. It cannot be combined with stdout (-).',
+        'download_progress speedBytesPerSec measures the latest emitted interval. download_complete reports the final attempt average. Retry events use download_retry.',
         'Use - as [local-path] to stream one file to stdout (incompatible with --json, folders, or multiple sources). With --json, stderr emits NDJSON download_* and verify_* events including destPath and partPath.',
       ],
       examples: [
         'tsubasa download archive:/Photos/cat.jpg',
         'tsubasa download archive:/Backup.rar /mnt/downloads --json --progress-interval 5s',
         'tsubasa download archive:/Docs/readme.txt -',
+        'tsubasa download archive:/Backup.rar /mnt/downloads --verify-only --json',
       ],
     },
     {
@@ -218,7 +225,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     },
     {
       name: 'audit',
-      usage: 'tsubasa audit [--local|--remote] [--pool <id|slug>]',
+      usage: 'tsubasa audit [--local|--remote] [--pool <id|slug|name>]',
       description: 'Verify local SQLite integrity, quota drift, and outbox health, or run remote Drive discrepancy scan.',
       flags: [
         { name: '--local', description: 'Run read-only local SQLite integrity and quota audit (default).' },
@@ -227,7 +234,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         { name: '--refresh', description: 'Refresh remote Drive scan cache instead of reusing cached results (--remote only).' },
       ],
       notes: [
-        'Pass --pool <id|slug> to isolate local or remote audit results to one pool.',
+        'Pass --pool <id|slug|name> to isolate local or remote audit results to one pool.',
         'Place --local before `audit` to force standalone transport without HTTP probing (for example, `tsubasa --local audit --remote`).',
       ],
     },
@@ -245,7 +252,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       description: 'Manage storage pools, slugs, display order, and over-ceiling rebalancing.',
       subcommands: [
         { name: 'list', usage: 'tsubasa pool list', description: 'List storage pools ordered by sort_order.' },
-        { name: 'show', usage: 'tsubasa pool show <id|slug>', description: 'Show pool details, headroom, and member accounts.' },
+        { name: 'show', usage: 'tsubasa pool show <id|slug|name>', description: 'Show pool details, headroom, and member accounts.' },
         {
           name: 'create',
           usage: 'tsubasa pool create <name> [--slug <slug>]',
@@ -254,11 +261,11 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         },
         {
           name: 'rename',
-          usage: 'tsubasa pool rename <id|slug> <new-name> [--slug <new-slug>]',
+          usage: 'tsubasa pool rename <id|slug|name> <new-name> [--slug <new-slug>]',
           description: 'Rename a pool while preserving its slug unless --slug is passed.',
           flags: [{ name: '--slug', arg: '<new-slug>', description: 'Explicitly update the pool slug.' }],
         },
-        { name: 'delete', usage: 'tsubasa pool delete <id|slug>', description: 'Delete an empty storage pool.', destructive: true },
+        { name: 'delete', usage: 'tsubasa pool delete <id|slug|name>', description: 'Delete an empty storage pool.', destructive: true },
         { name: 'reorder', usage: 'tsubasa pool reorder <slugs...>', description: 'Set the sort_order of all standard storage pools.' },
         {
           name: 'rebalance',
@@ -309,7 +316,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           usage: 'tsubasa account move-pool <account> --to <pool> [--evacuate]',
           description: 'Move an empty account (or evacuate first with --evacuate) to another pool.',
           flags: [
-            { name: '--to', arg: '<id|slug>', description: 'Destination storage pool.' },
+            { name: '--to', arg: '<id|slug|name>', description: 'Destination storage pool.' },
             { name: '--evacuate', description: 'Evacuate files before switching pools.' },
           ],
         },

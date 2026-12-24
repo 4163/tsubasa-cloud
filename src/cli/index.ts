@@ -28,7 +28,7 @@ import { handleDb } from './commands/db.js';
 import { runAuthCommand } from './commands/auth.js';
 import { handleExport } from './commands/export.js';
 import { handleExt } from './commands/ext.js';
-import { handleDownload } from './commands/download.js';
+import { handleDownload, parseDownloadArgs } from './commands/download.js';
 import { handleUpload, handlePlanUpload } from './commands/upload.js';
 import { handleJob } from './commands/jobs.js';
 import { handleImport, handlePlanImportDrive } from './commands/import.js';
@@ -94,11 +94,13 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
     case 'find':
     case 'audit':
     case 'dupes':
-    case 'download':
     case 'export':
     case 'plan':
     case 'db':
       return false;
+
+    case 'download':
+      return !parseDownloadArgs(subArgs).verifyOnly;
 
     case 'mkdir':
     case 'mv':

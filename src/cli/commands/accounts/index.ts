@@ -197,6 +197,7 @@ export async function handleAccountShow(ctx: CliContext, args: string[]): Promis
     `Headroom:       ${formatBytes(payload.headroomBytes)}`,
     `Tsubasa Used:   ${formatBytes(payload.tsubasaUsedBytes)}`,
     `24h Uploaded:   ${formatBytes(stats.uploadedBytes24h)} / ${formatBytes(stats.dailyUploadLimitBytes)}`,
+    `24h Downloaded: ${formatBytes(stats.downloadedBytes24h)}`,
     `24h Remaining:  ${formatBytes(stats.remainingUploadBytes24h)}`,
   ];
 

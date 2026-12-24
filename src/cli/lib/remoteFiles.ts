@@ -9,6 +9,7 @@ export interface FindItem {
   name: string;
   sizeBytes: number | null;
   mimeType: string | null;
+  hash: string | null;
   accountId: string | null;
   updatedAt: number;
 }

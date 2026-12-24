@@ -2,7 +2,7 @@ import type { drive_v3 } from 'googleapis';
 import type { OAuth2Client } from 'google-auth-library';
 import { authPool } from './auth.js';
 import { createDriveClient, getDriveEndpointBaseUrl, scaleDriveDelayMs } from './endpoint.js';
-import { formatDriveErrorMessage, isAuthInvalidError, withDriveRetry } from './errors.js';
+import { AccountAuthUnavailableError, formatDriveErrorMessage, isAuthInvalidError, withDriveRetry } from './errors.js';
 import { db } from '../../db/index.js';
 import { accounts } from '../../db/schema.js';
 import { eq } from 'drizzle-orm';
@@ -139,7 +139,7 @@ export function getDriveClient(clientOrId: string | OAuth2Client): drive_v3.Driv
 export async function getAccessToken(accountId: string): Promise<string> {
   const authClient = authPool.getClient(accountId);
   if (!authClient) {
-    throw new Error(`Account ${accountId} not registered in auth pool`);
+    throw new AccountAuthUnavailableError(accountId);
   }
   const tokenInfo = await authClient.getAccessToken();
   if (!tokenInfo.token) {

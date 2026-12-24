@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -222,6 +223,81 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       compiledCheck.stdoutJson?.pools.map((p) => ({ id: p.id, slug: p.slug })),
       tsxCheck.stdoutJson?.pools.map((p) => ({ id: p.id, slug: p.slug }))
     );
+  });
+
+  it('scans cold local download credentials, records bytes, and guards download writes while verification stays read-only', async () => {
+    const homeDir = allocTempHome('tsubasa-cli-local-download-');
+    const paths = resolveTsubasaPaths(homeDir);
+    assertJsonCliContract(await runCli(['--local', 'status', '--json'], { homeDir }), { expectExitCode: 0 });
+    fakeDrive.reset();
+    const account = fakeDrive.addAccount({ accountId: 'local-download@example.com', email: 'local-download@example.com' });
+    const payload = Buffer.from('cold local download with transfer accounting');
+    const hash = createHash('md5').update(payload).digest('hex');
+    const remote = fakeDrive.seedFile(account.email, { name: 'cold.txt', content: payload });
+    fs.mkdirSync(paths.oauthsDir, { recursive: true });
+    const credentialPath = path.join(paths.oauthsDir, `${account.email}.json`);
+    fs.writeFileSync(credentialPath, JSON.stringify({ installed: {
+      client_id: account.clientId,
+      client_secret: account.clientSecret,
+      redirect_uris: ['http://localhost:3001/api/auth/callback'],
+    } }));
+    fs.writeFileSync(path.join(paths.oauthsDir, `${account.email}.tokens.json`), JSON.stringify({
+      access_token: account.accessToken,
+      refresh_token: account.refreshToken,
+      expiry_date: Date.now() + 3_600_000,
+    }));
+    const seedDb = new Database(paths.dbPath);
+    try {
+      seedDb.prepare(`INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state)
+        VALUES (?, ?, 'Local download', 1, ?, 0, ?, 'idle')`)
+        .run(account.email, account.email, QUOTA_15GB, account.rootFolderId);
+      seedDb.prepare(`INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, hash, account_id, drive_file_id, is_trashed)
+        VALUES ('cold-download', 1, '/cold.txt', 'cold.txt', ?, 'text/plain', ?, ?, ?, 0)`)
+        .run(payload.length, hash, account.email, remote.id);
+    } finally {
+      seedDb.close();
+    }
+
+    const destPath = path.join(homeDir, 'downloads', 'cold.txt');
+    const cliOptions = { homeDir, driveEndpoint: fakeDrive.url, driveRetryScale: '0.001' };
+    const result = await runCli(['--local', 'download', '/cold.txt', destPath, '--json'], cliOptions);
+    const downloaded = assertJsonCliContract<{ hashVerified: boolean }>(result, { expectExitCode: 0 });
+    assert.equal(downloaded.stdoutJson?.hashVerified, true);
+    assert.deepEqual(fs.readFileSync(destPath), payload);
+    assert.equal(fs.existsSync(paths.writerLockPath), false);
+    assert.equal(fs.existsSync(`${destPath}.part`), false);
+    assert.equal(fs.existsSync(`${destPath}.part.meta.json`), false);
+    const statsResult = await runCli(['--local', 'account', 'show', account.email, '--json'], cliOptions);
+    const stats = assertJsonCliContract<{ transferStats: {
+      downloadedBytes24h: number; activeTransferCount24h: number; latestTransferTimestamp: number | null;
+    } }>(statsResult, { expectExitCode: 0 }).stdoutJson;
+    assert.equal(stats?.transferStats.downloadedBytes24h, payload.length);
+    assert.equal(stats?.transferStats.activeTransferCount24h, 0);
+    assert.equal(stats?.transferStats.latestTransferTimestamp, null);
+
+    fakeDrive.clearRequests();
+    const holder = await spawnExternalLockHolder(homeDir);
+    try {
+      assertJsonCliContract(await runCli(['--local', 'download', '/cold.txt', destPath, '--json'], cliOptions), { expectExitCode: 4 });
+      const verified = await runCli(['--local', 'download', '/cold.txt', destPath, '--verify-only', '--json'], cliOptions);
+      assert.equal(assertJsonCliContract<{ hashVerified: boolean }>(verified, { expectExitCode: 0 }).stdoutJson?.hashVerified, true);
+      const dryDestPath = path.join(homeDir, 'dry-run', 'cold.txt');
+      assertJsonCliContract(await runCli(['--local', 'download', '/cold.txt', dryDestPath, '--dry-run', '--json'], cliOptions), { expectExitCode: 0 });
+      assert.equal(fs.existsSync(path.dirname(dryDestPath)), false);
+      assert.equal(fakeDrive.getRequests().length, 0);
+      assert.equal(readWriterLock(paths.writerLockPath)?.pid, holder.pid);
+    } finally {
+      await holder.stop();
+    }
+
+    fs.rmSync(credentialPath);
+    const unavailable = await runCli(['--local', 'download', '/cold.txt', path.join(homeDir, 'missing-auth.txt'), '--json'], cliOptions);
+    const unavailableCheck = assertJsonCliContract(unavailable, { expectExitCode: 5 });
+    assert.equal(unavailableCheck.errorEnvelope?.error.code, 'AUTH_ERROR');
+    assert.match(unavailableCheck.errorEnvelope?.error.hint ?? '', /tsubasa auth check/);
+    assert.equal(unavailable.stderr.includes(account.email), false);
+    assert.equal(fs.existsSync(paths.writerLockPath), false);
+    assert.equal(fakeDrive.getRequests().length, 0);
   });
 
   it('S4-2: auto-discovers matching HTTP server via writer.lock dbFingerprint and falls back to --local on fingerprint mismatch', async () => {

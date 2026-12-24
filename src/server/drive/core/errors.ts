@@ -9,6 +9,17 @@ export class UploadConflictError extends Error {}
 export class SharePoolReadOnlyError extends Error {}
 export class UploadValidationError extends Error {}
 
+export class AccountAuthUnavailableError extends Error {
+  readonly code = 'AUTH_ERROR' as const;
+  readonly status = 401 as const;
+  readonly hint = "Run 'tsubasa auth check <account>' to inspect local credentials and authorization.";
+
+  constructor(readonly accountId: string) {
+    super(`Account ${accountId} is unavailable for Google Drive authentication.`);
+    this.name = 'AccountAuthUnavailableError';
+  }
+}
+
 export class UploadIntegrityError extends Error {
   readonly code = 'CHECKSUM_MISMATCH' as const;
   constructor(message: string) {

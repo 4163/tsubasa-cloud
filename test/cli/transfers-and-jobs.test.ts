@@ -772,6 +772,128 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     );
   });
 
+  it('checks the final file with --verify-only and skips only matching checksums', async () => {
+    const account = registerAccount('verify', 'verify@example.com');
+    const virtualPath = '/verify.bin';
+    const content = makePatternBuffer(32 * KIB);
+    const file = seedIndexedFile({ account, virtualPath, content });
+    const dest = path.join(workDir, 'verify.bin');
+    const verify = (target: string) => runCliHttp(['download', virtualPath, target, '--verify-only', '--json']);
+    const missing = path.join(workDir, 'missing');
+    assertJsonCliContract(await verify(path.join(missing, 'file.bin')), { expectExitCode: 6 });
+    assert.equal(fs.existsSync(missing), false);
+    assertJsonCliContract(await verify('-'), { expectExitCode: 2 });
+    fs.writeFileSync(dest, content);
+    fs.writeFileSync(`${dest}.part`, 'previous');
+    fs.writeFileSync(`${dest}.part.meta.json`, 'untouched');
+    const mtime = fs.statSync(dest).mtimeMs;
+    const normal = await runCliHttp(['download', virtualPath, dest, '--json']);
+    const sha = crypto.createHash('sha256').update(content).digest('hex');
+    const updateHash = env.sqlite.prepare('UPDATE files SET hash = ? WHERE id = ?');
+    updateHash.run(sha, file.fileId);
+    for (const [result, algorithm] of [[normal, 'md5'], [await verify(workDir), 'sha256']] as const) {
+      const { stdoutJson, stderrRecords } = assertJsonCliContract(result, { expectExitCode: 0 });
+      assert.equal(stdoutJson?.hashVerified, true);
+      assert.equal(stdoutJson?.hashAlgorithm, algorithm);
+      assert.equal(stdoutJson?.skipped, true);
+      assert.equal(stdoutJson?.resumedFromBytes, 0);
+      assert.equal(getEventsByName(stderrRecords, 'download_start').length, 0);
+      assert.equal(getEventsByName(stderrRecords, 'verify_complete')[0].partPath, dest);
+    }
+    assert.equal(fs.statSync(dest).mtimeMs, mtime);
+    for (const hash of [null, 'unknown']) {
+      updateHash.run(hash, file.fileId);
+      const failure = assertJsonCliContract(await verify(dest), { expectExitCode: 1 });
+      assert.match(failure.errorEnvelope?.error.message ?? '', /supported checksum/);
+    }
+    updateHash.run(file.hash, file.fileId);
+    for (const local of [Buffer.alloc(12), Buffer.alloc(content.length)]) {
+      fs.writeFileSync(dest, local);
+      const failure = assertJsonCliContract(await verify(dest), { expectExitCode: 1 });
+      assert.match(failure.errorEnvelope?.error.message ?? '', /mismatch/);
+      assert.deepEqual(fs.readFileSync(dest), local);
+    }
+    assert.equal(fs.readFileSync(`${dest}.part`, 'utf8'), 'previous');
+    assert.equal(fs.readFileSync(`${dest}.part.meta.json`, 'utf8'), 'untouched');
+    const pathPrefix = `/drive/v3/files/${file.driveFileId}`;
+    assert.equal(fakeDrive.getRequests({ pathPrefix }).length, 0);
+    const replace = await runCliHttp(['download', virtualPath, dest, '--json']);
+    assert.equal(assertJsonCliContract(replace, { expectExitCode: 0 }).stdoutJson?.skipped, false);
+    assert.equal(fakeDrive.getRequests({ pathPrefix }).length, 1);
+    assert.deepEqual(fs.readFileSync(dest), content);
+  });
+
+  it('resumes a dropped download from settled bytes and reports interval rates', async () => {
+    const account = registerAccount('drop', 'drop@example.com');
+    const content = makePatternBuffer(8 * MIB);
+    const virtualPath = '/drop.bin';
+    const file = seedIndexedFile({ account, virtualPath, content });
+    const pathPrefix = `/drive/v3/files/${file.driveFileId}`;
+    fakeDrive.addFault({ method: 'GET', pathPrefix, abortSocket: 'midStream', once: true });
+    const dir = path.join(workDir, 'new-dir');
+    const dest = path.join(dir, 'drop.bin');
+    const result = await runCliHttp(
+      ['download', '--stdin', dir, '--json', '--progress-interval=1ms'],
+      { stdin: `${virtualPath}\n` }
+    );
+    const { stderrRecords, stdoutJson } = assertJsonCliContract(result, { expectExitCode: 0 });
+    const retries = getEventsByName(stderrRecords, 'download_retry');
+    assert.equal(retries.length, 1);
+    const offset = Number(retries[0].resumedFromBytes);
+    assert.ok(offset > 0 && offset < content.length);
+    assert.equal(stdoutJson?.resumedFromBytes, offset);
+    assert.equal(stdoutJson?.hashVerified, true);
+    assert.equal(stdoutJson?.skipped, false);
+    const requests = fakeDrive.getRequests({ method: 'GET', pathPrefix });
+    assert.deepEqual(requests.map((r) => r.headers.range), [undefined, `bytes=${offset}-`]);
+    assert.deepEqual(fs.readFileSync(dest), content);
+    assert.deepEqual(fs.readdirSync(dir), ['drop.bin']);
+
+    const starts = getEventsByName(stderrRecords, 'download_start');
+    assert.equal(starts.length, 2);
+    const samples = getEventsByName(stderrRecords.slice(stderrRecords.indexOf(starts[1])), 'download_progress');
+    assert.ok(samples.length >= 2);
+    for (let i = 1; i < samples.length; i++) {
+      const bytes = Number(samples[i].currentBytes) - Number(samples[i - 1].currentBytes);
+      const ms = Number(samples[i].ts) - Number(samples[i - 1].ts);
+      assert.equal(samples[i].speedBytesPerSec, Math.round(bytes * 1000 / ms));
+    }
+  });
+
+  it('bounds disk retries, preserves a resumable prefix, and never replays stdout', async () => {
+    const account = registerAccount('retry-download', 'retry-download@example.com');
+    const content = makePatternBuffer(4 * MIB);
+    const virtualPath = '/retry-download.bin';
+    const file = seedIndexedFile({ account, virtualPath, content });
+    const pathPrefix = `/drive/v3/files/${file.driveFileId}`;
+    const dest = path.join(workDir, 'retry-download.bin');
+    const partPath = `${dest}.part`;
+    fakeDrive.addFault({ method: 'GET', pathPrefix, abortSocket: 'midStream', remaining: 4 });
+    const failed = await runCliHttp(['download', virtualPath, dest, '--json']);
+    const { errorEnvelope, stderrRecords } = assertJsonCliContract(failed, { expectExitCode: 5 });
+    assert.equal(errorEnvelope?.error.code, 'UPSTREAM_ERROR');
+    assert.match(errorEnvelope?.error.hint ?? '', /resume/);
+    const saved = fs.readFileSync(partPath);
+    assert.ok(saved.length > 0 && saved.length < content.length);
+    assert.deepEqual(saved, content.subarray(0, saved.length));
+    assert.equal(fs.existsSync(dest), false);
+    assert.deepEqual(errorEnvelope?.error.details, {
+      fileId: file.fileId, virtualPath, destPath: dest, partPath, totalBytes: content.length,
+      resumedFromBytes: saved.length, attempts: 3,
+    });
+    assert.deepEqual(getEventsByName(stderrRecords, 'download_retry').map((e) =>
+      [e.attempt, e.maxAttempts, e.delayMs]), [[2, 3, 250], [3, 3, 500]]);
+    assert.equal(fakeDrive.getRequests({ pathPrefix }).length, 3);
+    const stdout = await runCliHttp(['download', virtualPath, '-']);
+    assert.equal(stdout.exitCode, 5);
+    assert.ok(stdout.stdoutBuffer.length > 0 && stdout.stdoutBuffer.length < content.length);
+    assert.deepEqual(stdout.stdoutBuffer, content.subarray(0, stdout.stdoutBuffer.length));
+    assert.equal(fakeDrive.getRequests({ pathPrefix }).length, 4);
+    const rerun = await runCliHttp(['download', virtualPath, dest, '--json']);
+    assert.equal(assertJsonCliContract(rerun, { expectExitCode: 0 }).stdoutJson?.resumedFromBytes, saved.length);
+    assert.deepEqual(fs.readFileSync(dest), content);
+  });
+
   it('Bug #12: download HTTP 206 resume validates Content-Range start before appending to .part', async () => {
     const acc = registerAccount('d-206-1', 'dl206@example.com');
 
@@ -866,6 +988,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     ]);
     const mismatchContract = assertJsonCliContract(mismatchRes, { expectExitCode: 1 });
     assert.equal(mismatchContract.errorEnvelope?.error.code, 'RUNTIME_ERROR');
+    assert.equal(getEventsByName(mismatchContract.stderrRecords, 'download_retry').length, 0);
     assert.match(mismatchContract.errorEnvelope?.error.message ?? '', /Content-Range/i);
     assert.equal(
       fs.statSync(badPart).size,
@@ -1621,7 +1744,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     }
   });
 
-  it('V7: writeChunkToStream rejects on close before drain and downloadFileResumable surfaces write-stream errors', async () => {
+  it('V7: writeChunkToStream rejects on close before drain and downloadFileResumable surfaces disk errors', async () => {
     const stalledStream = new Writable({
       highWaterMark: 1,
       write(_chunk, _encoding, _callback) {
@@ -1693,10 +1816,11 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
             0
           ),
         (err: unknown) => {
-          assert.ok(err instanceof Error);
+          assert.ok(err instanceof Error && !(err instanceof CliError));
           return true;
         }
       );
+      assert.equal(fakeDrive.getRequests({ pathPrefix: `/drive/v3/files/${seeded.driveFileId}` }).length, 1);
     } finally {
       await transport.close();
     }
