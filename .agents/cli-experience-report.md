@@ -1,9 +1,19 @@
 # Tsubasa CLI experience report
 
-Template for logging notes from battle-testing the Tsubasa CLI on real file organization tasks. Each entry evaluates the same two questions without scoping fixes or implementation details:
+Use this template to record how the CLI handles real file organization tasks. Each entry answers two questions.
 
 1. How was the experience as an agent?
 2. How would end-users fare?
+
+## Reviewing findings
+
+Start with the open entries in `.agents/cli-experience-report.local.md`. Group repeated observations across runs and perspectives. Keep private examples in the local file.
+
+Focus on how people and agents use existing CLI workflows. Leave requests for new product capabilities or changes to storage and account rules in the local report for separate work, even when they appear alongside a CLI issue.
+
+Have reviewers independently check each finding against current behavior, help, and tests. Agree on whether to improve the workflow, keep the current behavior, or dismiss a stale or unsupported finding. Give the evidence for each decision in the handoff.
+
+Implement only the agreed changes. After independent verification, remove resolved observations from both perspectives using the cleanup rules below. Keep any unresolved or deferred items open.
 
 ## How to log an entry
 
