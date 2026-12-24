@@ -1,3 +1,4 @@
+import type { AccountPoolMovePlan } from '../../../shared/domainTypes.js';
 import {
   emitSuccess,
   readFlagValue,
@@ -90,6 +91,12 @@ interface CompletedEvacuationSummary {
   targetAccountSummary: RedactedTargetAccountSummaryEntry[];
 }
 
+interface MovePoolResponse extends Partial<AccountPoolMovePlan> {
+  accountId: string;
+  poolId: number;
+  rootFolderId: string | null;
+}
+
 function buildEvacuateInlineFallback(res: EvacuateResponse) {
   return buildInlineJobFallback({
     status: res.status,
@@ -106,12 +113,24 @@ function buildEvacuateInlineFallback(res: EvacuateResponse) {
   });
 }
 
-function renderEvacuatePlanHuman(
+function fetchEvacuationPlan(
   ctx: CliContext,
-  acc: ResolvedAccount,
-  masked: string,
-  plan: EvacuatePlanResponse,
-  actionLabel: string
+  accountId: string,
+  options: { removeAfter: boolean; targetAccountId?: string; keepEnabled?: boolean }
+): Promise<EvacuatePlanResponse> {
+  return ctx.transport.requestJson<EvacuatePlanResponse>(
+    `/api/accounts/${encodeURIComponent(accountId)}/evacuate/plan`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options),
+    }
+  );
+}
+
+function renderEvacuatePlanDetails(
+  ctx: CliContext,
+  plan: EvacuatePlanResponse
 ): {
   lines: string[];
   redactedTargets: RedactedPlannedTargetAccountEntry[];
@@ -122,7 +141,6 @@ function renderEvacuatePlanHuman(
   );
 
   const lines = [
-    `[dry-run] ${actionLabel} ${acc.accountRef} (${masked}) in pool ${plan.poolId}`,
     `Can Proceed:  ${plan.canProceed ? 'yes' : 'no'} | Will Disable Source: ${plan.willDisableSource ? 'yes' : 'no'}`,
     `Scope:        ${plan.totalItems} file(s), ${formatBytes(plan.totalBytes)}`,
     `24h Budget:   ${formatBytes(plan.availableDailyBudgetBytes)} (pauseExpected=${plan.dailyCapPauseExpected})`,
@@ -229,26 +247,13 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
   }
 
   if (ctx.flags.dryRun) {
-    const plan = await ctx.transport.requestJson<EvacuatePlanResponse>(
-      `/api/accounts/${encodeURIComponent(acc.accountId)}/evacuate/plan`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(targetAcc ? { targetAccountId: targetAcc.accountId } : {}),
-          keepEnabled,
-          removeAfter: false,
-        }),
-      }
-    );
+    const plan = await fetchEvacuationPlan(ctx, acc.accountId, {
+      ...(targetAcc ? { targetAccountId: targetAcc.accountId } : {}),
+      keepEnabled,
+      removeAfter: false,
+    });
 
-    const { lines, redactedTargets } = renderEvacuatePlanHuman(
-      ctx,
-      acc,
-      masked,
-      plan,
-      'evacuate account'
-    );
+    const { lines, redactedTargets } = renderEvacuatePlanDetails(ctx, plan);
 
     emitSuccess(
       ctx,
@@ -262,7 +267,7 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
         ...plan,
         targetAccountSummary: redactedTargets,
       },
-      lines.join('\n')
+      [`[dry-run] evacuate account ${acc.accountRef} (${masked}) in pool ${plan.poolId}`, ...lines].join('\n')
     );
     return;
   }
@@ -405,21 +410,8 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
 
   if (ctx.flags.dryRun) {
     if (!acc.canSwitchPool && evacuate) {
-      const plan = await ctx.transport.requestJson<EvacuatePlanResponse>(
-        `/api/accounts/${encodeURIComponent(acc.accountId)}/evacuate/plan`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ removeAfter: true }),
-        }
-      );
-      const { lines, redactedTargets } = renderEvacuatePlanHuman(
-        ctx,
-        acc,
-        masked,
-        plan,
-        'remove account (with evacuation)'
-      );
+      const plan = await fetchEvacuationPlan(ctx, acc.accountId, { removeAfter: true });
+      const { lines, redactedTargets } = renderEvacuatePlanDetails(ctx, plan);
       emitSuccess(
         ctx,
         {
@@ -432,7 +424,7 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
           ...plan,
           targetAccountSummary: redactedTargets,
         },
-        lines.join('\n')
+        [`[dry-run] remove account (with evacuation) ${acc.accountRef} (${masked}) in pool ${plan.poolId}`, ...lines].join('\n')
       );
       return;
     }
@@ -538,6 +530,7 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
 export async function handleAccountMovePool(ctx: CliContext, args: string[]): Promise<void> {
   let targetPoolSelector: string | undefined;
   let evacuate = false;
+  let withFiles = false;
   const positionals: string[] = [];
 
   for (let i = 0; i < args.length; i += 1) {
@@ -555,6 +548,10 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
       evacuate = true;
       continue;
     }
+    if (token === '--with-files') {
+      withFiles = true;
+      continue;
+    }
     if (token.startsWith('-')) {
       throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for account move-pool.`, {
         exitCode: EXIT_CODES.USAGE,
@@ -566,9 +563,16 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
   if (positionals.length !== 1 || !targetPoolSelector) {
     throw new CliError(
       'USAGE_ERROR',
-      'Usage: tsubasa account move-pool <account> --to <pool> [--evacuate]',
+      'Usage: tsubasa account move-pool <account> --to <pool> [--with-files|--evacuate]',
       { exitCode: EXIT_CODES.USAGE }
     );
+  }
+
+  if (evacuate && withFiles) {
+    throw new CliError('USAGE_ERROR', 'Choose either --with-files or --evacuate.', {
+      exitCode: EXIT_CODES.USAGE,
+      hint: '--with-files carries files into the destination pool. --evacuate leaves files in the source pool.',
+    });
   }
 
   const [acc, targetPool] = await Promise.all([
@@ -576,15 +580,69 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
     resolvePoolArg(ctx, targetPoolSelector),
   ]);
   const masked = ctx.flags.showEmails ? acc.email : maskEmail(acc.email);
+  const unchanged = acc.poolId === targetPool.id;
+  const needsEvacuation = evacuate && !acc.canSwitchPool && !unchanged;
+  const populatedGuidance =
+    'Account holds indexed files. Pass --with-files to carry them into the destination pool, or --evacuate to leave them in the source pool.';
 
   if (ctx.flags.dryRun) {
-    const canMove = (acc.canSwitchPool || evacuate) && !targetPool.isSharePool;
-    const blockedReason =
-      !acc.canSwitchPool && !evacuate
-        ? 'Account holds indexed files; pass --evacuate or evacuate files first.'
-        : targetPool.isSharePool
-          ? 'Cannot move an account directly into Share Pool.'
-          : null;
+    let blockedReason: string | null = null;
+    let movePlan: AccountPoolMovePlan | null = null;
+    let evacuation: EvacuatePlanResponse | null = null;
+    if (!unchanged) {
+      if (targetPool.isSharePool) {
+        blockedReason = 'Cannot move an account directly into Share Pool.';
+      } else if (withFiles) {
+        movePlan = await ctx.transport.requestJson<AccountPoolMovePlan>(
+          `/api/accounts/${encodeURIComponent(acc.accountId)}/pool/plan`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ poolId: targetPool.id, withFiles: true }),
+          }
+        );
+        blockedReason = movePlan.blockedReason;
+      } else if (needsEvacuation) {
+        evacuation = await fetchEvacuationPlan(ctx, acc.accountId, { removeAfter: false });
+        blockedReason = evacuation.blockedReason;
+      } else if (!acc.canSwitchPool) {
+        blockedReason = populatedGuidance;
+      }
+    }
+    const canMove =
+      blockedReason === null && (movePlan?.canMove ?? evacuation?.canProceed ?? true);
+    const hint = evacuation && !canMove
+      ? 'Use --with-files to carry this account and its files into the destination pool. Preview it with --dry-run.'
+      : null;
+    const lines = [
+      `[dry-run] move account ${acc.accountRef} (${masked}) from pool ${acc.poolId} to ${targetPool.slug} (id=${targetPool.id})`,
+      `Can Move: ${canMove ? 'yes' : 'no'}`,
+    ];
+    let redactedEvacuation: (Omit<EvacuatePlanResponse, 'targetAccountSummary'> & {
+      targetAccountSummary: RedactedPlannedTargetAccountEntry[];
+    }) | null = null;
+    if (unchanged) {
+      lines.push('Account is already in this pool. No changes.');
+    }
+    if (movePlan) {
+      lines.push(
+        `Carry Files: ${movePlan.fileCount} file(s), ${formatBytes(movePlan.totalBytes)}, including ${movePlan.trashedFileCount} trashed file(s).`,
+        'Files stay on this account and keep their paths and trash state in the destination pool.'
+      );
+    }
+    if (evacuation) {
+      const rendered = renderEvacuatePlanDetails(ctx, evacuation);
+      redactedEvacuation = { ...evacuation, targetAccountSummary: rendered.redactedTargets };
+      lines.push(
+        `Evacuation leaves files on other accounts in source pool ${acc.poolId}. The account moves after evacuation and remains disabled.`,
+        ...rendered.lines
+      );
+    } else if (blockedReason) {
+      lines.push(`Blocked: ${blockedReason}`);
+    }
+    if (hint) {
+      lines.push(`Hint: ${hint}`);
+    }
     emitSuccess(
       ctx,
       {
@@ -596,11 +654,31 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
         toPoolId: targetPool.id,
         toPoolSlug: targetPool.slug,
         evacuate,
-        willEvacuateFirst: evacuate && !acc.canSwitchPool,
+        withFiles,
+        unchanged,
+        willEvacuateFirst: canMove && needsEvacuation,
+        ...(movePlan ?? {}),
         canMove,
         blockedReason,
+        ...(hint ? { hint } : {}),
+        ...(redactedEvacuation ? { evacuation: redactedEvacuation } : {}),
       },
-      `[dry-run] move account ${acc.accountRef} (${masked}) from pool ${acc.poolId} to ${targetPool.slug} (id=${targetPool.id})${evacuate && !acc.canSwitchPool ? ' [evacuate first]' : ''}${blockedReason ? ` [blocked: ${blockedReason}]` : ''}`
+      lines.join('\n')
+    );
+    return;
+  }
+
+  if (unchanged) {
+    emitSuccess(
+      ctx,
+      {
+        accountRef: acc.accountRef,
+        accountId: acc.accountId,
+        poolId: targetPool.id,
+        toPoolSlug: targetPool.slug,
+        unchanged: true,
+      },
+      `Account ${acc.accountRef} (${masked}) is already in pool "${targetPool.name}" (${targetPool.slug}, id=${targetPool.id}). No changes.`
     );
     return;
   }
@@ -611,6 +689,13 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
       'Cannot move an account directly into Share Pool.',
       { exitCode: EXIT_CODES.CONFLICT }
     );
+  }
+
+  if (!acc.canSwitchPool && !evacuate && !withFiles) {
+    throw new CliError('ACCOUNT_POOL_LOCKED', populatedGuidance, {
+      exitCode: EXIT_CODES.CONFLICT,
+      hint: 'Preview either choice with --dry-run before moving the account.',
+    });
   }
 
   let evacuation: CompletedEvacuationSummary | null = null;
@@ -660,24 +745,37 @@ export async function handleAccountMovePool(ctx: CliContext, args: string[]): Pr
     }
   }
 
-  const res = await ctx.transport.requestJson<Record<string, unknown>>(
+  const res = await ctx.transport.requestJson<MovePoolResponse>(
     `/api/accounts/${encodeURIComponent(acc.accountId)}/pool`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ poolId: targetPool.id }),
+      body: JSON.stringify({ poolId: targetPool.id, ...(withFiles ? { withFiles: true } : {}) }),
     }
   );
+  const lines = [
+    `Moved account ${acc.accountRef} (${masked}) to pool "${targetPool.name}" (${targetPool.slug}, id=${targetPool.id}).`,
+  ];
+  if (withFiles && res.fileCount !== undefined && res.totalBytes !== undefined && res.trashedFileCount !== undefined) {
+    lines.push(
+      `Carried ${res.fileCount} file(s), ${formatBytes(res.totalBytes)}, including ${res.trashedFileCount} trashed file(s), on the same account.`
+    );
+  }
+  if (evacuation) {
+    lines.push(
+      `Left ${evacuation.filesMoved} file(s) in source pool ${acc.poolId}. The account remains disabled.`
+    );
+  }
 
   emitSuccess(
     ctx,
     {
       accountRef: acc.accountRef,
-      accountId: acc.accountId,
       toPoolSlug: targetPool.slug,
+      withFiles,
       ...(evacuation ? { evacuation } : {}),
       ...res,
     },
-    `Moved account ${acc.accountRef} (${masked}) to pool "${targetPool.name}" (${targetPool.slug}, id=${targetPool.id})${evacuation ? ` after evacuating ${evacuation.filesMoved} file(s)` : ''}.`
+    lines.join('\n')
   );
 }

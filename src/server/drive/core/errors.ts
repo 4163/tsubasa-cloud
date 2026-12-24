@@ -311,7 +311,7 @@ function isRateLimit403(err: unknown): boolean {
   return msg.includes('rateLimitExceeded') || msg.includes('userRateLimitExceeded');
 }
 
-function isRetryableDriveError(err: unknown): boolean {
+export function isRetryableDriveError(err: unknown): boolean {
   const status = getDriveErrorStatus(err);
   if (status === 429 || (status !== null && status >= 500 && status <= 599)) {
     return true;

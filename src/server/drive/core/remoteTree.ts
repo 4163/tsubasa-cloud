@@ -132,6 +132,54 @@ export async function resolveRemoteFolderTree(
   };
 }
 
+const COLD_SCAN_FOLDER_CHUNK_SIZE = 20;
+const COLD_SCAN_CHUNK_CONCURRENCY = 5;
+
+export function scanMirroredFiles(
+  drive: drive_v3.Drive,
+  folderIds: Set<string>,
+  visit: (item: drive_v3.Schema$File, chunkIndex: number) => void
+): Promise<void> {
+  const folderIdList = Array.from(folderIds);
+  const folderChunks: Array<{ chunk: string[]; index: number }> = [];
+  for (let i = 0; i < folderIdList.length; i += COLD_SCAN_FOLDER_CHUNK_SIZE) {
+    folderChunks.push({
+      chunk: folderIdList.slice(i, i + COLD_SCAN_FOLDER_CHUNK_SIZE),
+      index: folderChunks.length,
+    });
+  }
+
+  return runBoundedConcurrency(
+    folderChunks,
+    COLD_SCAN_CHUNK_CONCURRENCY,
+    async ({ chunk, index }) => {
+      const parentQuery = chunk.map((id) => `'${id}' in parents`).join(' or ');
+      const query = `(${parentQuery}) and mimeType != 'application/vnd.google-apps.folder'`;
+      let pageToken: string | undefined = undefined;
+
+      do {
+        const res: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
+          drive.files.list({
+            q: query,
+            fields:
+              'nextPageToken, files(id, name, size, mimeType, md5Checksum, sha256Checksum, trashed, parents, appProperties)',
+            pageSize: 1000,
+            pageToken,
+            spaces: 'drive',
+            supportsAllDrives: false,
+          })
+        );
+
+        for (const item of res.data.files || []) {
+          visit(item, index);
+        }
+
+        pageToken = res.data.nextPageToken || undefined;
+      } while (pageToken);
+    }
+  );
+}
+
 export async function resolveRemoteParentPath(
   drive: drive_v3.Drive,
   rootFolderId: string,
@@ -293,6 +341,14 @@ export async function retargetRemoteRootFolder(
     }
   }
 
+  await renamePoolRootFolder(drive, rootFolderId, targetPoolId);
+}
+
+export async function renamePoolRootFolder(
+  drive: drive_v3.Drive,
+  rootFolderId: string,
+  targetPoolId: number
+): Promise<void> {
   const targetPoolMeta = getPoolMetaSnapshot(targetPoolId);
   const metaAppProperties =
     targetPoolMeta && !targetPoolMeta.isSharePool && targetPoolMeta.metaUpdatedAt > 0
@@ -339,11 +395,7 @@ export function ensureRootFolder(
   return next;
 }
 
-async function ensureRootFolderInternal(
-  drive: drive_v3.Drive,
-  preferredPoolId = 1,
-  preferTargetWhenEmpty = false
-): Promise<EnsureRootFolderResult> {
+export async function listPoolRootFolders(drive: drive_v3.Drive) {
   const query = `mimeType = 'application/vnd.google-apps.folder' and name contains '_Tsubasa~ Pool ' and 'root' in parents and trashed = false`;
   const listedFiles: drive_v3.Schema$File[] = [];
   let pageToken: string | undefined = undefined;
@@ -394,6 +446,15 @@ async function ensureRootFolderInternal(
     }
   }
 
+  return matchingFolders;
+}
+
+async function ensureRootFolderInternal(
+  drive: drive_v3.Drive,
+  preferredPoolId = 1,
+  preferTargetWhenEmpty = false
+): Promise<EnsureRootFolderResult> {
+  const matchingFolders = await listPoolRootFolders(drive);
   const existingSharePool = sqlite
     .prepare('SELECT id FROM pools WHERE is_share_pool = 1 LIMIT 1')
     .get() as { id: number } | undefined;

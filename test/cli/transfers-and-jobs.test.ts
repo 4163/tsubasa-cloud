@@ -16,6 +16,7 @@ import {
 import { writeChunkToStream } from '../../src/cli/lib/streamWrite.js';
 import { uploadLocalCandidates } from '../../src/cli/lib/uploadEngine.js';
 import { createCliTransport } from '../../src/cli/transport.js';
+import { MAX_SINGLE_FILE_BYTES, SAFETY_BUFFER_BYTES } from '../../src/shared/storageLimits.js';
 import type { StartedTsubasaServer } from '../../src/server/index.js';
 import {
   assertJsonCliContract,
@@ -243,6 +244,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     content: Buffer | string;
     mimeType?: string;
     storeHash?: boolean;
+    canonicalFolderIds?: boolean;
   }): { fileId: string; driveFileId: string; sizeBytes: number; hash: string | null } {
     const poolId = options.poolId ?? 1;
     const buf = typeof options.content === 'string' ? Buffer.from(options.content, 'utf8') : options.content;
@@ -256,7 +258,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       let prevFolderId: string | null = null;
       for (const seg of segments) {
         currentPath = `${currentPath}/${seg}`;
-        const fId = `folder-${poolId}-${currentPath}`;
+        const fId = options.canonicalFolderIds ? `${poolId}:${currentPath}` : `folder-${poolId}-${currentPath}`;
         env.sqlite
           .prepare(
             `INSERT OR IGNORE INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
@@ -326,6 +328,36 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       timeoutMs: opts.timeoutMs ?? 30_000,
       env: opts.env,
     });
+  }
+
+  function seedAccountMoveFile(options: {
+    account: FakeDriveAccountHandle & { tsubasaRootFolderId: string };
+    poolId?: number;
+    virtualPath: string;
+    content: string;
+    trashed?: boolean;
+  }) {
+    const file = seedIndexedFile({ ...options, canonicalFolderIds: true });
+    let parentId = options.account.tsubasaRootFolderId;
+    for (const segment of path.posix.dirname(options.virtualPath).split('/').filter(Boolean)) {
+      parentId = fakeDrive.seedFolder(options.account.email, {
+        name: segment,
+        parents: [parentId],
+      }).id;
+    }
+    fakeDrive.mutateFile(options.account.email, file.driveFileId, {
+      parents: [parentId],
+      trashed: options.trashed === true,
+      appProperties: {
+        tsubasa_managed: 'true',
+        tsubasa_virtual_id: file.fileId,
+        tsubasa_checksum: file.hash,
+      },
+    });
+    if (options.trashed) {
+      env.sqlite.prepare('UPDATE files SET is_trashed = 1, trashed_at = unixepoch() WHERE id = ?').run(file.fileId);
+    }
+    return file;
   }
 
   it('Bug #11: toZeroCopyUint8ArrayView returns a zero-copy view over Buffer and sliced subarrays', () => {
@@ -1198,6 +1230,322 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'download_complete').length, 1);
     assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'verify_start').length, 1);
     assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'verify_complete').length, 1);
+  });
+
+  it('account move-pool evacuation previews source-pool headroom, daily budgets, reservations, and file limits', async () => {
+    const src = registerAccount('mp-plan-src', 'move-plan-source@example.com');
+    const dst = registerAccount('mp-plan-dst', 'move-plan-target@example.com', {
+      quotaUsedBytes: QUOTA_15GB - SAFETY_BUFFER_BYTES,
+    });
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '.tsubasa-archive')").run();
+    const file = seedIndexedFile({ account: src, virtualPath: '/preview.bin', content: 'preview-size' });
+    const args = ['account', 'move-pool', src.accountId, '--to', 'archive', '--evacuate', '--dry-run', '--json'];
+    const preview = async () => {
+      const result = assertJsonCliContract<{
+        canMove: boolean;
+        blockedReason: string | null;
+        willEvacuateFirst: boolean;
+        evacuation: {
+          canProceed: boolean;
+          poolId: number;
+          totalItems: number;
+          dailyCapPauseExpected: boolean;
+          willDisableSource: boolean;
+          targetAccountSummary: Array<{ accountId: string | null }>;
+        };
+      }>(await runCliHttp(args), { expectExitCode: 0 });
+      assert.ok(result.stdoutJson);
+      assert.equal(result.stdoutJson.canMove, result.stdoutJson.evacuation.canProceed);
+      assert.equal(result.stdoutJson.evacuation.poolId, 1);
+      assert.equal(result.stdoutJson.evacuation.totalItems, 1);
+      assert.equal(result.stdoutJson.evacuation.willDisableSource, true);
+      return result.stdoutJson;
+    };
+
+    const noHeadroom = await preview();
+    assert.equal(noHeadroom.canMove, false);
+    assert.equal(noHeadroom.willEvacuateFirst, false);
+    assert.match(noHeadroom.blockedReason ?? '', /headroom|storage/i);
+    assertJsonCliContract(await runCliHttp(args.filter((arg) => arg !== '--dry-run')), { expectExitCode: 3 });
+
+    env.sqlite.prepare('UPDATE accounts SET quota_used_bytes = 0 WHERE id = ?').run(dst.accountId);
+    env.sqlite.prepare("INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp) VALUES ('move-daily', ?, 'upload', ?, ?)")
+      .run(dst.accountId, DAILY_CAP_750GB, Date.now());
+    const noDailyBudget = await preview();
+    assert.equal(noDailyBudget.canMove, false);
+    assert.equal(noDailyBudget.willEvacuateFirst, false);
+    assert.equal(noDailyBudget.evacuation.dailyCapPauseExpected, true);
+    assert.match(noDailyBudget.blockedReason ?? '', /daily|transfer|quota/i);
+    env.sqlite.prepare("DELETE FROM transfer_logs WHERE id = 'move-daily'").run();
+
+    const { reserveAccountCapacity } = await import('../../src/server/storage/quota.js');
+    const release = reserveAccountCapacity(dst.accountId, QUOTA_15GB - SAFETY_BUFFER_BYTES);
+    try {
+      assert.equal((await preview()).canMove, false);
+    } finally {
+      release();
+    }
+    const allowed = await preview();
+    assert.equal(allowed.canMove, true);
+    assert.equal(allowed.blockedReason, null);
+    assert.equal(allowed.willEvacuateFirst, true);
+    assert.deepEqual(allowed.evacuation.targetAccountSummary.map((target) => target.accountId), [dst.accountId]);
+
+    env.sqlite.prepare('UPDATE files SET size_bytes = ? WHERE id = ?').run(MAX_SINGLE_FILE_BYTES + 1, file.fileId);
+    const tooLarge = await preview();
+    assert.equal(tooLarge.canMove, false);
+    assert.match(tooLarge.blockedReason ?? '', /ceiling|file size/i);
+    assert.deepEqual(env.sqlite.prepare('SELECT pool_id, is_disabled FROM accounts WHERE id = ?').get(src.accountId), { pool_id: 1, is_disabled: 0 });
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_jobs').get() as { count: number }).count, 0);
+    assert.equal(fakeDrive.getRequests({ method: 'POST' }).filter((request) => request.path.includes('/copy')).length, 0);
+  });
+
+  it('account move-pool rejects conflicting modes and avoids evacuating an account already in its destination pool', async () => {
+    const src = registerAccount('mp-noop-src', 'move-noop@example.com');
+    const file = seedIndexedFile({ account: src, virtualPath: '/keep.bin', content: 'keep-in-place' });
+    const mixed = await runCliHttp(['account', 'move-pool', src.accountId, '--to', '1', '--with-files', '--evacuate', '--json']);
+    const mixedContract = assertJsonCliContract(mixed, { expectExitCode: 2 });
+    assert.match(mixedContract.errorEnvelope?.error.message ?? '', /--with-files.*--evacuate|--evacuate.*--with-files/);
+    fakeDrive.clearRequests();
+    for (const mode of ['--evacuate', '--with-files']) {
+      for (const dryRun of [true, false]) {
+        const result = await runCliHttp(['account', 'move-pool', src.accountId, '--to', '1', mode, ...(dryRun ? ['--dry-run'] : []), '--json']);
+        const contract = assertJsonCliContract<{ unchanged: boolean; canMove: boolean; willEvacuateFirst: boolean }>(result, { expectExitCode: 0 });
+        assert.equal(contract.stdoutJson?.unchanged, true);
+        if (dryRun) {
+          assert.equal(contract.stdoutJson?.canMove, true);
+          assert.equal(contract.stdoutJson?.willEvacuateFirst, false);
+        }
+      }
+    }
+    assert.equal(fakeDrive.getRequests().length, 0);
+    assert.deepEqual(env.sqlite.prepare('SELECT pool_id, is_disabled FROM accounts WHERE id = ?').get(src.accountId), { pool_id: 1, is_disabled: 0 });
+    assert.equal((env.sqlite.prepare('SELECT account_id FROM files WHERE id = ?').get(file.fileId) as { account_id: string }).account_id, src.accountId);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_jobs').get() as { count: number }).count, 0);
+  });
+
+  it('account move-pool --with-files carries nested files and trash without copying bytes, and repeated account moves survive sync', async () => {
+    const src = registerAccount('mp-carry-src', 'move-carry@example.com', { quotaUsedBytes: QUOTA_15GB });
+    const sibling = registerAccount('mp-carry-sibling', 'move-sibling@example.com');
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')").run();
+    const target = registerAccount('mp-carry-target', 'move-target@example.com', { poolId: 2 });
+    for (const account of [src, sibling, target]) {
+      fakeDrive.mutateFile(account.email, account.tsubasaRootFolderId, { name: `_Tsubasa~ Pool ${account === target ? 2 : 1}` });
+    }
+    env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(src.accountId);
+    const nested = seedAccountMoveFile({ account: src, virtualPath: '/shared/nested/recording.bin', content: 'keep-drive-file-and-hash' });
+    const trashed = seedAccountMoveFile({ account: src, virtualPath: '/trash/old.bin', content: 'keep-trashed-file', trashed: true });
+    const remaining = seedAccountMoveFile({ account: sibling, virtualPath: '/shared/remaining.bin', content: 'sibling-stays-before-repeat' });
+    const targetFile = seedAccountMoveFile({ account: target, poolId: 2, virtualPath: '/shared/target.bin', content: 'existing-target-file' });
+    const unmanagedEmpty = fakeDrive.seedFolder(src.email, { name: 'unmanaged-empty', parents: [src.tsubasaRootFolderId] });
+    const managedParent = fakeDrive.seedFolder(src.email, { name: 'managed-parent', parents: [src.tsubasaRootFolderId] });
+    const managedEmpty = fakeDrive.seedFolder(src.email, {
+      name: 'managed-empty',
+      parents: [managedParent.id],
+      appProperties: { tsubasa_managed: 'true' },
+    });
+    const assertEmptyFolderParity = () => {
+      assert.equal(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 2 AND virtual_path = '/unmanaged-empty'").get(), undefined);
+      for (const [folder, virtualPath, parentId] of [
+        [unmanagedEmpty, '/unmanaged-empty', src.tsubasaRootFolderId],
+        [managedParent, '/managed-parent', src.tsubasaRootFolderId],
+        [managedEmpty, '/managed-parent/managed-empty', managedParent.id],
+      ] as const) {
+        const remote = fakeDrive.getFile(folder.id);
+        assert.ok(remote);
+        assert.equal(remote.trashed, false);
+        assert.deepEqual(remote.parents, [parentId]);
+        assert.equal(remote.name, path.posix.basename(virtualPath));
+        assert.equal(remote.appProperties.tsubasa_managed, folder === managedEmpty ? 'true' : undefined);
+        assert.deepEqual(env.sqlite.prepare('SELECT virtual_path FROM drive_folder_paths WHERE account_id = ? AND root_folder_id = ? AND drive_folder_id = ?').get(src.accountId, src.tsubasaRootFolderId, folder.id), { virtual_path: virtualPath });
+      }
+      assert.ok(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 2 AND virtual_path = '/managed-parent'").get());
+      assert.ok(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 2 AND virtual_path = '/managed-parent/managed-empty'").get());
+    };
+    const args = ['account', 'move-pool', src.accountId, '--to', 'archive', '--with-files', '--json'];
+    fakeDrive.clearRequests();
+    const dry = assertJsonCliContract<{ canMove: boolean; fileCount: number; trashedFileCount: number; totalBytes: number }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+    assert.equal(dry.stdoutJson?.canMove, true);
+    assert.equal(dry.stdoutJson?.fileCount, 2);
+    assert.equal(dry.stdoutJson?.trashedFileCount, 1);
+    assert.equal(dry.stdoutJson?.totalBytes, nested.sizeBytes + trashed.sizeBytes);
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(src.accountId) as { pool_id: number }).pool_id, 1);
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 1');
+    assert.equal(fakeDrive.getRequests().filter((request) => request.method !== 'GET').length, 0);
+
+    const moved = assertJsonCliContract<{ fileCount: number; rootFolderId: string; poolId: number }>(await runCliHttp(args), { expectExitCode: 0 });
+    assert.equal(moved.stdoutJson?.fileCount, 2);
+    assert.equal(moved.stdoutJson?.rootFolderId, src.tsubasaRootFolderId);
+    assert.equal(moved.stdoutJson?.poolId, 2);
+    assertEmptyFolderParity();
+    assert.deepEqual(env.sqlite.prepare('SELECT pool_id, is_disabled, root_folder_id FROM accounts WHERE id = ?').get(src.accountId), { pool_id: 2, is_disabled: 1, root_folder_id: src.tsubasaRootFolderId });
+    for (const [file, virtualPath, isTrashed] of [[nested, '/shared/nested/recording.bin', 0], [trashed, '/trash/old.bin', 1]] as const) {
+      const row = env.sqlite.prepare('SELECT pool_id, account_id, drive_file_id, hash, is_trashed, folder_id FROM files WHERE id = ?').get(file.fileId) as { pool_id: number; account_id: string; drive_file_id: string; hash: string; is_trashed: number; folder_id: string };
+      assert.equal(row.pool_id, 2);
+      assert.equal(row.account_id, src.accountId);
+      assert.equal(row.drive_file_id, file.driveFileId);
+      assert.equal(row.hash, file.hash);
+      assert.equal(row.is_trashed, isTrashed);
+      assert.deepEqual(env.sqlite.prepare('SELECT pool_id, virtual_path FROM folders WHERE id = ?').get(row.folder_id), { pool_id: 2, virtual_path: path.posix.dirname(virtualPath) });
+      const remote = fakeDrive.getFile(file.driveFileId);
+      assert.ok(remote);
+      assert.equal(md5Hex(remote.content), file.hash);
+      assert.equal(remote.trashed, Boolean(isTrashed));
+      assert.equal(fakeDrive.getFile(remote.parents[0])?.trashed, false);
+    }
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 2');
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(remaining.fileId) as { pool_id: number }).pool_id, 1);
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(targetFile.fileId) as { pool_id: number }).pool_id, 2);
+    assert.ok(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 1 AND virtual_path = '/shared'").get());
+    assert.equal(fakeDrive.getRequests().filter((request) => request.method === 'DELETE' || request.path.includes('/copy') || request.path.includes('/upload/')).length, 0);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
+
+    assertJsonCliContract(await runCliHttp(['account', 'move-pool', sibling.accountId, '--to', 'archive', '--with-files', '--json']), { expectExitCode: 0 });
+    const { runColdReconciliation } = await import('../../src/server/drive/sync/cold.js');
+    const { runIncrementalSync } = await import('../../src/server/drive/sync/delta.js');
+    await runColdReconciliation(src.accountId);
+    assertEmptyFolderParity();
+    await runIncrementalSync(src.accountId);
+    assertEmptyFolderParity();
+    await runColdReconciliation(sibling.accountId);
+    for (const file of [nested, trashed, remaining, targetFile]) {
+      const row = env.sqlite.prepare('SELECT pool_id, drive_file_id FROM files WHERE id = ?').get(file.fileId) as { pool_id: number; drive_file_id: string } | undefined;
+      assert.ok(row);
+      assert.equal(row.pool_id, 2);
+      assert.equal(row.drive_file_id, file.driveFileId);
+    }
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM files WHERE pool_id = 1').get() as { count: number }).count, 0);
+    assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
+  });
+
+  it('account move-pool --with-files refuses destination collisions and unfinished account work without mutation', async () => {
+    const src = registerAccount('mp-guard-src', 'move-guard-source@example.com');
+    fakeDrive.mutateFile(src.email, src.tsubasaRootFolderId, { name: '_Tsubasa~ Pool 1' });
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')").run();
+    const target = registerAccount('mp-guard-dst', 'move-guard-target@example.com', { poolId: 2 });
+    const sourceFile = seedAccountMoveFile({ account: src, virtualPath: '/docs/item.bin', content: 'blocked-move-stays-here' });
+    const collision = seedIndexedFile({ account: target, poolId: 2, virtualPath: '/docs/item.bin', content: 'destination-stays-here' });
+    const args = ['account', 'move-pool', src.accountId, '--to', 'archive', '--with-files', '--json'];
+    const assertBlocked = async (reason: RegExp) => {
+      const plan = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+      assert.equal(plan.stdoutJson?.canMove, false);
+      assert.match(plan.stdoutJson?.blockedReason ?? '', reason);
+      const execution = assertJsonCliContract(await runCliHttp(args), { expectExitCode: 4 });
+      assert.equal(execution.errorEnvelope?.error.code, 'ACCOUNT_POOL_LOCKED');
+      assert.equal((env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(src.accountId) as { pool_id: number }).pool_id, 1);
+      assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(sourceFile.fileId) as { pool_id: number }).pool_id, 1);
+      assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 1');
+    };
+
+    await assertBlocked(/conflict|exists|collision/i);
+    env.sqlite.prepare('UPDATE files SET is_trashed = 1 WHERE id = ?').run(collision.fileId);
+    await assertBlocked(/conflict|exists|collision/i);
+    env.sqlite.prepare('DELETE FROM files WHERE id = ?').run(collision.fileId);
+    env.sqlite.prepare("INSERT INTO folders (id, pool_id, virtual_path, name) VALUES ('carry-collision-folder', 2, '/docs/item.bin', 'item.bin')").run();
+    await assertBlocked(/conflict|folder|exists|collision/i);
+    env.sqlite.prepare("DELETE FROM folders WHERE id = 'carry-collision-folder'").run();
+    const ancestor = seedIndexedFile({ account: target, poolId: 2, virtualPath: '/docs', content: 'ancestor-blocks-directory' });
+    await assertBlocked(/conflict|file|exists|collision/i);
+    env.sqlite.prepare('DELETE FROM files WHERE id = ?').run(ancestor.fileId);
+
+    env.sqlite.prepare("UPDATE accounts SET sync_state = 'syncing' WHERE id = ?").run(src.accountId);
+    await assertBlocked(/sync/i);
+    env.sqlite.prepare("UPDATE accounts SET sync_state = 'idle' WHERE id = ?").run(src.accountId);
+    env.sqlite.prepare("INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id) VALUES ('carry-active-job', 'account_evacuate', 'paused', 1, ?)").run(src.accountId);
+    await assertBlocked(/job|transfer/i);
+    env.sqlite.prepare("DELETE FROM transfer_jobs WHERE id = 'carry-active-job'").run();
+    env.sqlite.prepare("INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status) VALUES ('carry-dead-outbox', ?, 1, 'set_app_properties', '{}', 'dead')").run(src.accountId);
+    await assertBlocked(/outbox|pending|operation/i);
+    env.sqlite.prepare("DELETE FROM drive_outbox WHERE id = 'carry-dead-outbox'").run();
+    const { reserveAccountCapacity } = await import('../../src/server/storage/quota.js');
+    const release = reserveAccountCapacity(src.accountId, 1);
+    try {
+      await assertBlocked(/reservation|flight|upload/i);
+    } finally {
+      release();
+    }
+    assert.equal(fakeDrive.getRequests().filter((request) => request.method === 'PATCH' || request.method === 'DELETE').length, 0);
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(target.accountId) as { pool_id: number }).pool_id, 2);
+  });
+
+  it('account move-pool --with-files rejects Share Pool and remote discrepancies, and keeps local state when root update fails', async () => {
+    const src = registerAccount('mp-failure-src', 'move-failure-source@example.com');
+    fakeDrive.mutateFile(src.email, src.tsubasaRootFolderId, { name: '_Tsubasa~ Pool 1' });
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Tsubasa~ Pool 2')").run();
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name, is_share_pool) VALUES (3, 'Share Pool', 'share', '_Tsubasa~ Share', 1)").run();
+    const file = seedAccountMoveFile({ account: src, virtualPath: '/nested/stays.bin', content: 'root-failure-preserves-file' });
+    const args = ['account', 'move-pool', src.accountId, '--to', 'archive', '--with-files', '--json'];
+    const share = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp(['account', 'move-pool', src.accountId, '--to', 'share', '--with-files', '--dry-run', '--json']), { expectExitCode: 0 });
+    assert.equal(share.stdoutJson?.canMove, false);
+    assert.match(share.stdoutJson?.blockedReason ?? '', /Share Pool/i);
+    assertJsonCliContract(await runCliHttp(['account', 'move-pool', src.accountId, '--to', 'share', '--with-files', '--json']), { expectExitCode: 4 });
+
+    const unindexed = fakeDrive.seedFile(src.email, { name: 'unindexed.bin', content: 'not-in-catalog', parents: [src.tsubasaRootFolderId] });
+    const discrepancy = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+    assert.equal(discrepancy.stdoutJson?.canMove, false);
+    assert.match(discrepancy.stdoutJson?.blockedReason ?? '', /remote|index|sync/i);
+    assertJsonCliContract(await runCliHttp(args), { expectExitCode: 4 });
+    fakeDrive.deleteFile(src.email, unindexed.id);
+
+    const unrecoverableMetadata: Array<Record<string, string | null>> = [
+      { tsubasa_managed: null },
+      { tsubasa_virtual_id: 'different-virtual-file' },
+    ];
+    for (const metadata of unrecoverableMetadata) {
+      fakeDrive.mutateFile(src.email, file.driveFileId, { appProperties: metadata });
+      const changedMetadata = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+      assert.equal(changedMetadata.stdoutJson?.canMove, false);
+      assert.match(changedMetadata.stdoutJson?.blockedReason ?? '', /remote|index|sync|changed/i);
+      assertJsonCliContract(await runCliHttp(args), { expectExitCode: 4 });
+      fakeDrive.mutateFile(src.email, file.driveFileId, { appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: file.fileId } });
+    }
+
+    env.sqlite.prepare("UPDATE files SET virtual_path = '/nested/stays.bin.trashed-123', is_trashed = 1 WHERE id = ?").run(file.fileId);
+    fakeDrive.mutateFile(src.email, file.driveFileId, { trashed: true });
+    const displacedTrash = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+    assert.equal(displacedTrash.stdoutJson?.canMove, false);
+    assert.match(displacedTrash.stdoutJson?.blockedReason ?? '', /trash restore/);
+    assertJsonCliContract(await runCliHttp(args), { expectExitCode: 4 });
+    env.sqlite.prepare("UPDATE files SET virtual_path = '/nested/stays.bin', is_trashed = 0 WHERE id = ?").run(file.fileId);
+    fakeDrive.mutateFile(src.email, file.driveFileId, { trashed: false });
+
+    const fault = fakeDrive.addFault({ method: 'PATCH', pathPrefix: `/drive/v3/files/${src.tsubasaRootFolderId}`, status: 503, message: 'Root rename unavailable' });
+    try {
+      assertJsonCliContract(await runCliHttp(args), { expectExitCode: 5 });
+    } finally {
+      fakeDrive.removeFault(fault);
+    }
+    assert.deepEqual(env.sqlite.prepare('SELECT pool_id, root_folder_id, is_disabled FROM accounts WHERE id = ?').get(src.accountId), { pool_id: 1, root_folder_id: src.tsubasaRootFolderId, is_disabled: 0 });
+    assert.deepEqual(env.sqlite.prepare('SELECT pool_id, account_id, drive_file_id FROM files WHERE id = ?').get(file.fileId), { pool_id: 1, account_id: src.accountId, drive_file_id: file.driveFileId });
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 1');
+    const remote = fakeDrive.getFile(file.driveFileId);
+    assert.ok(remote);
+    assert.equal(md5Hex(remote.content), file.hash);
+    assert.equal(fakeDrive.getFile(remote.parents[0])?.trashed, false);
+
+    const target = registerAccount('mp-race-target', 'move-race-target@example.com', { poolId: 2 });
+    const barrier = fakeDrive.addBarrier({ method: 'PATCH', pathPrefix: `/drive/v3/files/${src.tsubasaRootFolderId}`, once: true });
+    const racingMove = runCliHttp(args);
+    let collision: ReturnType<typeof seedIndexedFile>;
+    try {
+      await Promise.race([
+        fakeDrive.waitForBarrierHit(barrier),
+        racingMove.then((early) => {
+          throw new Error(`Move exited before root update barrier (${early.exitCode}): ${early.stderr}`);
+        }),
+      ]);
+      collision = seedIndexedFile({ account: target, poolId: 2, virtualPath: '/nested/stays.bin', content: 'concurrent-destination-file' });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    const raced = assertJsonCliContract(await racingMove, { expectExitCode: 4 });
+    assert.equal(raced.errorEnvelope?.error.code, 'ACCOUNT_POOL_LOCKED');
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 1');
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(file.fileId) as { pool_id: number }).pool_id, 1);
+    assert.equal((env.sqlite.prepare('SELECT pool_id FROM files WHERE id = ?').get(collision.fileId) as { pool_id: number }).pool_id, 2);
+    env.sqlite.prepare('DELETE FROM files WHERE id = ?').run(collision.fileId);
+    assertJsonCliContract(await runCliHttp(args), { expectExitCode: 0 });
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.name, '_Tsubasa~ Pool 2');
   });
 
   it('Bug #14: account move-pool --evacuate uses jobWaiter HTTP polling, email scrubbing, and error classification', async () => {

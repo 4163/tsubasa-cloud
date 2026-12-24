@@ -3,9 +3,14 @@ import { validator } from 'hono/validator';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import {
   authPool,
+  formatDriveErrorMessage,
+  getDriveErrorStatus,
+  isRetryableDriveError,
   hydrateAccount,
   runColdReconciliation,
   switchAccountPool,
+  planAccountPoolMove,
+  moveAccountWithFiles,
   isSharePoolId,
   startBackgroundJob,
   getAccountsList,
@@ -32,6 +37,25 @@ import {
 import { recordAuthCompleted } from './instance.js';
 
 export type { AuthCompletedEvent };
+
+function poolMoveError(c: Context, err: unknown) {
+  if (getDriveErrorStatus(err) !== null || isRetryableDriveError(err)) {
+    return c.json({ error: formatDriveErrorMessage(err), code: 'UPSTREAM_ERROR' }, 502);
+  }
+  return mapDomainErrorToResponse(c, err);
+}
+
+const validatePoolMove = validator('json', (value, c): { poolId: number; withFiles?: boolean } | Response => {
+  const body = value as Record<string, unknown>;
+  const poolId = parseStrictPoolId(body?.poolId);
+  if (poolId === null) {
+    return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
+  }
+  if (body.withFiles !== undefined && typeof body.withFiles !== 'boolean') {
+    return c.json({ error: 'withFiles must be a boolean', code: 'VALIDATION_ERROR' }, 400);
+  }
+  return { poolId, withFiles: body.withFiles === true };
+});
 
 export interface AccountsRouterOptions {
   serveStatic?: boolean;
@@ -205,24 +229,30 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       );
     }
   })
+  .post('/api/accounts/:id/pool/plan', validatePoolMove, async (c) => {
+    const { poolId, withFiles } = c.req.valid('json');
+    if (!withFiles) {
+      return c.json({ error: 'Set withFiles to true to plan this move.', code: 'VALIDATION_ERROR' }, 400);
+    }
+    try {
+      return c.json(await planAccountPoolMove(c.req.param('id'), poolId));
+    } catch (err) {
+      return poolMoveError(c, err);
+    }
+  })
   .post(
     '/api/accounts/:id/pool',
-    validator('json', (value, c) => {
-      const body = value as Record<string, unknown>;
-      const poolId = parseStrictPoolId(body?.poolId);
-      if (poolId === null) {
-        return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
-      }
-      return { poolId };
-    }),
+    validatePoolMove,
     async (c) => {
       const accountId = c.req.param('id');
-      const { poolId } = c.req.valid('json');
+      const { poolId, withFiles } = c.req.valid('json');
       try {
-        const result = await switchAccountPool(accountId, poolId);
+        const result = withFiles
+          ? await moveAccountWithFiles(accountId, poolId)
+          : await switchAccountPool(accountId, poolId);
         return c.json(result);
       } catch (err) {
-        return mapDomainErrorToResponse(c, err);
+        return poolMoveError(c, err);
       }
     }
   )

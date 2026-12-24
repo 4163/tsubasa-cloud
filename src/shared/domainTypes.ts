@@ -21,6 +21,14 @@ export interface ClusterTransferOverview {
   rateLimitedAccountsCount: number;
 }
 
+export interface AccountPoolMovePlan {
+  canMove: boolean;
+  blockedReason: string | null;
+  fileCount: number;
+  trashedFileCount: number;
+  totalBytes: number;
+}
+
 export interface AccountStorageSummary {
   id: string;
   email: string;

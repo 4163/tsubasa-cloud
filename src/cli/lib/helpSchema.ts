@@ -280,8 +280,18 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       usage: 'tsubasa account <action>',
       description: 'Manage connected Google Drive accounts, quota headroom, evacuation, and pool assignment.',
       subcommands: [
-        { name: 'list', usage: 'tsubasa account list', description: 'List connected Google Drive accounts.' },
-        { name: 'show', usage: 'tsubasa account show <account>', description: 'Show quota, 24-hour transfer stats, and sync state for an account.' },
+        {
+          name: 'list',
+          usage: 'tsubasa account list',
+          description: 'List connected Google Drive accounts.',
+          notes: ['EMPTY no and canSwitchPool: false mean the account holds indexed files. Use account move-pool --with-files to carry them into another pool.'],
+        },
+        {
+          name: 'show',
+          usage: 'tsubasa account show <account>',
+          description: 'Show quota, 24-hour transfer stats, and sync state for an account.',
+          notes: ['Empty (Switch) and canSwitchPool describe moving an account without files. A populated account can move with account move-pool --with-files.'],
+        },
         {
           name: 'quota',
           usage: 'tsubasa account quota <account> [--refresh]',
@@ -313,11 +323,27 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         },
         {
           name: 'move-pool',
-          usage: 'tsubasa account move-pool <account> --to <pool> [--evacuate]',
-          description: 'Move an empty account (or evacuate first with --evacuate) to another pool.',
+          usage: 'tsubasa account move-pool <account> --to <pool> [--with-files|--evacuate]',
+          description: 'Move one account to another pool, optionally carrying its files or evacuating them first.',
           flags: [
             { name: '--to', arg: '<id|slug|name>', description: 'Destination storage pool.' },
-            { name: '--evacuate', description: 'Evacuate files before switching pools.' },
+            { name: '--with-files', description: 'Carry indexed files, including trash, into the destination pool on the same account.' },
+            { name: '--evacuate', description: 'If populated, leave files on other source-pool accounts and disable this account before moving it.' },
+          ],
+          notes: [
+            'Moves one account per invocation. Repeat for each account when combining pools.',
+            'Without either option, only empty accounts can move. EMPTY no and canSwitchPool: false describe this empty-only mode. Use --with-files to move a populated account.',
+            '--with-files keeps file IDs, paths, trash state, and the account enabled or disabled as before. Matching folder paths merge. File and folder conflicts block the move.',
+            '--with-files requires two standard pools and an authorized, fully synced account. Resolve external changes, pending Drive operations, active or paused transfers, and in-flight uploads first. Share Pools cannot receive accounts.',
+            '--evacuate needs receiving capacity and daily transfer budget on other active accounts in the source pool. When files need evacuation, it disables the source account and leaves its files in that pool. Empty accounts move without evacuation.',
+            'A completed --dry-run exits 0 even when blocked. Inspect canMove and blockedReason. --with-files adds fileCount, trashedFileCount, and totalBytes. --evacuate adds nested evacuation details for headroom, daily budget, and placement.',
+            'If interrupted after the Drive root rename, retry the same --with-files command to reconcile the move.',
+            'An account already in the destination pool is unchanged, including when either option is supplied.',
+          ],
+          examples: [
+            'tsubasa account move-pool acc_12345678 --to archive --with-files --dry-run --json',
+            'tsubasa account move-pool acc_12345678 --to archive --with-files',
+            'tsubasa account move-pool acc_12345678 --to archive --evacuate --dry-run',
           ],
         },
         {

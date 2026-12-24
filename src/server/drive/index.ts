@@ -94,6 +94,7 @@ export * from './discrepancies/actions.js';
 export * from './sync/cold.js';
 export * from './sync/delta.js';
 export * from './sync/pool.js';
+export * from './sync/accountMove.js';
 
 export * from './transfers/uploadCommit.js';
 export * from './transfers/uploadBudget.js';

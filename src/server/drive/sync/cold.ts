@@ -19,8 +19,8 @@ import {
   markAccountSyncError,
   refreshAccountLiveQuota,
 } from '../core/client.js';
-import { resolveRemoteFolderTree } from '../core/remoteTree.js';
-import { isDriveNotFoundError, runBoundedConcurrency, withDriveRetry } from '../core/errors.js';
+import { resolveRemoteFolderTree, scanMirroredFiles } from '../core/remoteTree.js';
+import { isDriveNotFoundError, withDriveRetry } from '../core/errors.js';
 import {
   deleteFileStmt,
   extractFolderPaths,
@@ -38,9 +38,13 @@ import {
   isFolderPathSuppressed,
 } from '../outbox/queue.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
+import {
+  getActiveSyncLockAccounts,
+  resetAccountSyncLocksForTests,
+  runWithAccountSyncLock,
+} from '../core/accountSync.js';
 
-const COLD_SCAN_FOLDER_CHUNK_SIZE = 20;
-const COLD_SCAN_CHUNK_CONCURRENCY = 5;
+export { runWithAccountSyncLock };
 
 export interface ColdSyncReport {
   accountId: string;
@@ -64,24 +68,6 @@ function getUpdateAccountSyncCompleteStmt(): SqliteStatement {
   return _updateAccountSyncCompleteStmt;
 }
 
-const accountSyncChains = new Map<string, Promise<unknown>>();
-
-export function runWithAccountSyncLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = accountSyncChains.get(accountId) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(fn);
-  const tail = next.then(
-    () => undefined,
-    () => undefined
-  );
-  accountSyncChains.set(accountId, tail);
-  tail.finally(() => {
-    if (accountSyncChains.get(accountId) === tail) {
-      accountSyncChains.delete(accountId);
-    }
-  });
-  return next;
-}
-
 const inFlightColdSyncs = new Map<string, Promise<ColdSyncReport>>();
 
 export function getSyncDebugSnapshot(): {
@@ -91,13 +77,13 @@ export function getSyncDebugSnapshot(): {
 } {
   return {
     inFlightColdSyncAccounts: Array.from(inFlightColdSyncs.keys()),
-    activeSyncLockAccounts: Array.from(accountSyncChains.keys()),
+    activeSyncLockAccounts: getActiveSyncLockAccounts(),
     pendingAppPropertyDriveIds: getPendingAppPropertyDriveIdsSnapshot(),
   };
 }
 
 export function resetSyncStateForTests(): void {
-  accountSyncChains.clear();
+  resetAccountSyncLocksForTests();
   inFlightColdSyncs.clear();
   _updateAccountSyncCompleteStmt = null;
 }
@@ -228,77 +214,38 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     const validFolderIds = folderTree.folderIds;
     const candidateOrphans: Array<{ id: string; parents: string[] }> = [];
 
-    const folderIdList = Array.from(validFolderIds);
-    const folderChunks: Array<{ chunk: string[]; index: number }> = [];
-    for (let i = 0; i < folderIdList.length; i += COLD_SCAN_FOLDER_CHUNK_SIZE) {
-      folderChunks.push({
-        chunk: folderIdList.slice(i, i + COLD_SCAN_FOLDER_CHUNK_SIZE),
-        index: folderChunks.length,
-      });
-    }
-
-    const chunkResults: Array<DiscoveredFile[]> = Array.from(
-      { length: folderChunks.length },
-      () => []
-    );
-
-    const scanMirroredFolders = runBoundedConcurrency(
-      folderChunks,
-      COLD_SCAN_CHUNK_CONCURRENCY,
-      async ({ chunk, index }) => {
-        const parentQuery = chunk.map((id) => `'${id}' in parents`).join(' or ');
-        const query = `(${parentQuery}) and mimeType != 'application/vnd.google-apps.folder'`;
-        let pageToken: string | undefined = undefined;
-
-        do {
-          const res: { data: drive_v3.Schema$FileList } = await withDriveRetry(() =>
-            drive.files.list({
-              q: query,
-              fields:
-                'nextPageToken, files(id, name, size, mimeType, md5Checksum, sha256Checksum, trashed, parents, appProperties)',
-              pageSize: 1000,
-              pageToken,
-              spaces: 'drive',
-              supportsAllDrives: false,
-            })
-          );
-
-          for (const item of res.data.files || []) {
-            if (!item.id || !item.name) continue;
-            if (item.appProperties?.tsubasa_managed !== 'true') {
-              continue;
-            }
-
-            const sizeBytes = Number(item.size || 0);
-            if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
-              continue;
-            }
-
-            const parentFolderPath =
-              item.parents?.map((p) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
-            const computedPath = parentFolderPath === '/' ? `/${item.name}` : `${parentFolderPath}/${item.name}`;
-            const virtualPath = normalizeVirtualPath(computedPath);
-            const fileId = item.appProperties?.tsubasa_virtual_id || item.id;
-            const hash = item.appProperties?.tsubasa_checksum || item.md5Checksum || item.sha256Checksum || null;
-
-            chunkResults[index].push({
-              id: fileId,
-              virtualPath,
-              name: item.name,
-              sizeBytes,
-              mimeType: item.mimeType || 'application/octet-stream',
-              hash,
-              accountId,
-              driveFileId: item.id,
-              isTrashed: Boolean(item.trashed),
-              poolId,
-            });
-          }
-
-          pageToken = res.data.nextPageToken || undefined;
-        } while (pageToken);
+    const chunkResults: DiscoveredFile[][] = [];
+    const scanMirroredFolders = scanMirroredFiles(drive, validFolderIds, (item, index) => {
+      if (!item.id || !item.name) return;
+      if (item.appProperties?.tsubasa_managed !== 'true') {
+        return;
       }
-    );
+
+      const sizeBytes = Number(item.size || 0);
+      if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
+        return;
+      }
+
+      const parentFolderPath =
+        item.parents?.map((p) => folderTree.folderPathById.get(p)).find(Boolean) || '/';
+      const computedPath = parentFolderPath === '/' ? `/${item.name}` : `${parentFolderPath}/${item.name}`;
+      const virtualPath = normalizeVirtualPath(computedPath);
+      const fileId = item.appProperties?.tsubasa_virtual_id || item.id;
+      const hash = item.appProperties?.tsubasa_checksum || item.md5Checksum || item.sha256Checksum || null;
+
+      (chunkResults[index] ??= []).push({
+        id: fileId,
+        virtualPath,
+        name: item.name,
+        sizeBytes,
+        mimeType: item.mimeType || 'application/octet-stream',
+        hash,
+        accountId,
+        driveFileId: item.id,
+        isTrashed: Boolean(item.trashed),
+        poolId,
+      });
+    });
 
     const scanOrphanStampedFiles = (async () => {
       let pageToken: string | undefined = undefined;
@@ -333,7 +280,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
     const discoveredDriveIds = new Set<string>();
     const discoveredFiles: DiscoveredFile[] = [];
 
-    for (const entries of chunkResults) {
+    chunkResults.forEach((entries) => {
       for (const file of entries) {
         if (discoveredDriveIds.has(file.driveFileId)) {
           continue;
@@ -341,7 +288,7 @@ async function executeColdReconciliation(accountId: string): Promise<ColdSyncRep
         discoveredDriveIds.add(file.driveFileId);
         discoveredFiles.push(file);
       }
-    }
+    });
 
     refreshGuards();
 

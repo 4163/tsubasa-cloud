@@ -1,6 +1,7 @@
 import type { drive_v3 } from 'googleapis';
 import { eq } from 'drizzle-orm';
 import { authPool } from '../core/auth.js';
+import { runWithAccountSyncLock } from '../core/accountSync.js';
 import {
   getDriveClient,
   markAccountSyncError,
@@ -41,7 +42,14 @@ export interface AccountHydrationResult {
   rootFolderId: string;
 }
 
-export async function hydrateAccount(
+export function hydrateAccount(
+  accountId: string,
+  preferredPoolId?: number
+): Promise<AccountHydrationResult> {
+  return runWithAccountSyncLock(accountId, () => hydrateAccountLocked(accountId, preferredPoolId));
+}
+
+async function hydrateAccountLocked(
   accountId: string,
   preferredPoolId?: number
 ): Promise<AccountHydrationResult> {
@@ -94,6 +102,11 @@ export async function hydrateAccount(
       targetPoolId,
       preferTargetWhenEmpty
     );
+    if (existingAccount && hasLocalFiles && existingAccount.poolId !== poolId) {
+      throw new AccountPoolLockedError(
+        'The Drive root and indexed files belong to different pools. Retry the move with --with-files.'
+      );
+    }
     authPool.setPreferredPool(canonicalAccountId, poolId);
 
     const quotaLimit = storage?.limit ? Number(storage.limit) : 16106127360;
@@ -188,7 +201,11 @@ function assertNoDeadOutboxEntries(accountId: string): void {
   }
 }
 
-export async function switchAccountPool(
+export function switchAccountPool(accountId: string, targetPoolId: number) {
+  return runWithAccountSyncLock(accountId, () => switchAccountPoolLocked(accountId, targetPoolId));
+}
+
+async function switchAccountPoolLocked(
   accountId: string,
   targetPoolId: number
 ): Promise<{ accountId: string; poolId: number; rootFolderId: string | null }> {
@@ -208,7 +225,7 @@ export async function switchAccountPool(
     .get(accountId) as { c: number } | undefined;
   if ((fileCountRow?.c ?? 0) > 0) {
     throw new AccountPoolLockedError(
-      'Cannot switch pool: this account already has files linked to its current pool.'
+      'This account holds indexed files. Use --with-files to take them to the new pool or --evacuate to leave them on other accounts in this pool.'
     );
   }
 
