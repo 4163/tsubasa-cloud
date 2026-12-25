@@ -453,7 +453,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
-  test('dialog lifecycle covers WAAPI data-closing, reduced-motion skip, isLocked reopen, and focus restore', async ({
+  test('dialog lifecycle covers WAAPI data-closing, reduced-motion skip, focus restore, and non-blocking background uploads', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -522,12 +522,14 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(newFolderBtn).toBeFocused();
 
       const fileInput = page.locator('input[type="file"]:not([webkitdirectory]):not([accept*=".json"])');
-      const payload = Buffer.alloc(1024 * 1024, 65);
+      const payload = Buffer.alloc(2 * 1024 * 1024, 65);
       await fileInput.setInputFiles([
-        { name: 'lock-check-1.bin', mimeType: 'application/octet-stream', buffer: payload },
-        { name: 'lock-check-2.bin', mimeType: 'application/octet-stream', buffer: payload },
-        { name: 'lock-check-3.bin', mimeType: 'application/octet-stream', buffer: payload },
-        { name: 'lock-check-4.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-1.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-2.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-3.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-4.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-5.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-6.bin', mimeType: 'application/octet-stream', buffer: payload },
       ]);
 
       const uploadDrawer = page.locator('dialog[aria-label="Upload files"][open]');
@@ -536,34 +538,70 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(startBtn).toBeEnabled();
       await startBtn.click();
 
-      await expect(uploadDrawer).toHaveAttribute('closedby', 'none');
-      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
-      await page.keyboard.press('Escape');
-      await expect(uploadDrawer).toBeVisible();
-
-      const reopenedAfterClose = await page.evaluate(async () => {
-        const el = document.querySelector<HTMLDialogElement>('dialog[aria-label="Upload files"]');
-        if (!el) throw new Error('Upload drawer dialog missing during isLocked test');
-        const closePromise = new Promise<boolean>((resolve) => {
-          el.addEventListener(
-            'close',
-            () => {
-              queueMicrotask(() => resolve(el.open));
-            },
-            { once: true }
-          );
-        });
-        el.close();
-        return closePromise;
-      });
-      expect(reopenedAfterClose).toBe(true);
-
-      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
-        timeout: 15_000,
-      });
       await expect(uploadDrawer).toHaveAttribute('closedby', 'any');
+      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
+      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
+
+      const activityBar = page.locator('[data-transfer-activity-bar="true"]');
+      const uploadPill = activityBar.locator('[data-transfer-pill="upload"]');
+      await expect(activityBar).toBeVisible();
+      await expect(uploadPill).toBeVisible();
+
+      await page.keyboard.press('Escape');
+      await expect(uploadDrawer).toBeHidden();
+      await expect(uploadPill).toBeVisible();
+
+      await uploadPill.locator('[data-transfer-open="upload"]').click();
+      await expect(uploadDrawer).toBeVisible();
+      await expect(uploadDrawer).toContainText('bg-upload-1.bin');
       await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(uploadDrawer).toBeHidden();
+
+      await expect(uploadPill).toBeHidden({ timeout: 15_000 });
+      await expect(activityBar).toBeHidden({ timeout: 15_000 });
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'bg-upload-6.bin' })
+      ).toHaveCount(1);
+
+      await fileInput.setInputFiles([
+        { name: 'cancel-check-1.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-2.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-3.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-4.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-5.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-6.bin', mimeType: 'application/octet-stream', buffer: payload },
+      ]);
+      await expect(uploadDrawer).toBeVisible();
+      await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
+      await page.keyboard.press('Escape');
+      await expect(uploadDrawer).toBeHidden();
+      await expect(uploadPill).toBeVisible();
+
+      await uploadPill.getByRole('button', { name: 'Cancel upload' }).click();
+      await expect(uploadPill.getByRole('button', { name: 'Retry upload' })).toBeVisible({
+        timeout: 10_000,
+      });
+      await expect(uploadPill.getByRole('button', { name: 'Dismiss upload' })).toBeVisible();
+
+      await fileInput.setInputFiles([
+        {
+          name: 'blocked-while-cancelled.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('should not overwrite cancelled upload'),
+        },
+      ]);
+      await expect(uploadDrawer).toBeVisible();
+      await expect(uploadDrawer).toContainText(
+        'Finish, retry, or dismiss the current upload before starting another.'
+      );
+      await expect(uploadDrawer).toContainText('cancel-check-1.bin');
+      await expect(uploadDrawer).not.toContainText('blocked-while-cancelled.txt');
+
+      await page.keyboard.press('Escape');
+      await expect(uploadDrawer).toBeHidden();
+      await expect(uploadPill).toBeVisible();
+      await uploadPill.getByRole('button', { name: 'Dismiss upload' }).click();
+      await expect(activityBar).toBeHidden();
     });
   });
 
@@ -594,7 +632,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         .getByRole('button', { name: 'Keep both' })
         .click();
       await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
-      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeHidden({
+        timeout: 15_000,
+      });
+      await expect(uploadDrawer.getByText('Complete').first()).toBeVisible({
         timeout: 15_000,
       });
       await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
@@ -619,7 +660,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       ]);
       await expect(uploadDrawer).toBeVisible();
       await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
-      await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeHidden({
+        timeout: 15_000,
+      });
+      await expect(uploadDrawer.getByText('Complete').first()).toBeVisible({
         timeout: 15_000,
       });
       await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();

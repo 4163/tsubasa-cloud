@@ -11,6 +11,7 @@ import { colors, darkColors, layout, motion, radius, spacing, typography } from 
 import { Header } from './Header.js';
 import { Sidebar } from '../features/sidebar/Sidebar.js';
 import { ActionPortal } from './ActionPortal.js';
+import { TransferActivityBar } from './TransferActivityBar.js';
 import { FileTable } from '../features/table/FileTable.js';
 import { DitherDivider } from '../primitives/DitherDivider.js';
 import { DemoWorkspaceBackdrop } from '../demo/backdrop.js';
@@ -44,10 +45,11 @@ import { useItemDownload } from '../features/items/useItemDownload.js';
 import { useItemMoveCopy } from '../features/items/useItemMoveCopy.js';
 import { useTrashMutations } from '../features/items/useTrashMutations.js';
 import { useExternalDropUpload } from '../features/upload/useExternalDropUpload.js';
+import { useUploadSession, type UploadMutationResult } from '../features/upload/useUploadSession.js';
 import { useAccountLifecycle } from '../features/sidebar/useAccountLifecycle.js';
 import { usePoolManagement } from '../features/sidebar/usePoolManagement.js';
 import { useShareActions } from '../features/share/useShareActions.js';
-import { invalidateShareInspectCache } from '../utils/queryCache.js';
+import { clearPoolCache, invalidateShareInspectCache } from '../utils/queryCache.js';
 import { getParentDir, normalizeVirtualPath } from '../utils/virtualPath.js';
 import { applyWindowTitle, formatWorkspaceTitle } from '../utils/windowTitle.js';
 import { updateDebugWorkspaceState } from '../utils/debugHook.js';
@@ -363,14 +365,6 @@ export function App() {
     activeMoveJobIdRef,
     isMobileOpen,
     isMobileViewport,
-    stagedFiles,
-    setStagedFiles,
-    stagedEmptyFolders,
-    setStagedEmptyFolders,
-    uploadTargetPath,
-    setUploadTargetPath,
-    isUploadDrawerOpen,
-    setIsUploadDrawerOpen,
     isExternalChangesOpen,
     isExternalChangesClosing,
     externalChangesAccountId,
@@ -385,11 +379,6 @@ export function App() {
     isClearSharePoolOpen,
     setIsClearSharePoolOpen,
     handleOpenNewFolder,
-    handleUploadFiles,
-    handleStageDroppedUpload,
-    handleDropFilesToTable,
-    handleClearUploadFiles,
-    handleCloseUploadDrawer,
     handleRenamePoolPrompt,
     handleOpenMovePool,
     handleOpenExternalChanges,
@@ -524,6 +513,12 @@ export function App() {
 
   const {
     isPreparingDownload,
+    downloads,
+    hasActiveDownloads,
+    cancelDownload,
+    retryDownload,
+    revealDownload,
+    dismissDownload,
     handleDownload,
     handleDownloadFolder,
     handleDownloadSelected,
@@ -599,17 +594,6 @@ export function App() {
     loadClusterData,
   });
 
-  const { handleDropExternalToPath, handleDropExternalToRoot } = useExternalDropUpload({
-    isSharePoolActive,
-    currentNav,
-    currentPath,
-    setStagedFiles,
-    setStagedEmptyFolders,
-    setUploadTargetPath,
-    setIsUploadDrawerOpen,
-    surfaceWorkspaceError,
-  });
-
   const loadedTrashPoolIdRef = useRef(loadedTrashPoolId);
   loadedTrashPoolIdRef.current = loadedTrashPoolId;
 
@@ -662,6 +646,44 @@ export function App() {
       handleDismissMoveJob(openJobId);
     }
   }, [accountMoveJobs, activeMoveJobIdRef, handleDismissMoveJob]);
+
+  const handleUploadMutated = useCallback(
+    async ({ poolId }: UploadMutationResult) => {
+      invalidateShareInspectCache();
+      if (poolId === activePoolIdRef.current) {
+        await Promise.all([
+          loadClusterData(poolId),
+          loadFiles(currentPathRef.current, poolId),
+        ]);
+        return;
+      }
+      clearPoolCache(poolId);
+      void loadClusterData(activePoolIdRef.current);
+    },
+    [activePoolIdRef, currentPathRef, loadClusterData, loadFiles]
+  );
+
+  const uploadSession = useUploadSession({
+    activePoolId,
+    activePoolName: activePool?.name ?? `Pool ${activePoolId}`,
+    isSharePoolActive,
+    currentPath,
+    accounts: accountItems,
+    onUploadMutated: handleUploadMutated,
+  });
+
+  const { closeDrawer: closeUploadDrawer, resetSession: resetUploadSession } = uploadSession;
+
+  const { handleDropExternalToPath, handleDropExternalToRoot } = useExternalDropUpload({
+    isSharePoolActive,
+    currentNav,
+    currentPath,
+    activePoolIdRef,
+    canAcceptExternalDrop: uploadSession.canAcceptExternalDrop,
+    notifyBlockedDrop: uploadSession.notifyBlockedDrop,
+    stageUpload: uploadSession.stageUpload,
+    surfaceWorkspaceError,
+  });
 
   const {
     isImporting,
@@ -854,14 +876,14 @@ export function App() {
       resetNavigationForPoolSwitch();
       setWorkspaceError(null);
       clearSidebarError();
-      closeModalsForPoolSwitch(dismissOpenDoneMoveJob);
+      closeModalsForPoolSwitch(dismissOpenDoneMoveJob, closeUploadDrawer);
       setPendingMoveConflict(null);
       setIsResolvingMoveConflict(false);
       setDriveActionModal((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev));
     },
     onAuthConflictsDetected: handleOpenAuthConflicts,
     onPopStateCloseModals: () => {
-      closeModalsForPopState(dismissOpenDoneMoveJob);
+      closeModalsForPopState(dismissOpenDoneMoveJob, closeUploadDrawer);
       if (pendingMoveConflict) setPendingMoveConflict(null);
       if (driveActionModal.isOpen && !driveActionModal.isLoading) {
         setDriveActionModal((prev) => ({ ...prev, isOpen: false }));
@@ -880,6 +902,8 @@ export function App() {
     isSyncing ||
     isImporting ||
     transferringFileIds.size > 0 ||
+    uploadSession.isUploading ||
+    hasActiveDownloads ||
     driveActionModal.isLoading ||
     pendingOpsCount > 0;
 
@@ -1075,6 +1099,20 @@ export function App() {
     return map;
   }, [accountItems]);
 
+  const activeMoveSourceAccountIds = useMemo(() => {
+    if (isSharePoolActive || currentNav === 'trash') return undefined;
+    const ids = new Set<string>();
+    for (const job of accountMoveJobs) {
+      if (
+        (job.status === 'running' || job.status === 'partial' || job.status === 'error') &&
+        job.sourceAccountId
+      ) {
+        ids.add(job.sourceAccountId);
+      }
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [isSharePoolActive, currentNav, accountMoveJobs]);
+
   const hasTransferringSelection = useMemo(() => {
     if (transferringFileIds.size === 0 && transferringFolderIds.size === 0) return false;
     for (const id of selectedIds) {
@@ -1158,6 +1196,11 @@ export function App() {
     return handleCopyBatchLinks(activeBatchFolderNameRef.current);
   }, [handleCopyBatchLinks]);
 
+  const handleResetDemoModals = useCallback(() => {
+    resetForDemoReset();
+    resetUploadSession();
+  }, [resetForDemoReset, resetUploadSession]);
+
   const { isResettingDemo, hasDemoHydrated, handleResetDemo } = useDemoCrossTabSync({
     storage,
     activePoolId,
@@ -1178,7 +1221,7 @@ export function App() {
     isPoolSharePool,
     clearWorkspaceState,
     resetNavigationForPoolSwitch,
-    onDemoResetModals: resetForDemoReset,
+    onDemoResetModals: handleResetDemoModals,
     onPoolSwitched: handlePoolSwitched,
     loadClusterData,
     loadFiles,
@@ -1280,7 +1323,7 @@ export function App() {
             currentPath={currentPath}
             onNavigatePath={handleNavigatePath}
             isSearching={isSearchActive}
-            onUploadFiles={handleUploadFiles}
+            onUploadFiles={uploadSession.stageFileList}
             onCreateFolderPrompt={handleOpenNewFolder}
             onSyncAll={handleSyncAll}
             isSyncing={isSyncing}
@@ -1291,10 +1334,7 @@ export function App() {
             selectedTotalBytes={selectedTotalBytes}
             selectedAccountGroups={selectedAccountGroups}
             onOpenMoveFilesModal={isSharePoolActive ? undefined : handleOpenMoveFilesModal}
-            activeMoveJobs={isSharePoolActive ? undefined : accountMoveJobs}
-            openMoveJobId={activeMoveJobId}
-            accountNameById={accountNameById}
-            onOpenMoveJob={isSharePoolActive ? undefined : handleOpenMoveJob}
+            activeMoveSourceAccountIds={activeMoveSourceAccountIds}
             busyTransferAccountIds={busyTransferAccountIds}
             hasTransferringSelection={hasTransferringSelection}
             onClearSelection={handleClearSelection}
@@ -1401,8 +1441,8 @@ export function App() {
                 isTrashView={false}
                 onRestore={handleRestoreFile}
                 onPermanentDelete={handlePermanentDelete}
-                onDropFiles={isSharePoolActive ? undefined : handleDropFilesToTable}
-                onStageDroppedUpload={isSharePoolActive ? undefined : handleStageDroppedUpload}
+                onDropFiles={isSharePoolActive ? undefined : uploadSession.stageDroppedFiles}
+                onStageDroppedUpload={isSharePoolActive ? undefined : uploadSession.stageDroppedUpload}
                 onMoveItems={isSharePoolActive ? undefined : handleMoveItems}
                 onCopyItems={isSharePoolActive ? undefined : handleCopyItems}
                 scrollRequest={scrollRequest}
@@ -1467,6 +1507,19 @@ export function App() {
             </div>
           )}
         </div>
+
+        <TransferActivityBar
+          moveJobs={accountMoveJobs}
+          accountNameById={accountNameById}
+          onOpenMoveJob={handleOpenMoveJob}
+          uploadActivity={uploadSession.activity}
+          uploadActions={uploadSession.activityActions}
+          downloads={downloads}
+          onCancelDownload={cancelDownload}
+          onRetryDownload={retryDownload}
+          onRevealDownload={revealDownload}
+          onDismissDownload={dismissDownload}
+        />
       </div>
 
       <WorkspaceOverlays
@@ -1475,16 +1528,7 @@ export function App() {
         activePoolId={activePoolId}
         pools={pools}
         accountItems={accountItems}
-        isUploadDrawerOpen={isUploadDrawerOpen}
-        onCloseUploadDrawer={handleCloseUploadDrawer}
-        stagedFiles={stagedFiles}
-        stagedEmptyFolders={stagedEmptyFolders}
-        uploadTargetPath={uploadTargetPath}
-        onUploadComplete={async () => {
-          invalidateShareInspectCache();
-          await Promise.all([loadClusterData(), loadFiles(currentPath)]);
-        }}
-        onClearUploadFiles={handleClearUploadFiles}
+        uploadSession={uploadSession}
         isExternalChangesOpen={isExternalChangesOpen}
         onCloseExternalChanges={handleCloseExternalChanges}
         onCloseStartExternalChanges={handleCloseStartExternalChanges}

@@ -535,3 +535,176 @@ export function computeBatchFit(params: {
       neededTransferBytes <= totalPoolUploadBudget,
   };
 }
+
+export type UploadActivityStatus = 'uploading' | 'partial' | 'error' | 'cancelled';
+
+export interface UploadActivitySummary {
+  status: UploadActivityStatus;
+  poolId: number;
+  poolName: string;
+  targetPath: string;
+  completedCount: number;
+  totalCount: number;
+  failedCount: number;
+  cancelledCount: number;
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  activeFileName: string | null;
+  isEmptyFoldersOnly: boolean;
+  canRetry: boolean;
+  errorMessage: string | null;
+}
+
+export interface UploadActivityActions {
+  onOpen: () => void;
+  onCancel: () => void;
+  onRetry: () => void;
+  onDismiss: () => void;
+}
+
+export function deriveUploadActivitySummary(params: {
+  hasSession: boolean;
+  hasStarted: boolean;
+  isUploading: boolean;
+  poolId: number;
+  poolName: string;
+  targetPath: string;
+  actionableItems: NormalizedUploadItem[];
+  stagedEmptyFoldersCount: number;
+  hasCreatedEmptyFolders: boolean;
+  fileProgress: Record<string, FileProgressState>;
+  actionableBytes: number;
+  planError: string | null;
+  folderError: string | null;
+}): UploadActivitySummary | null {
+  const {
+    hasSession,
+    hasStarted,
+    isUploading,
+    poolId,
+    poolName,
+    targetPath,
+    actionableItems,
+    stagedEmptyFoldersCount,
+    hasCreatedEmptyFolders,
+    fileProgress,
+    actionableBytes,
+    planError,
+    folderError,
+  } = params;
+
+  if (!hasSession || !hasStarted) return null;
+
+  const isEmptyFoldersOnly = actionableItems.length === 0 && stagedEmptyFoldersCount > 0;
+  const hasPendingEmptyFolders = !hasCreatedEmptyFolders && stagedEmptyFoldersCount > 0;
+
+  if (actionableItems.length === 0 && stagedEmptyFoldersCount === 0) {
+    return null;
+  }
+
+  let completedFiles = 0;
+  let failedFiles = 0;
+  let cancelledFiles = 0;
+  let loadedBytes = 0;
+  let activeFileName: string | null = null;
+  let firstFileError: string | null = null;
+
+  for (const item of actionableItems) {
+    const progress = fileProgress[item.key];
+    if (!progress) continue;
+    loadedBytes += progress.loaded;
+    if (progress.status === 'complete') {
+      completedFiles += 1;
+    } else if (progress.status === 'uploading') {
+      if (activeFileName === null) {
+        activeFileName = item.file.name;
+      }
+    } else if (progress.status === 'error') {
+      if (progress.error === 'Cancelled') {
+        cancelledFiles += 1;
+      } else {
+        failedFiles += 1;
+        if (firstFileError === null && progress.error) {
+          firstFileError = progress.error;
+        }
+      }
+    }
+  }
+
+  const isCleanComplete = isEmptyFoldersOnly
+    ? hasCreatedEmptyFolders && !folderError && !planError
+    : actionableItems.length > 0 &&
+      completedFiles === actionableItems.length &&
+      failedFiles === 0 &&
+      cancelledFiles === 0 &&
+      !hasPendingEmptyFolders &&
+      !folderError &&
+      !planError;
+
+  if (!isUploading && isCleanComplete) {
+    return null;
+  }
+
+  const totalCount = isEmptyFoldersOnly ? stagedEmptyFoldersCount : actionableItems.length;
+  const completedCount = isEmptyFoldersOnly
+    ? hasCreatedEmptyFolders
+      ? stagedEmptyFoldersCount
+      : 0
+    : completedFiles;
+  const failedCount = isEmptyFoldersOnly
+    ? !isUploading && folderError
+      ? 1
+      : 0
+    : failedFiles;
+  const cancelledCount = isEmptyFoldersOnly
+    ? !isUploading && !folderError && !hasCreatedEmptyFolders
+      ? 1
+      : 0
+    : cancelledFiles;
+  const totalBytes = isEmptyFoldersOnly ? 0 : actionableBytes;
+  const effectiveLoadedBytes = isEmptyFoldersOnly ? 0 : loadedBytes;
+  const percent = isEmptyFoldersOnly
+    ? hasCreatedEmptyFolders
+      ? 100
+      : 0
+    : actionableBytes > 0
+      ? Math.min(100, Math.round((effectiveLoadedBytes / actionableBytes) * 100))
+      : totalCount > 0
+        ? Math.round((completedCount / totalCount) * 100)
+        : 0;
+
+  let status: UploadActivityStatus;
+  if (isUploading) {
+    status = 'uploading';
+  } else if (cancelledCount > 0 && failedCount === 0 && !folderError) {
+    status = 'cancelled';
+  } else if (
+    completedCount > 0 &&
+    (failedCount > 0 || cancelledCount > 0 || Boolean(folderError))
+  ) {
+    status = 'partial';
+  } else {
+    status = 'error';
+  }
+
+  return {
+    status,
+    poolId,
+    poolName,
+    targetPath,
+    completedCount,
+    totalCount,
+    failedCount,
+    cancelledCount,
+    loadedBytes: effectiveLoadedBytes,
+    totalBytes,
+    percent,
+    activeFileName,
+    isEmptyFoldersOnly,
+    canRetry:
+      !isUploading &&
+      (failedCount > 0 || cancelledCount > 0 || hasPendingEmptyFolders || Boolean(planError)),
+    errorMessage: folderError ?? planError ?? firstFileError,
+  };
+}

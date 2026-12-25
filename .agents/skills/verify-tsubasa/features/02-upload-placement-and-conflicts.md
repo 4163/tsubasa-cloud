@@ -21,7 +21,7 @@
 ## Driving it with Playwright
 
 1. Intercept the native file chooser with `page.waitForEvent('filechooser')` while clicking `button[aria-label="Upload file"]`, and supply a known payload buffer (compute its expected MD5 before uploading).
-2. In `UploadDrawer`, inspect the assigned drive on `[aria-label="Select target drive for /<filename>"]`, override it to the second fixture account if verifying manual placement, and start the upload.
+2. In `UploadDrawer`, inspect the assigned drive on `[aria-label="Select target drive for /<filename>"]`, override it to the second fixture account if verifying manual placement, and start the upload. `UploadDrawer` can close without aborting the XHR upload; live progress stays in `[data-transfer-activity-bar="true"] [data-transfer-pill="upload"]` and clicking `[data-transfer-open="upload"]` reopens the drawer.
 3. Wait for the XHR `POST /api/files/upload` response to return HTTP 200/201 and `window.__tsubasaDebug.getState().isIdle === true`.
 4. Upload a second file with the same name to trigger conflict detection. Use `[aria-label="Apply conflict action to all conflicting files"]` to test `keep_both` or `replace`, then confirm the upload completes.
 5. Concrete side-effect proof:

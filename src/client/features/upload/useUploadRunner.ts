@@ -13,33 +13,60 @@ import type {
 export const PROGRESS_THROTTLE_MS = 120;
 export const MAX_CONCURRENT_UPLOADS = 3;
 
-export interface UseUploadRunnerParams {
+export interface UploadMutationResult {
   poolId: number;
+  targetPath: string;
+  succeededCount: number;
+  createdEmptyFolders: boolean;
+}
+
+export interface UploadRunSettledOutcome {
+  sessionId: number;
+  completedCleanly: boolean;
+  succeededCount: number;
+}
+
+export interface UseUploadRunnerParams {
+  sessionId: number | null;
+  poolId: number;
+  targetPath: string;
   stagedEmptyFolders: string[];
+  actionableItems: NormalizedUploadItem[];
   conflictsByPath: Record<string, ExistingPoolFile>;
   conflictActions: Record<string, UploadConflictAction>;
   selectedAccounts: Record<string, string>;
   previewByPath: Map<string, PlacementItemPreview>;
-  onUploadComplete: () => Promise<void>;
-  onFolderError: (error: string | null) => void;
+  onUploadMutated: (result: UploadMutationResult) => Promise<void>;
+  onRunSettled?: (outcome: UploadRunSettledOutcome) => void;
+  onRunStarted?: (sessionId: number) => void;
 }
 
 export function useUploadRunner({
+  sessionId,
   poolId,
+  targetPath,
   stagedEmptyFolders,
+  actionableItems,
   conflictsByPath,
   conflictActions,
   selectedAccounts,
   previewByPath,
-  onUploadComplete,
-  onFolderError,
+  onUploadMutated,
+  onRunSettled,
+  onRunStarted,
 }: UseUploadRunnerParams) {
   const [hasCreatedEmptyFolders, setHasCreatedEmptyFolders] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [fileProgress, setFileProgress] = useState<Record<string, FileProgressState>>({});
 
   const progressRef = useRef<Record<string, FileProgressState>>({});
   const hasCreatedEmptyFoldersRef = useRef(false);
+  const isUploadingRef = useRef(false);
+  const sessionIdRef = useRef<number | null>(sessionId);
+  sessionIdRef.current = sessionId;
+  const actionableItemsRef = useRef(actionableItems);
+  actionableItemsRef.current = actionableItems;
   const rafIdRef = useRef<number | null>(null);
   const lastFlushRef = useRef<number>(0);
   const xhrMapRef = useRef<Map<string, XMLHttpRequest>>(new Map());
@@ -92,28 +119,42 @@ export function useUploadRunner({
   }, [clearActiveXhrs]);
 
   const reset = useCallback(() => {
+    abortedRef.current = true;
+    clearActiveXhrs();
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    isUploadingRef.current = false;
     progressRef.current = {};
     hasCreatedEmptyFoldersRef.current = false;
+    setIsUploading(false);
     setHasCreatedEmptyFolders(false);
+    setFolderError(null);
     setFileProgress({});
-  }, []);
+  }, [clearActiveXhrs]);
 
   const runUploadQueue = useCallback(
     async (itemsToUpload: NormalizedUploadItem[], createEmptyFolders: boolean) => {
+      const activeSessionId = sessionIdRef.current;
+      if (activeSessionId === null) return;
       const shouldCreateEmptyFolders = createEmptyFolders && stagedEmptyFolders.length > 0;
-      if (isUploading || (itemsToUpload.length === 0 && !shouldCreateEmptyFolders)) return;
+      if (isUploadingRef.current || (itemsToUpload.length === 0 && !shouldCreateEmptyFolders)) return;
 
+      isUploadingRef.current = true;
       abortedRef.current = false;
       setIsUploading(true);
+      onRunStarted?.(activeSessionId);
 
       let succeededCount = 0;
+      let runFolderError: string | null = null;
+      let createdEmptyFoldersThisRun = false;
 
       try {
         if (shouldCreateEmptyFolders) {
-          onFolderError(null);
-          let folderError: string | null = null;
+          setFolderError(null);
           for (const folderPath of stagedEmptyFolders) {
-            if (abortedRef.current) break;
+            if (abortedRef.current || sessionIdRef.current !== activeSessionId) break;
             try {
               const name = folderPath.split('/').filter(Boolean).pop() || folderPath;
               const res = await client.api.folders.$post({
@@ -131,20 +172,23 @@ export function useUploadRunner({
                 if (res.status === 409 && errCode === 'FOLDER_EXISTS') {
                   succeededCount += 1;
                 } else {
-                  folderError = folderError ?? extractErrorMessage(errData, fallbackMsg);
+                  runFolderError = runFolderError ?? extractErrorMessage(errData, fallbackMsg);
                 }
               }
             } catch (err) {
               const errMsg = extractErrorMessage(err, `Failed to create folder "${folderPath}"`);
-              folderError = folderError ?? errMsg;
+              runFolderError = runFolderError ?? errMsg;
             }
           }
-          if (folderError) {
-            onFolderError(folderError);
-          }
-          if (!abortedRef.current && !folderError) {
-            hasCreatedEmptyFoldersRef.current = true;
-            setHasCreatedEmptyFolders(true);
+          if (sessionIdRef.current === activeSessionId) {
+            if (runFolderError) {
+              setFolderError(runFolderError);
+            }
+            if (!abortedRef.current && !runFolderError) {
+              hasCreatedEmptyFoldersRef.current = true;
+              createdEmptyFoldersThisRun = true;
+              setHasCreatedEmptyFolders(true);
+            }
           }
         }
 
@@ -426,25 +470,52 @@ export function useUploadRunner({
       } finally {
         xhrMapRef.current.clear();
         demoAbortMapRef.current.clear();
+        isUploadingRef.current = false;
         setIsUploading(false);
       }
 
+      if (sessionIdRef.current !== activeSessionId) return;
+
       if (succeededCount > 0) {
-        await onUploadComplete();
+        await onUploadMutated({
+          poolId,
+          targetPath,
+          succeededCount,
+          createdEmptyFolders: createdEmptyFoldersThisRun,
+        });
       }
+
+      if (sessionIdRef.current !== activeSessionId) return;
+
+      const currentActionable = actionableItemsRef.current;
+      const allFilesDone = currentActionable.every(
+        (it) => progressRef.current[it.key]?.status === 'complete'
+      );
+      const foldersDone =
+        stagedEmptyFolders.length === 0 || hasCreatedEmptyFoldersRef.current;
+      const hasWork = currentActionable.length > 0 || stagedEmptyFolders.length > 0;
+      const completedCleanly =
+        hasWork && !abortedRef.current && !runFolderError && allFilesDone && foldersDone;
+
+      onRunSettled?.({
+        sessionId: activeSessionId,
+        completedCleanly,
+        succeededCount,
+      });
     },
     [
-      isUploading,
       stagedEmptyFolders,
       poolId,
+      targetPath,
       conflictsByPath,
       conflictActions,
       flushProgressImmediate,
       scheduleProgressFlush,
       selectedAccounts,
       previewByPath,
-      onUploadComplete,
-      onFolderError,
+      onUploadMutated,
+      onRunSettled,
+      onRunStarted,
     ]
   );
 
@@ -459,10 +530,11 @@ export function useUploadRunner({
 
   const retryFailed = useCallback(
     (itemsToRetry: NormalizedUploadItem[]) => {
-      if (itemsToRetry.length === 0) return;
-      void runUploadQueue(itemsToRetry, false);
+      const shouldCreateEmpty = !hasCreatedEmptyFoldersRef.current && stagedEmptyFolders.length > 0;
+      if (itemsToRetry.length === 0 && !shouldCreateEmpty) return;
+      void runUploadQueue(itemsToRetry, shouldCreateEmpty);
     },
-    [runUploadQueue]
+    [runUploadQueue, stagedEmptyFolders.length]
   );
 
   const handleAbortUpload = useCallback(() => {
@@ -487,6 +559,7 @@ export function useUploadRunner({
   return {
     hasCreatedEmptyFolders,
     isUploading,
+    folderError,
     fileProgress,
     reset,
     clearActiveXhrs,

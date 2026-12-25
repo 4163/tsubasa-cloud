@@ -15,7 +15,7 @@ Google Drive styling (bulky row padding, rounded pastel chips, low-density searc
 
 Fixed `100vw` by `100vh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/shell/App.tsx` with isolated internal scroll containers:
 
-- **Tracks:** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas).
+- **Tracks:** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas, conditional bottom transfer bar when active or failed transfers exist).
 - **Sidebar (`src/client/features/sidebar/Sidebar.tsx`):** Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), `<nav>` with All files and Trash, scrollable account cards with status pills, and bottom-anchored pool quota and 24-hour transfer gauges.
 - **Header (`src/client/shell/Header.tsx`):** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link on the right.
 - **Action portal (`src/client/shell/ActionPortal.tsx`):** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account/share badges truncate down to `3.5ch` before horizontal scrolling kicks in.

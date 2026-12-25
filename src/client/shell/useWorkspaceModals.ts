@@ -6,10 +6,8 @@ import type {
   RenameTarget,
   SelectedAccountGroup,
   ShareTargetItem,
-  StagedItem,
 } from '../types.js';
 import { useMediaQuery } from '../hooks/useBeforeUnload.js';
-import { isModalActive } from '../utils/workspaceHelpers.js';
 
 export interface UseWorkspaceModalsOptions {
   isSharePoolActive: boolean;
@@ -24,11 +22,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
   activeMoveJobIdRef.current = activeMoveJobId;
 
   const [isMobileOpen, setIsMobileOpen] = useState<boolean>(false);
-
-  const [stagedFiles, setStagedFiles] = useState<Array<File | StagedItem>>([]);
-  const [stagedEmptyFolders, setStagedEmptyFolders] = useState<string[]>([]);
-  const [uploadTargetPath, setUploadTargetPath] = useState<string | undefined>(undefined);
-  const [isUploadDrawerOpen, setIsUploadDrawerOpen] = useState<boolean>(false);
 
   const [isExternalChangesOpen, setIsExternalChangesOpen] = useState<boolean>(false);
   const [isExternalChangesClosing, setIsExternalChangesClosing] = useState<boolean>(false);
@@ -61,60 +54,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
     if (isSharePoolActive) return;
     setIsNewFolderOpen(true);
   }, [isSharePoolActive]);
-
-  const handleUploadFiles = useCallback(
-    (fileList: FileList) => {
-      if (isSharePoolActive) return;
-      const list = Array.from(fileList);
-      if (list.length > 0) {
-        setStagedFiles(list);
-        setStagedEmptyFolders([]);
-        setUploadTargetPath(undefined);
-        setIsUploadDrawerOpen(true);
-      }
-    },
-    [isSharePoolActive]
-  );
-
-  const handleStageDroppedUpload = useCallback(
-    (dropped: {
-      files: Array<{ file: File; virtualPath: string }>;
-      emptyFolders: string[];
-      basePath?: string;
-    }) => {
-      if (isSharePoolActive || isModalActive()) return;
-      if (dropped.files.length > 0 || dropped.emptyFolders.length > 0) {
-        setStagedFiles(dropped.files);
-        setStagedEmptyFolders(dropped.emptyFolders);
-        setUploadTargetPath(dropped.basePath);
-        setIsUploadDrawerOpen(true);
-      }
-    },
-    [isSharePoolActive]
-  );
-
-  const handleDropFilesToTable = useCallback((droppedFiles: File[]) => {
-    if (isModalActive()) return;
-    if (droppedFiles.length > 0) {
-      setStagedFiles(droppedFiles);
-      setStagedEmptyFolders([]);
-      setUploadTargetPath(undefined);
-      setIsUploadDrawerOpen(true);
-    }
-  }, []);
-
-  const handleClearUploadFiles = useCallback(() => {
-    setStagedFiles([]);
-    setStagedEmptyFolders([]);
-    setUploadTargetPath(undefined);
-  }, []);
-
-  const handleCloseUploadDrawer = useCallback(() => {
-    setIsUploadDrawerOpen(false);
-    setStagedFiles([]);
-    setStagedEmptyFolders([]);
-    setUploadTargetPath(undefined);
-  }, []);
 
   const handleRenamePoolPrompt = useCallback((pool: PoolSummary) => {
     setRenameModalItem({ kind: 'pool', id: String(pool.id), name: pool.name });
@@ -171,21 +110,24 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
     setActiveMoveJobId(jobId);
   }, []);
 
-  const closeModalsForPoolSwitch = useCallback((dismissOpenDoneMoveJob: () => void) => {
-    setIsUploadDrawerOpen(false);
-    setIsExternalChangesOpen(false);
-    setIsExternalChangesClosing(false);
-    setShareModalState(null);
-    setIsClearSharePoolOpen(false);
-    setMoveFilesModalGroup(null);
-    dismissOpenDoneMoveJob();
-    setActiveMoveJobId(null);
-    setPendingPurgeFiles(null);
-    setRenameModalItem(null);
-  }, []);
+  const closeModalsForPoolSwitch = useCallback(
+    (dismissOpenDoneMoveJob: () => void, closeUploadDrawer: () => void) => {
+      closeUploadDrawer();
+      setIsExternalChangesOpen(false);
+      setIsExternalChangesClosing(false);
+      setShareModalState(null);
+      setIsClearSharePoolOpen(false);
+      setMoveFilesModalGroup(null);
+      dismissOpenDoneMoveJob();
+      setActiveMoveJobId(null);
+      setPendingPurgeFiles(null);
+      setRenameModalItem(null);
+    },
+    []
+  );
 
   const closeModalsForPopState = useCallback(
-    (dismissOpenDoneMoveJob: () => void) => {
+    (dismissOpenDoneMoveJob: () => void, closeUploadDrawer: () => void) => {
       if (renameModalItem) setRenameModalItem(null);
       if (movePoolTargetAccount) setMovePoolTargetAccount(null);
       if (moveFilesModalGroup) setMoveFilesModalGroup(null);
@@ -193,7 +135,7 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
         dismissOpenDoneMoveJob();
         setActiveMoveJobId(null);
       }
-      if (isUploadDrawerOpen) setIsUploadDrawerOpen(false);
+      closeUploadDrawer();
       if (isExternalChangesOpen) {
         setIsExternalChangesOpen(false);
         setIsExternalChangesClosing(false);
@@ -209,7 +151,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
       movePoolTargetAccount,
       moveFilesModalGroup,
       activeMoveJobId,
-      isUploadDrawerOpen,
       isExternalChangesOpen,
       isNewFolderOpen,
       confirmEmptyTrash,
@@ -222,9 +163,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
   const resetForDemoReset = useCallback(() => {
     setIsMobileOpen(false);
     setExternalChangesAccountId(undefined);
-    setStagedFiles([]);
-    setStagedEmptyFolders([]);
-    setUploadTargetPath(undefined);
   }, []);
 
   return {
@@ -239,14 +177,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
     activeMoveJobIdRef,
     isMobileOpen,
     isMobileViewport,
-    stagedFiles,
-    setStagedFiles,
-    stagedEmptyFolders,
-    setStagedEmptyFolders,
-    uploadTargetPath,
-    setUploadTargetPath,
-    isUploadDrawerOpen,
-    setIsUploadDrawerOpen,
     isExternalChangesOpen,
     isExternalChangesClosing,
     externalChangesAccountId,
@@ -261,11 +191,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
     isClearSharePoolOpen,
     setIsClearSharePoolOpen,
     handleOpenNewFolder,
-    handleUploadFiles,
-    handleStageDroppedUpload,
-    handleDropFilesToTable,
-    handleClearUploadFiles,
-    handleCloseUploadDrawer,
     handleRenamePoolPrompt,
     handleOpenMovePool,
     handleOpenExternalChanges,

@@ -11,7 +11,11 @@ import {
   computeBatchFit,
   type NormalizedUploadItem,
 } from '../../utils/uploadQueueModel.js';
-import { useUploadRunner } from './useUploadRunner.js';
+import {
+  useUploadRunner,
+  type UploadMutationResult,
+  type UploadRunSettledOutcome,
+} from './useUploadRunner.js';
 import { isAbortError, readResponseError } from '../../utils/workspaceHelpers.js';
 import type {
   AccountItem,
@@ -23,24 +27,29 @@ import type {
 } from '../../types.js';
 
 export interface UseUploadQueueParams {
-  isOpen: boolean;
+  sessionId: number | null;
   stagedFiles: Array<File | StagedItem>;
   stagedEmptyFolders: string[];
-  currentPath: string;
+  targetPath: string;
   accounts: AccountItem[];
   poolId: number;
-  onUploadComplete: () => Promise<void>;
+  onUploadMutated: (result: UploadMutationResult) => Promise<void>;
+  onRunSettled?: (outcome: UploadRunSettledOutcome) => void;
+  onRunStarted?: (sessionId: number) => void;
 }
 
 export function useUploadQueue({
-  isOpen,
+  sessionId,
   stagedFiles,
   stagedEmptyFolders,
-  currentPath,
+  targetPath,
   accounts,
   poolId,
-  onUploadComplete,
+  onUploadMutated,
+  onRunSettled,
+  onRunStarted,
 }: UseUploadQueueParams) {
+  const hasSession = sessionId !== null;
   const [previews, setPreviews] = useState<PlacementItemPreview[]>([]);
   const [conflictsByPath, setConflictsByPath] = useState<Record<string, ExistingPoolFile>>({});
   const [contentMatchByKey, setContentMatchByKey] = useState<Record<string, UploadContentMatchStatus>>({});
@@ -54,8 +63,8 @@ export function useUploadQueue({
   const verifiedHashCacheRef = useRef<Map<string, UploadContentMatchStatus>>(new Map());
 
   const normalizedItems = useMemo(
-    () => normalizeStagedFiles(stagedFiles, currentPath),
-    [stagedFiles, currentPath]
+    () => (hasSession ? normalizeStagedFiles(stagedFiles, targetPath) : []),
+    [hasSession, stagedFiles, targetPath]
   );
 
   const previewByPath = useMemo(() => {
@@ -73,26 +82,6 @@ export function useUploadQueue({
     }
     return map;
   }, [accounts]);
-
-  const {
-    hasCreatedEmptyFolders,
-    isUploading,
-    fileProgress,
-    reset: resetRunner,
-    clearActiveXhrs,
-    startUpload,
-    retryFailed,
-    handleAbortUpload,
-  } = useUploadRunner({
-    poolId,
-    stagedEmptyFolders,
-    conflictsByPath,
-    conflictActions,
-    selectedAccounts,
-    previewByPath,
-    onUploadComplete,
-    onFolderError: setPlanError,
-  });
 
   const conflictItems = useMemo(() => {
     return normalizedItems.filter(
@@ -121,6 +110,31 @@ export function useUploadQueue({
     });
   }, [normalizedItems, conflictsByPath, conflictActions]);
 
+  const {
+    hasCreatedEmptyFolders,
+    isUploading,
+    folderError,
+    fileProgress,
+    reset: resetRunner,
+    clearActiveXhrs,
+    startUpload,
+    retryFailed,
+    handleAbortUpload,
+  } = useUploadRunner({
+    sessionId,
+    poolId,
+    targetPath,
+    stagedEmptyFolders,
+    actionableItems,
+    conflictsByPath,
+    conflictActions,
+    selectedAccounts,
+    previewByPath,
+    onUploadMutated,
+    onRunSettled,
+    onRunStarted,
+  });
+
   const unstartedActionableItems = useMemo(() => {
     return actionableItems.filter((it) => {
       const status = fileProgress[it.key]?.status;
@@ -142,20 +156,21 @@ export function useUploadQueue({
   const budgets = useMemo(() => computePoolTransferBudgets(accounts), [accounts]);
   const { canHoldFile } = budgets;
 
-  const emptyFoldersKey = useMemo(() => stagedEmptyFolders.join('\0'), [stagedEmptyFolders]);
-
   useEffect(() => {
+    setPreviews([]);
     setConflictsByPath({});
     setContentMatchByKey({});
     setConflictActions({});
+    setPlanError(null);
+    setPlanAttempt(0);
     setExpandedFolders({});
     verifiedHashCacheRef.current.clear();
     setSelectedAccounts({});
     resetRunner();
-  }, [isOpen, normalizedItems, emptyFoldersKey, poolId, resetRunner]);
+  }, [sessionId, resetRunner]);
 
   useEffect(() => {
-    if (!isOpen || conflictItems.length === 0) {
+    if (!hasSession || conflictItems.length === 0) {
       setContentMatchByKey({});
       return;
     }
@@ -212,10 +227,10 @@ export function useUploadQueue({
     return () => {
       controller.abort();
     };
-  }, [isOpen, conflictItems, conflictsByPath]);
+  }, [hasSession, conflictItems, conflictsByPath]);
 
   useEffect(() => {
-    if (!isOpen || normalizedItems.length === 0) {
+    if (!hasSession || normalizedItems.length === 0) {
       setPreviews([]);
       setPlanError(null);
       return;
@@ -308,7 +323,7 @@ export function useUploadQueue({
     return () => {
       controller.abort();
     };
-  }, [isOpen, normalizedItems, poolId, conflictActions, planAttempt]);
+  }, [hasSession, sessionId, normalizedItems, poolId, conflictActions, planAttempt]);
 
   const overallProgress = useMemo(() => {
     let totalLoaded = 0;
@@ -378,10 +393,10 @@ export function useUploadQueue({
       buildUploadDisplayModel(
         normalizedItems,
         stagedEmptyFolders,
-        currentPath,
+        targetPath,
         expandedFolders
       ),
-    [normalizedItems, stagedEmptyFolders, currentPath, expandedFolders]
+    [normalizedItems, stagedEmptyFolders, targetPath, expandedFolders]
   );
 
   const folderSummaryByKey = useMemo(
@@ -480,6 +495,15 @@ export function useUploadQueue({
   const hasPendingEmptyFolders = !hasCreatedEmptyFolders && stagedEmptyFolders.length > 0;
   const allActionableComplete =
     actionableItems.length > 0 && overallProgress.completedCount === actionableItems.length;
+  const isEmptyFoldersOnly = actionableItems.length === 0 && stagedEmptyFolders.length > 0;
+  const isCleanComplete = isEmptyFoldersOnly
+    ? hasCreatedEmptyFolders && !folderError && !planError
+    : allActionableComplete &&
+      failedItems.length === 0 &&
+      !hasPendingEmptyFolders &&
+      !folderError &&
+      !planError;
+  const displayError = folderError ?? planError;
   const allConflictsSkipped =
     !allRejected && actionableItems.length === 0 && conflictItems.length > 0;
   const startUploadDisabled =
@@ -490,7 +514,7 @@ export function useUploadQueue({
     (unstartedActionableItems.length === 0 && !hasPendingEmptyFolders) ||
     hasUnallocatedFiles;
   const startUploadTitle =
-    allActionableComplete && !hasPendingEmptyFolders
+    isCleanComplete
       ? 'All files already uploaded'
       : allConflictsSkipped && !hasPendingEmptyFolders
       ? 'All conflicting files set to skip'
@@ -501,6 +525,7 @@ export function useUploadQueue({
       : undefined;
 
   return {
+    accounts,
     normalizedItems,
     previewByPath,
     accountById,
@@ -509,6 +534,8 @@ export function useUploadQueue({
     conflictActions,
     isPlanning,
     planError,
+    folderError,
+    displayError,
     retryPlan,
     selectedAccounts,
     expandedFolders,
@@ -535,6 +562,8 @@ export function useUploadQueue({
     batchCanFitKeepBoth,
     hasPendingEmptyFolders,
     allActionableComplete,
+    isEmptyFoldersOnly,
+    isCleanComplete,
     startUploadDisabled,
     startUploadTitle,
     clearActiveXhrs,
@@ -548,3 +577,5 @@ export function useUploadQueue({
     handleApplyFolderConflictAction,
   };
 }
+
+export type UseUploadQueueResult = ReturnType<typeof useUploadQueue>;

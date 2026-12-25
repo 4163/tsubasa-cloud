@@ -634,6 +634,19 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           )
           .toBe(true);
 
+        await uploadDialog.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(uploadDialog).toBeHidden();
+
+        const uploadPill = page.locator('[data-transfer-activity-bar="true"] [data-transfer-pill="upload"]');
+        await expect(uploadPill).toBeVisible();
+        await expect(uploadPill).toContainText('Uploading');
+        await expect(uploadPill.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
+        expect((await fetchDebugState()).serverCore.inFlightAccountReservations['acc-upload'] ?? 0).toBeGreaterThan(0);
+
+        await uploadPill.locator('[data-transfer-open="upload"]').click();
+        await expect(uploadDialog).toBeVisible();
+        await expect(uploadPill).toBeVisible();
+
         const [failedRequest] = await guard.race(Promise.all([
           page.waitForEvent('requestfailed', {
             predicate: (request) => request.url().includes('/api/files/upload') && request.method() === 'POST',
@@ -760,6 +773,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       expect(singleDownload.suggestedFilename()).toBe('single-note.txt');
       const downloadedSingle = await readDownloadBuffer(singleDownload);
       expect(downloadedSingle.equals(singleBytes)).toBe(true);
+      await expect(page.locator('[data-transfer-pill="download"]')).toHaveCount(0);
 
       const singleWire = await fetchRawHeadersWithGzip(singleDownload.url(), 'GET');
       expect(singleWire.status).toBe(200);
@@ -875,6 +889,23 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         await expect(moveDialog).toContainText('1 moved');
         await expect(moveDialog.getByText('Moved', { exact: true })).toBeVisible();
         await expect(moveDialog.getByText('Moving', { exact: true })).toBeVisible();
+
+        const activityBar = page.locator('[data-transfer-activity-bar="true"]');
+        const movePill = activityBar.locator('[data-transfer-pill="move"]');
+        await expect(activityBar).toBeVisible();
+        await expect(movePill).toBeVisible();
+        await expect(movePill).toContainText('Moving 1/2');
+
+        await moveDialog.getByRole('button', { name: 'Close', exact: true }).last().click();
+        await expect(moveDialog).toBeHidden();
+        await page.locator('aside nav').getByRole('button', { name: 'Trash' }).click();
+        await expect(movePill).toBeVisible();
+        await expect(movePill).toContainText('Moving 1/2');
+
+        await page.locator('aside nav').getByRole('button', { name: 'All files' }).click();
+        await movePill.click();
+        await expect(moveDialog).toBeVisible();
+        await expect(movePill).toBeVisible();
       } finally {
         rt.fakeDrive.releaseBarrier(barrierId);
       }
@@ -882,6 +913,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await expect(moveDialog.getByRole('status')).toContainText('Moved 2 files');
       await moveDialog.getByRole('button', { name: 'Done', exact: true }).click();
       await expect(moveDialog).toBeHidden();
+      await expect(page.locator('[data-transfer-activity-bar="true"]')).toHaveCount(0);
 
       const rows = rt.env.sqlite
         .prepare('SELECT id, account_id FROM files WHERE id IN (?, ?) ORDER BY id')

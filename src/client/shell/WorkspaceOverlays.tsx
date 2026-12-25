@@ -8,11 +8,11 @@ import type {
   SelectedAccountGroup,
   ShareExecuteResult,
   ShareTargetItem,
-  StagedItem,
 } from '../types.js';
 import type { DriveActionModalState } from '../features/sidebar/useAccountLifecycle.js';
 import type { ExternalChangesAccountOption } from '../features/discrepancies/useExternalChanges.js';
 import type { PendingMoveConflict } from '../features/items/useItemMoveCopy.js';
+import type { UploadSessionController } from '../features/upload/useUploadSession.js';
 import type { MoveConflictResolutionMode } from '../types.js';
 
 const UploadDrawer = lazy(() =>
@@ -57,13 +57,7 @@ export interface WorkspaceOverlaysProps {
   pools: PoolSummary[];
   accountItems: AccountItem[];
 
-  isUploadDrawerOpen: boolean;
-  onCloseUploadDrawer: () => void;
-  stagedFiles: Array<File | StagedItem>;
-  stagedEmptyFolders: string[];
-  uploadTargetPath: string | undefined;
-  onUploadComplete: () => Promise<void>;
-  onClearUploadFiles: () => void;
+  uploadSession: UploadSessionController;
 
   isExternalChangesOpen: boolean;
   onCloseExternalChanges: () => void;
@@ -137,13 +131,7 @@ export function WorkspaceOverlays({
   activePoolId,
   pools,
   accountItems,
-  isUploadDrawerOpen,
-  onCloseUploadDrawer,
-  stagedFiles,
-  stagedEmptyFolders,
-  uploadTargetPath,
-  onUploadComplete,
-  onClearUploadFiles,
+  uploadSession,
   isExternalChangesOpen,
   onCloseExternalChanges,
   onCloseStartExternalChanges,
@@ -197,18 +185,11 @@ export function WorkspaceOverlays({
 }: WorkspaceOverlaysProps) {
   return (
     <Suspense fallback={null}>
-      {isUploadDrawerOpen && (
+      {uploadSession.isDrawerOpen && (
         <UploadDrawer
-          isOpen={isUploadDrawerOpen}
-          onClose={onCloseUploadDrawer}
-          stagedFiles={stagedFiles}
-          stagedEmptyFolders={stagedEmptyFolders}
-          currentPath={uploadTargetPath ?? currentPath}
-          accounts={accountItems}
+          session={uploadSession}
+          activePoolId={activePoolId}
           busyTransferAccountIds={busyTransferAccountIds}
-          poolId={activePoolId}
-          onUploadComplete={onUploadComplete}
-          onClearFiles={onClearUploadFiles}
         />
       )}
 

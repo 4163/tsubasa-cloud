@@ -14,11 +14,10 @@ import {
   IconCheck,
   IconDownload,
 } from '../primitives/Icons.js';
-import { formatBytes, maskEmail } from '../utils/format.js';
+import { formatBytes } from '../utils/format.js';
 import { useCopiedFeedback } from '../hooks/useCopiedFeedback.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import type {
-  AccountMoveJob,
   ActionPortalClipboard,
   SelectedAccountGroup,
   SelectedShareBatch,
@@ -424,10 +423,7 @@ export interface SelectionBatchBarProps {
   selectedTotalBytes: number;
   selectedAccountGroups?: SelectedAccountGroup[];
   onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
-  activeMoveJobs?: AccountMoveJob[];
-  openMoveJobId?: string | null;
-  accountNameById?: ReadonlyMap<string, string>;
-  onOpenMoveJob?: (jobId: string) => void;
+  activeMoveSourceAccountIds?: ReadonlySet<string>;
   busyTransferAccountIds?: ReadonlySet<string>;
   hasTransferringSelection?: boolean;
   onClearSelection?: () => void;
@@ -454,10 +450,7 @@ export function SelectionBatchBar({
   selectedTotalBytes,
   selectedAccountGroups,
   onOpenMoveFilesModal,
-  activeMoveJobs,
-  openMoveJobId,
-  accountNameById,
-  onOpenMoveJob,
+  activeMoveSourceAccountIds,
   busyTransferAccountIds,
   hasTransferringSelection = false,
   onClearSelection,
@@ -478,96 +471,15 @@ export function SelectionBatchBar({
   shareResetTrigger,
   onCopyStateChange,
 }: SelectionBatchBarProps) {
-  const activeJobs =
-    !isSharePoolActive && !isTrashView
-      ? (activeMoveJobs ?? []).filter(
-          (j) => j.status === 'running' || j.status === 'partial' || j.status === 'error'
-        )
-      : [];
-  const visibleMoveJobs = activeJobs.filter((j) => j.jobId !== openMoveJobId);
+  if (selectedCount <= 0) return null;
 
-  if (selectedCount <= 0 && visibleMoveJobs.length === 0) return null;
-
-  const activeSourceAccountIds = new Set(activeJobs.map((j) => j.sourceAccountId));
   const groupedItemsCount = selectedAccountGroups?.reduce((sum, g) => sum + g.itemCount, 0) ?? 0;
   const nonGroupedCount = selectedCount - groupedItemsCount;
   const remainingSelectedGroups =
-    selectedAccountGroups?.filter((g) => !activeSourceAccountIds.has(g.accountId)) ?? [];
+    selectedAccountGroups?.filter((g) => !activeMoveSourceAccountIds?.has(g.accountId)) ?? [];
 
   return (
     <>
-      {visibleMoveJobs.map((job) => {
-        const srcName = maskEmail(
-          accountNameById?.get(job.sourceAccountId) || job.sourceAccountName
-        );
-        const dstName = maskEmail(
-          accountNameById?.get(job.targetAccountId) || job.targetAccountName
-        );
-        const canTruncateName = srcName.length > 3;
-        const isSingle = job.totalFiles === 1;
-        const fullStatus =
-          job.status === 'running'
-            ? isSingle
-              ? 'Moving...'
-              : `Moving ${job.completedFiles}/${job.totalFiles}`
-            : `${job.failedFiles} failed`;
-        const shortStatus =
-          job.status === 'running'
-            ? isSingle
-              ? '(1)'
-              : `(${job.completedFiles}/${job.totalFiles})`
-            : `(${job.failedFiles}!)`;
-        const title =
-          job.status === 'running'
-            ? isSingle
-              ? `Moving ${job.items[0]?.name || 'file'} to ${dstName}`
-              : `Moving ${job.completedFiles} of ${job.totalFiles} files to ${dstName}`
-            : `Inspect failed move to ${dstName}`;
-
-        return (
-          <button
-            key={`move-${job.jobId}`}
-            type="button"
-            data-badge-btn={canTruncateName ? 'true' : undefined}
-            {...stylex.props(
-              actionButtonStyles.focusRing,
-              styles.selectionBadgeBtn,
-              !canTruncateName && styles.badgeNoShrink
-            )}
-            onClick={() => onOpenMoveJob?.(job.jobId)}
-            aria-label={title}
-            title={title}
-          >
-            {canTruncateName ? (
-              <span
-                data-badge-truncate="true"
-                {...stylex.props(styles.badgeTruncateText)}
-                onMouseEnter={syncOverflowTitle}
-              >
-                {srcName}
-              </span>
-            ) : (
-              <span {...stylex.props(styles.badgeStaticText)}>{srcName}</span>
-            )}
-            <span
-              data-badge-static={canTruncateName ? 'true' : undefined}
-              {...stylex.props(styles.badgeStaticWrap)}
-            >
-              <span>
-                {'· '}
-                <span
-                  data-compact-label="true"
-                  {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
-                >
-                  {fullStatus}
-                </span>
-                {compact && <span data-compact-short="true">{shortStatus}</span>}
-              </span>
-            </span>
-          </button>
-        );
-      })}
-
       {selectedCount > 0 && (
         <>
           {!isSharePoolActive && selectedAccountGroups && selectedAccountGroups.length > 0 ? (

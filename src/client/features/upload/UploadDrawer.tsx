@@ -13,23 +13,15 @@ import {
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { DrawerSectionHeader, DrawerButton, DrawerSheet } from '../../primitives/DrawerPrimitives.js';
-import { useUploadQueue } from './useUploadQueue.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import type { UploadDisplayRow } from '../../utils/uploadQueueModel.js';
 import { UploadFileCard, UploadFolderCard } from './UploadDrawerCards.js';
-import type { AccountItem, StagedItem } from '../../types.js';
+import type { UploadSessionController } from './useUploadSession.js';
 
-interface UploadDrawerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  stagedFiles: Array<File | StagedItem>;
-  stagedEmptyFolders?: string[];
-  currentPath: string;
-  accounts?: AccountItem[];
+export interface UploadDrawerProps {
+  session: UploadSessionController;
+  activePoolId: number;
   busyTransferAccountIds?: ReadonlySet<string>;
-  poolId?: number;
-  onUploadComplete: () => Promise<void>;
-  onClearFiles: () => void;
 }
 
 const VIRTUALIZE_THRESHOLD = 30;
@@ -325,6 +317,26 @@ const styles = stylex.create({
     fontWeight: typography.fontWeightTitle,
     color: colors.danger,
   },
+  blockedStageBanner: {
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space6,
+    paddingRight: spacing.space6,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.warningBorder,
+    backgroundColor: colors.warningSurface,
+    color: colors.warning,
+    fontSize: typography.fontSizeMeta,
+    fontWeight: typography.fontWeightTitle,
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space2,
+    flexShrink: 0,
+  },
+  blockedStageIcon: {
+    flexShrink: 0,
+  },
   conflictBanner: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
@@ -421,21 +433,29 @@ const styles = stylex.create({
 });
 
 export function UploadDrawer({
-  isOpen,
-  onClose,
-  stagedFiles,
-  stagedEmptyFolders = EMPTY_FOLDERS,
-  currentPath,
-  accounts = [],
+  session,
+  activePoolId,
   busyTransferAccountIds,
-  poolId = 1,
-  onUploadComplete,
-  onClearFiles,
 }: UploadDrawerProps) {
   const requestCloseRef = useRef<((afterClose?: () => void) => void) | null>(null);
   const fileListRef = useRef<HTMLDivElement | null>(null);
 
   const {
+    session: draft,
+    isDrawerOpen: isOpen,
+    hasStarted,
+    isCleanComplete,
+    blockedStageNotice,
+    closeDrawer,
+    dismissSession,
+    queue,
+  } = session;
+
+  const stagedEmptyFolders = draft?.stagedEmptyFolders ?? EMPTY_FOLDERS;
+  const targetPath = draft?.targetPath ?? '/';
+
+  const {
+    accounts,
     normalizedItems,
     previewByPath,
     accountById,
@@ -444,10 +464,11 @@ export function UploadDrawer({
     conflictActions,
     isPlanning,
     planError,
+    folderError,
+    displayError,
     retryPlan,
     selectedAccounts,
     expandedFolders,
-    hasCreatedEmptyFolders,
     isUploading,
     fileProgress,
     conflictItems,
@@ -465,10 +486,9 @@ export function UploadDrawer({
     hasEditableConflicts,
     batchCanFitReplace,
     batchCanFitKeepBoth,
-    allActionableComplete,
+    hasPendingEmptyFolders,
     startUploadDisabled,
     startUploadTitle,
-    clearActiveXhrs,
     handleStartUpload,
     handleRetryFailed,
     handleAbortUpload,
@@ -477,15 +497,7 @@ export function UploadDrawer({
     handleApplyBatchConflictAction,
     handleToggleFolderExpand,
     handleApplyFolderConflictAction,
-  } = useUploadQueue({
-    isOpen,
-    stagedFiles,
-    stagedEmptyFolders,
-    currentPath,
-    accounts,
-    poolId,
-    onUploadComplete,
-  });
+  } = queue;
 
   const shouldVirtualize = displayRows.length > VIRTUALIZE_THRESHOLD;
 
@@ -506,15 +518,21 @@ export function UploadDrawer({
         : undefined,
   });
 
-  const handleClearAndClose = useCallback(() => {
-    clearActiveXhrs();
+  const handleHideDrawer = useCallback(() => {
     if (requestCloseRef.current) {
-      requestCloseRef.current(() => onClearFiles());
+      requestCloseRef.current();
     } else {
-      onClearFiles();
-      onClose();
+      closeDrawer();
     }
-  }, [clearActiveXhrs, onClearFiles, onClose]);
+  }, [closeDrawer]);
+
+  const handleDismissAndClose = useCallback(() => {
+    if (requestCloseRef.current) {
+      requestCloseRef.current(() => dismissSession());
+    } else {
+      dismissSession();
+    }
+  }, [dismissSession]);
 
   const renderDisplayRow = (row: UploadDisplayRow) => {
     if (row.kind === 'section_header') {
@@ -596,11 +614,21 @@ export function UploadDrawer({
     );
   };
 
+  const formattedPath = targetPath === '/' ? 'Root (/)' : targetPath;
+  const destinationDisplay =
+    draft && draft.poolId !== activePoolId
+      ? `${draft.poolName} · ${formattedPath}`
+      : formattedPath;
+  const progressBarPercent = isCleanComplete && !isUploading ? 100 : overallProgress.percent;
+  const idleCloseLabel = !hasStarted ? 'Cancel' : isCleanComplete ? 'Close' : 'Dismiss';
+  const showEmptyFolderRetry =
+    !isUploading && hasStarted && !isCleanComplete && failedItems.length === 0 && hasPendingEmptyFolders;
+
   return (
     <DrawerSheet
       isOpen={isOpen}
-      isLocked={isUploading}
-      onClose={onClose}
+      isLocked={false}
+      onClose={closeDrawer}
       ariaLabel="Upload files"
       title="Upload & allocation"
       icon={<IconUpload size={16} strokeWidth={2.25} />}
@@ -614,14 +642,14 @@ export function UploadDrawer({
             <span {...stylex.props(styles.destinationPath)}>
               <IconFolder size={12} {...stylex.props(styles.destinationIcon)} />
               <span {...stylex.props(styles.destinationPathText)} onMouseEnter={syncOverflowTitle}>
-                {currentPath === '/' ? 'Root (/)' : currentPath}
+                {destinationDisplay}
               </span>
             </span>
           </div>
           <span {...stylex.props(styles.stagedStats)}>
             {normalizedItems.length} {normalizedItems.length === 1 ? 'file' : 'files'}
             {skippedCount > 0 ? ` (${skippedCount} skipped)` : ''}
-            {stagedEmptyFolders && stagedEmptyFolders.length > 0
+            {stagedEmptyFolders.length > 0
               ? ` + ${stagedEmptyFolders.length} folder${stagedEmptyFolders.length === 1 ? '' : 's'}`
               : ''}{' '}
             · {formatBytes(skippedCount > 0 ? actionableBytes : totalBytes)}
@@ -629,18 +657,25 @@ export function UploadDrawer({
           </span>
         </div>
 
-        {(isUploading || overallProgress.completedCount > 0) && (
+        {(isUploading || overallProgress.completedCount > 0 || (hasStarted && isCleanComplete)) && (
           <div {...stylex.props(styles.progressBarContainer)}>
             <div
               {...stylex.props(
                 styles.progressBarFill,
-                allActionableComplete && !isUploading && styles.progressBarComplete
+                isCleanComplete && !isUploading && styles.progressBarComplete
               )}
-              style={{ transform: `scaleX(${Math.min(100, Math.max(0, overallProgress.percent)) / 100})` }}
+              style={{ transform: `scaleX(${Math.min(100, Math.max(0, progressBarPercent)) / 100})` }}
             />
           </div>
         )}
       </div>
+
+      {blockedStageNotice && (
+        <div role="status" {...stylex.props(styles.blockedStageBanner)}>
+          <IconAlertTriangle size={14} {...stylex.props(styles.blockedStageIcon)} />
+          <span>{blockedStageNotice}</span>
+        </div>
+      )}
 
       {hasEditableConflicts && (
         <div {...stylex.props(styles.conflictBanner)}>
@@ -691,21 +726,21 @@ export function UploadDrawer({
       )}
 
       <div ref={fileListRef} tabIndex={-1} {...stylex.props(styles.fileList)}>
-        {planError && (
+        {displayError && (
           <div {...stylex.props(styles.planErrorBanner)}>
-            <span {...stylex.props(styles.planErrorNotice)}>{planError}</span>
+            <span {...stylex.props(styles.planErrorNotice)}>{displayError}</span>
             {!isPlanning && !isUploading && (
               <DrawerButton
                 variant="secondary"
                 onClick={() => {
-                  if (normalizedItems.length === 0 && stagedEmptyFolders.length > 0 && !hasCreatedEmptyFolders) {
-                    void handleStartUpload();
+                  if (folderError) {
+                    handleRetryFailed();
                   } else {
                     retryPlan();
                   }
                 }}
               >
-                Retry allocation
+                {folderError ? 'Retry' : 'Retry allocation'}
               </DrawerButton>
             )}
           </div>
@@ -744,22 +779,31 @@ export function UploadDrawer({
 
       <div {...stylex.props(styles.footer)}>
         {isUploading ? (
-          <button
-            type="button"
-            {...stylex.props(styles.dangerBtn)}
-            onClick={handleAbortUpload}
-          >
-            <IconClose size={14} />
-            Cancel upload
-          </button>
+          <>
+            <button
+              type="button"
+              {...stylex.props(styles.secondaryBtn)}
+              onClick={handleHideDrawer}
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              {...stylex.props(styles.dangerBtn)}
+              onClick={handleAbortUpload}
+            >
+              <IconClose size={14} />
+              Cancel upload
+            </button>
+          </>
         ) : (
           <>
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleClearAndClose}
+              onClick={handleDismissAndClose}
             >
-              {allActionableComplete ? 'Close' : 'Cancel'}
+              {idleCloseLabel}
             </button>
 
             {failedItems.length > 0 && (
@@ -769,6 +813,16 @@ export function UploadDrawer({
                 onClick={handleRetryFailed}
               >
                 <IconRotateCcw size={14} /> Retry failed ({failedItems.length})
+              </button>
+            )}
+
+            {showEmptyFolderRetry && (
+              <button
+                type="button"
+                {...stylex.props(styles.secondaryBtn)}
+                onClick={handleRetryFailed}
+              >
+                <IconRotateCcw size={14} /> Retry
               </button>
             )}
 
