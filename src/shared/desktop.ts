@@ -2,7 +2,9 @@ export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
 
 export type DesktopAuthCompletedPayload = Partial<AuthCompletedEvent>;
 
-export type DesktopDownloadState = 'preparing' | 'progressing' | 'completed' | 'cancelled' | 'failed';
+export type DesktopDownloadState =
+  | 'preparing' | 'progressing' | 'paused' | 'interrupted'
+  | 'completed' | 'cancelled' | 'failed';
 
 export interface DesktopDownloadItem {
   id: string;
@@ -11,6 +13,10 @@ export interface DesktopDownloadItem {
   receivedBytes: number;
   totalBytes: number;
   error?: string;
+}
+
+export function isActiveDesktopDownload({ state }: DesktopDownloadItem): boolean {
+  return state === 'preparing' || state === 'progressing' || state === 'paused' || state === 'interrupted';
 }
 
 export type DesktopDownloadRequest = {
@@ -23,6 +29,8 @@ export type DesktopDownloadRequest = {
 
 export interface DesktopDownloadBridge {
   startDownload(request: DesktopDownloadRequest): Promise<boolean>;
+  pauseDownload(id: string): Promise<boolean>;
+  resumeDownload(id: string): Promise<boolean>;
   cancelDownload(id: string): Promise<boolean>;
   revealDownload(id: string): Promise<boolean>;
   dismissDownload(id: string): Promise<boolean>;

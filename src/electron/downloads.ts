@@ -1,11 +1,13 @@
 import type { DownloadItem, Event, IpcMain, IpcMainInvokeEvent, Shell, WebContents } from 'electron';
-import type { DesktopDownloadItem, DesktopDownloadRequest } from '../shared/desktop.js';
+import { isActiveDesktopDownload, type DesktopDownloadItem, type DesktopDownloadRequest } from '../shared/desktop.js';
 
 const PROGRESS_INTERVAL_MS = 120;
+const INTERRUPTED_ERROR = 'Download interrupted. Retry to start again.';
 
 interface Download {
   url: string;
   summary: DesktopDownloadItem;
+  lastUpdate: number;
   item?: DownloadItem;
   savePath?: string;
 }
@@ -57,22 +59,39 @@ export function attachDownloads(
       event.senderFrame === contents.mainFrame && new URL(event.senderFrame.url).origin === rendererOrigin;
   }
 
-  function notify(download: Download) {
-    if (!contents.isDestroyed()) contents.send('tsubasa:download-updated', download.summary);
-  }
-
-  function finish(download: Download, state: 'failed' | 'cancelled' | 'completed') {
-    const { summary, item } = download;
-    if (summary.state !== 'preparing' && summary.state !== 'progressing') return;
+  function notify({ item, summary }: Download) {
     if (item) {
       summary.receivedBytes = item.getReceivedBytes();
       summary.totalBytes = item.getTotalBytes();
-      if (state === 'completed') download.savePath = item.getSavePath();
-      download.item = undefined;
     }
-    summary.state = state;
-    if (state === 'failed') summary.error = 'Download failed';
+    if (!contents.isDestroyed()) contents.send('tsubasa:download-updated', summary);
+  }
+
+  function progress(download: Download, state: 'progressing' | 'paused' | 'interrupted') {
+    const now = performance.now();
+    if (download.summary.state === state && now - download.lastUpdate < PROGRESS_INTERVAL_MS) return;
+    download.summary.state = state;
+    download.lastUpdate = now;
     notify(download);
+  }
+
+  function finish(download: Download, state: 'failed' | 'cancelled' | 'completed', error = 'Download failed') {
+    const { summary, item } = download;
+    if (!isActiveDesktopDownload(summary)) return;
+    if (state === 'completed') download.savePath = item?.getSavePath();
+    summary.state = state;
+    if (state === 'failed') summary.error = error;
+    notify(download);
+    download.item = undefined;
+  }
+
+  function failInterruption(download: Download, item: DownloadItem) {
+    finish(download, 'failed', INTERRUPTED_ERROR);
+    item.cancel();
+  }
+
+  function lookup(event: IpcMainInvokeEvent, id: unknown) {
+    return authorized(event) && typeof id === 'string' ? downloads.get(id) : undefined;
   }
 
   ipcMain.handle('tsubasa:download-start', (event, request: unknown) => {
@@ -80,6 +99,7 @@ export function attachDownloads(
     const { id, filename } = request;
     const download: Download = {
       url: downloadUrl(host.serverUrl, request),
+      lastUpdate: 0,
       summary: { id, filename, state: 'preparing', receivedBytes: 0, totalBytes: 0 },
     };
     downloads.set(id, download);
@@ -92,10 +112,34 @@ export function attachDownloads(
     }
   });
 
+  ipcMain.handle('tsubasa:download-pause', (event, id: unknown) => {
+    const download = lookup(event, id);
+    if (!download?.item || download.summary.state !== 'progressing') return false;
+    const { item } = download;
+    item.pause();
+    if (download.item !== item || !item.isPaused()) return false;
+    progress(download, 'paused');
+    return true;
+  });
+
+  ipcMain.handle('tsubasa:download-resume', (event, id: unknown) => {
+    const download = lookup(event, id);
+    if (!download?.item) return false;
+    const { item, summary } = download;
+    if (summary.state !== 'interrupted' && !(summary.state === 'paused' && item.isPaused())) return false;
+    if (!item.canResume()) {
+      failInterruption(download, item);
+      return false;
+    }
+    item.resume();
+    if (download.item !== item || item.isPaused()) return false;
+    progress(download, 'progressing');
+    return true;
+  });
+
   ipcMain.handle('tsubasa:download-cancel', (event, id: unknown) => {
-    if (!authorized(event) || typeof id !== 'string') return false;
-    const download = downloads.get(id);
-    if (!download || !['preparing', 'progressing'].includes(download.summary.state)) return false;
+    const download = lookup(event, id);
+    if (!download || !isActiveDesktopDownload(download.summary)) return false;
     const item = download.item;
     finish(download, 'cancelled');
     item?.cancel();
@@ -103,18 +147,16 @@ export function attachDownloads(
   });
 
   ipcMain.handle('tsubasa:download-reveal', (event, id: unknown) => {
-    if (!authorized(event) || typeof id !== 'string') return false;
-    const savePath = downloads.get(id)?.savePath;
+    const savePath = lookup(event, id)?.savePath;
     if (!savePath) return false;
     shell.showItemInFolder(savePath);
     return true;
   });
 
   ipcMain.handle('tsubasa:download-dismiss', (event, id: unknown) => {
-    if (!authorized(event) || typeof id !== 'string') return false;
-    const download = downloads.get(id);
-    if (!download || ['preparing', 'progressing'].includes(download.summary.state)) return false;
-    return downloads.delete(id);
+    const download = lookup(event, id);
+    if (!download || isActiveDesktopDownload(download.summary)) return false;
+    return downloads.delete(download.summary.id);
   });
 
   function pendingRequest(url: string) {
@@ -156,28 +198,21 @@ export function attachDownloads(
     }
 
     download.item = item;
-    const { summary } = download;
-    summary.state = 'progressing';
-    summary.totalBytes = item.getTotalBytes();
-    notify(download);
+    progress(download, 'progressing');
 
-    let lastUpdate = performance.now();
     item.on('updated', (_event, state) => {
       if (download.item !== item) return;
       if (state === 'interrupted') {
-        finish(download, 'failed');
-        item.cancel();
+        if (item.canResume()) progress(download, 'interrupted');
+        else failInterruption(download, item);
         return;
       }
-      const now = performance.now();
-      if (now - lastUpdate < PROGRESS_INTERVAL_MS) return;
-      lastUpdate = now;
-      summary.receivedBytes = item.getReceivedBytes();
-      summary.totalBytes = item.getTotalBytes();
-      notify(download);
+      progress(download, item.isPaused() ? 'paused' : 'progressing');
     });
     item.once('done', (_event, state) => {
-      if (download.item === item) finish(download, state === 'interrupted' ? 'failed' : state);
+      if (download.item !== item) return;
+      if (state === 'interrupted') finish(download, 'failed', INTERRUPTED_ERROR);
+      else finish(download, state);
     });
   }
 
@@ -186,7 +221,7 @@ export function attachDownloads(
     session.off('will-download', bindDownload);
     session.webRequest.onHeadersReceived(null);
     session.webRequest.onErrorOccurred(null);
-    for (const action of ['start', 'cancel', 'reveal', 'dismiss']) {
+    for (const action of ['start', 'pause', 'resume', 'cancel', 'reveal', 'dismiss']) {
       ipcMain.removeHandler(`tsubasa:download-${action}`);
     }
     for (const download of downloads.values()) {

@@ -44,6 +44,8 @@ interface MockDesktopRecorder {
   elevatedCalls: number;
   authCallbacks: Array<(payload: DesktopAuthCompletedPayload) => void>;
   startedDownloads: DesktopDownloadRequest[];
+  pausedDownloads: string[];
+  resumedDownloads: string[];
   cancelledDownloads: string[];
   revealedDownloads: string[];
   dismissedDownloads: string[];
@@ -972,6 +974,8 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           elevatedCalls: 0,
           authCallbacks: [],
           startedDownloads: [],
+          pausedDownloads: [],
+          resumedDownloads: [],
           cancelledDownloads: [],
           revealedDownloads: [],
           dismissedDownloads: [],
@@ -1005,6 +1009,14 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           },
           async startDownload(request: DesktopDownloadRequest): Promise<boolean> {
             recorder.startedDownloads.push(request);
+            return true;
+          },
+          async pauseDownload(id: string): Promise<boolean> {
+            recorder.pausedDownloads.push(id);
+            return true;
+          },
+          async resumeDownload(id: string): Promise<boolean> {
+            recorder.resumedDownloads.push(id);
             return true;
           },
           async cancelDownload(id: string): Promise<boolean> {

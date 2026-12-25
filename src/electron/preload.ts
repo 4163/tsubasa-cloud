@@ -28,6 +28,12 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
   startDownload(request) {
     return ipcRenderer.invoke('tsubasa:download-start', request);
   },
+  pauseDownload(id) {
+    return ipcRenderer.invoke('tsubasa:download-pause', id);
+  },
+  resumeDownload(id) {
+    return ipcRenderer.invoke('tsubasa:download-resume', id);
+  },
   cancelDownload(id) {
     return ipcRenderer.invoke('tsubasa:download-cancel', id);
   },
