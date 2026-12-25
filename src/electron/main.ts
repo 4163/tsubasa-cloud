@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, dialog, ipcMain, nativeTheme, Tray, type WebContents } from 'electron';
+import { app, dialog, ipcMain, nativeTheme, shell, Tray, type WebContents } from 'electron';
 import type { DesktopThemeChoice } from '../shared/desktop.js';
+import { attachDownloads } from './downloads.js';
 import { attachNavigationPolicy } from './navigationPolicy.js';
 import {
   isValidThemeChoice,
@@ -45,6 +46,7 @@ if (customUserDataDir) {
 }
 
 let mainWindow: RimmedWindowHandle | null = null;
+let disposeDownloads: (() => void) | undefined;
 let tray: Tray | null = null;
 let trayMenu: TrayMenuController | null = null;
 let serverHost: ServerHostHandle | null = null;
@@ -213,6 +215,7 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
     rendererUrl: host.rendererUrl,
     serverUrl: host.serverUrl,
   });
+  disposeDownloads = attachDownloads(webContents, host, isMainWindowSender, ipcMain, shell);
 
   win.on('close', (event) => {
     if (!isQuitting) {
@@ -227,6 +230,8 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
       fallbackRevealTimer = null;
     }
     if (mainWindow === rim) {
+      disposeDownloads?.();
+      disposeDownloads = undefined;
       mainWindow = null;
     }
   });
@@ -241,6 +246,8 @@ function runTeardown(requestedExitCode = 0): Promise<void> {
   if (!teardownPromise) {
     teardownPromise = (async () => {
       try {
+        disposeDownloads?.();
+        disposeDownloads = undefined;
         if (trayMenu) {
           trayMenu.destroy();
           trayMenu = null;

@@ -1,7 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
-import { client, recordDemoDownload, runDemoBatchDownload } from '../../api.js';
+import { recordDemoDownload, runDemoBatchDownload } from '../../api.js';
 import type { ClientFileRecord, ClientFolder } from '../../types.js';
-import { readResponseError } from '../../utils/workspaceHelpers.js';
+import { prepareArchiveDownload, useElectronDownloads } from './useElectronDownloads.js';
 
 function triggerNativeDownload(url: string, filename?: string): void {
   const win = window.open(url, '_blank');
@@ -37,6 +37,7 @@ export function useItemDownload({
 }: UseItemDownloadOptions) {
   const [isPreparingDownload, setIsPreparingDownload] = useState(false);
   const preparingDownloadRef = useRef(false);
+  const { startDesktopDownload, ...activity } = useElectronDownloads(surfaceWorkspaceError);
 
   const handleDownload = useCallback((file: ClientFileRecord) => {
     if (__DEMO_MODE__) {
@@ -63,9 +64,15 @@ export function useItemDownload({
       return;
     }
 
+    if (startDesktopDownload) {
+      void startDesktopDownload({
+        kind: 'file', fileId: file.id, filename: file.name, poolId: activePoolIdRef.current,
+      });
+      return;
+    }
     const url = `/api/files/${encodeURIComponent(file.id)}/download`;
     triggerNativeDownload(url, file.name);
-  }, []);
+  }, [startDesktopDownload, activePoolIdRef]);
 
   const requestArchiveDownload = useCallback(
     async (items: Array<{ kind: 'file' | 'folder'; id: string }>) => {
@@ -84,21 +91,12 @@ export function useItemDownload({
           return;
         }
 
-        const res = await client.api.items.download.$post({
-          json: { items, poolId },
-        });
-        if (!res.ok) {
-          const msg = await readResponseError(res, 'Failed to prepare download');
-          surfaceWorkspaceError('downloadArchive', msg, 'Failed to prepare download');
+        if (startDesktopDownload) {
+          await startDesktopDownload({ kind: 'archive', items, poolId, filename: 'Archive.zip' });
           return;
         }
 
-        const data = (await res.json()) as { ticket?: string; filename?: string };
-        if (!data?.ticket) {
-          surfaceWorkspaceError('downloadArchive', null, 'Failed to prepare download');
-          return;
-        }
-
+        const data = await prepareArchiveDownload(items, poolId);
         const url = `/api/items/download/${encodeURIComponent(data.ticket)}`;
         triggerNativeDownload(url, data.filename);
       } catch (err) {
@@ -108,7 +106,7 @@ export function useItemDownload({
         setIsPreparingDownload(false);
       }
     },
-    [activePoolIdRef, setWorkspaceError, surfaceWorkspaceError]
+    [activePoolIdRef, setWorkspaceError, surfaceWorkspaceError, startDesktopDownload]
   );
 
   const handleDownloadFolder = useCallback(
@@ -141,6 +139,7 @@ export function useItemDownload({
   }, [currentNavRef, selectedIds, foldersRef, filesRef, handleDownload, requestArchiveDownload]);
 
   return {
+    ...activity,
     isPreparingDownload,
     handleDownload,
     handleDownloadFolder,

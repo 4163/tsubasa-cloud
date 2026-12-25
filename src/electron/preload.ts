@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import type { DesktopAuthCompletedPayload, DesktopThemeChoice } from '../shared/desktop.js';
+import type {
+  DesktopAuthCompletedPayload,
+  DesktopDownloadItem,
+  DesktopThemeChoice,
+  TsubasaDesktopBridge,
+} from '../shared/desktop.js';
 
 contextBridge.exposeInMainWorld('tsubasaDesktop', {
   isElectron: true as const,
@@ -20,6 +25,25 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
   isElevated(): Promise<boolean> {
     return ipcRenderer.invoke('tsubasa:is-elevated');
   },
+  startDownload(request) {
+    return ipcRenderer.invoke('tsubasa:download-start', request);
+  },
+  cancelDownload(id) {
+    return ipcRenderer.invoke('tsubasa:download-cancel', id);
+  },
+  revealDownload(id) {
+    return ipcRenderer.invoke('tsubasa:download-reveal', id);
+  },
+  dismissDownload(id) {
+    return ipcRenderer.invoke('tsubasa:download-dismiss', id);
+  },
+  onDownloadUpdated(callback) {
+    const listener = (_event: IpcRendererEvent, item: DesktopDownloadItem) => callback(item);
+    ipcRenderer.on('tsubasa:download-updated', listener);
+    return () => {
+      ipcRenderer.removeListener('tsubasa:download-updated', listener);
+    };
+  },
   onAuthCompleted(callback: (payload: DesktopAuthCompletedPayload) => void): () => void {
     const listener = (_event: IpcRendererEvent, payload: DesktopAuthCompletedPayload) => {
       callback(payload ?? {});
@@ -29,4 +53,4 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
       ipcRenderer.removeListener('tsubasa:auth-completed', listener);
     };
   },
-});
+} satisfies TsubasaDesktopBridge);

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import net from 'node:net';
 import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import yauzl from 'yauzl';
 import {
   _electron,
   chromium,
@@ -22,6 +24,7 @@ import {
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
 import type {
   DesktopAuthCompletedPayload,
+  DesktopDownloadItem,
   TrayMenuAction,
   TrayMenuState,
 } from '../../src/shared/desktop.js';
@@ -54,6 +57,8 @@ declare global {
     tsubasaTrayMenu?: TrayMenuBridge;
     __s55AuthEvents?: DesktopAuthCompletedPayload[];
     __s55UnsubscribeAuth?: () => void;
+    __downloadEvents?: DesktopDownloadItem[];
+    __unsubscribeDownloads?: () => void;
   }
 }
 
@@ -399,7 +404,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
     await fakeDrive?.close();
   });
 
-  test('runs sandboxed preload, IPC roundtrips, lease preemption, tray actions, and clean before-quit teardown', async () => {
+  async function launchWithOAuth() {
     if (!fakeDrive) {
       throw new Error('Fake Drive server not initialized');
     }
@@ -434,6 +439,11 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       })
     );
 
+    return { electronApp, homeDir, userDataDir, port, serverUrl, seededOAuth };
+  }
+
+  test('runs sandboxed preload, IPC roundtrips, lease preemption, tray actions, and clean before-quit teardown', async () => {
+    const { electronApp, homeDir, userDataDir, port, serverUrl, seededOAuth } = await launchWithOAuth();
     let mainGuard: PageErrorGuard | undefined;
     let trayGuard: PageErrorGuard | undefined;
     try {
@@ -465,6 +475,8 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         hasSetTheme: typeof window.tsubasaDesktop?.setThemeChoice === 'function',
         hasIsElevated: typeof window.tsubasaDesktop?.isElevated === 'function',
         hasOnAuthCompleted: typeof window.tsubasaDesktop?.onAuthCompleted === 'function',
+        hasDownloads: ['startDownload', 'cancelDownload', 'dismissDownload', 'revealDownload', 'onDownloadUpdated']
+          .every((key) => typeof Reflect.get(window.tsubasaDesktop!, key) === 'function'),
         hasNodeRequire: typeof (globalThis as Record<string, unknown>).require !== 'undefined',
       }));
       expect(bridgeInfo).toEqual({
@@ -474,6 +486,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         hasSetTheme: true,
         hasIsElevated: true,
         hasOnAuthCompleted: true,
+        hasDownloads: true,
         hasNodeRequire: false,
       });
 
@@ -663,6 +676,138 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       trayGuard?.dispose();
       mainGuard?.dispose();
     }
+  });
+
+  async function prepareDownloads() {
+    const { electronApp, serverUrl, homeDir } = await launchWithOAuth();
+    trackedServerPids.add((await waitForWriterLock(homeDir)).pid);
+    const { mainPage } = await waitForElectronPages(electronApp, serverUrl);
+    await waitForWorkspaceIdle(mainPage);
+    const directory = allocTempDir('tsubasa-e2e-el-downloads-');
+    await electronApp.evaluate(({ session }, destination) => {
+      session.defaultSession.on('will-download', (event, item) => {
+        if (event.defaultPrevented) return;
+        const id = new URL(item.getURL()).searchParams.get('desktopDownloadId');
+        if (!id || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('Missing download attempt ID');
+        item.setSavePath(`${destination}/${id}`);
+      });
+    }, directory);
+    const auth = await fetch(
+      `${serverUrl}/api/auth/callback?code=electron-smoke-oauth-code&state=electron-oauth-acc`,
+      { redirect: 'manual' }
+    );
+    expect(auth.status).toBe(302);
+    await auth.body?.cancel();
+    async function upload(filename: string) {
+      const content = Buffer.from(`Electron download fixture for ${filename}`);
+      const query = new URLSearchParams({ virtualPath: '/' + filename, sizeBytes: String(content.length) });
+      const res = await fetch(`${serverUrl}/api/files/upload?${query}`, { method: 'POST', body: content });
+      expect(res.status).toBe(200);
+      const record = await res.json() as { id: string; driveFileId: string };
+      return { ...record, content, filename };
+    }
+    return { mainPage, directory, upload };
+  }
+
+  test('download IPC correlates duplicate file requests and rejects an unavailable ticket', async () => {
+    const { mainPage, directory, upload } = await prepareDownloads();
+    const file = await upload('sample.txt');
+    const ids = await mainPage.evaluate(async (fileId) => {
+      const bridge = window.tsubasaDesktop!;
+      window.__downloadEvents = [];
+      window.__unsubscribeDownloads = bridge.onDownloadUpdated((item) => window.__downloadEvents!.push(item));
+      const [first, second, expired] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
+      const request = { kind: 'file' as const, fileId, poolId: 1, filename: 'sample.txt', id: first };
+      const accepted = await Promise.all([
+        bridge.startDownload(request),
+        bridge.startDownload({ ...request, id: second }),
+        bridge.startDownload({ kind: 'archive', ticket: 'x'.repeat(32), id: expired, filename: 'missing.zip' }),
+        bridge.startDownload(request),
+        bridge.startDownload({ ...request, id: crypto.randomUUID(), fileId: '../other' }),
+      ]);
+      return { first, second, expired, accepted };
+    }, file.id);
+    expect(ids.accepted).toEqual([true, true, true, false, false]);
+    const events = () => mainPage.evaluate(() => window.__downloadEvents!);
+    await expect.poll(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: ids.first, state: 'completed' }),
+      expect.objectContaining({ id: ids.second, state: 'completed' }),
+    ]));
+    await expect.poll(async () => (await events()).find((item) => item.id === ids.expired)?.state).toBe('failed');
+    const updates = await events();
+    for (const id of [ids.first, ids.second]) {
+      expect(updates.some((item) => item.id === id && item.state === 'progressing')).toBe(true);
+      expect(updates.find((item) => item.id === id && item.state === 'completed')?.receivedBytes).toBe(file.content.length);
+      expect(fs.readFileSync(path.join(directory, id))).toEqual(file.content);
+    }
+    for (const update of updates) expect(update).not.toHaveProperty('savePath');
+    expect(await mainPage.evaluate(async ({ first, second, expired }) => {
+      const bridge = window.tsubasaDesktop!;
+      window.__unsubscribeDownloads!();
+      return [
+        await bridge.revealDownload(expired),
+        await bridge.cancelDownload(first),
+        await bridge.dismissDownload(first),
+        await bridge.dismissDownload(second),
+        await bridge.dismissDownload(expired),
+        await bridge.revealDownload(first),
+        await bridge.dismissDownload(first),
+      ];
+    }, ids)).toEqual([false, false, true, true, true, false, false]);
+  });
+
+  test('download activity supports cancel, fresh ZIP retry, reveal and dismissal', async () => {
+    if (!fakeDrive) throw new Error('Fake Drive server not initialized');
+    const { mainPage, directory, upload } = await prepareDownloads();
+    const a = await upload('first.txt');
+    const b = await upload('second.txt');
+    await mainPage.reload();
+    await waitForWorkspaceIdle(mainPage);
+    const bar = mainPage.locator('[data-transfer-activity-bar="true"]');
+    const pill = bar.locator('[data-transfer-pill="download"]');
+    await expect(bar).toHaveCount(0);
+    await mainPage.getByRole('row').filter({ hasText: a.filename }).getByRole('button', { name: 'Download file' }).click();
+    await expect(pill.getByRole('button', { name: 'Show first.txt in folder' })).toBeVisible();
+    expect(fs.readFileSync(path.join(directory, (await pill.getAttribute('data-transfer-id'))!))).toEqual(a.content);
+    await pill.getByRole('button', { name: 'Dismiss download first.txt' }).click();
+    await expect(bar).toHaveCount(0);
+    for (const file of [a, b]) {
+      await mainPage.getByRole('checkbox', { name: `Select file ${file.filename}` }).click();
+    }
+    const ticket = () => mainPage.waitForResponse(
+      (res) => res.url().endsWith('/api/items/download') && res.request().method() === 'POST' && res.ok()
+    ).then((res) => res.json() as Promise<{ ticket: string; filename: string }>);
+    const barrier = fakeDrive.addBarrier({
+      method: 'GET', pathPrefix: `/drive/v3/files/${a.driveFileId}`, once: true,
+    });
+    let initial;
+    try {
+      const firstTicket = ticket();
+      await mainPage.getByRole('button', { name: 'Download selected items' }).click();
+      initial = await firstTicket;
+      await fakeDrive.waitForBarrierHit(barrier, 10_000);
+      await pill.getByRole('button', { name: `Cancel download ${initial.filename}` }).click();
+      await expect(pill.getByRole('button', { name: `Retry download ${initial.filename}` })).toBeVisible();
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    const retryTicket = ticket();
+    await pill.getByRole('button', { name: `Retry download ${initial.filename}` }).click();
+    const retry = await retryTicket;
+    expect(retry.ticket).not.toBe(initial.ticket);
+    await expect(pill.getByRole('button', { name: `Show ${retry.filename} in folder` })).toBeVisible();
+    const archive = await yauzl.openPromise(path.join(directory, (await pill.getAttribute('data-transfer-id'))!));
+    const entries = new Map<string, Buffer>();
+    try {
+      for await (const entry of archive.eachEntry()) {
+        entries.set(entry.fileName, await buffer(await archive.openReadStreamPromise(entry)));
+      }
+    } finally {
+      archive.close();
+    }
+    expect(entries).toEqual(new Map([[a.filename, a.content], [b.filename, b.content]]));
+    await pill.getByRole('button', { name: `Dismiss download ${retry.filename}` }).click();
+    await expect(bar).toHaveCount(0);
   });
 
   test('TSUBASA_ELECTRON_USER_DATA isolates single-instance locks and supports concurrent --remote-debugging-port CDP', async () => {

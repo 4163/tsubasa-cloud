@@ -9,6 +9,8 @@ import { getPackageRootDir } from '../../src/server/paths.js';
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
 import type {
   DesktopAuthCompletedPayload,
+  DesktopDownloadItem,
+  DesktopDownloadRequest,
   DesktopThemeChoice,
   TsubasaDesktopBridge,
 } from '../../src/shared/desktop.js';
@@ -41,6 +43,11 @@ interface MockDesktopRecorder {
   currentTheme: DesktopThemeChoice;
   elevatedCalls: number;
   authCallbacks: Array<(payload: DesktopAuthCompletedPayload) => void>;
+  startedDownloads: DesktopDownloadRequest[];
+  cancelledDownloads: string[];
+  revealedDownloads: string[];
+  dismissedDownloads: string[];
+  downloadCallbacks: Array<(item: DesktopDownloadItem) => void>;
 }
 
 declare global {
@@ -932,6 +939,11 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           currentTheme: 'dark',
           elevatedCalls: 0,
           authCallbacks: [],
+          startedDownloads: [],
+          cancelledDownloads: [],
+          revealedDownloads: [],
+          dismissedDownloads: [],
+          downloadCallbacks: [],
         };
         window.__mockDesktopRecorder = recorder;
         const bridge: TsubasaDesktopBridge = {
@@ -956,6 +968,31 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
               const idx = recorder.authCallbacks.indexOf(callback);
               if (idx >= 0) {
                 recorder.authCallbacks.splice(idx, 1);
+              }
+            };
+          },
+          async startDownload(request: DesktopDownloadRequest): Promise<boolean> {
+            recorder.startedDownloads.push(request);
+            return true;
+          },
+          async cancelDownload(id: string): Promise<boolean> {
+            recorder.cancelledDownloads.push(id);
+            return true;
+          },
+          async revealDownload(id: string): Promise<boolean> {
+            recorder.revealedDownloads.push(id);
+            return true;
+          },
+          async dismissDownload(id: string): Promise<boolean> {
+            recorder.dismissedDownloads.push(id);
+            return true;
+          },
+          onDownloadUpdated(callback: (item: DesktopDownloadItem) => void) {
+            recorder.downloadCallbacks.push(callback);
+            return () => {
+              const idx = recorder.downloadCallbacks.indexOf(callback);
+              if (idx >= 0) {
+                recorder.downloadCallbacks.splice(idx, 1);
               }
             };
           },

@@ -2,7 +2,34 @@ export type DesktopThemeChoice = 'auto' | 'light' | 'dark';
 
 export type DesktopAuthCompletedPayload = Partial<AuthCompletedEvent>;
 
-export interface TsubasaDesktopBridge {
+export type DesktopDownloadState = 'preparing' | 'progressing' | 'completed' | 'cancelled' | 'failed';
+
+export interface DesktopDownloadItem {
+  id: string;
+  filename: string;
+  state: DesktopDownloadState;
+  receivedBytes: number;
+  totalBytes: number;
+  error?: string;
+}
+
+export type DesktopDownloadRequest = {
+  id: string;
+  filename: string;
+} & (
+  | { kind: 'file'; fileId: string; poolId: number }
+  | { kind: 'archive'; ticket: string }
+);
+
+export interface DesktopDownloadBridge {
+  startDownload(request: DesktopDownloadRequest): Promise<boolean>;
+  cancelDownload(id: string): Promise<boolean>;
+  revealDownload(id: string): Promise<boolean>;
+  dismissDownload(id: string): Promise<boolean>;
+  onDownloadUpdated(callback: (item: DesktopDownloadItem) => void): () => void;
+}
+
+export interface TsubasaDesktopBridge extends DesktopDownloadBridge {
   readonly isElectron: true;
   setTitle(title: string): void;
   getThemeChoice(): DesktopThemeChoice;

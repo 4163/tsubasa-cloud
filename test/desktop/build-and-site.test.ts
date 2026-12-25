@@ -6,6 +6,7 @@ import { after, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { compareDemoDirectories } from '../../scripts/sync-demo.mjs';
+import { downloadUrl, isDownloadRequest } from '../../src/electron/downloads.js';
 import { getPackageRootDir } from '../../src/server/paths.js';
 import { runProcess, stopBuildProcesses, type CommandResult } from '../helpers/buildProcesses.js';
 import {
@@ -104,6 +105,39 @@ after(async () => {
   for (const dir of tempDirs) {
     await removeTempDir(dir);
   }
+});
+
+describe('Electron download requests', () => {
+  const server = 'http://127.0.0.1:45678';
+  const file = {
+    id: 'a1b2c3d4-a1b2-4040-8010-abcdef987654',
+    kind: 'file' as const,
+    fileId: 'file-a_1',
+    poolId: 2,
+    filename: 'File.txt',
+  };
+
+  it('correlates identical file URLs independently and restricts archives to the ticket route', () => {
+    const other = { ...file, id: 'a1b2c3d4-a1b2-4040-8010-abcdef987655' };
+    const archive = { id: file.id, kind: 'archive' as const, ticket: 'A_7-'.repeat(8), filename: 'Files.zip' };
+    assert.ok(isDownloadRequest(file));
+    assert.ok(isDownloadRequest(other));
+    assert.ok(isDownloadRequest(archive));
+    assert.equal(downloadUrl(server, file), `${server}/api/files/file-a_1/download?poolId=2&desktopDownloadId=${file.id}`);
+    assert.notEqual(downloadUrl(server, file), downloadUrl(server, other));
+    assert.equal(downloadUrl(server, archive), `${server}/api/items/download/${archive.ticket}?desktopDownloadId=${archive.id}`);
+  });
+
+  it('rejects malformed identifiers, paths, ticket shapes and invalid pools', () => {
+    for (const input of [
+      null, {}, { ...file, kind: 'url' }, { ...file, id: 'abc' }, { ...file, filename: '' },
+      { ...file, poolId: 0 }, { ...file, poolId: 1.5 }, { ...file, poolId: '2' },
+      { ...file, kind: 'archive', ticket: 'bad/ticket' },
+      ...['', '.', '..', '../other', 'file?x', '%2F', 'https://example.org'].map((fileId) => ({ ...file, fileId })),
+    ]) {
+      assert.equal(isDownloadRequest(input), false);
+    }
+  });
 });
 
 describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build', () => {
