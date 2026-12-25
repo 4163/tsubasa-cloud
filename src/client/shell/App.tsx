@@ -515,10 +515,13 @@ export function App() {
     isPreparingDownload,
     downloads,
     hasActiveDownloads,
+    pauseDownload,
+    resumeDownload,
     cancelDownload,
     retryDownload,
     revealDownload,
     dismissDownload,
+    clearFinishedDownloads,
     handleDownload,
     handleDownloadFolder,
     handleDownloadSelected,
@@ -902,7 +905,7 @@ export function App() {
     isSyncing ||
     isImporting ||
     transferringFileIds.size > 0 ||
-    uploadSession.isUploading ||
+    uploadSession.hasInFlightUpload ||
     hasActiveDownloads ||
     driveActionModal.isLoading ||
     pendingOpsCount > 0;
@@ -1512,13 +1515,17 @@ export function App() {
           moveJobs={accountMoveJobs}
           accountNameById={accountNameById}
           onOpenMoveJob={handleOpenMoveJob}
+          activePoolId={activePoolId}
           uploadActivity={uploadSession.activity}
           uploadActions={uploadSession.activityActions}
           downloads={downloads}
+          onPauseDownload={pauseDownload}
+          onResumeDownload={resumeDownload}
           onCancelDownload={cancelDownload}
           onRetryDownload={retryDownload}
           onRevealDownload={revealDownload}
           onDismissDownload={dismissDownload}
+          onClearFinishedDownloads={clearFinishedDownloads}
         />
       </div>
 

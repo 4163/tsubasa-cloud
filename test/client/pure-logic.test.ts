@@ -32,6 +32,7 @@ import {
   computeFolderSummaries,
   computePoolTransferBudgets,
   deriveUploadActivitySummary,
+  subtractPendingAccountBytes,
   type NormalizedUploadItem,
 } from '../../src/client/utils/uploadQueueModel.js';
 import {
@@ -367,46 +368,47 @@ describe('uploadQueueModel pure logic', () => {
     });
   });
 
-  it('derives upload activity summary across idle, active, complete, cancelled, partial, error, and empty-folder runs', () => {
+  it('derives upload activity summary across idle, active, paused, complete, cancelled, partial, mixed, multi-pool, and empty-folder runs', () => {
     const items = [
-      makeUploadItem('/docs/a.bin', 1000, 0),
-      makeUploadItem('/docs/b.bin', 3000, 1),
+      { key: 'tx::1', name: 'a.bin', sizeBytes: 1000, poolId: 1, poolName: 'Pool 1', targetPath: '/docs' },
+      { key: 'tx::2', name: 'b.bin', sizeBytes: 3000, poolId: 1, poolName: 'Pool 1', targetPath: '/docs' },
     ];
 
     const base = {
-      hasSession: true,
-      hasStarted: true,
-      isUploading: false,
-      poolId: 1,
-      poolName: 'Pool 1',
-      targetPath: '/docs',
-      actionableItems: items,
-      stagedEmptyFoldersCount: 0,
-      hasCreatedEmptyFolders: false,
-      fileProgress: {},
-      actionableBytes: 4000,
-      planError: null,
-      folderError: null,
+      items,
+      fileProgress: {} as Record<string, { loaded: number; total: number; status: 'queued' | 'uploading' | 'pausing' | 'paused' | 'complete' | 'error' | 'cancelled'; error?: string }>,
+      emptyFoldersTotalCount: 0,
+      emptyFoldersPendingCount: 0,
+      emptyFoldersFailedCount: 0,
+      emptyFoldersCancelledCount: 0,
+      isCreatingEmptyFolders: false,
+      emptyFolderPoolId: 1,
+      emptyFolderPoolName: 'Pool 1',
+      emptyFolderTargetPath: '/docs',
+      folderError: null as string | null,
+      fallbackPoolId: 1,
+      fallbackPoolName: 'Pool 1',
     };
 
-    assert.equal(deriveUploadActivitySummary({ ...base, hasSession: false }), null);
-    assert.equal(deriveUploadActivitySummary({ ...base, hasStarted: false }), null);
+    assert.equal(deriveUploadActivitySummary({ ...base, items: [] }), null);
 
     const active = deriveUploadActivitySummary({
       ...base,
-      isUploading: true,
       fileProgress: {
-        '/docs/a.bin::0': { loaded: 1000, total: 1000, status: 'complete' },
-        '/docs/b.bin::1': { loaded: 1000, total: 3000, status: 'uploading' },
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 1000, total: 3000, status: 'uploading' },
       },
     });
     assert.deepEqual(active, {
       status: 'uploading',
       poolId: 1,
       poolName: 'Pool 1',
+      hasMultiplePools: false,
       targetPath: '/docs',
       completedCount: 1,
       totalCount: 2,
+      activeCount: 1,
+      pausedCount: 0,
       failedCount: 0,
       cancelledCount: 0,
       loadedBytes: 2000,
@@ -414,93 +416,134 @@ describe('uploadQueueModel pure logic', () => {
       percent: 50,
       activeFileName: 'b.bin',
       isEmptyFoldersOnly: false,
-      canRetry: false,
+      canRetryFailed: false,
+      canRetryCancelled: false,
       errorMessage: null,
     });
+
+    const paused = deriveUploadActivitySummary({
+      ...base,
+      fileProgress: {
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 1500, total: 3000, status: 'paused' },
+      },
+    });
+    assert.equal(paused?.status, 'paused');
+    assert.equal(paused?.pausedCount, 1);
+    assert.equal(paused?.loadedBytes, 2500);
+    assert.equal(paused?.percent, 63);
+    assert.equal(paused?.canRetryFailed, false);
+    assert.equal(paused?.canRetryCancelled, false);
+
+    const mixedActiveAndPaused = deriveUploadActivitySummary({
+      ...base,
+      fileProgress: {
+        'tx::1': { loaded: 500, total: 1000, status: 'paused' },
+        'tx::2': { loaded: 1000, total: 3000, status: 'pausing' },
+      },
+    });
+    assert.equal(mixedActiveAndPaused?.status, 'uploading');
+    assert.equal(mixedActiveAndPaused?.activeCount, 1);
+    assert.equal(mixedActiveAndPaused?.pausedCount, 1);
 
     const cleanComplete = deriveUploadActivitySummary({
       ...base,
       fileProgress: {
-        '/docs/a.bin::0': { loaded: 1000, total: 1000, status: 'complete' },
-        '/docs/b.bin::1': { loaded: 3000, total: 3000, status: 'complete' },
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 3000, total: 3000, status: 'complete' },
       },
     });
     assert.equal(cleanComplete, null);
 
     const zeroByteActive = deriveUploadActivitySummary({
       ...base,
-      isUploading: true,
-      actionableItems: [
-        makeUploadItem('/docs/empty-1.txt', 0, 0),
-        makeUploadItem('/docs/empty-2.txt', 0, 1),
+      items: [
+        { key: 'z::1', name: 'empty-1.txt', sizeBytes: 0, poolId: 1, poolName: 'Pool 1', targetPath: '/docs' },
+        { key: 'z::2', name: 'empty-2.txt', sizeBytes: 0, poolId: 2, poolName: 'Pool 2', targetPath: '/notes' },
       ],
-      actionableBytes: 0,
       fileProgress: {
-        '/docs/empty-1.txt::0': { loaded: 0, total: 0, status: 'complete' },
-        '/docs/empty-2.txt::1': { loaded: 0, total: 0, status: 'uploading' },
+        'z::1': { loaded: 0, total: 0, status: 'complete' },
+        'z::2': { loaded: 0, total: 0, status: 'uploading' },
       },
     });
     assert.equal(zeroByteActive?.percent, 50);
     assert.equal(zeroByteActive?.activeFileName, 'empty-2.txt');
+    assert.equal(zeroByteActive?.hasMultiplePools, true);
 
     const cancelled = deriveUploadActivitySummary({
       ...base,
       fileProgress: {
-        '/docs/a.bin::0': { loaded: 1000, total: 1000, status: 'complete' },
-        '/docs/b.bin::1': { loaded: 0, total: 3000, status: 'error', error: 'Cancelled' },
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 0, total: 3000, status: 'cancelled' },
       },
     });
     assert.equal(cancelled?.status, 'cancelled');
     assert.equal(cancelled?.completedCount, 1);
     assert.equal(cancelled?.cancelledCount, 1);
     assert.equal(cancelled?.failedCount, 0);
-    assert.equal(cancelled?.canRetry, true);
+    assert.equal(cancelled?.canRetryFailed, false);
+    assert.equal(cancelled?.canRetryCancelled, true);
+
+    const mixedFailedAndCancelled = deriveUploadActivitySummary({
+      ...base,
+      fileProgress: {
+        'tx::1': { loaded: 0, total: 1000, status: 'cancelled' },
+        'tx::2': { loaded: 0, total: 3000, status: 'error', error: 'Quota exceeded' },
+      },
+    });
+    assert.equal(mixedFailedAndCancelled?.status, 'error');
+    assert.equal(mixedFailedAndCancelled?.failedCount, 1);
+    assert.equal(mixedFailedAndCancelled?.cancelledCount, 1);
+    assert.equal(mixedFailedAndCancelled?.canRetryFailed, true);
+    assert.equal(mixedFailedAndCancelled?.canRetryCancelled, false);
+    assert.equal(mixedFailedAndCancelled?.errorMessage, 'Quota exceeded');
 
     const partial = deriveUploadActivitySummary({
       ...base,
       fileProgress: {
-        '/docs/a.bin::0': { loaded: 1000, total: 1000, status: 'complete' },
-        '/docs/b.bin::1': { loaded: 0, total: 3000, status: 'error', error: 'Quota exceeded' },
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 0, total: 3000, status: 'error', error: 'Quota exceeded' },
       },
     });
     assert.equal(partial?.status, 'partial');
     assert.equal(partial?.failedCount, 1);
-    assert.equal(partial?.errorMessage, 'Quota exceeded');
-    assert.equal(partial?.canRetry, true);
-
-    const allError = deriveUploadActivitySummary({
-      ...base,
-      fileProgress: {
-        '/docs/a.bin::0': { loaded: 0, total: 1000, status: 'error', error: 'Network error' },
-        '/docs/b.bin::1': { loaded: 0, total: 3000, status: 'error', error: 'Network error' },
-      },
-    });
-    assert.equal(allError?.status, 'error');
-    assert.equal(allError?.failedCount, 2);
-    assert.equal(allError?.canRetry, true);
+    assert.equal(partial?.canRetryFailed, true);
+    assert.equal(partial?.canRetryCancelled, false);
 
     const emptyFolderClean = deriveUploadActivitySummary({
       ...base,
-      actionableItems: [],
-      actionableBytes: 0,
-      stagedEmptyFoldersCount: 2,
-      hasCreatedEmptyFolders: true,
+      items: [],
+      emptyFoldersTotalCount: 2,
+      emptyFoldersPendingCount: 0,
     });
     assert.equal(emptyFolderClean, null);
 
     const emptyFolderFailed = deriveUploadActivitySummary({
       ...base,
-      actionableItems: [],
-      actionableBytes: 0,
-      stagedEmptyFoldersCount: 2,
-      hasCreatedEmptyFolders: false,
+      items: [],
+      emptyFoldersTotalCount: 2,
+      emptyFoldersFailedCount: 1,
       folderError: 'Folder creation failed',
     });
-    assert.equal(emptyFolderFailed?.status, 'error');
+    assert.equal(emptyFolderFailed?.status, 'partial');
     assert.equal(emptyFolderFailed?.isEmptyFoldersOnly, true);
     assert.equal(emptyFolderFailed?.totalCount, 2);
-    assert.equal(emptyFolderFailed?.canRetry, true);
+    assert.equal(emptyFolderFailed?.canRetryFailed, true);
     assert.equal(emptyFolderFailed?.errorMessage, 'Folder creation failed');
+  });
+
+  it('subtracts pending queued upload bytes from account headroom and 24h transfer quota', () => {
+    const acc1 = makeAccount('acc-1', { headroomBytes: 1_000, remainingUploadBytes24h: 800 });
+    const acc2 = makeAccount('acc-2', { headroomBytes: 5_000, remainingUploadBytes24h: 5_000 });
+    const adjusted = subtractPendingAccountBytes(
+      [acc1, acc2],
+      new Map([['acc-1', 900]])
+    );
+    assert.equal(adjusted[0]?.headroomBytes, 100);
+    assert.equal(adjusted[0]?.transferStats?.remainingUploadBytes24h, 0);
+    assert.equal(adjusted[0]?.transferStats?.isUploadRateLimited, true);
+    assert.equal(adjusted[1]?.headroomBytes, 5_000);
+    assert.equal(adjusted[1]?.transferStats?.remainingUploadBytes24h, 5_000);
   });
 });
 

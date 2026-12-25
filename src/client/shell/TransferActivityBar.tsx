@@ -8,6 +8,8 @@ import {
   IconClose,
   IconDownload,
   IconFolderOpen,
+  IconPause,
+  IconPlay,
   IconRotateCcw,
   IconUpload,
 } from '../primitives/Icons.js';
@@ -21,14 +23,23 @@ export interface TransferActivityBarProps {
   moveJobs: readonly AccountMoveJob[];
   accountNameById: ReadonlyMap<string, string>;
   onOpenMoveJob: (jobId: string) => void;
+  activePoolId: number;
   uploadActivity: UploadActivitySummary | null;
   uploadActions: UploadActivityActions;
   downloads: readonly DesktopDownloadItem[];
+  onPauseDownload: (id: string) => void;
+  onResumeDownload: (id: string) => void;
   onCancelDownload: (id: string) => void;
   onRetryDownload: (id: string) => void;
   onRevealDownload: (id: string) => void;
   onDismissDownload: (id: string) => void;
+  onClearFinishedDownloads: () => void;
 }
+
+const indeterminateSlide = stylex.keyframes({
+  '0%': { transform: 'translateX(-100%)' },
+  '100%': { transform: 'translateX(260%)' },
+});
 
 const styles = stylex.create({
   bar: {
@@ -61,7 +72,10 @@ const styles = stylex.create({
   pillBase: {
     position: 'relative',
     minHeight: '32px',
-    maxWidth: '340px',
+    maxWidth: {
+      default: '380px',
+      '@media (max-width: 768px)': '280px',
+    },
     borderRadius: radius.button,
     borderWidth: '1px',
     borderStyle: 'solid',
@@ -206,10 +220,29 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     minWidth: 0,
-    maxWidth: '160px',
+    maxWidth: {
+      default: '160px',
+      '@media (max-width: 768px)': '120px',
+    },
+  },
+  downloadFilename: {
+    flex: '0 1 auto',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
+  downloadMeta: {
+    maxWidth: {
+      default: '165px',
+      '@media (max-width: 768px)': '115px',
+    },
   },
   metaText: {
     whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    maxWidth: '180px',
     flexShrink: 0,
     fontWeight: typography.fontWeightBody,
     color: 'inherit',
@@ -223,6 +256,7 @@ const styles = stylex.create({
   iconActionBtn: {
     width: '24px',
     height: '24px',
+    boxSizing: 'border-box',
     padding: spacing.space0,
     borderRadius: radius.compact,
     borderWidth: '1px',
@@ -256,6 +290,42 @@ const styles = stylex.create({
       minHeight: '44px',
     },
   },
+  clearFinishedBtn: {
+    minHeight: '32px',
+    marginLeft: 'auto',
+    paddingLeft: spacing.space3,
+    paddingRight: spacing.space3,
+    borderRadius: radius.button,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    color: colors.secondaryText,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeMeta,
+    fontWeight: typography.fontWeightTitle,
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+    cursor: 'pointer',
+    outline: 'none',
+    transitionProperty: 'background-color, border-color, color',
+    transitionDuration: motion.durationFast,
+    transitionTimingFunction: motion.easingOut,
+    ':hover': {
+      backgroundColor: colors.rowHover,
+      borderColor: colors.primaryText,
+      color: colors.primaryText,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '-2px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+    },
+  },
   progressTrack: {
     position: 'absolute',
     left: 0,
@@ -264,6 +334,7 @@ const styles = stylex.create({
     height: '2px',
     backgroundColor: colors.progressTrack,
     pointerEvents: 'none',
+    overflow: 'hidden',
   },
   progressFill: {
     width: '100%',
@@ -274,8 +345,23 @@ const styles = stylex.create({
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
   },
+  progressFillIndeterminate: {
+    width: '42%',
+    animationName: indeterminateSlide,
+    animationDuration: '1.2s',
+    animationTimingFunction: 'ease-in-out',
+    animationIterationCount: 'infinite',
+    '@media (prefers-reduced-motion: reduce)': {
+      width: '100%',
+      opacity: 0.65,
+      animationName: 'none',
+    },
+  },
   progressFillGold: {
     backgroundColor: colors.accentGoldText,
+  },
+  progressFillWarning: {
+    backgroundColor: colors.warning,
   },
 });
 
@@ -299,8 +385,28 @@ function formatUploadPillText(summary: UploadActivitySummary): {
       summary.totalCount === 1
         ? 'Uploading 1 file'
         : `Uploading ${summary.completedCount}/${summary.totalCount}`;
-    const meta =
-      summary.totalBytes > 0 ? `${summary.percent}%` : formatBytes(summary.loadedBytes);
+    const bytesPart =
+      summary.totalBytes > 0
+        ? `${summary.percent}% (${formatBytes(summary.loadedBytes)} / ${formatBytes(summary.totalBytes)})`
+        : summary.loadedBytes > 0
+          ? formatBytes(summary.loadedBytes)
+          : '';
+    const failedPart = summary.failedCount > 0 ? `${summary.failedCount} failed` : '';
+    const meta = [failedPart, bytesPart].filter(Boolean).join(' · ');
+    return { label, meta };
+  }
+
+  if (summary.status === 'paused') {
+    const label =
+      summary.totalCount === 1
+        ? 'Paused 1 file'
+        : `Paused ${summary.completedCount}/${summary.totalCount}`;
+    const bytesPart =
+      summary.totalBytes > 0
+        ? `${formatBytes(summary.loadedBytes)} / ${formatBytes(summary.totalBytes)}`
+        : '';
+    const failedPart = summary.failedCount > 0 ? `${summary.failedCount} failed` : '';
+    const meta = [failedPart, bytesPart].filter(Boolean).join(' · ');
     return { label, meta };
   }
 
@@ -313,26 +419,46 @@ function formatUploadPillText(summary: UploadActivitySummary): {
 
   if (summary.status === 'partial') {
     const issueCount = summary.failedCount + summary.cancelledCount;
+    const issueText =
+      summary.failedCount > 0 && summary.cancelledCount > 0
+        ? `${summary.failedCount} failed, ${summary.cancelledCount} cancelled`
+        : `${issueCount > 0 ? issueCount : summary.totalCount - summary.completedCount} failed`;
     return {
       label: 'Upload incomplete',
-      meta: `${issueCount > 0 ? issueCount : summary.totalCount - summary.completedCount} failed`,
+      meta: issueText,
     };
   }
 
   return {
     label: summary.failedCount > 0 ? `Upload failed (${summary.failedCount})` : 'Upload failed',
-    meta: summary.totalBytes > 0 ? `${summary.completedCount}/${summary.totalCount}` : '',
+    meta: summary.errorMessage || (summary.totalBytes > 0 ? `${summary.completedCount}/${summary.totalCount}` : ''),
   };
 }
 
 function formatDownloadMeta(item: DesktopDownloadItem): string {
   if (item.state === 'preparing') return 'Preparing...';
+  if (item.state === 'paused') {
+    if (item.totalBytes > 0) {
+      return `Paused · ${formatBytes(item.receivedBytes)} / ${formatBytes(item.totalBytes)}`;
+    }
+    return item.receivedBytes > 0 ? `Paused · ${formatBytes(item.receivedBytes)}` : 'Paused';
+  }
+  if (item.state === 'interrupted') {
+    if (item.totalBytes > 0) {
+      return `Interrupted · ${formatBytes(item.receivedBytes)} / ${formatBytes(item.totalBytes)}`;
+    }
+    return item.receivedBytes > 0
+      ? `Interrupted · ${formatBytes(item.receivedBytes)}`
+      : 'Interrupted';
+  }
   if (item.state === 'completed') {
     const size = item.totalBytes > 0 ? item.totalBytes : item.receivedBytes;
     return size > 0 ? `Done · ${formatBytes(size)}` : 'Done';
   }
   if (item.state === 'cancelled') return 'Cancelled';
-  if (item.state === 'failed') return 'Failed';
+  if (item.state === 'failed') {
+    return item.error ? `Failed · ${item.error}` : 'Failed';
+  }
   if (item.totalBytes > 0) {
     const pct = Math.min(100, Math.round((item.receivedBytes / item.totalBytes) * 100));
     return `${pct}% · ${formatBytes(item.receivedBytes)} / ${formatBytes(item.totalBytes)}`;
@@ -342,19 +468,25 @@ function formatDownloadMeta(item: DesktopDownloadItem): string {
 
 interface TransferActivityViewportProps extends Omit<TransferActivityBarProps, 'moveJobs'> {
   visibleMoveJobs: readonly AccountMoveJob[];
+  terminalDownloadCount: number;
 }
 
 function TransferActivityViewport({
   visibleMoveJobs,
+  terminalDownloadCount,
   accountNameById,
   onOpenMoveJob,
+  activePoolId,
   uploadActivity,
   uploadActions,
   downloads,
+  onPauseDownload,
+  onResumeDownload,
   onCancelDownload,
   onRetryDownload,
   onRevealDownload,
   onDismissDownload,
+  onClearFinishedDownloads,
 }: TransferActivityViewportProps) {
   const barRef = useRef<HTMLElement | null>(null);
   useHorizontalWheelScroll({ viewportRef: barRef });
@@ -430,11 +562,17 @@ function TransferActivityViewport({
         const { label, meta } = formatUploadPillText(uploadActivity);
         const ratio = clampRatio(uploadActivity.percent / 100);
         const isUploading = uploadActivity.status === 'uploading';
-        const openTitle = uploadActivity.errorMessage
-          ? `${label}: ${uploadActivity.errorMessage}`
-          : uploadActivity.activeFileName
-            ? `${label}: ${uploadActivity.activeFileName}`
-            : label;
+        const isPaused = uploadActivity.status === 'paused';
+        const isIndeterminate = isUploading && uploadActivity.totalBytes === 0;
+        const poolContext = uploadActivity.hasMultiplePools
+          ? 'Multiple pools'
+          : uploadActivity.poolId !== activePoolId
+            ? uploadActivity.poolName
+            : null;
+        const detail = uploadActivity.errorMessage
+          ? uploadActivity.errorMessage
+          : uploadActivity.activeFileName;
+        const openTitle = [label, poolContext, detail].filter(Boolean).join(' · ');
 
         return (
           <div
@@ -444,9 +582,9 @@ function TransferActivityViewport({
             {...stylex.props(
               styles.pillBase,
               styles.pillGroupFlushLeft,
-              uploadActivity.status === 'uploading'
+              isUploading
                 ? styles.pillBrand
-                : uploadActivity.status === 'partial'
+                : isPaused || uploadActivity.status === 'partial'
                   ? styles.pillWarning
                   : styles.pillDanger
             )}
@@ -460,6 +598,8 @@ function TransferActivityViewport({
             >
               {isUploading ? (
                 <IconUpload {...stylex.props(styles.pillIcon)} />
+              ) : isPaused ? (
+                <IconPause {...stylex.props(styles.pillIcon)} />
               ) : (
                 <IconAlertTriangle {...stylex.props(styles.pillIcon)} />
               )}
@@ -471,28 +611,72 @@ function TransferActivityViewport({
 
             <div {...stylex.props(styles.actionsRow)}>
               {isUploading ? (
-                <button
-                  type="button"
-                  aria-label="Cancel upload"
-                  title="Cancel upload"
-                  onClick={uploadActions.onCancel}
-                  {...stylex.props(styles.iconActionBtn)}
-                >
-                  <IconClose {...stylex.props(styles.pillIcon)} />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    aria-label="Pause upload"
+                    title="Pause upload"
+                    onClick={uploadActions.onPauseAll}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconPause {...stylex.props(styles.pillIcon)} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Cancel upload"
+                    title="Cancel upload"
+                    onClick={uploadActions.onCancelAll}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconClose {...stylex.props(styles.pillIcon)} />
+                  </button>
+                </>
+              ) : isPaused ? (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Resume upload"
+                    title="Resume upload"
+                    onClick={uploadActions.onResumeAll}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconPlay {...stylex.props(styles.pillIcon)} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Cancel upload"
+                    title="Cancel upload"
+                    onClick={uploadActions.onCancelAll}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconClose {...stylex.props(styles.pillIcon)} />
+                  </button>
+                </>
               ) : (
                 <>
-                  {uploadActivity.canRetry && (
+                  {uploadActivity.status === 'cancelled' && uploadActivity.canRetryCancelled && (
                     <button
                       type="button"
-                      aria-label="Retry upload"
-                      title="Retry upload"
-                      onClick={uploadActions.onRetry}
+                      aria-label="Retry cancelled uploads"
+                      title="Retry cancelled uploads"
+                      onClick={uploadActions.onRetryCancelled}
                       {...stylex.props(styles.iconActionBtn)}
                     >
                       <IconRotateCcw {...stylex.props(styles.pillIcon)} />
                     </button>
                   )}
+                  {(uploadActivity.status === 'partial' || uploadActivity.status === 'error') &&
+                    uploadActivity.canRetryFailed && (
+                      <button
+                        type="button"
+                        aria-label="Retry failed uploads"
+                        title="Retry failed uploads"
+                        onClick={uploadActions.onRetryFailed}
+                        {...stylex.props(styles.iconActionBtn)}
+                      >
+                        <IconRotateCcw {...stylex.props(styles.pillIcon)} />
+                      </button>
+                    )}
                   <button
                     type="button"
                     aria-label="Dismiss upload"
@@ -506,11 +690,15 @@ function TransferActivityViewport({
               )}
             </div>
 
-            {isUploading && uploadActivity.totalBytes > 0 && (
+            {(isUploading || (isPaused && uploadActivity.totalBytes > 0)) && (
               <div {...stylex.props(styles.progressTrack)} aria-hidden="true">
                 <div
-                  {...stylex.props(styles.progressFill)}
-                  style={{ transform: `scaleX(${ratio})` }}
+                  {...stylex.props(
+                    styles.progressFill,
+                    isPaused && styles.progressFillWarning,
+                    isIndeterminate && styles.progressFillIndeterminate
+                  )}
+                  style={isIndeterminate ? undefined : { transform: `scaleX(${ratio})` }}
                 />
               </div>
             )}
@@ -519,9 +707,16 @@ function TransferActivityViewport({
       })()}
 
       {downloads.map((item) => {
-        const isActive = item.state === 'preparing' || item.state === 'progressing';
+        const isPreparing = item.state === 'preparing';
+        const isProgressing = item.state === 'progressing';
+        const isPaused = item.state === 'paused';
+        const isInterrupted = item.state === 'interrupted';
         const isCompleted = item.state === 'completed';
-        const isFailed = item.state === 'failed' || item.state === 'cancelled';
+        const isFailedOrCancelled = item.state === 'failed' || item.state === 'cancelled';
+        const isIndeterminate = isPreparing || (isProgressing && item.totalBytes === 0);
+        const showProgressBar =
+          isIndeterminate ||
+          ((isProgressing || isPaused || isInterrupted) && item.totalBytes > 0);
         const meta = formatDownloadMeta(item);
         const ratio = item.totalBytes > 0 ? clampRatio(item.receivedBytes / item.totalBytes) : 0;
 
@@ -537,30 +732,39 @@ function TransferActivityViewport({
               styles.pillGroupPadded,
               isCompleted
                 ? styles.pillSuccess
-                : isFailed
-                  ? styles.pillDanger
-                  : styles.pillBrand
+                : isPaused || isInterrupted
+                  ? styles.pillWarning
+                  : isFailedOrCancelled
+                    ? styles.pillDanger
+                    : styles.pillBrand
             )}
           >
             <div {...stylex.props(styles.pillLabelWrap)}>
               {isCompleted ? (
                 <IconCheck {...stylex.props(styles.pillIcon)} />
-              ) : isFailed ? (
+              ) : isPaused ? (
+                <IconPause {...stylex.props(styles.pillIcon)} />
+              ) : isInterrupted || isFailedOrCancelled ? (
                 <IconAlertTriangle {...stylex.props(styles.pillIcon)} />
               ) : (
                 <IconDownload {...stylex.props(styles.pillIcon)} />
               )}
               <span
-                {...stylex.props(styles.truncateText)}
+                {...stylex.props(styles.downloadFilename)}
                 onMouseEnter={(e) => syncOverflowTitle(e, item.filename)}
               >
                 {item.filename}
               </span>
-              <span {...stylex.props(styles.metaText)}>{`· ${meta}`}</span>
+              <span
+                {...stylex.props(styles.metaText, styles.downloadMeta)}
+                onMouseEnter={(e) => syncOverflowTitle(e, meta)}
+              >
+                {`· ${meta}`}
+              </span>
             </div>
 
             <div {...stylex.props(styles.actionsRow)}>
-              {isActive && (
+              {isPreparing && (
                 <button
                   type="button"
                   aria-label={`Cancel download ${item.filename}`}
@@ -572,7 +776,53 @@ function TransferActivityViewport({
                 </button>
               )}
 
-              {isFailed && (
+              {isProgressing && (
+                <>
+                  <button
+                    type="button"
+                    aria-label={`Pause download ${item.filename}`}
+                    title={`Pause download ${item.filename}`}
+                    onClick={() => onPauseDownload(item.id)}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconPause {...stylex.props(styles.pillIcon)} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Cancel download ${item.filename}`}
+                    title={`Cancel download ${item.filename}`}
+                    onClick={() => onCancelDownload(item.id)}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconClose {...stylex.props(styles.pillIcon)} />
+                  </button>
+                </>
+              )}
+
+              {(isPaused || isInterrupted) && (
+                <>
+                  <button
+                    type="button"
+                    aria-label={`Resume download ${item.filename}`}
+                    title={`Resume download ${item.filename}`}
+                    onClick={() => onResumeDownload(item.id)}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconPlay {...stylex.props(styles.pillIcon)} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Cancel download ${item.filename}`}
+                    title={`Cancel download ${item.filename}`}
+                    onClick={() => onCancelDownload(item.id)}
+                    {...stylex.props(styles.iconActionBtn)}
+                  >
+                    <IconClose {...stylex.props(styles.pillIcon)} />
+                  </button>
+                </>
+              )}
+
+              {isFailedOrCancelled && (
                 <>
                   <button
                     type="button"
@@ -619,17 +869,33 @@ function TransferActivityViewport({
               )}
             </div>
 
-            {item.state === 'progressing' && item.totalBytes > 0 && (
+            {showProgressBar && (
               <div {...stylex.props(styles.progressTrack)} aria-hidden="true">
                 <div
-                  {...stylex.props(styles.progressFill)}
-                  style={{ transform: `scaleX(${ratio})` }}
+                  {...stylex.props(
+                    styles.progressFill,
+                    (isPaused || isInterrupted) && styles.progressFillWarning,
+                    isIndeterminate && styles.progressFillIndeterminate
+                  )}
+                  style={isIndeterminate ? undefined : { transform: `scaleX(${ratio})` }}
                 />
               </div>
             )}
           </div>
         );
       })}
+
+      {terminalDownloadCount >= 2 && (
+        <button
+          type="button"
+          data-transfer-action="clear-finished-downloads"
+          aria-label="Clear finished downloads"
+          onClick={onClearFinishedDownloads}
+          {...stylex.props(styles.clearFinishedBtn)}
+        >
+          Clear finished
+        </button>
+      )}
     </section>
   );
 }
@@ -638,17 +904,24 @@ export function TransferActivityBar({
   moveJobs,
   accountNameById,
   onOpenMoveJob,
+  activePoolId,
   uploadActivity,
   uploadActions,
   downloads,
+  onPauseDownload,
+  onResumeDownload,
   onCancelDownload,
   onRetryDownload,
   onRevealDownload,
   onDismissDownload,
+  onClearFinishedDownloads,
 }: TransferActivityBarProps) {
   const visibleMoveJobs = moveJobs.filter(
     (job) => job.status === 'running' || job.status === 'partial' || job.status === 'error'
   );
+  const terminalDownloadCount = downloads.filter(
+    (item) => item.state === 'completed' || item.state === 'failed' || item.state === 'cancelled'
+  ).length;
 
   if (visibleMoveJobs.length === 0 && !uploadActivity && downloads.length === 0) {
     return null;
@@ -657,15 +930,20 @@ export function TransferActivityBar({
   return (
     <TransferActivityViewport
       visibleMoveJobs={visibleMoveJobs}
+      terminalDownloadCount={terminalDownloadCount}
       accountNameById={accountNameById}
       onOpenMoveJob={onOpenMoveJob}
+      activePoolId={activePoolId}
       uploadActivity={uploadActivity}
       uploadActions={uploadActions}
       downloads={downloads}
+      onPauseDownload={onPauseDownload}
+      onResumeDownload={onResumeDownload}
       onCancelDownload={onCancelDownload}
       onRetryDownload={onRetryDownload}
       onRevealDownload={onRevealDownload}
       onDismissDownload={onDismissDownload}
+      onClearFinishedDownloads={onClearFinishedDownloads}
     />
   );
 }

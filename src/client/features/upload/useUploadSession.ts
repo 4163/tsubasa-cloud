@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AccountItem, StagedItem } from '../../types.js';
 import {
   deriveUploadActivitySummary,
@@ -8,17 +8,23 @@ import {
 } from '../../utils/uploadQueueModel.js';
 import { isModalActive } from '../../utils/workspaceHelpers.js';
 import { useUploadQueue, type UseUploadQueueResult } from './useUploadQueue.js';
-import type {
-  UploadMutationResult,
-  UploadRunSettledOutcome,
+import {
+  useUploadRunner,
+  type CommittedEmptyFolderTask,
+  type CommittedUploadItem,
+  type UploadMutationResult,
+  type UseUploadRunnerResult,
 } from './useUploadRunner.js';
 
 export type {
+  CommittedEmptyFolderTask,
+  CommittedUploadItem,
   UploadActivityActions,
   UploadActivityStatus,
   UploadActivitySummary,
   UploadMutationResult,
   UseUploadQueueResult,
+  UseUploadRunnerResult,
 };
 
 export interface UploadStageInput {
@@ -47,16 +53,15 @@ export interface UseUploadSessionOptions {
 }
 
 export interface UploadSessionController {
-  session: UploadSessionDraft | null;
+  draft: UploadSessionDraft | null;
   isDrawerOpen: boolean;
   isUploading: boolean;
-  hasStarted: boolean;
-  isCleanComplete: boolean;
-  hasProtectedSession: boolean;
-  blockedStageNotice: string | null;
+  hasInFlightUpload: boolean;
   activity: UploadActivitySummary | null;
   activityActions: UploadActivityActions;
-  queue: UseUploadQueueResult;
+  draftQueue: UseUploadQueueResult;
+  runner: UseUploadRunnerResult;
+  knownAccountsById: ReadonlyMap<string, AccountItem>;
   stageUpload: (input: UploadStageInput) => boolean;
   stageFileList: (fileList: FileList) => boolean;
   stageDroppedFiles: (files: File[]) => boolean;
@@ -65,6 +70,8 @@ export interface UploadSessionController {
     emptyFolders: string[];
     basePath?: string;
   }) => boolean;
+  commitDraft: () => void;
+  discardDraft: () => void;
   openDrawer: () => void;
   closeDrawer: () => void;
   dismissSession: () => void;
@@ -85,18 +92,15 @@ export function useUploadSession({
   accounts,
   onUploadMutated,
 }: UseUploadSessionOptions): UploadSessionController {
-  const [session, setSession] = useState<UploadSessionDraft | null>(null);
+  const [draft, setDraft] = useState<UploadSessionDraft | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [hasStarted, setHasStarted] = useState(false);
-  const [blockedStageNotice, setBlockedStageNotice] = useState<string | null>(null);
 
-  const nextSessionIdRef = useRef(0);
-  const sessionRef = useRef<UploadSessionDraft | null>(session);
-  sessionRef.current = session;
+  const nextDraftIdRef = useRef(0);
+  const nextItemSeqRef = useRef(0);
+  const draftRef = useRef<UploadSessionDraft | null>(draft);
+  draftRef.current = draft;
   const isDrawerOpenRef = useRef(isDrawerOpen);
   isDrawerOpenRef.current = isDrawerOpen;
-  const hasStartedRef = useRef(hasStarted);
-  hasStartedRef.current = hasStarted;
 
   const activePoolIdRef = useRef(activePoolId);
   activePoolIdRef.current = activePoolId;
@@ -109,104 +113,198 @@ export function useUploadSession({
   const accountsRef = useRef(accounts);
   accountsRef.current = accounts;
 
-  const effectiveAccounts = useMemo(() => {
-    if (!session) return EMPTY_ACCOUNTS;
-    if (activePoolId === session.poolId && accounts.length > 0) {
+  const accountCacheRef = useRef<Map<string, AccountItem>>(new Map());
+  for (const acc of accounts) {
+    accountCacheRef.current.set(acc.id, acc);
+  }
+
+  const clearTerminalRef = useRef<() => void>(() => {});
+
+  const handleQueueSettled = useCallback((outcome: { completedCleanly: boolean }) => {
+    if (outcome.completedCleanly && !isDrawerOpenRef.current && draftRef.current === null) {
+      clearTerminalRef.current();
+    }
+  }, []);
+
+  const runner = useUploadRunner({
+    onUploadMutated,
+    onQueueSettled: handleQueueSettled,
+  });
+  clearTerminalRef.current = runner.clearTerminal;
+
+  const {
+    items: committedItems,
+    emptyFolders: committedEmptyFolders,
+    fileProgress,
+    isCreatingEmptyFolders,
+    enqueueBatch,
+    pauseAll,
+    resumeAll,
+    cancelAll,
+    retryFailed,
+    retryCancelled,
+    clearTerminal,
+    resetAll,
+  } = runner;
+
+  const pendingBytesByAccount = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!draft) return map;
+    for (const item of committedItems) {
+      if (item.poolId !== draft.poolId || !item.targetAccountId) continue;
+      const progress = fileProgress[item.key];
+      const status = progress?.status ?? 'queued';
+      if (status === 'queued' || status === 'uploading' || status === 'pausing' || status === 'paused') {
+        const remaining = Math.max(0, item.file.size - (progress?.loaded ?? 0));
+        map.set(item.targetAccountId, (map.get(item.targetAccountId) ?? 0) + remaining);
+      }
+    }
+    return map;
+  }, [draft, committedItems, fileProgress]);
+
+  const inFlightVirtualPaths = useMemo(() => {
+    const set = new Set<string>();
+    if (!draft) return set;
+    for (const item of committedItems) {
+      if (item.poolId !== draft.poolId) continue;
+      const status = fileProgress[item.key]?.status ?? 'queued';
+      if (status === 'queued' || status === 'uploading' || status === 'pausing' || status === 'paused') {
+        set.add(item.virtualPath);
+      }
+    }
+    return set;
+  }, [draft, committedItems, fileProgress]);
+
+  const effectiveDraftAccounts = useMemo(() => {
+    if (!draft) return EMPTY_ACCOUNTS;
+    if (activePoolId === draft.poolId && accounts.length > 0) {
       return accounts;
     }
-    return session.accountsSnapshot;
-  }, [session, activePoolId, accounts]);
+    return draft.accountsSnapshot;
+  }, [draft, activePoolId, accounts]);
 
-  const handleRunStarted = useCallback((startedSessionId: number) => {
-    if (sessionRef.current?.id !== startedSessionId) return;
-    hasStartedRef.current = true;
-    setHasStarted(true);
-    setBlockedStageNotice(null);
-  }, []);
-
-  const handleRunSettled = useCallback((outcome: UploadRunSettledOutcome) => {
-    if (
-      outcome.completedCleanly &&
-      !isDrawerOpenRef.current &&
-      sessionRef.current?.id === outcome.sessionId
-    ) {
-      hasStartedRef.current = false;
-      setHasStarted(false);
-      setBlockedStageNotice(null);
-      sessionRef.current = null;
-      setSession(null);
-    }
-  }, []);
-
-  const queue = useUploadQueue({
-    sessionId: session?.id ?? null,
-    stagedFiles: session?.stagedFiles ?? EMPTY_FILES,
-    stagedEmptyFolders: session?.stagedEmptyFolders ?? EMPTY_FOLDERS,
-    targetPath: session?.targetPath ?? '/',
-    accounts: effectiveAccounts,
-    poolId: session?.poolId ?? activePoolId,
-    onUploadMutated,
-    onRunSettled: handleRunSettled,
-    onRunStarted: handleRunStarted,
+  const draftQueue = useUploadQueue({
+    draftId: draft?.id ?? null,
+    stagedFiles: draft?.stagedFiles ?? EMPTY_FILES,
+    stagedEmptyFolders: draft?.stagedEmptyFolders ?? EMPTY_FOLDERS,
+    targetPath: draft?.targetPath ?? '/',
+    accounts: effectiveDraftAccounts,
+    poolId: draft?.poolId ?? activePoolId,
+    pendingBytesByAccount,
+    inFlightVirtualPaths,
   });
 
-  const isUploadingRef = useRef(queue.isUploading);
-  isUploadingRef.current = queue.isUploading;
-  const isCleanCompleteRef = useRef(queue.isCleanComplete);
-  isCleanCompleteRef.current = queue.isCleanComplete;
+  const summaryItems = useMemo(
+    () =>
+      committedItems.map((it) => ({
+        key: it.key,
+        name: it.file.name,
+        sizeBytes: it.file.size,
+        poolId: it.poolId,
+        poolName: it.poolName,
+        targetPath: it.targetPath,
+      })),
+    [committedItems]
+  );
 
-  const hasProtectedSession =
-    session !== null && (queue.isUploading || (hasStarted && !queue.isCleanComplete));
-  const hasProtectedSessionRef = useRef(hasProtectedSession);
-  hasProtectedSessionRef.current = hasProtectedSession;
+  const emptyFolderStats = useMemo(() => {
+    let pending = 0;
+    let failed = 0;
+    let cancelled = 0;
+    let firstError: string | null = null;
+    for (const f of committedEmptyFolders) {
+      if (f.status === 'queued' || f.status === 'creating') pending += 1;
+      else if (f.status === 'error') {
+        failed += 1;
+        if (firstError === null && f.error) firstError = f.error;
+      } else if (f.status === 'cancelled') {
+        cancelled += 1;
+      }
+    }
+    const first = committedEmptyFolders[0];
+    return {
+      total: committedEmptyFolders.length,
+      pending,
+      failed,
+      cancelled,
+      firstError,
+      poolId: first?.poolId ?? activePoolId,
+      poolName: first?.poolName ?? activePoolName,
+      targetPath: first?.targetPath ?? '/',
+    };
+  }, [committedEmptyFolders, activePoolId, activePoolName]);
 
-  const notifyBlockedDrop = useCallback(() => {
-    setBlockedStageNotice(
-      isUploadingRef.current
-        ? 'An upload is already in progress. Wait for it to finish or cancel it before starting another.'
-        : 'Finish, retry, or dismiss the current upload before starting another.'
-    );
+  const activity = useMemo(
+    () =>
+      deriveUploadActivitySummary({
+        items: summaryItems,
+        fileProgress,
+        emptyFoldersTotalCount: emptyFolderStats.total,
+        emptyFoldersPendingCount: emptyFolderStats.pending,
+        emptyFoldersFailedCount: emptyFolderStats.failed,
+        emptyFoldersCancelledCount: emptyFolderStats.cancelled,
+        isCreatingEmptyFolders,
+        emptyFolderPoolId: emptyFolderStats.poolId,
+        emptyFolderPoolName: emptyFolderStats.poolName,
+        emptyFolderTargetPath: emptyFolderStats.targetPath,
+        folderError: emptyFolderStats.firstError,
+        fallbackPoolId: activePoolId,
+        fallbackPoolName: activePoolName,
+      }),
+    [
+      summaryItems,
+      fileProgress,
+      emptyFolderStats,
+      isCreatingEmptyFolders,
+      activePoolId,
+      activePoolName,
+    ]
+  );
+
+  const isUploading = Boolean(activity && activity.status === 'uploading');
+  const hasInFlightUpload = Boolean(
+    activity && (activity.status === 'uploading' || activity.status === 'paused')
+  );
+  const hasCommittedItemsRef = useRef(false);
+  hasCommittedItemsRef.current = committedItems.length > 0 || committedEmptyFolders.length > 0;
+  const activityRef = useRef<UploadActivitySummary | null>(activity);
+  activityRef.current = activity;
+
+  useEffect(() => {
+    if (isDrawerOpen && draft === null && committedItems.length === 0 && committedEmptyFolders.length === 0) {
+      isDrawerOpenRef.current = false;
+      setIsDrawerOpen(false);
+    }
+  }, [isDrawerOpen, draft, committedItems.length, committedEmptyFolders.length]);
+
+  const stageUpload = useCallback((input: UploadStageInput): boolean => {
+    if (isSharePoolActiveRef.current) return false;
+    const emptyFolders = input.emptyFolders ?? EMPTY_FOLDERS;
+    if (input.files.length === 0 && emptyFolders.length === 0) return false;
+
+    for (const acc of accountsRef.current) {
+      accountCacheRef.current.set(acc.id, acc);
+    }
+
+    const nextDraft: UploadSessionDraft = {
+      id: ++nextDraftIdRef.current,
+      stagedFiles: input.files,
+      stagedEmptyFolders: emptyFolders,
+      poolId: activePoolIdRef.current,
+      poolName: activePoolNameRef.current,
+      targetPath: input.targetPath ?? currentPathRef.current,
+      accountsSnapshot: accountsRef.current,
+    };
+    draftRef.current = nextDraft;
+    setDraft(nextDraft);
     isDrawerOpenRef.current = true;
     setIsDrawerOpen(true);
+    return true;
   }, []);
-
-  const canAcceptExternalDrop = useCallback(() => !hasProtectedSessionRef.current, []);
-
-  const stageUpload = useCallback(
-    (input: UploadStageInput): boolean => {
-      if (isSharePoolActiveRef.current) return false;
-      const emptyFolders = input.emptyFolders ?? EMPTY_FOLDERS;
-      if (input.files.length === 0 && emptyFolders.length === 0) return false;
-      if (hasProtectedSessionRef.current) {
-        notifyBlockedDrop();
-        return false;
-      }
-
-      const draft: UploadSessionDraft = {
-        id: ++nextSessionIdRef.current,
-        stagedFiles: input.files,
-        stagedEmptyFolders: emptyFolders,
-        poolId: activePoolIdRef.current,
-        poolName: activePoolNameRef.current,
-        targetPath: input.targetPath ?? currentPathRef.current,
-        accountsSnapshot: accountsRef.current,
-      };
-      hasStartedRef.current = false;
-      setHasStarted(false);
-      setBlockedStageNotice(null);
-      sessionRef.current = draft;
-      setSession(draft);
-      isDrawerOpenRef.current = true;
-      setIsDrawerOpen(true);
-      return true;
-    },
-    [notifyBlockedDrop]
-  );
 
   const stageFileList = useCallback(
     (fileList: FileList): boolean => {
-      const list = Array.from(fileList);
-      return stageUpload({ files: list });
+      return stageUpload({ files: Array.from(fileList) });
     },
     [stageUpload]
   );
@@ -235,8 +333,70 @@ export function useUploadSession({
     [stageUpload]
   );
 
+  const commitDraft = useCallback(() => {
+    const activeDraft = draftRef.current;
+    if (!activeDraft) return;
+
+    const newCommittedItems: CommittedUploadItem[] = draftQueue.actionableItems.map((it) => {
+      const conflict = draftQueue.conflictsByPath[it.virtualPath];
+      const chosenAction = conflict ? draftQueue.conflictActions[it.key] ?? 'skip' : undefined;
+      const conflictMode =
+        chosenAction === 'replace'
+          ? 'replace'
+          : chosenAction === 'keep_both'
+            ? 'keep_both'
+            : 'reject';
+      const targetAccountId =
+        draftQueue.selectedAccounts[it.key] ||
+        draftQueue.previewByPath.get(it.virtualPath)?.targetAccountId;
+
+      return {
+        key: `tx::${++nextItemSeqRef.current}::${it.virtualPath}`,
+        file: it.file,
+        virtualPath: it.virtualPath,
+        poolId: activeDraft.poolId,
+        poolName: activeDraft.poolName,
+        targetPath: activeDraft.targetPath,
+        targetAccountId,
+        conflictMode,
+      };
+    });
+
+    const newCommittedEmptyFolders: CommittedEmptyFolderTask[] =
+      activeDraft.stagedEmptyFolders.map((folderPath) => ({
+        key: `tx-folder::${++nextItemSeqRef.current}::${folderPath}`,
+        folderPath,
+        poolId: activeDraft.poolId,
+        poolName: activeDraft.poolName,
+        targetPath: activeDraft.targetPath,
+        status: 'queued',
+      }));
+
+    if (newCommittedItems.length === 0 && newCommittedEmptyFolders.length === 0) return;
+
+    draftRef.current = null;
+    setDraft(null);
+    enqueueBatch(newCommittedItems, newCommittedEmptyFolders);
+  }, [
+    draftQueue.actionableItems,
+    draftQueue.conflictsByPath,
+    draftQueue.conflictActions,
+    draftQueue.selectedAccounts,
+    draftQueue.previewByPath,
+    enqueueBatch,
+  ]);
+
+  const discardDraft = useCallback(() => {
+    draftRef.current = null;
+    setDraft(null);
+    if (!hasCommittedItemsRef.current) {
+      isDrawerOpenRef.current = false;
+      setIsDrawerOpen(false);
+    }
+  }, []);
+
   const openDrawer = useCallback(() => {
-    if (!sessionRef.current) return;
+    if (!draftRef.current && !hasCommittedItemsRef.current) return;
     isDrawerOpenRef.current = true;
     setIsDrawerOpen(true);
   }, []);
@@ -244,125 +404,77 @@ export function useUploadSession({
   const closeDrawer = useCallback(() => {
     isDrawerOpenRef.current = false;
     setIsDrawerOpen(false);
-    setBlockedStageNotice(null);
-    if (!sessionRef.current) return;
-    if (!hasStartedRef.current || (!isUploadingRef.current && isCleanCompleteRef.current)) {
-      hasStartedRef.current = false;
-      setHasStarted(false);
-      sessionRef.current = null;
-      setSession(null);
+    if (draftRef.current !== null) {
+      draftRef.current = null;
+      setDraft(null);
     }
-  }, []);
+    if (hasCommittedItemsRef.current && activityRef.current === null) {
+      clearTerminal();
+    }
+  }, [clearTerminal]);
 
   const dismissSession = useCallback(() => {
-    if (isUploadingRef.current) return;
-    isDrawerOpenRef.current = false;
-    setIsDrawerOpen(false);
-    setBlockedStageNotice(null);
-    hasStartedRef.current = false;
-    setHasStarted(false);
-    sessionRef.current = null;
-    setSession(null);
-  }, []);
-
-  const {
-    clearActiveXhrs,
-    handleAbortUpload,
-    handleRetryFailed,
-    retryPlan,
-    failedItems,
-    hasPendingEmptyFolders,
-    planError,
-    folderError,
-    isUploading,
-    isCleanComplete,
-    actionableItems,
-    hasCreatedEmptyFolders,
-    fileProgress,
-    actionableBytes,
-  } = queue;
-
-  const resetSession = useCallback(() => {
-    clearActiveXhrs();
-    isDrawerOpenRef.current = false;
-    setIsDrawerOpen(false);
-    setBlockedStageNotice(null);
-    hasStartedRef.current = false;
-    setHasStarted(false);
-    sessionRef.current = null;
-    setSession(null);
-  }, [clearActiveXhrs]);
-
-  const activity = useMemo(
-    () =>
-      deriveUploadActivitySummary({
-        hasSession: session !== null,
-        hasStarted,
-        isUploading,
-        poolId: session?.poolId ?? activePoolId,
-        poolName: session?.poolName ?? activePoolName,
-        targetPath: session?.targetPath ?? '/',
-        actionableItems,
-        stagedEmptyFoldersCount: session?.stagedEmptyFolders.length ?? 0,
-        hasCreatedEmptyFolders,
-        fileProgress,
-        actionableBytes,
-        planError,
-        folderError,
-      }),
-    [
-      session,
-      hasStarted,
-      isUploading,
-      activePoolId,
-      activePoolName,
-      actionableItems,
-      hasCreatedEmptyFolders,
-      fileProgress,
-      actionableBytes,
-      planError,
-      folderError,
-    ]
-  );
-
-  const failedCount = failedItems.length;
-  const handleActivityRetry = useCallback(() => {
-    setBlockedStageNotice(null);
-    if (failedCount > 0 || hasPendingEmptyFolders) {
-      handleRetryFailed();
+    if (
+      activityRef.current &&
+      (activityRef.current.status === 'uploading' || activityRef.current.status === 'paused')
+    ) {
       return;
     }
-    if (planError) {
-      retryPlan();
-      openDrawer();
-    }
-  }, [failedCount, hasPendingEmptyFolders, handleRetryFailed, planError, retryPlan, openDrawer]);
+    draftRef.current = null;
+    setDraft(null);
+    isDrawerOpenRef.current = false;
+    setIsDrawerOpen(false);
+    clearTerminal();
+  }, [clearTerminal]);
+
+  const resetSession = useCallback(() => {
+    draftRef.current = null;
+    setDraft(null);
+    isDrawerOpenRef.current = false;
+    setIsDrawerOpen(false);
+    resetAll();
+  }, [resetAll]);
+
+  const canAcceptExternalDrop = useCallback(() => true, []);
+  const notifyBlockedDrop = useCallback(() => {}, []);
 
   const activityActions = useMemo<UploadActivityActions>(
     () => ({
       onOpen: openDrawer,
-      onCancel: handleAbortUpload,
-      onRetry: handleActivityRetry,
+      onPauseAll: pauseAll,
+      onResumeAll: resumeAll,
+      onCancelAll: cancelAll,
+      onRetryFailed: retryFailed,
+      onRetryCancelled: retryCancelled,
       onDismiss: dismissSession,
     }),
-    [openDrawer, handleAbortUpload, handleActivityRetry, dismissSession]
+    [
+      openDrawer,
+      pauseAll,
+      resumeAll,
+      cancelAll,
+      retryFailed,
+      retryCancelled,
+      dismissSession,
+    ]
   );
 
   return {
-    session,
+    draft,
     isDrawerOpen,
     isUploading,
-    hasStarted,
-    isCleanComplete,
-    hasProtectedSession,
-    blockedStageNotice,
+    hasInFlightUpload,
     activity,
     activityActions,
-    queue,
+    draftQueue,
+    runner,
+    knownAccountsById: accountCacheRef.current,
     stageUpload,
     stageFileList,
     stageDroppedFiles,
     stageDroppedUpload,
+    commitDraft,
+    discardDraft,
     openDrawer,
     closeDrawer,
     dismissSession,

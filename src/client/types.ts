@@ -147,11 +147,21 @@ export interface PlacementItemPreview {
   rejectReason?: string;
 }
 
+export type UploadItemStatus =
+  | 'queued'
+  | 'uploading'
+  | 'pausing'
+  | 'paused'
+  | 'complete'
+  | 'error'
+  | 'cancelled';
+
 export interface FileProgressState {
   loaded: number;
   total: number;
-  status: 'pending' | 'uploading' | 'complete' | 'error';
+  status: UploadItemStatus;
   error?: string;
+  jobId?: string;
 }
 
 export interface ActionPortalClipboard {

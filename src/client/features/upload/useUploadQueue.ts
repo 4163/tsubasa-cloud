@@ -9,13 +9,9 @@ import {
   buildUploadDisplayModel,
   computeFolderSummaries,
   computeBatchFit,
+  subtractPendingAccountBytes,
   type NormalizedUploadItem,
 } from '../../utils/uploadQueueModel.js';
-import {
-  useUploadRunner,
-  type UploadMutationResult,
-  type UploadRunSettledOutcome,
-} from './useUploadRunner.js';
 import { isAbortError, readResponseError } from '../../utils/workspaceHelpers.js';
 import type {
   AccountItem,
@@ -27,31 +23,31 @@ import type {
 } from '../../types.js';
 
 export interface UseUploadQueueParams {
-  sessionId: number | null;
+  draftId: number | null;
   stagedFiles: Array<File | StagedItem>;
   stagedEmptyFolders: string[];
   targetPath: string;
   accounts: AccountItem[];
   poolId: number;
-  onUploadMutated: (result: UploadMutationResult) => Promise<void>;
-  onRunSettled?: (outcome: UploadRunSettledOutcome) => void;
-  onRunStarted?: (sessionId: number) => void;
+  pendingBytesByAccount: ReadonlyMap<string, number>;
+  inFlightVirtualPaths: ReadonlySet<string>;
 }
 
+const EMPTY_PROGRESS = {};
+
 export function useUploadQueue({
-  sessionId,
+  draftId,
   stagedFiles,
   stagedEmptyFolders,
   targetPath,
   accounts,
   poolId,
-  onUploadMutated,
-  onRunSettled,
-  onRunStarted,
+  pendingBytesByAccount,
+  inFlightVirtualPaths,
 }: UseUploadQueueParams) {
-  const hasSession = sessionId !== null;
+  const hasDraft = draftId !== null;
   const [previews, setPreviews] = useState<PlacementItemPreview[]>([]);
-  const [conflictsByPath, setConflictsByPath] = useState<Record<string, ExistingPoolFile>>({});
+  const [serverConflictsByPath, setServerConflictsByPath] = useState<Record<string, ExistingPoolFile>>({});
   const [contentMatchByKey, setContentMatchByKey] = useState<Record<string, UploadContentMatchStatus>>({});
   const [conflictActions, setConflictActions] = useState<Record<string, UploadConflictAction>>({});
   const [isPlanning, setIsPlanning] = useState(false);
@@ -62,10 +58,34 @@ export function useUploadQueue({
 
   const verifiedHashCacheRef = useRef<Map<string, UploadContentMatchStatus>>(new Map());
 
-  const normalizedItems = useMemo(
-    () => (hasSession ? normalizeStagedFiles(stagedFiles, targetPath) : []),
-    [hasSession, stagedFiles, targetPath]
+  const effectiveAccounts = useMemo(
+    () => subtractPendingAccountBytes(accounts, pendingBytesByAccount),
+    [accounts, pendingBytesByAccount]
   );
+
+  const normalizedItems = useMemo(
+    () => (hasDraft ? normalizeStagedFiles(stagedFiles, targetPath) : []),
+    [hasDraft, stagedFiles, targetPath]
+  );
+
+  const conflictsByPath = useMemo(() => {
+    if (inFlightVirtualPaths.size === 0) return serverConflictsByPath;
+    const merged: Record<string, ExistingPoolFile> = { ...serverConflictsByPath };
+    for (const item of normalizedItems) {
+      if (!merged[item.virtualPath] && inFlightVirtualPaths.has(item.virtualPath)) {
+        merged[item.virtualPath] = {
+          id: '__in_flight__',
+          virtualPath: item.virtualPath,
+          name: item.file.name,
+          sizeBytes: item.file.size,
+          hash: null,
+          accountId: '',
+          updatedAt: 0,
+        };
+      }
+    }
+    return merged;
+  }, [serverConflictsByPath, inFlightVirtualPaths, normalizedItems]);
 
   const previewByPath = useMemo(() => {
     const map = new Map<string, PlacementItemPreview>();
@@ -77,11 +97,11 @@ export function useUploadQueue({
 
   const accountById = useMemo(() => {
     const map = new Map<string, AccountItem>();
-    for (const acc of accounts) {
+    for (const acc of effectiveAccounts) {
       map.set(acc.id, acc);
     }
     return map;
-  }, [accounts]);
+  }, [effectiveAccounts]);
 
   const conflictItems = useMemo(() => {
     return normalizedItems.filter(
@@ -110,38 +130,6 @@ export function useUploadQueue({
     });
   }, [normalizedItems, conflictsByPath, conflictActions]);
 
-  const {
-    hasCreatedEmptyFolders,
-    isUploading,
-    folderError,
-    fileProgress,
-    reset: resetRunner,
-    clearActiveXhrs,
-    startUpload,
-    retryFailed,
-    handleAbortUpload,
-  } = useUploadRunner({
-    sessionId,
-    poolId,
-    targetPath,
-    stagedEmptyFolders,
-    actionableItems,
-    conflictsByPath,
-    conflictActions,
-    selectedAccounts,
-    previewByPath,
-    onUploadMutated,
-    onRunSettled,
-    onRunStarted,
-  });
-
-  const unstartedActionableItems = useMemo(() => {
-    return actionableItems.filter((it) => {
-      const status = fileProgress[it.key]?.status;
-      return !status || status === 'pending';
-    });
-  }, [actionableItems, fileProgress]);
-
   const { totalBytes, actionableBytes, replacedBytes, netDeltaBytes, allRejected } = useMemo(
     () =>
       computeUploadByteStats(
@@ -153,12 +141,12 @@ export function useUploadQueue({
     [normalizedItems, actionableItems, conflictsByPath, conflictActions]
   );
 
-  const budgets = useMemo(() => computePoolTransferBudgets(accounts), [accounts]);
+  const budgets = useMemo(() => computePoolTransferBudgets(effectiveAccounts), [effectiveAccounts]);
   const { canHoldFile } = budgets;
 
   useEffect(() => {
     setPreviews([]);
-    setConflictsByPath({});
+    setServerConflictsByPath({});
     setContentMatchByKey({});
     setConflictActions({});
     setPlanError(null);
@@ -166,11 +154,10 @@ export function useUploadQueue({
     setExpandedFolders({});
     verifiedHashCacheRef.current.clear();
     setSelectedAccounts({});
-    resetRunner();
-  }, [sessionId, resetRunner]);
+  }, [draftId]);
 
   useEffect(() => {
-    if (!hasSession || conflictItems.length === 0) {
+    if (!hasDraft || conflictItems.length === 0) {
       setContentMatchByKey({});
       return;
     }
@@ -187,6 +174,10 @@ export function useUploadQueue({
     for (const item of conflictItems) {
       const existing = conflictsByPath[item.virtualPath];
       if (!existing) continue;
+      if (existing.id === '__in_flight__') {
+        immediate[item.key] = 'unverified';
+        continue;
+      }
       const cacheKey = `${item.key}::${existing.id}::${existing.hash ?? ''}`;
       const cached = verifiedHashCacheRef.current.get(cacheKey);
       if (cached) {
@@ -227,12 +218,13 @@ export function useUploadQueue({
     return () => {
       controller.abort();
     };
-  }, [hasSession, conflictItems, conflictsByPath]);
+  }, [hasDraft, conflictItems, conflictsByPath]);
 
   useEffect(() => {
-    if (!hasSession || normalizedItems.length === 0) {
+    if (!hasDraft || normalizedItems.length === 0) {
       setPreviews([]);
       setPlanError(null);
+      setIsPlanning(false);
       return;
     }
 
@@ -291,7 +283,7 @@ export function useUploadQueue({
           typeof planData.conflicts === 'object'
             ? (planData.conflicts as Record<string, ExistingPoolFile>)
             : {};
-        setConflictsByPath(nextConflicts);
+        setServerConflictsByPath(nextConflicts);
 
         const decisions = Array.isArray(planData.decisions) ? planData.decisions : [];
         const decisionByPath = new Map<string, { virtualPath: string; accountId?: string }>();
@@ -323,36 +315,7 @@ export function useUploadQueue({
     return () => {
       controller.abort();
     };
-  }, [hasSession, sessionId, normalizedItems, poolId, conflictActions, planAttempt]);
-
-  const overallProgress = useMemo(() => {
-    let totalLoaded = 0;
-    let completedCount = 0;
-    let activeCount = 0;
-    for (const it of actionableItems) {
-      const p = fileProgress[it.key];
-      if (p) {
-        totalLoaded += p.loaded;
-        if (p.status === 'complete') completedCount += 1;
-        else if (p.status === 'uploading') activeCount += 1;
-      }
-    }
-    const percent =
-      actionableBytes > 0 ? Math.min(100, Math.round((totalLoaded / actionableBytes) * 100)) : 0;
-    return { totalLoaded, percent, completedCount, activeCount };
-  }, [actionableItems, fileProgress, actionableBytes]);
-
-  const failedItems = useMemo(() => {
-    return actionableItems.filter((it) => fileProgress[it.key]?.status === 'error');
-  }, [actionableItems, fileProgress]);
-
-  const handleStartUpload = useCallback(() => {
-    startUpload(unstartedActionableItems);
-  }, [startUpload, unstartedActionableItems]);
-
-  const handleRetryFailed = useCallback(() => {
-    retryFailed(failedItems);
-  }, [retryFailed, failedItems]);
+  }, [hasDraft, draftId, normalizedItems, poolId, conflictActions, planAttempt]);
 
   const handleSelectAccount = useCallback((key: string, accountId: string) => {
     setSelectedAccounts((prev) => ({ ...prev, [key]: accountId }));
@@ -367,14 +330,14 @@ export function useUploadQueue({
       setConflictActions((prev) => {
         const next = { ...prev };
         for (const it of conflictItems) {
-          if (fileProgress[it.key]?.status !== 'complete') {
-            next[it.key] = action;
-          }
+          const existing = conflictsByPath[it.virtualPath];
+          if (action === 'replace' && existing?.id === '__in_flight__') continue;
+          next[it.key] = action;
         }
         return next;
       });
     },
-    [conflictItems, fileProgress]
+    [conflictItems, conflictsByPath]
   );
 
   const retryPlan = useCallback(() => {
@@ -382,11 +345,11 @@ export function useUploadQueue({
   }, []);
 
   const hasUnallocatedFiles = useMemo(() => {
-    return unstartedActionableItems.some((it) => {
+    return actionableItems.some((it) => {
       const chosen = selectedAccounts[it.key] || previewByPath.get(it.virtualPath)?.targetAccountId;
       return !chosen;
     });
-  }, [unstartedActionableItems, selectedAccounts, previewByPath]);
+  }, [actionableItems, selectedAccounts, previewByPath]);
 
   const { folderGroupByKey, displayRows } = useMemo(
     () =>
@@ -403,24 +366,23 @@ export function useUploadQueue({
     () =>
       computeFolderSummaries({
         folderGroupByKey,
-        accountsCount: accounts.length,
+        accountsCount: effectiveAccounts.length,
         accountById,
         previewByPath,
         conflictsByPath,
         conflictActions,
-        fileProgress,
+        fileProgress: EMPTY_PROGRESS,
         contentMatchByKey,
         selectedAccounts,
         budgets,
       }),
     [
       folderGroupByKey,
-      accounts.length,
+      effectiveAccounts.length,
       accountById,
       previewByPath,
       conflictsByPath,
       conflictActions,
-      fileProgress,
       contentMatchByKey,
       selectedAccounts,
       budgets,
@@ -441,91 +403,73 @@ export function useUploadQueue({
       setConflictActions((prev) => {
         const next = { ...prev };
         for (const it of group.items) {
-          if (
-            it.file.size <= MAX_SINGLE_FILE_BYTES &&
-            conflictsByPath[it.virtualPath] &&
-            fileProgress[it.key]?.status !== 'complete'
-          ) {
+          const existing = conflictsByPath[it.virtualPath];
+          if (it.file.size <= MAX_SINGLE_FILE_BYTES && existing) {
+            if (action === 'replace' && existing.id === '__in_flight__') continue;
             next[it.key] = action;
           }
         }
         return next;
       });
     },
-    [folderGroupByKey, conflictsByPath, fileProgress]
+    [folderGroupByKey, conflictsByPath]
   );
 
   const batchConflictSelection = useMemo(() => {
-    const editableConflicts = conflictItems.filter((it) => fileProgress[it.key]?.status !== 'complete');
-    if (editableConflicts.length === 0) return null;
-    const first = conflictActions[editableConflicts[0].key] ?? 'skip';
-    for (let i = 1; i < editableConflicts.length; i++) {
-      if ((conflictActions[editableConflicts[i].key] ?? 'skip') !== first) {
+    if (conflictItems.length === 0) return null;
+    const first = conflictActions[conflictItems[0].key] ?? 'skip';
+    for (let i = 1; i < conflictItems.length; i++) {
+      if ((conflictActions[conflictItems[i].key] ?? 'skip') !== first) {
         return null;
       }
     }
     return first;
-  }, [conflictItems, conflictActions, fileProgress]);
+  }, [conflictItems, conflictActions]);
 
-  const hasEditableConflicts = useMemo(
-    () => conflictItems.some((it) => fileProgress[it.key]?.status !== 'complete'),
-    [conflictItems, fileProgress]
-  );
+  const hasEditableConflicts = conflictItems.length > 0;
 
   const { batchCanFitReplace, batchCanFitKeepBoth } = useMemo(
     () =>
       computeBatchFit({
         normalizedItems,
-        fileProgress,
+        fileProgress: EMPTY_PROGRESS,
         conflictsByPath,
-        accountsCount: accounts.length,
+        accountsCount: effectiveAccounts.length,
         accountById,
         budgets,
       }),
     [
       normalizedItems,
-      fileProgress,
       conflictsByPath,
-      accounts.length,
+      effectiveAccounts.length,
       accountById,
       budgets,
     ]
   );
 
-  const hasPendingEmptyFolders = !hasCreatedEmptyFolders && stagedEmptyFolders.length > 0;
-  const allActionableComplete =
-    actionableItems.length > 0 && overallProgress.completedCount === actionableItems.length;
-  const isEmptyFoldersOnly = actionableItems.length === 0 && stagedEmptyFolders.length > 0;
-  const isCleanComplete = isEmptyFoldersOnly
-    ? hasCreatedEmptyFolders && !folderError && !planError
-    : allActionableComplete &&
-      failedItems.length === 0 &&
-      !hasPendingEmptyFolders &&
-      !folderError &&
-      !planError;
-  const displayError = folderError ?? planError;
+  const hasInFlightConflict = useMemo(
+    () => conflictItems.some((it) => conflictsByPath[it.virtualPath]?.id === '__in_flight__'),
+    [conflictItems, conflictsByPath]
+  );
+
+  const hasPendingEmptyFolders = stagedEmptyFolders.length > 0;
   const allConflictsSkipped =
     !allRejected && actionableItems.length === 0 && conflictItems.length > 0;
   const startUploadDisabled =
-    isUploading ||
     (isPlanning &&
-      unstartedActionableItems.length > 0 &&
-      !unstartedActionableItems.every((it) => selectedAccounts[it.key])) ||
-    (unstartedActionableItems.length === 0 && !hasPendingEmptyFolders) ||
+      actionableItems.length > 0 &&
+      !actionableItems.every((it) => selectedAccounts[it.key])) ||
+    (actionableItems.length === 0 && !hasPendingEmptyFolders) ||
     hasUnallocatedFiles;
   const startUploadTitle =
-    isCleanComplete
-      ? 'All files already uploaded'
-      : allConflictsSkipped && !hasPendingEmptyFolders
+    allConflictsSkipped && !hasPendingEmptyFolders
       ? 'All conflicting files set to skip'
-      : failedItems.length > 0 && unstartedActionableItems.length === 0 && !hasPendingEmptyFolders
-      ? 'Use Retry failed to re-upload'
       : hasUnallocatedFiles && !isPlanning
       ? 'Resolve unallocated files first'
       : undefined;
 
   return {
-    accounts,
+    accounts: effectiveAccounts,
     normalizedItems,
     previewByPath,
     accountById,
@@ -534,42 +478,27 @@ export function useUploadQueue({
     conflictActions,
     isPlanning,
     planError,
-    folderError,
-    displayError,
     retryPlan,
     selectedAccounts,
     expandedFolders,
-    hasCreatedEmptyFolders,
-    isUploading,
-    fileProgress,
     conflictItems,
     skippedCount,
     actionableItems,
-    unstartedActionableItems,
     totalBytes,
     actionableBytes,
     replacedBytes,
     netDeltaBytes,
     allRejected,
     canHoldFile,
-    overallProgress,
-    failedItems,
     displayRows,
     folderSummaryByKey,
     batchConflictSelection,
     hasEditableConflicts,
-    batchCanFitReplace,
+    batchCanFitReplace: batchCanFitReplace && !hasInFlightConflict,
     batchCanFitKeepBoth,
     hasPendingEmptyFolders,
-    allActionableComplete,
-    isEmptyFoldersOnly,
-    isCleanComplete,
     startUploadDisabled,
     startUploadTitle,
-    clearActiveXhrs,
-    handleStartUpload,
-    handleRetryFailed,
-    handleAbortUpload,
     handleSelectAccount,
     handleSelectConflictAction,
     handleApplyBatchConflictAction,

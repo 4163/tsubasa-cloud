@@ -642,6 +642,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         const uploadPill = page.locator('[data-transfer-activity-bar="true"] [data-transfer-pill="upload"]');
         await expect(uploadPill).toBeVisible();
         await expect(uploadPill).toContainText('Uploading');
+        await expect(uploadPill.getByRole('button', { name: 'Pause upload' })).toBeVisible();
         await expect(uploadPill.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
         expect((await fetchDebugState()).serverCore.inFlightAccountReservations['acc-upload'] ?? 0).toBeGreaterThan(0);
 
@@ -657,7 +658,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           cancelBtn.click(),
         ]));
         expect(failedRequest.failure()?.errorText).toContain('ERR_ABORTED');
-        await expect(uploadDialog.getByText('Cancelled')).toBeVisible();
+        await expect(uploadDialog.getByText('Cancelled', { exact: true })).toBeVisible();
         await expect
           .poll(async () => {
             const state = await fetchDebugState();
@@ -672,8 +673,9 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           .all('xhr-live.bin');
         expect(cancelledRows).toHaveLength(0);
 
-        const retryBtn = uploadDialog.getByRole('button', { name: /Retry failed \(1\)/ });
+        const retryBtn = uploadDialog.getByRole('button', { name: /Retry cancelled \(1\)/ });
         await expect(retryBtn).toBeVisible();
+        await expect(uploadDialog.getByRole('button', { name: /Retry failed/ })).toHaveCount(0);
       } finally {
         rt.fakeDrive.releaseBarrier(barrierId);
       }
@@ -682,7 +684,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         page,
         (res) => res.url().includes('/api/files/upload') && res.request().method() === 'POST'
       );
-      await uploadDialog.getByRole('button', { name: /Retry failed \(1\)/ }).click();
+      await uploadDialog.getByRole('button', { name: /Retry cancelled \(1\)/ }).click();
       const uploadResponse = await guard.race(uploadResponsePromise);
       expect(uploadResponse.status()).toBe(200);
 
@@ -776,6 +778,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       const downloadedSingle = await readDownloadBuffer(singleDownload);
       expect(downloadedSingle.equals(singleBytes)).toBe(true);
       await expect(page.locator('[data-transfer-pill="download"]')).toHaveCount(0);
+      await expect(page.locator('[data-transfer-action="clear-finished-downloads"]')).toHaveCount(0);
 
       const singleWire = await fetchRawHeadersWithGzip(singleDownload.url(), 'GET');
       expect(singleWire.status).toBe(200);
@@ -924,6 +927,329 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         { id: 'file-rebal-1', account_id: accB.id },
         { id: 'file-rebal-2', account_id: accB.id },
       ]);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('chunked upload pauses mid-file, appends a second batch, resumes from committed offset, and completes', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    seedAuthorizedAccount('acc-chunked', 'chunked@example.com', 'Chunked Account');
+
+    const chunkPayload = Buffer.alloc(17 * 1024 * 1024, 0x42);
+    const expectedChunkMd5 = crypto.createHash('md5').update(chunkPayload).digest('hex');
+    const extraPayload = Buffer.from('appended while paused');
+
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+
+      const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+      await fileInput.setInputFiles({
+        name: 'chunked-live.bin',
+        mimeType: 'application/octet-stream',
+        buffer: chunkPayload,
+      });
+
+      const uploadDialog = page.locator('dialog[open][aria-label="Upload files"]');
+      await expect(uploadDialog).toBeVisible();
+      await expect(uploadDialog.getByRole('button', { name: 'Start upload' })).toBeEnabled();
+
+      const firstChunkBarrier = rt.fakeDrive.addBarrier({
+        method: 'PUT',
+        pathPrefix: '/upload/drive/v3/files',
+        queryMatch: { uploadType: 'resumable' },
+        once: true,
+      });
+      let secondChunkBarrier: string | null = null;
+
+      let jobId = '';
+      try {
+        const initResponsePromise = watchResponse(
+          page,
+          (res) => res.url().endsWith('/api/transfers/upload') && res.request().method() === 'POST'
+        );
+        const firstChunkPromise = watchResponse(
+          page,
+          (res) => res.url().includes('/chunk') && res.request().method() === 'PUT'
+        );
+
+        await uploadDialog.getByRole('button', { name: 'Start upload' }).click();
+        const initRes = await guard.race(initResponsePromise);
+        expect(initRes.status()).toBe(201);
+        const initBody = (await initRes.json()) as { jobId: string };
+        jobId = initBody.jobId;
+
+        await guard.race(rt.fakeDrive.waitForBarrierHit(firstChunkBarrier, 10_000));
+        secondChunkBarrier = rt.fakeDrive.addBarrier({
+          method: 'PUT',
+          pathPrefix: '/upload/drive/v3/files',
+          queryMatch: { uploadType: 'resumable' },
+          once: true,
+        });
+        rt.fakeDrive.releaseBarrier(firstChunkBarrier);
+        const firstChunkRes = await guard.race(firstChunkPromise);
+        expect(firstChunkRes.status()).toBe(200);
+        const firstChunkBody = (await firstChunkRes.json()) as { offsetBytes: number };
+        expect(firstChunkBody.offsetBytes).toBe(8 * 1024 * 1024);
+
+        await guard.race(rt.fakeDrive.waitForBarrierHit(secondChunkBarrier, 10_000));
+
+        const pausePromise = watchResponse(
+          page,
+          (res) => res.url().endsWith(`/api/jobs/${jobId}/pause`) && res.request().method() === 'POST'
+        );
+        await uploadDialog.getByRole('button', { name: 'Pause chunked-live.bin' }).click();
+        const pauseRes = await guard.race(pausePromise);
+        expect(pauseRes.status()).toBe(200);
+
+        await expect(uploadDialog.getByText('Paused', { exact: true })).toBeVisible();
+        const uploadPill = page.locator('[data-transfer-activity-bar="true"] [data-transfer-pill="upload"]');
+        await expect(uploadPill).toBeVisible();
+        await expect(uploadPill.getByRole('button', { name: 'Resume upload' })).toBeVisible();
+
+        await expect
+          .poll(async () => {
+            const state = await fetchDebugState();
+            return {
+              reservations: Object.keys(state.serverCore.inFlightAccountReservations),
+              uploadPaths: state.drive.inFlightUploadPaths,
+            };
+          })
+          .toEqual({ reservations: [], uploadPaths: [] });
+
+        await uploadDialog.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(uploadDialog).toBeHidden();
+        await fileInput.setInputFiles({
+          name: 'appended-live.txt',
+          mimeType: 'text/plain',
+          buffer: extraPayload,
+        });
+        await expect(uploadDialog).toBeVisible();
+        await expect(uploadDialog.getByText('appended-live.txt', { exact: true })).toBeVisible();
+        await expect(uploadPill).toBeVisible();
+
+        const extraUploadPromise = watchResponse(
+          page,
+          (res) =>
+            res.url().includes('/api/files/upload') &&
+            res.url().includes('appended-live.txt') &&
+            res.request().method() === 'POST'
+        );
+        await uploadDialog.getByRole('button', { name: 'Add to queue' }).click();
+        expect((await guard.race(extraUploadPromise)).status()).toBe(200);
+        await expect(uploadDialog.getByText('chunked-live.bin', { exact: true })).toBeVisible();
+        await expect(uploadDialog.getByText('Paused', { exact: true })).toBeVisible();
+      } finally {
+        rt.fakeDrive.releaseBarrier(firstChunkBarrier);
+        if (secondChunkBarrier) {
+          rt.fakeDrive.releaseBarrier(secondChunkBarrier);
+        }
+      }
+
+      const probePromise = watchResponse(
+        page,
+        (res) => res.url().includes(`/api/transfers/${jobId}/probe`) && res.request().method() === 'GET'
+      );
+      const resumedChunkPromise = watchResponse(
+        page,
+        (res) => res.url().includes(`/api/transfers/${jobId}/chunk`) && res.request().method() === 'PUT'
+      );
+      await uploadDialog.getByRole('button', { name: 'Resume chunked-live.bin' }).click();
+      const probeRes = await guard.race(probePromise);
+      expect(probeRes.status()).toBe(200);
+      const probeBody = (await probeRes.json()) as { offsetBytes: number };
+      expect(probeBody.offsetBytes).toBeGreaterThanOrEqual(8 * 1024 * 1024);
+      expect(probeBody.offsetBytes).toBeLessThan(chunkPayload.byteLength);
+
+      const resumedChunkRes = await guard.race(resumedChunkPromise);
+      expect(resumedChunkRes.status()).toBe(200);
+      const resumedChunkBody = (await resumedChunkRes.json()) as { status: string; offsetBytes: number };
+      expect(resumedChunkBody.offsetBytes).toBeGreaterThan(probeBody.offsetBytes);
+
+      await expect(uploadDialog.getByRole('button', { name: 'Close', exact: true })).toBeVisible({
+        timeout: 15_000,
+      });
+
+      await expect(uploadDialog.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
+      await uploadDialog.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(uploadDialog).toBeHidden();
+
+      const rows = rt.env.sqlite
+        .prepare('SELECT name, size_bytes, hash, drive_file_id FROM files WHERE name IN (?, ?) ORDER BY name')
+        .all('appended-live.txt', 'chunked-live.bin') as Array<{
+        name: string;
+        size_bytes: number;
+        hash: string | null;
+        drive_file_id: string;
+      }>;
+      expect(rows).toHaveLength(2);
+      expect(rows[0]?.name).toBe('appended-live.txt');
+      expect(rows[1]?.name).toBe('chunked-live.bin');
+      expect(rows[1]?.size_bytes).toBe(chunkPayload.byteLength);
+      expect(rows[1]?.hash).toBe(expectedChunkMd5);
+      expect(rt.fakeDrive.getFile(rows[1].drive_file_id)?.content.equals(chunkPayload)).toBe(true);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('Retry failed retries only failed items and leaves explicitly cancelled items untouched', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    seedAuthorizedAccount('acc-mixed', 'mixed@example.com', 'Mixed Account');
+
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page, {
+        allowedServerErrorUrls: [/will-fail\.txt/],
+        allowedConsoleErrors: [/Failed to load resource.*500/],
+      });
+
+      let failOnce = true;
+      await page.route('**/api/files/upload**', async (route) => {
+        if (failOnce && route.request().url().includes('will-fail.txt')) {
+          failOnce = false;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Injected failure' }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+
+      const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+      await fileInput.setInputFiles([
+        { name: 'will-fail.txt', mimeType: 'text/plain', buffer: Buffer.from('retry me') },
+        { name: 'will-cancel.txt', mimeType: 'text/plain', buffer: Buffer.from('stay cancelled') },
+      ]);
+
+      const uploadDialog = page.locator('dialog[open][aria-label="Upload files"]');
+      await expect(uploadDialog).toBeVisible();
+
+      const cancelBarrier = rt.fakeDrive.addBarrier({
+        method: 'POST',
+        pathPrefix: '/upload/drive/v3/files',
+        once: true,
+      });
+
+      try {
+        await uploadDialog.getByRole('button', { name: 'Start upload' }).click();
+        await expect(uploadDialog.getByText('Injected failure')).toBeVisible();
+        await guard.race(rt.fakeDrive.waitForBarrierHit(cancelBarrier, 10_000));
+        await uploadDialog.getByRole('button', { name: 'Cancel will-cancel.txt' }).click();
+        await expect(uploadDialog.getByText('Cancelled', { exact: true })).toBeVisible();
+      } finally {
+        rt.fakeDrive.releaseBarrier(cancelBarrier);
+      }
+
+      const uploadPill = page.locator('[data-transfer-activity-bar="true"] [data-transfer-pill="upload"]');
+      await expect(uploadPill.getByRole('button', { name: 'Retry failed uploads' })).toBeVisible();
+      const retryFailedBtn = uploadDialog.getByRole('button', { name: 'Retry failed (1)' });
+      await expect(retryFailedBtn).toBeVisible();
+
+      const retryResPromise = watchResponse(
+        page,
+        (res) =>
+          res.url().includes('/api/files/upload') &&
+          res.url().includes('will-fail.txt') &&
+          res.request().method() === 'POST'
+      );
+      await retryFailedBtn.click();
+      expect((await guard.race(retryResPromise)).status()).toBe(200);
+
+      await expect(uploadDialog.getByText('Complete', { exact: true })).toBeVisible();
+      await expect(uploadDialog.getByText('Cancelled', { exact: true })).toBeVisible();
+      const dbNames = (
+        rt.env.sqlite
+          .prepare('SELECT name FROM files WHERE name IN (?, ?)')
+          .all('will-fail.txt', 'will-cancel.txt') as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(dbNames).toEqual(['will-fail.txt']);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('MoveFilesModal header X hides failed job while footer Dismiss clears the pill', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const accA = seedAuthorizedAccount('acc-mv-src', 'mv-src@example.com', 'Move Source');
+    const accB = seedAuthorizedAccount('acc-mv-dst', 'mv-dst@example.com', 'Move Dest');
+
+    seedSyncedFile({
+      id: 'file-mv-fail',
+      account: accA,
+      driveFileId: 'drv-mv-fail',
+      virtualPath: '/fail-move.txt',
+      content: Buffer.from('move failure payload'),
+      mimeType: 'text/plain',
+    });
+
+    rt.fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: '/drive/v3/files/drv-mv-fail/copy',
+      status: 403,
+      reason: 'forbidden',
+      message: 'Forbidden copy',
+      once: true,
+    });
+
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+
+      await page.getByRole('checkbox', { name: 'Select file fail-move.txt' }).click();
+      await page
+        .locator('button[title="Move selected files to another account"]')
+        .filter({ hasText: 'Move Source' })
+        .click();
+
+      const moveDialog = page.locator('dialog[open]');
+      await moveDialog.getByLabel('Target storage account').selectOption(accB.id);
+      await moveDialog.getByRole('button', { name: 'Move files' }).click();
+
+      await expect(moveDialog.getByRole('alert')).toContainText('failed to move');
+      const movePill = page.locator('[data-transfer-activity-bar="true"] [data-transfer-pill="move"]');
+      await expect(movePill).toBeVisible();
+
+      await moveDialog.getByRole('button', { name: 'Close', exact: true }).click();
+      await expect(moveDialog).toBeHidden();
+      await expect(movePill).toBeVisible();
+
+      await movePill.click();
+      await expect(moveDialog).toBeVisible();
+      await moveDialog.getByRole('button', { name: 'Dismiss', exact: true }).click();
+      await expect(moveDialog).toBeHidden();
+      await expect(page.locator('[data-transfer-activity-bar="true"]')).toHaveCount(0);
 
       guard.assertNoErrors();
     } finally {

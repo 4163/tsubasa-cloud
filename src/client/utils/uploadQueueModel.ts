@@ -28,9 +28,12 @@ export interface UploadFolderGroup {
 export interface UploadFolderSummary {
   rejectedCount: number;
   skippedCount: number;
+  queuedCount: number;
   completedCount: number;
   uploadingCount: number;
+  pausedCount: number;
   errorCount: number;
+  cancelledCount: number;
   identicalSkippedCount: number;
   actionableCount: number;
   actionableBytes: number;
@@ -80,6 +83,35 @@ export function normalizeStagedFiles(
       file: item,
       virtualPath: vPath,
       key: `${vPath}::${index}`,
+    };
+  });
+}
+
+export function subtractPendingAccountBytes(
+  accounts: AccountItem[],
+  pendingBytesByAccount: ReadonlyMap<string, number>
+): AccountItem[] {
+  if (pendingBytesByAccount.size === 0) return accounts;
+  return accounts.map((acc) => {
+    const pending = Math.max(0, pendingBytesByAccount.get(acc.id) ?? 0);
+    if (pending === 0) return acc;
+    const nextHeadroom = Math.max(0, acc.headroomBytes - pending);
+    if (!acc.transferStats) {
+      return {
+        ...acc,
+        headroomBytes: nextHeadroom,
+      };
+    }
+    const nextRemaining = Math.max(0, acc.transferStats.remainingUploadBytes24h - pending);
+    return {
+      ...acc,
+      headroomBytes: nextHeadroom,
+      transferStats: {
+        ...acc.transferStats,
+        uploadedBytes24h: acc.transferStats.uploadedBytes24h + pending,
+        remainingUploadBytes24h: nextRemaining,
+        isUploadRateLimited: nextRemaining <= 0,
+      },
     };
   });
 }
@@ -355,9 +387,12 @@ export function computeFolderSummaries(params: {
   for (const [groupKey, group] of folderGroupByKey.entries()) {
     let rejectedCount = 0;
     let skippedCount = 0;
+    let queuedCount = 0;
     let completedCount = 0;
     let uploadingCount = 0;
+    let pausedCount = 0;
     let errorCount = 0;
+    let cancelledCount = 0;
     let identicalSkippedCount = 0;
     let actionableCount = 0;
     let actionableBytes = 0;
@@ -439,11 +474,18 @@ export function computeFolderSummaries(params: {
       if (progress?.status === 'complete') {
         completedCount += 1;
         loadedBytes += item.file.size;
-      } else if (progress?.status === 'uploading') {
+      } else if (progress?.status === 'uploading' || progress?.status === 'pausing') {
         uploadingCount += 1;
+        loadedBytes += progress.loaded;
+      } else if (progress?.status === 'queued') {
+        queuedCount += 1;
+      } else if (progress?.status === 'paused') {
+        pausedCount += 1;
         loadedBytes += progress.loaded;
       } else if (progress?.status === 'error') {
         errorCount += 1;
+      } else if (progress?.status === 'cancelled') {
+        cancelledCount += 1;
       }
     }
 
@@ -453,9 +495,12 @@ export function computeFolderSummaries(params: {
     map.set(groupKey, {
       rejectedCount,
       skippedCount,
+      queuedCount,
       completedCount,
       uploadingCount,
+      pausedCount,
       errorCount,
+      cancelledCount,
       identicalSkippedCount,
       actionableCount,
       actionableBytes,
@@ -536,15 +581,27 @@ export function computeBatchFit(params: {
   };
 }
 
-export type UploadActivityStatus = 'uploading' | 'partial' | 'error' | 'cancelled';
+export type UploadActivityStatus = 'uploading' | 'paused' | 'partial' | 'error' | 'cancelled';
+
+export interface CommittedUploadSummaryItem {
+  key: string;
+  name: string;
+  sizeBytes: number;
+  poolId: number;
+  poolName: string;
+  targetPath: string;
+}
 
 export interface UploadActivitySummary {
   status: UploadActivityStatus;
   poolId: number;
   poolName: string;
+  hasMultiplePools: boolean;
   targetPath: string;
   completedCount: number;
   totalCount: number;
+  activeCount: number;
+  pausedCount: number;
   failedCount: number;
   cancelledCount: number;
   loadedBytes: number;
@@ -552,149 +609,196 @@ export interface UploadActivitySummary {
   percent: number;
   activeFileName: string | null;
   isEmptyFoldersOnly: boolean;
-  canRetry: boolean;
+  canRetryFailed: boolean;
+  canRetryCancelled: boolean;
   errorMessage: string | null;
 }
 
 export interface UploadActivityActions {
   onOpen: () => void;
-  onCancel: () => void;
-  onRetry: () => void;
+  onPauseAll: () => void;
+  onResumeAll: () => void;
+  onCancelAll: () => void;
+  onRetryFailed: () => void;
+  onRetryCancelled: () => void;
   onDismiss: () => void;
 }
 
 export function deriveUploadActivitySummary(params: {
-  hasSession: boolean;
-  hasStarted: boolean;
-  isUploading: boolean;
-  poolId: number;
-  poolName: string;
-  targetPath: string;
-  actionableItems: NormalizedUploadItem[];
-  stagedEmptyFoldersCount: number;
-  hasCreatedEmptyFolders: boolean;
+  items: readonly CommittedUploadSummaryItem[];
   fileProgress: Record<string, FileProgressState>;
-  actionableBytes: number;
-  planError: string | null;
+  emptyFoldersTotalCount: number;
+  emptyFoldersPendingCount: number;
+  emptyFoldersFailedCount: number;
+  emptyFoldersCancelledCount: number;
+  isCreatingEmptyFolders: boolean;
+  emptyFolderPoolId: number;
+  emptyFolderPoolName: string;
+  emptyFolderTargetPath: string;
   folderError: string | null;
+  fallbackPoolId: number;
+  fallbackPoolName: string;
 }): UploadActivitySummary | null {
   const {
-    hasSession,
-    hasStarted,
-    isUploading,
-    poolId,
-    poolName,
-    targetPath,
-    actionableItems,
-    stagedEmptyFoldersCount,
-    hasCreatedEmptyFolders,
+    items,
     fileProgress,
-    actionableBytes,
-    planError,
+    emptyFoldersTotalCount,
+    emptyFoldersPendingCount,
+    emptyFoldersFailedCount,
+    emptyFoldersCancelledCount,
+    isCreatingEmptyFolders,
+    emptyFolderPoolId,
+    emptyFolderPoolName,
+    emptyFolderTargetPath,
     folderError,
+    fallbackPoolId,
+    fallbackPoolName,
   } = params;
 
-  if (!hasSession || !hasStarted) return null;
-
-  const isEmptyFoldersOnly = actionableItems.length === 0 && stagedEmptyFoldersCount > 0;
-  const hasPendingEmptyFolders = !hasCreatedEmptyFolders && stagedEmptyFoldersCount > 0;
-
-  if (actionableItems.length === 0 && stagedEmptyFoldersCount === 0) {
+  if (items.length === 0 && emptyFoldersTotalCount === 0) {
     return null;
   }
 
+  const isEmptyFoldersOnly = items.length === 0 && emptyFoldersTotalCount > 0;
+  const poolIds = new Set<number>();
+  if (emptyFoldersTotalCount > 0) {
+    poolIds.add(emptyFolderPoolId);
+  }
+
   let completedFiles = 0;
+  let activeFiles = 0;
+  let pausedFiles = 0;
   let failedFiles = 0;
   let cancelledFiles = 0;
   let loadedBytes = 0;
+  let totalFileBytes = 0;
   let activeFileName: string | null = null;
   let firstFileError: string | null = null;
+  let primaryItem: CommittedUploadSummaryItem | null = null;
 
-  for (const item of actionableItems) {
+  for (const item of items) {
+    poolIds.add(item.poolId);
+    totalFileBytes += item.sizeBytes;
     const progress = fileProgress[item.key];
-    if (!progress) continue;
-    loadedBytes += progress.loaded;
-    if (progress.status === 'complete') {
+    const status = progress?.status ?? 'queued';
+    if (status === 'complete') {
       completedFiles += 1;
-    } else if (progress.status === 'uploading') {
-      if (activeFileName === null) {
-        activeFileName = item.file.name;
-      }
-    } else if (progress.status === 'error') {
-      if (progress.error === 'Cancelled') {
-        cancelledFiles += 1;
-      } else {
-        failedFiles += 1;
-        if (firstFileError === null && progress.error) {
-          firstFileError = progress.error;
+      loadedBytes += item.sizeBytes;
+    } else if (status === 'uploading' || status === 'pausing' || status === 'queued') {
+      activeFiles += 1;
+      if (status === 'uploading' || status === 'pausing') {
+        loadedBytes += progress?.loaded ?? 0;
+        if (activeFileName === null) {
+          activeFileName = item.name;
         }
+      }
+      if (primaryItem === null) {
+        primaryItem = item;
+      }
+    } else if (status === 'paused') {
+      pausedFiles += 1;
+      loadedBytes += progress?.loaded ?? 0;
+      if (primaryItem === null) {
+        primaryItem = item;
+      }
+    } else if (status === 'error') {
+      failedFiles += 1;
+      if (firstFileError === null && progress?.error) {
+        firstFileError = progress.error;
+      }
+      if (primaryItem === null) {
+        primaryItem = item;
+      }
+    } else if (status === 'cancelled') {
+      cancelledFiles += 1;
+      if (primaryItem === null) {
+        primaryItem = item;
       }
     }
   }
 
+  const hasPendingEmptyFolders = emptyFoldersPendingCount > 0;
+  const hasFailedEmptyFolders = emptyFoldersFailedCount > 0 || Boolean(folderError);
+  const hasCancelledEmptyFolders = emptyFoldersCancelledCount > 0;
+
   const isCleanComplete = isEmptyFoldersOnly
-    ? hasCreatedEmptyFolders && !folderError && !planError
-    : actionableItems.length > 0 &&
-      completedFiles === actionableItems.length &&
+    ? !isCreatingEmptyFolders &&
+      !hasPendingEmptyFolders &&
+      !hasFailedEmptyFolders &&
+      !hasCancelledEmptyFolders
+    : activeFiles === 0 &&
+      pausedFiles === 0 &&
       failedFiles === 0 &&
       cancelledFiles === 0 &&
+      !isCreatingEmptyFolders &&
       !hasPendingEmptyFolders &&
-      !folderError &&
-      !planError;
+      !hasFailedEmptyFolders &&
+      !hasCancelledEmptyFolders &&
+      completedFiles === items.length;
 
-  if (!isUploading && isCleanComplete) {
+  if (isCleanComplete) {
     return null;
   }
 
-  const totalCount = isEmptyFoldersOnly ? stagedEmptyFoldersCount : actionableItems.length;
+  const totalCount = isEmptyFoldersOnly ? emptyFoldersTotalCount : items.length;
   const completedCount = isEmptyFoldersOnly
-    ? hasCreatedEmptyFolders
-      ? stagedEmptyFoldersCount
-      : 0
+    ? Math.max(0, emptyFoldersTotalCount - emptyFoldersPendingCount - emptyFoldersFailedCount - emptyFoldersCancelledCount)
     : completedFiles;
+  const activeCount = isEmptyFoldersOnly
+    ? isCreatingEmptyFolders
+      ? emptyFoldersPendingCount
+      : 0
+    : activeFiles;
+  const pausedCount = isEmptyFoldersOnly ? 0 : pausedFiles;
   const failedCount = isEmptyFoldersOnly
-    ? !isUploading && folderError
-      ? 1
-      : 0
+    ? emptyFoldersFailedCount > 0
+      ? emptyFoldersFailedCount
+      : folderError
+        ? 1
+        : 0
     : failedFiles;
-  const cancelledCount = isEmptyFoldersOnly
-    ? !isUploading && !folderError && !hasCreatedEmptyFolders
-      ? 1
-      : 0
-    : cancelledFiles;
-  const totalBytes = isEmptyFoldersOnly ? 0 : actionableBytes;
-  const effectiveLoadedBytes = isEmptyFoldersOnly ? 0 : loadedBytes;
+  const cancelledCount = isEmptyFoldersOnly ? emptyFoldersCancelledCount : cancelledFiles;
+  const totalBytes = isEmptyFoldersOnly ? 0 : totalFileBytes;
+  const effectiveLoadedBytes = isEmptyFoldersOnly ? 0 : Math.min(totalFileBytes, loadedBytes);
+
   const percent = isEmptyFoldersOnly
-    ? hasCreatedEmptyFolders
-      ? 100
+    ? emptyFoldersTotalCount > 0
+      ? Math.min(100, Math.round((completedCount / emptyFoldersTotalCount) * 100))
       : 0
-    : actionableBytes > 0
-      ? Math.min(100, Math.round((effectiveLoadedBytes / actionableBytes) * 100))
-      : totalCount > 0
-        ? Math.round((completedCount / totalCount) * 100)
+    : totalFileBytes > 0
+      ? Math.min(100, Math.round((effectiveLoadedBytes / totalFileBytes) * 100))
+      : items.length > 0
+        ? Math.min(100, Math.round((completedFiles / items.length) * 100))
         : 0;
 
   let status: UploadActivityStatus;
-  if (isUploading) {
+  if (activeFiles > 0 || isCreatingEmptyFolders) {
     status = 'uploading';
-  } else if (cancelledCount > 0 && failedCount === 0 && !folderError) {
-    status = 'cancelled';
-  } else if (
-    completedCount > 0 &&
-    (failedCount > 0 || cancelledCount > 0 || Boolean(folderError))
-  ) {
-    status = 'partial';
+  } else if (pausedFiles > 0) {
+    status = 'paused';
+  } else if (failedFiles > 0 || hasFailedEmptyFolders) {
+    status = completedCount > 0 ? 'partial' : 'error';
   } else {
-    status = 'error';
+    status = 'cancelled';
   }
+
+  const isIdle = activeFiles === 0 && !isCreatingEmptyFolders;
+  const canRetryFailed = isIdle && (failedFiles > 0 || hasFailedEmptyFolders);
+  const canRetryCancelled =
+    isIdle && !canRetryFailed && (cancelledFiles > 0 || hasCancelledEmptyFolders);
+
+  const contextItem = primaryItem ?? items[0] ?? null;
 
   return {
     status,
-    poolId,
-    poolName,
-    targetPath,
+    poolId: contextItem?.poolId ?? (emptyFoldersTotalCount > 0 ? emptyFolderPoolId : fallbackPoolId),
+    poolName: contextItem?.poolName ?? (emptyFoldersTotalCount > 0 ? emptyFolderPoolName : fallbackPoolName),
+    hasMultiplePools: poolIds.size > 1,
+    targetPath: contextItem?.targetPath ?? (emptyFoldersTotalCount > 0 ? emptyFolderTargetPath : '/'),
     completedCount,
     totalCount,
+    activeCount,
+    pausedCount,
     failedCount,
     cancelledCount,
     loadedBytes: effectiveLoadedBytes,
@@ -702,9 +806,8 @@ export function deriveUploadActivitySummary(params: {
     percent,
     activeFileName,
     isEmptyFoldersOnly,
-    canRetry:
-      !isUploading &&
-      (failedCount > 0 || cancelledCount > 0 || hasPendingEmptyFolders || Boolean(planError)),
-    errorMessage: folderError ?? planError ?? firstFileError,
+    canRetryFailed,
+    canRetryCancelled,
+    errorMessage: folderError ?? firstFileError,
   };
 }

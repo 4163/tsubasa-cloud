@@ -9,8 +9,8 @@ export interface UseExternalDropUploadOptions {
   currentNav: 'files' | 'trash';
   currentPath: string;
   activePoolIdRef: React.RefObject<number>;
-  canAcceptExternalDrop: () => boolean;
-  notifyBlockedDrop: () => void;
+  canAcceptExternalDrop?: () => boolean;
+  notifyBlockedDrop?: () => void;
   stageUpload: (input: UploadStageInput) => boolean;
   surfaceWorkspaceError: (context: string, err: unknown, fallback: string) => void;
 }
@@ -50,8 +50,8 @@ export function useExternalDropUpload({
   const handleDropExternalToPath = useCallback(
     async (targetPath: string, dataTransfer: DataTransfer) => {
       if (isSharePoolActive || isModalActive()) return;
-      if (!canAcceptExternalDrop()) {
-        notifyBlockedDrop();
+      if (canAcceptExternalDrop && !canAcceptExternalDrop()) {
+        notifyBlockedDrop?.();
         return;
       }
       const dropPoolId = activePoolIdRef.current;
@@ -99,8 +99,8 @@ export function useExternalDropUpload({
       if (e.dataTransfer?.types?.includes('Files')) {
         e.preventDefault();
         if (isDropHandled(e)) return;
-        if (!canAcceptExternalDrop()) {
-          notifyBlockedDrop();
+        if (canAcceptExternalDrop && !canAcceptExternalDrop()) {
+          notifyBlockedDrop?.();
           return;
         }
         const dropPoolId = activePoolIdRef.current;

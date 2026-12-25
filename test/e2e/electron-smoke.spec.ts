@@ -12,6 +12,7 @@ import {
   test,
   type Browser,
   type ElectronApplication,
+  type Locator,
   type Page,
 } from '@playwright/test';
 import { resolveDesktopPrefsPath } from '../../src/electron/paths.js';
@@ -475,7 +476,10 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         hasSetTheme: typeof window.tsubasaDesktop?.setThemeChoice === 'function',
         hasIsElevated: typeof window.tsubasaDesktop?.isElevated === 'function',
         hasOnAuthCompleted: typeof window.tsubasaDesktop?.onAuthCompleted === 'function',
-        hasDownloads: ['startDownload', 'cancelDownload', 'dismissDownload', 'revealDownload', 'onDownloadUpdated']
+        hasDownloads: [
+          'startDownload', 'pauseDownload', 'resumeDownload', 'cancelDownload',
+          'dismissDownload', 'revealDownload', 'onDownloadUpdated',
+        ]
           .every((key) => typeof Reflect.get(window.tsubasaDesktop!, key) === 'function'),
         hasNodeRequire: typeof (globalThis as Record<string, unknown>).require !== 'undefined',
       }));
@@ -756,7 +760,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
     }, ids)).toEqual([false, false, true, true, true, false, false]);
   });
 
-  test('download activity supports cancel, fresh ZIP retry, reveal and dismissal', async () => {
+  test('download activity clears finished files, cancels a paused ZIP and resumes a fresh retry', async () => {
     if (!fakeDrive) throw new Error('Fake Drive server not initialized');
     const { mainPage, directory, upload } = await prepareDownloads();
     const a = await upload('first.txt');
@@ -765,37 +769,89 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
     await waitForWorkspaceIdle(mainPage);
     const bar = mainPage.locator('[data-transfer-activity-bar="true"]');
     const pill = bar.locator('[data-transfer-pill="download"]');
+    const clear = bar.locator('[data-transfer-action="clear-finished-downloads"]');
     await expect(bar).toHaveCount(0);
     await mainPage.getByRole('row').filter({ hasText: a.filename }).getByRole('button', { name: 'Download file' }).click();
     await expect(pill.getByRole('button', { name: 'Show first.txt in folder' })).toBeVisible();
     expect(fs.readFileSync(path.join(directory, (await pill.getAttribute('data-transfer-id'))!))).toEqual(a.content);
-    await pill.getByRole('button', { name: 'Dismiss download first.txt' }).click();
-    await expect(bar).toHaveCount(0);
+    await expect(clear).toHaveCount(0);
+    await mainPage.getByRole('row').filter({ hasText: b.filename }).getByRole('button', { name: 'Download file' }).click();
+    await expect(bar.getByRole('button', { name: 'Show second.txt in folder' })).toBeVisible();
+    await expect(clear).toHaveAccessibleName('Clear finished downloads');
     for (const file of [a, b]) {
       await mainPage.getByRole('checkbox', { name: `Select file ${file.filename}` }).click();
     }
     const ticket = () => mainPage.waitForResponse(
       (res) => res.url().endsWith('/api/items/download') && res.request().method() === 'POST' && res.ok()
     ).then((res) => res.json() as Promise<{ ticket: string; filename: string }>);
-    const barrier = fakeDrive.addBarrier({
-      method: 'GET', pathPrefix: `/drive/v3/files/${a.driveFileId}`, once: true,
-    });
+    const expectWithinDesktopCap = async (locator: Locator) => {
+      const box = await locator.boundingBox();
+      expect(box).not.toBeNull();
+      expect(box!.width).toBeGreaterThan(0);
+      expect(box!.width).toBeLessThanOrEqual(380.5);
+      return box!.width;
+    };
+
+    const blockEntry = { method: 'GET', pathPrefix: `/drive/v3/files/${b.driveFileId}`, once: true };
+    const barrier = fakeDrive.addBarrier(blockEntry);
     let initial;
+    let firstPillWidth;
     try {
       const firstTicket = ticket();
       await mainPage.getByRole('button', { name: 'Download selected items' }).click();
       initial = await firstTicket;
       await fakeDrive.waitForBarrierHit(barrier, 10_000);
+      await expect(pill).toHaveCount(3);
+      const activePill = pill.nth(2);
+      await activePill.scrollIntoViewIfNeeded();
+      firstPillWidth = await expectWithinDesktopCap(pill.nth(0));
+      await expectWithinDesktopCap(pill.nth(1));
+      const activeZipWidth = await expectWithinDesktopCap(activePill);
+      expect(firstPillWidth).toBeLessThan(activeZipWidth);
+
+      await activePill.getByRole('button', { name: `Pause download ${initial.filename}` }).click();
+      await expect(activePill.getByRole('button', { name: `Resume download ${initial.filename}` })).toBeVisible();
+      await expectWithinDesktopCap(pill.nth(0));
+      await expectWithinDesktopCap(pill.nth(1));
+      await expectWithinDesktopCap(activePill);
+
+      await clear.click();
+      await expect(clear).toHaveCount(0);
+      await expect(pill).toHaveCount(1);
+      await expect(pill).toContainText('Paused');
+      await expectWithinDesktopCap(pill);
       await pill.getByRole('button', { name: `Cancel download ${initial.filename}` }).click();
       await expect(pill.getByRole('button', { name: `Retry download ${initial.filename}` })).toBeVisible();
+      await expectWithinDesktopCap(pill);
     } finally {
       fakeDrive.releaseBarrier(barrier);
     }
-    const retryTicket = ticket();
-    await pill.getByRole('button', { name: `Retry download ${initial.filename}` }).click();
-    const retry = await retryTicket;
-    expect(retry.ticket).not.toBe(initial.ticket);
+    const retryBarrier = fakeDrive.addBarrier(blockEntry);
+    let retry;
+    try {
+      const retryTicket = ticket();
+      await pill.getByRole('button', { name: `Retry download ${initial.filename}` }).click();
+      retry = await retryTicket;
+      expect(retry.ticket).not.toBe(initial.ticket);
+      await fakeDrive.waitForBarrierHit(retryBarrier, 10_000);
+      const retryPauseBtn = pill.getByRole('button', { name: `Pause download ${retry.filename}` });
+      const retryResumeBtn = pill.getByRole('button', { name: `Resume download ${retry.filename}` });
+      await expect(retryPauseBtn).toBeVisible();
+      await expectWithinDesktopCap(pill);
+
+      await retryPauseBtn.click();
+      await expect(retryResumeBtn).toBeVisible();
+      await expectWithinDesktopCap(pill);
+
+      await retryResumeBtn.click();
+      await expect(retryPauseBtn).toBeVisible();
+      await expectWithinDesktopCap(pill);
+    } finally {
+      fakeDrive.releaseBarrier(retryBarrier);
+    }
     await expect(pill.getByRole('button', { name: `Show ${retry.filename} in folder` })).toBeVisible();
+    const completedZipWidth = await expectWithinDesktopCap(pill);
+    expect(firstPillWidth).toBeLessThan(completedZipWidth);
     const archive = await yauzl.openPromise(path.join(directory, (await pill.getAttribute('data-transfer-id'))!));
     const entries = new Map<string, Buffer>();
     try {

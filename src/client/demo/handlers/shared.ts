@@ -54,13 +54,14 @@ export interface DemoUploadParams {
   lastModified?: number;
   accountId?: string;
   conflictMode: 'reject' | 'replace' | 'keep_both';
+  startOffsetBytes?: number;
   signal?: AbortSignal;
   onProgress?: (loaded: number, total: number) => void;
 }
 
 export type DemoUploadResult =
   | { ok: true }
-  | { ok: false; aborted: true }
+  | { ok: false; aborted: true; uploadedBytes: number }
   | { ok: false; aborted?: false; error: string };
 
 export interface DemoAuthorizeResult {

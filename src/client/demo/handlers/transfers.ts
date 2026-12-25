@@ -34,8 +34,10 @@ import {
 } from './shared.js';
 
 export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploadResult> {
+  const totalBytes = Math.max(0, params.sizeBytes);
+  const initialOffset = Math.min(totalBytes, Math.max(0, Math.round(params.startOffsetBytes ?? 0)));
   if (params.signal?.aborted) {
-    return { ok: false, aborted: true };
+    return { ok: false, aborted: true, uploadedBytes: initialOffset };
   }
 
   try {
@@ -109,9 +111,14 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 
-  const totalBytes = Math.max(0, params.sizeBytes);
-  const steps = totalBytes === 0 ? 1 : Math.min(8, Math.max(3, Math.ceil(Math.log10(totalBytes + 10) - 2)));
+  const baseSteps = totalBytes === 0 ? 1 : Math.min(8, Math.max(3, Math.ceil(Math.log10(totalBytes + 10) - 2)));
+  const remainingBytes = Math.max(0, totalBytes - initialOffset);
+  const steps =
+    totalBytes === 0 || remainingBytes === 0
+      ? 1
+      : Math.max(2, Math.ceil((baseSteps * remainingBytes) / totalBytes));
   const stepDelayMs = totalBytes === 0 ? 40 : 75;
+  let lastLoaded = initialOffset;
 
   const uploadAbortController = new AbortController();
   const onCallerAbort = () => uploadAbortController.abort();
@@ -124,19 +131,23 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
     uploadAbortController.abort();
   });
 
+  if (initialOffset > 0) {
+    params.onProgress?.(initialOffset, totalBytes);
+  }
+
   try {
     for (let step = 1; step < steps; step++) {
       const ok = await sleepWithAbort(stepDelayMs, uploadAbortController.signal);
       if (!ok || getDemoResetGeneration() !== startResetGeneration) {
-        return { ok: false, aborted: true };
+        return { ok: false, aborted: true, uploadedBytes: lastLoaded };
       }
-      const loaded = Math.min(totalBytes, Math.round((totalBytes * step) / steps));
-      params.onProgress?.(loaded, totalBytes);
+      lastLoaded = Math.min(totalBytes, initialOffset + Math.round((remainingBytes * step) / steps));
+      params.onProgress?.(lastLoaded, totalBytes);
     }
 
     const finalWaitOk = await sleepWithAbort(stepDelayMs, uploadAbortController.signal);
     if (!finalWaitOk || getDemoResetGeneration() !== startResetGeneration) {
-      return { ok: false, aborted: true };
+      return { ok: false, aborted: true, uploadedBytes: lastLoaded };
     }
   } finally {
     unregisterReset();
@@ -307,7 +318,7 @@ export async function runDemoUpload(params: DemoUploadParams): Promise<DemoUploa
     return { ok: true };
   } catch (err) {
     if (err instanceof Error && err.message === '__DEMO_ABORTED__') {
-      return { ok: false, aborted: true };
+      return { ok: false, aborted: true, uploadedBytes: lastLoaded };
     }
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }

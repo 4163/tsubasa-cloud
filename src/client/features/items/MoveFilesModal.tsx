@@ -715,7 +715,7 @@ export function MoveFilesModal({
                 {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface)}
                 onClick={handleDismiss}
               >
-                Close
+                Dismiss
               </button>
               {job.failedFiles > 0 && onRetryFailedJob && (
                 <button

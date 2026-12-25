@@ -1,7 +1,17 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, typography, motion } from '../../tokens.stylex.js';
-import { FileTypeIcon, IconCheck, IconAlertTriangle, IconChevronDown, IconFolderFilled } from '../../primitives/Icons.js';
+import {
+  FileTypeIcon,
+  IconCheck,
+  IconClose,
+  IconAlertTriangle,
+  IconChevronDown,
+  IconFolderFilled,
+  IconPause,
+  IconPlay,
+  IconRotateCcw,
+} from '../../primitives/Icons.js';
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { evaluateAccountTransferCandidate } from '../../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
@@ -16,6 +26,7 @@ import type {
   UploadFolderGroup,
   UploadFolderSummary,
 } from '../../utils/uploadQueueModel.js';
+import type { CommittedUploadItem } from './useUploadRunner.js';
 import type {
   AccountItem,
   UploadConflictAction,
@@ -28,6 +39,9 @@ import type {
 const styles = stylex.create({
   progressBarComplete: {
     backgroundColor: colors.success,
+  },
+  progressBarPaused: {
+    backgroundColor: colors.warning,
   },
   fileCard: {
     position: 'relative',
@@ -285,6 +299,31 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space2,
   },
+  transferRowBottom: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space2,
+    flexWrap: 'wrap',
+  },
+  transferMetaGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space2,
+    minWidth: 0,
+    flex: 1,
+    flexWrap: 'wrap',
+  },
+  transferBytesText: {
+    fontFamily: typography.fontFamilyMono,
+    fontSize: typography.fontSizeMeta,
+    color: colors.secondaryText,
+    fontVariantNumeric: 'tabular-nums',
+    whiteSpace: 'nowrap',
+  },
+  transferActionBtn: {
+    gap: spacing.space1,
+  },
 });
 
 export interface UploadFileCardProps {
@@ -350,17 +389,20 @@ export const UploadFileCard = React.memo(function UploadFileCard({
       : 'different');
   const isIdentical = resolvedMatch === 'identical';
   const conflictControlsDisabled = isUploading || isComplete;
+  const isInFlightConflict = existingFile?.id === '__in_flight__';
   const conflictComparisonText =
-    resolvedMatch === 'checking'
-      ? 'Checking contents...'
-      : resolvedMatch === 'identical'
-        ? 'Byte-for-byte identical'
-        : resolvedMatch === 'unverified'
-          ? 'Same size (no checksum stored)'
-          : isSameSize
-            ? 'Same size, different content'
-            : 'Different size';
-  const netDeltaBytes = existingFile ? item.file.size - existingFile.sizeBytes : 0;
+    isInFlightConflict
+      ? 'Already queued or uploading at this path'
+      : resolvedMatch === 'checking'
+        ? 'Checking contents...'
+        : resolvedMatch === 'identical'
+          ? 'Byte-for-byte identical'
+          : resolvedMatch === 'unverified'
+            ? 'Same size (no checksum stored)'
+            : isSameSize
+              ? 'Same size, different content'
+              : 'Different size';
+  const netDeltaBytes = existingFile && !isInFlightConflict ? item.file.size - existingFile.sizeBytes : 0;
 
   return (
     <div
@@ -391,9 +433,13 @@ export const UploadFileCard = React.memo(function UploadFileCard({
           <span {...stylex.props(styles.badge, styles.badgeSuccess)}>
             <IconCheck size={12} /> Complete
           </span>
+        ) : progress?.status === 'cancelled' ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>
+            Cancelled
+          </span>
         ) : progress?.status === 'error' ? (
           <span {...stylex.props(styles.badge, styles.badgeError)}>
-            {progress.error === 'Cancelled' ? 'Cancelled' : 'Failed'}
+            Failed
           </span>
         ) : isSkipped && existingFile ? (
           <span {...stylex.props(styles.badge, isIdentical ? styles.badgeMuted : styles.badgeWarning)}>
@@ -411,7 +457,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
         </div>
       )}
 
-      {!isRejected && progress?.status === 'error' && progress.error && progress.error !== 'Cancelled' && (
+      {!isRejected && progress?.status === 'error' && progress.error && (
         <div {...stylex.props(styles.fileCeilingWarning)}>
           <IconAlertTriangle size={12} />
           {progress.error}
@@ -420,11 +466,17 @@ export const UploadFileCard = React.memo(function UploadFileCard({
 
       {!isRejected && existingFile && !isComplete && (
         <span {...stylex.props(isSkipped ? styles.skippedNoticeText : styles.conflictHintText)}>
-          Existing: {formatBytes(existingFile.sizeBytes)}
-          {existingAcc ? ` on ${existingAcc.displayName || existingAcc.id}` : ''}
-          {' · '}
-          {conflictComparisonText}
-          {effectiveConflictAction === 'replace' ? ` · ${formatSignedBytes(netDeltaBytes)} net` : ''}
+          {isInFlightConflict ? (
+            conflictComparisonText
+          ) : (
+            <>
+              Existing: {formatBytes(existingFile.sizeBytes)}
+              {existingAcc ? ` on ${existingAcc.displayName || existingAcc.id}` : ''}
+              {' · '}
+              {conflictComparisonText}
+              {effectiveConflictAction === 'replace' ? ` · ${formatSignedBytes(netDeltaBytes)} net` : ''}
+            </>
+          )}
         </span>
       )}
 
@@ -442,13 +494,16 @@ export const UploadFileCard = React.memo(function UploadFileCard({
               const active = effectiveConflictAction === opt.value;
               const lacksCapacity =
                 opt.value === 'replace'
-                  ? !canHoldReplace
+                  ? isInFlightConflict || !canHoldReplace
                   : opt.value === 'keep_both'
                   ? !canHoldUpload
                   : false;
-              const disabledReason = lacksCapacity
-                ? `Insufficient headroom or 24h quota for ${formatBytes(item.file.size)}`
-                : undefined;
+              const disabledReason =
+                opt.value === 'replace' && isInFlightConflict
+                  ? 'Cannot replace while another upload for this path is active'
+                  : lacksCapacity
+                  ? `Insufficient headroom or 24h quota for ${formatBytes(item.file.size)}`
+                  : undefined;
               return (
                 <DrawerButton
                   key={opt.value}
@@ -559,9 +614,12 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
   const {
     rejectedCount,
     skippedCount,
+    queuedCount,
     completedCount,
     uploadingCount,
+    pausedCount,
     errorCount,
+    cancelledCount,
     identicalSkippedCount,
     actionableCount,
     actionableBytes,
@@ -615,9 +673,21 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
           <span {...stylex.props(styles.badge)}>
             Uploading {completedCount}/{actionableCount}
           </span>
+        ) : queuedCount > 0 ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>
+            Queued {completedCount}/{actionableCount}
+          </span>
+        ) : pausedCount > 0 ? (
+          <span {...stylex.props(styles.badge, styles.badgeWarning)}>
+            Paused {completedCount}/{actionableCount}
+          </span>
         ) : errorCount > 0 ? (
           <span {...stylex.props(styles.badge, styles.badgeError)}>
             {errorCount} failed
+          </span>
+        ) : cancelledCount > 0 && cancelledCount + completedCount === actionableCount ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>
+            Cancelled
           </span>
         ) : allSkipped ? (
           <span
@@ -663,12 +733,13 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
         </span>
       )}
 
-      {(uploadingCount > 0 || (completedCount > 0 && allComplete)) && (
+      {(uploadingCount > 0 || pausedCount > 0 || (completedCount > 0 && allComplete)) && (
         <div {...stylex.props(styles.miniProgressContainer)}>
           <div
             {...stylex.props(
               styles.miniProgressFill,
-              allComplete && styles.progressBarComplete
+              allComplete && styles.progressBarComplete,
+              !allComplete && uploadingCount === 0 && pausedCount > 0 && styles.progressBarPaused
             )}
             style={{ transform: `scaleX(${Math.min(100, Math.max(0, pct)) / 100})` }}
           />
@@ -718,6 +789,211 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
           {isExpanded ? 'Hide individual files' : 'Review individually'}
         </DrawerButton>
       </div>
+    </div>
+  );
+});
+
+export interface UploadTransferFileCardProps {
+  item: CommittedUploadItem;
+  progress?: FileProgressState;
+  targetAcc?: AccountItem;
+  activePoolId: number;
+  onPause: (key: string) => void;
+  onResume: (key: string) => void;
+  onCancel: (key: string) => void;
+  onRetry: (key: string) => void;
+  onDismiss: (key: string) => void;
+}
+
+export const UploadTransferFileCard = React.memo(function UploadTransferFileCard({
+  item,
+  progress,
+  targetAcc,
+  activePoolId,
+  onPause,
+  onResume,
+  onCancel,
+  onRetry,
+  onDismiss,
+}: UploadTransferFileCardProps) {
+  const status = progress?.status ?? 'queued';
+  const loaded = progress?.loaded ?? 0;
+  const total = progress?.total ?? item.file.size;
+  const pct =
+    status === 'complete'
+      ? 100
+      : total > 0
+        ? Math.min(100, Math.round((loaded / total) * 100))
+        : 0;
+  const showProgressBar =
+    status === 'uploading' ||
+    status === 'pausing' ||
+    status === 'paused' ||
+    status === 'complete';
+  const pathLine =
+    item.poolId !== activePoolId
+      ? `${item.poolName} · ${item.virtualPath}`
+      : item.virtualPath;
+  const driveLabel = targetAcc?.displayName || item.targetAccountId || null;
+
+  return (
+    <div {...stylex.props(styles.fileCard)}>
+      <div {...stylex.props(styles.fileCardHeader)}>
+        <div {...stylex.props(styles.fileInfoGroup)}>
+          <FileTypeIcon
+            name={item.file.name || item.virtualPath}
+            size={16}
+            {...stylex.props(styles.fileIcon)}
+          />
+          <div {...stylex.props(styles.fileTitleCol)}>
+            <span {...stylex.props(styles.fileName)} onMouseEnter={syncOverflowTitle}>
+              {item.file.name}
+            </span>
+            <span {...stylex.props(styles.fileVirtualPath)} onMouseEnter={syncOverflowTitle}>
+              {pathLine}
+            </span>
+          </div>
+        </div>
+
+        {status === 'complete' ? (
+          <span {...stylex.props(styles.badge, styles.badgeSuccess)}>
+            <IconCheck size={12} /> Complete
+          </span>
+        ) : status === 'error' ? (
+          <span {...stylex.props(styles.badge, styles.badgeError)}>Failed</span>
+        ) : status === 'cancelled' ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>Cancelled</span>
+        ) : status === 'paused' ? (
+          <span {...stylex.props(styles.badge, styles.badgeWarning)}>Paused</span>
+        ) : status === 'pausing' ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>Pausing...</span>
+        ) : status === 'queued' ? (
+          <span {...stylex.props(styles.badge, styles.badgeMuted)}>Queued</span>
+        ) : (
+          <span {...stylex.props(styles.fileMeta)}>{`${pct}%`}</span>
+        )}
+      </div>
+
+      {status === 'error' && progress?.error && (
+        <div {...stylex.props(styles.fileCeilingWarning)}>
+          <IconAlertTriangle size={12} />
+          {progress.error}
+        </div>
+      )}
+
+      <div {...stylex.props(styles.transferRowBottom)}>
+        <div {...stylex.props(styles.transferMetaGroup)}>
+          <span {...stylex.props(styles.transferBytesText)}>
+            {status === 'uploading' || status === 'pausing' || status === 'paused'
+              ? `${formatBytes(loaded)} / ${formatBytes(total)}`
+              : formatBytes(total)}
+          </span>
+          {driveLabel && (
+            <span
+              {...stylex.props(styles.badge, styles.badgeMuted)}
+              title={targetAcc?.email || undefined}
+            >
+              {driveLabel}
+            </span>
+          )}
+        </div>
+
+        <div {...stylex.props(styles.actionsRow)}>
+          {(status === 'queued' || status === 'uploading') && (
+            <>
+              <DrawerButton
+                variant="secondary"
+                style={styles.transferActionBtn}
+                aria-label={`Pause ${item.file.name}`}
+                onClick={() => onPause(item.key)}
+              >
+                <IconPause size={12} />
+                Pause
+              </DrawerButton>
+              <DrawerButton
+                variant="danger"
+                style={styles.transferActionBtn}
+                aria-label={`Cancel ${item.file.name}`}
+                onClick={() => onCancel(item.key)}
+              >
+                <IconClose size={12} />
+                Cancel
+              </DrawerButton>
+            </>
+          )}
+
+          {status === 'pausing' && (
+            <DrawerButton
+              variant="danger"
+              style={styles.transferActionBtn}
+              aria-label={`Cancel ${item.file.name}`}
+              onClick={() => onCancel(item.key)}
+            >
+              <IconClose size={12} />
+              Cancel
+            </DrawerButton>
+          )}
+
+          {status === 'paused' && (
+            <>
+              <DrawerButton
+                variant="primary"
+                style={styles.transferActionBtn}
+                aria-label={`Resume ${item.file.name}`}
+                onClick={() => onResume(item.key)}
+              >
+                <IconPlay size={12} />
+                Resume
+              </DrawerButton>
+              <DrawerButton
+                variant="danger"
+                style={styles.transferActionBtn}
+                aria-label={`Cancel ${item.file.name}`}
+                onClick={() => onCancel(item.key)}
+              >
+                <IconClose size={12} />
+                Cancel
+              </DrawerButton>
+            </>
+          )}
+
+          {(status === 'error' || status === 'cancelled') && (
+            <>
+              <DrawerButton
+                variant="secondary"
+                style={styles.transferActionBtn}
+                aria-label={`Retry ${item.file.name}`}
+                onClick={() => onRetry(item.key)}
+              >
+                <IconRotateCcw size={12} />
+                Retry
+              </DrawerButton>
+              <DrawerButton
+                variant="secondary"
+                style={styles.transferActionBtn}
+                aria-label={`Dismiss ${item.file.name}`}
+                onClick={() => onDismiss(item.key)}
+              >
+                <IconClose size={12} />
+                Dismiss
+              </DrawerButton>
+            </>
+          )}
+        </div>
+      </div>
+
+      {showProgressBar && (
+        <div {...stylex.props(styles.miniProgressContainer)}>
+          <div
+            {...stylex.props(
+              styles.miniProgressFill,
+              status === 'complete' && styles.progressBarComplete,
+              status === 'paused' && styles.progressBarPaused
+            )}
+            style={{ transform: `scaleX(${Math.min(100, Math.max(0, pct)) / 100})` }}
+          />
+        </div>
+      )}
     </div>
   );
 });

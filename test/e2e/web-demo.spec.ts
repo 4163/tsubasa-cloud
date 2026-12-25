@@ -540,7 +540,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
       await expect(uploadDrawer).toHaveAttribute('closedby', 'any');
       await expect(uploadDrawer.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
-      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeVisible();
+      await expect(uploadDrawer.getByRole('button', { name: 'Pause all' })).toBeVisible();
+      await expect(uploadDrawer.getByRole('button', { name: 'Cancel all' })).toBeVisible();
 
       const activityBar = page.locator('[data-transfer-activity-bar="true"]');
       const uploadPill = activityBar.locator('[data-transfer-pill="upload"]');
@@ -551,16 +552,35 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(uploadDrawer).toBeHidden();
       await expect(uploadPill).toBeVisible();
 
-      await uploadPill.locator('[data-transfer-open="upload"]').click();
+      await uploadPill.getByRole('button', { name: 'Pause upload' }).click();
+      await expect(uploadPill.getByRole('button', { name: 'Resume upload' })).toBeVisible({
+        timeout: 10_000,
+      });
+
+      await fileInput.setInputFiles([
+        {
+          name: 'queued-while-paused.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('appended while paused'),
+        },
+      ]);
       await expect(uploadDrawer).toBeVisible();
+      await expect(uploadDrawer).toContainText('queued-while-paused.txt');
+      await uploadDrawer.getByRole('button', { name: 'Add to queue' }).click();
       await expect(uploadDrawer).toContainText('bg-upload-1.bin');
+      await expect(uploadDrawer).toContainText('queued-while-paused.txt');
+
       await uploadDrawer.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(uploadDrawer).toBeHidden();
 
+      await uploadPill.getByRole('button', { name: 'Resume upload' }).click();
       await expect(uploadPill).toBeHidden({ timeout: 15_000 });
       await expect(activityBar).toBeHidden({ timeout: 15_000 });
       await expect(
         page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'bg-upload-6.bin' })
+      ).toHaveCount(1);
+      await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'queued-while-paused.txt' })
       ).toHaveCount(1);
 
       await fileInput.setInputFiles([
@@ -573,33 +593,29 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       ]);
       await expect(uploadDrawer).toBeVisible();
       await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
+
+      await uploadDrawer.getByRole('button', { name: 'Cancel cancel-check-6.bin' }).click();
+      await expect(uploadDrawer.getByRole('button', { name: 'Retry cancel-check-6.bin' })).toBeVisible();
+      await expect(uploadDrawer.getByRole('button', { name: 'Dismiss cancel-check-6.bin' })).toBeVisible();
+      await uploadDrawer.getByRole('button', { name: 'Dismiss cancel-check-6.bin' }).click();
+      await expect(uploadDrawer).not.toContainText('cancel-check-6.bin');
+
       await page.keyboard.press('Escape');
       await expect(uploadDrawer).toBeHidden();
       await expect(uploadPill).toBeVisible();
 
       await uploadPill.getByRole('button', { name: 'Cancel upload' }).click();
-      await expect(uploadPill.getByRole('button', { name: 'Retry upload' })).toBeVisible({
+      await expect(uploadPill.getByRole('button', { name: 'Retry cancelled uploads' })).toBeVisible({
         timeout: 10_000,
       });
       await expect(uploadPill.getByRole('button', { name: 'Dismiss upload' })).toBeVisible();
 
-      await fileInput.setInputFiles([
-        {
-          name: 'blocked-while-cancelled.txt',
-          mimeType: 'text/plain',
-          buffer: Buffer.from('should not overwrite cancelled upload'),
-        },
-      ]);
+      await uploadPill.locator('[data-transfer-open="upload"]').click();
       await expect(uploadDrawer).toBeVisible();
-      await expect(uploadDrawer).toContainText(
-        'Finish, retry, or dismiss the current upload before starting another.'
-      );
       await expect(uploadDrawer).toContainText('cancel-check-1.bin');
-      await expect(uploadDrawer).not.toContainText('blocked-while-cancelled.txt');
-
       await page.keyboard.press('Escape');
       await expect(uploadDrawer).toBeHidden();
-      await expect(uploadPill).toBeVisible();
+
       await uploadPill.getByRole('button', { name: 'Dismiss upload' }).click();
       await expect(activityBar).toBeHidden();
     });
@@ -632,7 +648,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         .getByRole('button', { name: 'Keep both' })
         .click();
       await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
-      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeHidden({
+      await expect(uploadDrawer.getByRole('button', { name: 'Pause all' })).toBeHidden({
         timeout: 15_000,
       });
       await expect(uploadDrawer.getByText('Complete').first()).toBeVisible({
@@ -660,7 +676,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       ]);
       await expect(uploadDrawer).toBeVisible();
       await uploadDrawer.getByRole('button', { name: 'Start upload' }).click();
-      await expect(uploadDrawer.getByRole('button', { name: 'Cancel upload' })).toBeHidden({
+      await expect(uploadDrawer.getByRole('button', { name: 'Pause all' })).toBeHidden({
         timeout: 15_000,
       });
       await expect(uploadDrawer.getByText('Complete').first()).toBeVisible({

@@ -113,6 +113,23 @@ export function IconClose({ size = 14, ...props }: IconProps) {
   );
 }
 
+export function IconPause({ size = 14, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} {...baseProps} {...props}>
+      <rect x="6" y="4" width="4" height="16" rx="1" />
+      <rect x="14" y="4" width="4" height="16" rx="1" />
+    </svg>
+  );
+}
+
+export function IconPlay({ size = 14, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} {...baseProps} {...props}>
+      <polygon points="6 4 20 12 6 20 6 4" />
+    </svg>
+  );
+}
+
 export function IconMenu({ size = 18, ...props }: IconProps) {
   return (
     <svg width={size} height={size} {...baseProps} {...props}>
