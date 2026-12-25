@@ -34,6 +34,7 @@ export interface ResumableUploadDebugSnapshot {
 
 const activeUploadHashes = new Map<string, ActiveHashTracker>();
 const activeUploadReservations = new Map<string, ActiveUploadReservation>();
+const activeUploadChunkControllers = new Map<string, AbortController>();
 const jobChunkChains = new Map<string, Promise<unknown>>();
 
 let inFlightChunkBytesTotal = 0;
@@ -68,7 +69,30 @@ export function setActiveUploadReservation(jobId: string, reservation: ActiveUpl
   activeUploadReservations.set(jobId, reservation);
 }
 
+export function registerActiveUploadChunk(jobId: string): AbortController {
+  activeUploadChunkControllers.get(jobId)?.abort();
+  const controller = new AbortController();
+  activeUploadChunkControllers.set(jobId, controller);
+  return controller;
+}
+
+export function clearActiveUploadChunk(jobId: string, controller: AbortController): void {
+  if (activeUploadChunkControllers.get(jobId) === controller) {
+    activeUploadChunkControllers.delete(jobId);
+  }
+}
+
+export function abortActiveUploadChunk(jobId: string): void {
+  const controller = activeUploadChunkControllers.get(jobId);
+  if (!controller) {
+    return;
+  }
+  activeUploadChunkControllers.delete(jobId);
+  controller.abort();
+}
+
 export function releaseUploadJobResources(jobId: string): void {
+  abortActiveUploadChunk(jobId);
   activeUploadHashes.delete(jobId);
   const res = activeUploadReservations.get(jobId);
   if (res) {
@@ -93,6 +117,13 @@ export function getResumableUploadDebugSnapshot(): ResumableUploadDebugSnapshot 
 }
 
 export function resetResumableUploadStateForTests(): void {
+  for (const controller of activeUploadChunkControllers.values()) {
+    try {
+      controller.abort();
+    } catch {
+    }
+  }
+  activeUploadChunkControllers.clear();
   for (const res of activeUploadReservations.values()) {
     try {
       res.releaseCapacity();

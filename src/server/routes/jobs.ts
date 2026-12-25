@@ -10,6 +10,7 @@ import {
   cancelImportDriveJob,
   resumeImportDriveJob,
   cancelUploadJob,
+  pauseUploadJob,
   probeOrResumeUploadJob,
   type TrackedBackgroundJob,
 } from '../drive/index.js';
@@ -145,6 +146,22 @@ const router = new Hono()
     }
 
     return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+  })
+  .post('/api/jobs/:id/pause', async (c) => {
+    const jobId = c.req.param('id');
+    const job = getPersistedTransferJobBasic(jobId) ?? listBackgroundJobs().find((bg) => bg.id === jobId);
+    if (!job) {
+      return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+    }
+    if (job.kind !== 'upload') {
+      return c.json({ error: `Job '${jobId}' (${job.kind}) cannot be paused`, code: 'JOB_NOT_PAUSABLE' }, 409);
+    }
+
+    try {
+      return c.json(await pauseUploadJob(jobId), 200);
+    } catch (err) {
+      return mapTransferError(c, err);
+    }
   })
   .post('/api/jobs/:id/cancel', async (c) => {
     const jobId = c.req.param('id');

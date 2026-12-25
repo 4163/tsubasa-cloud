@@ -295,6 +295,63 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     );
   });
 
+  it('rejects pause for missing, persisted non-upload and live background jobs', async () => {
+    const { startBackgroundJob } = await import('../../src/server/drive/index.js');
+    const app = env.createApp({ enableHttpLogger: false });
+    const pause = (id: string) => app.request(`/api/jobs/${id}/pause`, { method: 'POST' });
+    const missing = await pause('missing');
+    assert.equal(missing.status, 404);
+    assert.deepEqual(await missing.json(), { error: "Job 'missing' not found", code: 'NOT_FOUND' });
+    env.sqlite.prepare("INSERT INTO transfer_jobs (id, kind, status) VALUES ('move', 'cross_pool_move', 'running')").run();
+    const live = startBackgroundJob('oauth_cold_sync', 'account', async () => {});
+    for (const { id, kind } of [live, { id: 'move', kind: 'cross_pool_move' }]) {
+      const result = await pause(id);
+      assert.equal(result.status, 409);
+      assert.deepEqual(await result.json(), { error: `Job '${id}' (${kind}) cannot be paused`, code: 'JOB_NOT_PAUSABLE' });
+    }
+  });
+
+  it('requires a probe before more chunks and cancels a paused upload without reviving it', async () => {
+    const { id } = await seedAuthorizedAccount('pause', 'pause@example.com');
+    const app = env.createApp({ enableHttpLogger: false });
+    const totalBytes = 6 * 1024 * 1024;
+    const init = await app.request('/api/transfers/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ virtualPath: '/pause.bin', sizeBytes: totalBytes, targetAccountId: id }),
+    });
+    assert.equal(init.status, 201);
+    const { jobId } = await init.json() as { jobId: string };
+    const jobs = `/api/jobs/${jobId}`;
+    const transfer = `/api/transfers/${jobId}`;
+    const pause = () => app.request(`${jobs}/pause`, { method: 'POST' });
+    const put = () => app.request(`${transfer}/chunk`, {
+      method: 'PUT', body: Buffer.alloc(262144), headers: { 'Content-Range': `bytes 0-262143/${totalBytes}` },
+    });
+    assert.equal((await put()).status, 200);
+    const paused = await pause();
+    assert.equal(paused.status, 200);
+    assert.deepEqual(await paused.json(), {
+      jobId, status: 'paused', offsetBytes: 262144, totalBytes, pauseReason: 'USER_PAUSED',
+    });
+    assert.equal((await put()).status, 409);
+    const cancel = await app.request(`${jobs}/cancel`, { method: 'POST' });
+    assert.equal(cancel.status, 200);
+    assert.deepEqual(await cancel.json(), { jobId, status: 'cancelled' });
+    assert.equal(fakeDrive.getRequests({ method: 'DELETE', pathPrefix: '/upload/drive/v3/files' }).length, 1);
+    assert.equal(fakeDrive.getState().uploadSessions[0].status, 'cancelled');
+    assert.deepEqual(env.sqlite.prepare(
+      `SELECT j.status, j.pause_reason, i.status AS itemStatus FROM transfer_jobs j
+       JOIN transfer_job_items i ON i.job_id = j.id WHERE j.id = ?`
+    ).get(jobId), { status: 'cancelled', pause_reason: null, itemStatus: 'cancelled' });
+    assert.equal((await app.request(`${transfer}/probe`)).status, 409);
+    assert.equal((await put()).status, 409);
+    const again = await pause();
+    assert.equal(again.status, 409);
+    assert.deepEqual(await again.json(), {
+      error: `Upload job '${jobId}' is cancelled and cannot be paused`, code: 'JOB_NOT_ACTIVE',
+    });
+  });
+
   it('reports a failed queued import when source credentials disappear before resume', async () => {
     env.sqlite.prepare(
       `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)

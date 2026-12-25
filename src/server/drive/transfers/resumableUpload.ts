@@ -37,11 +37,14 @@ import {
 import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import {
+  abortActiveUploadChunk,
   accountForLoggedUploadBytes,
   acquireChunkMemoryBudget,
+  clearActiveUploadChunk,
   deleteActiveUploadHash,
   getActiveUploadHash,
   hasActiveUploadReservation,
+  registerActiveUploadChunk,
   releaseUploadJobResources,
   serializeJobChunk,
   setActiveUploadHash,
@@ -79,6 +82,7 @@ export interface InitChunkedUploadOptions {
   chunkSizeBytes?: number;
   conflictMode?: ResumableUploadConflictMode;
   expectedMd5?: string;
+  signal?: AbortSignal;
 }
 
 export interface InitChunkedUploadResult {
@@ -113,6 +117,15 @@ export interface UploadChunkResult {
   file?: FileRecord;
 }
 
+export type PauseUploadResult = {
+  jobId: string;
+  offsetBytes: number;
+  totalBytes: number;
+} & (
+  | { status: 'paused'; pauseReason: string | null }
+  | { status: 'completed'; pauseReason: null }
+);
+
 export interface ProbeUploadResult {
   jobId: string;
   status: 'running' | 'completed';
@@ -144,6 +157,79 @@ interface UploadJobMetadata {
 
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const DRIVE_308_RANGE_RE = /bytes=\d+-(\d+)/i;
+
+function toUploadAbortError(signal: AbortSignal): Error {
+  const reason = signal.reason;
+  if (reason instanceof Error && reason.name === 'AbortError') {
+    return reason;
+  }
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === 'string' && reason.length > 0
+        ? reason
+        : 'The operation was aborted';
+  return new DOMException(message, 'AbortError');
+}
+
+function throwIfUploadAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw toUploadAbortError(signal);
+  }
+}
+
+function awaitWithUploadAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(toUploadAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(toUploadAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(toUploadAbortError(signal));
+          return;
+        }
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(toUploadAbortError(signal));
+          return;
+        }
+        reject(err);
+      }
+    );
+  });
+}
+
+async function deleteDriveUploadSessionBestEffort(
+  accountId: string,
+  driveSessionUri: string
+): Promise<void> {
+  if (!driveSessionUri) {
+    return;
+  }
+  try {
+    const accessToken = await getAccessToken(accountId);
+    await fetch(driveSessionUri, {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+  } catch {
+  }
+}
 
 function readPersistedUploadMetadata(jobId: string): Partial<UploadJobMetadata> {
   const row = sqlite
@@ -404,7 +490,7 @@ async function openDriveResumableSession(params: {
   expectedMd5: string | null;
   signal?: AbortSignal;
 }): Promise<string> {
-  const accessToken = await getAccessToken(params.accountId);
+  const accessToken = await awaitWithUploadAbort(getAccessToken(params.accountId), params.signal);
   const metadata = {
     name: params.fileName,
     parents: [params.remoteParentFolderId],
@@ -414,20 +500,28 @@ async function openDriveResumableSession(params: {
     }),
   };
 
-  const initRes = await fetch(
-    buildDriveUploadFilesUrl('resumable', 'id,name,size,md5Checksum,sha256Checksum'),
-    {
-      method: 'POST',
-      signal: params.signal,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Type': params.mimeType,
-        'X-Upload-Content-Length': String(params.sizeBytes),
-      },
-      body: JSON.stringify(metadata),
+  let initRes: Response;
+  try {
+    initRes = await fetch(
+      buildDriveUploadFilesUrl('resumable', 'id,name,size,md5Checksum,sha256Checksum'),
+      {
+        method: 'POST',
+        signal: params.signal,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': params.mimeType,
+          'X-Upload-Content-Length': String(params.sizeBytes),
+        },
+        body: JSON.stringify(metadata),
+      }
+    );
+  } catch (err) {
+    if (params.signal?.aborted) {
+      throw toUploadAbortError(params.signal);
     }
-  );
+    throw err;
+  }
 
   if (!initRes.ok) {
     const errText = await initRes.text().catch(() => '');
@@ -451,6 +545,7 @@ export async function initChunkedResumableUpload(
     localPath = null,
     mtimeMs = null,
     chunkSizeBytes = DEFAULT_CHUNK_SIZE_BYTES,
+    signal,
   } = options;
 
   if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
@@ -473,6 +568,7 @@ export async function initChunkedResumableUpload(
   const initialVirtualPath = validateUploadPath(options.virtualPath);
   const expectedMd5 = normalizeMd5(options.expectedMd5);
   const poolId = resolveUploadPoolIdSync(options.poolId, options.targetAccountId);
+  throwIfUploadAborted(signal);
 
   const resolved = resolveUploadConflictAndPath({
     poolId,
@@ -512,9 +608,14 @@ export async function initChunkedResumableUpload(
     const accountId = reserved.accountId;
     releaseCapacity = reserved.releaseCapacity;
 
-    const rootFolderId = await getAccountRootFolderId(accountId);
+    const rootFolderId = await awaitWithUploadAbort(getAccountRootFolderId(accountId), signal);
     const drive = getDriveClient(accountId);
-    const remoteParentFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(virtualPath));
+    const remoteParentFolderId = await awaitWithUploadAbort(
+      ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(virtualPath)),
+      signal
+    );
+    throwIfUploadAborted(signal);
+
     const fileName = path.posix.basename(virtualPath);
     const fileId = randomUUID();
     const driveSessionUri = await openDriveResumableSession({
@@ -525,7 +626,13 @@ export async function initChunkedResumableUpload(
       sizeBytes,
       mimeType,
       expectedMd5,
+      signal,
     });
+
+    if (signal?.aborted) {
+      void deleteDriveUploadSessionBestEffort(accountId, driveSessionUri);
+      throw toUploadAbortError(signal);
+    }
 
     const itemId = randomUUID();
     const metadata: UploadJobMetadata = {
@@ -606,6 +713,7 @@ interface LoadedUploadJob {
   jobId: string;
   itemId: string;
   status: string;
+  pauseReason: string | null;
   poolId: number;
   accountId: string;
   metadata: UploadJobMetadata;
@@ -619,7 +727,7 @@ interface LoadedUploadJob {
 function loadUploadJob(jobId: string): LoadedUploadJob {
   const job = sqlite
     .prepare(
-      `SELECT id, kind, status, pool_id as poolId, account_id as accountId,
+      `SELECT id, kind, status, pause_reason as pauseReason, pool_id as poolId, account_id as accountId,
               total_bytes as totalBytes, transferred_bytes as transferredBytes,
               metadata_json as metadataJson
        FROM transfer_jobs
@@ -631,6 +739,7 @@ function loadUploadJob(jobId: string): LoadedUploadJob {
         id: string;
         kind: string;
         status: string;
+        pauseReason: string | null;
         poolId: number | null;
         accountId: string | null;
         totalBytes: number;
@@ -713,6 +822,7 @@ function loadUploadJob(jobId: string): LoadedUploadJob {
     jobId,
     itemId: item.id,
     status: job.status,
+    pauseReason: job.pauseReason,
     poolId,
     accountId,
     metadata,
@@ -757,28 +867,29 @@ function markUploadJobFailed(
     sqlite
       .prepare(
         `UPDATE transfer_jobs
-         SET status = 'failed', failed_items = 1, last_error = ?, updated_at = unixepoch()
+         SET status = 'failed', failed_items = 1, pause_reason = NULL, last_error = ?, updated_at = unixepoch()
          WHERE id = ?`
       )
       .run(errorMessage, jobId);
   }).immediate();
 }
 
-function persistUploadProgress(loaded: LoadedUploadJob, offset: number): void {
+function persistUploadProgress(loaded: LoadedUploadJob, offset: number, pauseReason: 'USER_PAUSED' | null = null): void {
+  const status = pauseReason ? 'paused' : 'running';
   const logged = sqlite.transaction(() => {
     const { metadata, recordedTotal } = recordUnloggedUploadBytesInTx(
       loaded.jobId, loaded.accountId, loaded.poolId, offset, loaded.metadata
     );
     sqlite
       .prepare(
-        `UPDATE transfer_job_items SET transferred_bytes = ?, status = 'running', updated_at = unixepoch() WHERE id = ?`
+        `UPDATE transfer_job_items SET transferred_bytes = ?, status = ?, updated_at = unixepoch() WHERE id = ?`
       )
-      .run(offset, loaded.itemId);
+      .run(offset, status, loaded.itemId);
     sqlite
       .prepare(
-        `UPDATE transfer_jobs SET transferred_bytes = ?, status = 'running', pause_reason = NULL, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
+        `UPDATE transfer_jobs SET transferred_bytes = ?, status = ?, pause_reason = ?, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
       )
-      .run(offset, JSON.stringify(metadata), loaded.jobId);
+      .run(offset, status, pauseReason, JSON.stringify(metadata), loaded.jobId);
     return recordedTotal;
   }).immediate();
   accountForLoggedUploadBytes(loaded.jobId, logged);
@@ -921,9 +1032,15 @@ async function uploadResumableChunkInternal(params: {
     }
   }
 
-  const releaseChunkBudget = await acquireChunkMemoryBudget(chunkLength, params.signal);
+  const chunkController = registerActiveUploadChunk(loaded.jobId);
+  const signal = params.signal
+    ? AbortSignal.any([params.signal, chunkController.signal])
+    : chunkController.signal;
+  let releaseChunkBudget: (() => void) | undefined;
 
   try {
+    releaseChunkBudget = await acquireChunkMemoryBudget(chunkLength, signal);
+
     let workingHash: crypto.Hash | null = null;
     if (start === 0) {
       setActiveUploadHash(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
@@ -958,7 +1075,8 @@ async function uploadResumableChunkInternal(params: {
                 }
                 controller.enqueue(chunk);
               },
-            })
+            }),
+            { signal }
           );
 
     const accessToken = await getAccessToken(loaded.accountId);
@@ -973,7 +1091,7 @@ async function uploadResumableChunkInternal(params: {
 
     const requestInit: RequestInit & { duplex?: string } = {
       method: 'PUT',
-      signal: params.signal,
+      signal,
       headers,
       body: bodyToSend,
       ...(chunkLength > 0 ? { duplex: 'half' } : {}),
@@ -996,6 +1114,8 @@ async function uploadResumableChunkInternal(params: {
         Math.max(loaded.transferredBytes, start + streamedBytes)
       );
       throw err;
+    } finally {
+      clearActiveUploadChunk(loaded.jobId, chunkController);
     }
 
     if (driveRes.status === 404 || driveRes.status === 410) {
@@ -1084,7 +1204,8 @@ async function uploadResumableChunkInternal(params: {
       file: savedFile,
     };
   } finally {
-    releaseChunkBudget();
+    clearActiveUploadChunk(loaded.jobId, chunkController);
+    releaseChunkBudget?.();
   }
 }
 
@@ -1332,6 +1453,28 @@ export function probeOrResumeUploadJob(
   return serializeJobChunk(jobId, () => probeOrResumeUploadJobInternal(jobId, verifyLocal));
 }
 
+export function pauseUploadJob(jobId: string): Promise<PauseUploadResult> {
+  abortActiveUploadChunk(jobId);
+  return serializeJobChunk<PauseUploadResult>(jobId, async () => {
+    const loaded = loadUploadJob(jobId);
+    const { sizeBytes: totalBytes, transferredBytes: offsetBytes, status } = loaded;
+    if (status === 'completed') {
+      return { jobId, status, offsetBytes: totalBytes, totalBytes, pauseReason: null };
+    }
+    if (status === 'paused') {
+      return { jobId, status, offsetBytes, totalBytes, pauseReason: loaded.pauseReason };
+    }
+    if (status !== 'running') {
+      throw new UploadJobStateError(`Upload job '${jobId}' is ${status} and cannot be paused`);
+    }
+
+    const pauseReason = 'USER_PAUSED';
+    persistUploadProgress(loaded, offsetBytes, pauseReason);
+    releaseUploadJobResources(jobId);
+    return { jobId, status: 'paused', offsetBytes, totalBytes, pauseReason };
+  });
+}
+
 async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; status: 'cancelled' | 'completed' }> {
   const loaded = loadUploadJob(jobId);
 
@@ -1340,19 +1483,7 @@ async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; 
   }
   recordUnloggedUploadBytes(loaded.jobId, loaded.accountId, loaded.poolId, loaded.transferredBytes);
   releaseUploadJobResources(jobId);
-
-  if (loaded.driveSessionUri) {
-    try {
-      const accessToken = await getAccessToken(loaded.accountId);
-      await fetch(loaded.driveSessionUri, {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      });
-    } catch {
-    }
-  }
+  await deleteDriveUploadSessionBestEffort(loaded.accountId, loaded.driveSessionUri);
 
   sqlite.transaction(() => {
     sqlite
@@ -1375,5 +1506,6 @@ async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; 
 }
 
 export function cancelUploadJob(jobId: string): Promise<{ jobId: string; status: 'cancelled' | 'completed' }> {
+  abortActiveUploadChunk(jobId);
   return serializeJobChunk(jobId, () => cancelUploadJobInternal(jobId));
 }

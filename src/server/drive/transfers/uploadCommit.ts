@@ -457,6 +457,7 @@ export function commitUploadedFileToSqlite(params: {
            SET status = 'completed',
                completed_items = 1,
                failed_items = 0,
+               pause_reason = NULL,
                transferred_bytes = ?,
                last_error = NULL,
                metadata_json = COALESCE(?, metadata_json),

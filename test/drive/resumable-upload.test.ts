@@ -78,6 +78,7 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   let initChunkedResumableUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').initChunkedResumableUpload;
   let uploadResumableChunk: typeof import('../../src/server/drive/transfers/resumableUpload.js').uploadResumableChunk;
   let probeOrResumeUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').probeOrResumeUploadJob;
+  let pauseUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').pauseUploadJob;
   let cancelUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').cancelUploadJob;
   let getResumableUploadDebugSnapshot: typeof import('../../src/server/drive/transfers/uploadBudget.js').getResumableUploadDebugSnapshot;
   let resetResumableUploadStateForTests: typeof import('../../src/server/drive/transfers/uploadBudget.js').resetResumableUploadStateForTests;
@@ -118,6 +119,7 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     initChunkedResumableUpload = resumableMod.initChunkedResumableUpload;
     uploadResumableChunk = resumableMod.uploadResumableChunk;
     probeOrResumeUploadJob = resumableMod.probeOrResumeUploadJob;
+    pauseUploadJob = resumableMod.pauseUploadJob;
     cancelUploadJob = resumableMod.cancelUploadJob;
     getResumableUploadDebugSnapshot = budgetMod.getResumableUploadDebugSnapshot;
     resetResumableUploadStateForTests = budgetMod.resetResumableUploadStateForTests;
@@ -577,6 +579,313 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
   });
 
+  it('pauses at the confirmed offset, frees the path and account, and resumes the same session', async () => {
+    const data = makePatternBuffer(6 * MIB);
+    const acc = registerAccount('pause', 'pause@example.com', {
+      quotaUsedBytes: QUOTA_15GB - RESERVE_512MB - data.length,
+    });
+    const options = { virtualPath: '/pause.bin', sizeBytes: data.length, targetAccountId: acc.accountId };
+    const init = await initChunkedResumableUpload(options);
+    assert.equal(init.skipped, false);
+    const { jobId } = init;
+    const uploadId = getJobSessionUploadId(jobId);
+    const first = await uploadResumableChunk({
+      jobId, contentRangeHeader: `bytes 0-${KIB_256 - 1}/${data.length}`,
+      bodyStream: bufferToStream(data.subarray(0, KIB_256)),
+    });
+    const paused = await pauseUploadJob(jobId);
+    assert.equal(first.offsetBytes, KIB_256);
+    assert.deepEqual(paused, {
+      jobId, status: 'paused', pauseReason: 'USER_PAUSED', offsetBytes: KIB_256, totalBytes: data.length,
+    });
+    assert.deepEqual(await pauseUploadJob(jobId), paused);
+    assert.equal(sumUploadTransferLogs(acc.accountId), KIB_256);
+    assert.equal(getJobSessionUploadId(jobId), uploadId);
+    assert.deepEqual(fakeDrive.getRequests({ method: 'DELETE' }), []);
+    const progress = env.sqlite.prepare(
+      `SELECT j.status, j.pause_reason, j.transferred_bytes, i.status AS itemStatus, i.transferred_bytes AS itemBytes
+       FROM transfer_jobs j JOIN transfer_job_items i ON i.job_id = j.id WHERE j.id = ?`
+    );
+    assert.deepEqual(progress.get(jobId), {
+      status: 'paused', pause_reason: 'USER_PAUSED', transferred_bytes: KIB_256, itemStatus: 'paused', itemBytes: KIB_256,
+    });
+    assert.deepEqual(getResumableUploadDebugSnapshot(), {
+      activeUploadReservations: {}, activeHashJobIds: [], inFlightUploadPaths: [],
+      inFlightChunkBytesTotal: 0, chunkBudgetWaiterCount: 0,
+    });
+
+    const other = await initChunkedResumableUpload(options);
+    assert.equal(other.skipped, false);
+    await assert.rejects(probeOrResumeUploadJob(jobId), UploadConflictError);
+    await cancelUploadJob(other.jobId);
+    const localMd5 = md5Hex(data);
+    const probe = await probeOrResumeUploadJob(jobId, { localMd5 });
+    assert.equal(probe.offsetBytes, KIB_256);
+    assert.equal(probe.sessionRestarted, false);
+    assert.equal(getJobSessionUploadId(jobId), uploadId);
+    assert.deepEqual(progress.get(jobId), {
+      status: 'running', pause_reason: null, transferred_bytes: KIB_256, itemStatus: 'running', itemBytes: KIB_256,
+    });
+    const active = getResumableUploadDebugSnapshot();
+    assert.equal(active.activeUploadReservations[jobId], '1:/pause.bin');
+    assert.deepEqual(active.inFlightUploadPaths, ['1:/pause.bin']);
+    assert.deepEqual(active.activeHashJobIds, []);
+    const result = await uploadResumableChunk({
+      jobId, contentRangeHeader: `bytes ${probe.offsetBytes}-${data.length - 1}/${data.length}`,
+      localMd5Header: localMd5, bodyStream: bufferToStream(data.subarray(probe.offsetBytes)),
+    });
+    assert.ok(result.file);
+    assert.equal(result.file.id, init.fileId);
+    assert.equal(result.file.hash, localMd5);
+    assert.equal(fakeDrive.getFile(result.file.driveFileId)?.content.equals(data), true);
+    assert.equal(sumUploadTransferLogs(acc.accountId), data.length);
+  });
+
+  it('aborts an in-flight mid-file chunk PUT blocked at Drive on pause without waiting for the barrier', async () => {
+    const acc = registerAccount('pause-mid-barrier', 'pause-mid-barrier@example.com');
+    const data = makePatternBuffer(3 * KIB_256, 29);
+    const localMd5 = md5Hex(data);
+    const init = await initChunkedResumableUpload({
+      virtualPath: '/pause-mid-barrier.bin',
+      sizeBytes: data.length,
+      chunkSizeBytes: KIB_256,
+      targetAccountId: acc.accountId,
+    });
+    assert.equal(init.skipped, false);
+    const { jobId } = init;
+    const uploadId = getJobSessionUploadId(jobId);
+
+    const first = await uploadResumableChunk({
+      jobId,
+      contentRangeHeader: `bytes 0-${KIB_256 - 1}/${data.length}`,
+      bodyStream: bufferToStream(data.subarray(0, KIB_256)),
+    });
+    assert.equal(first.offsetBytes, KIB_256);
+
+    const barrier = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      queryMatch: { upload_id: uploadId },
+      once: true,
+    });
+    const stalledChunkPromise = uploadResumableChunk({
+      jobId,
+      contentRangeHeader: `bytes ${KIB_256}-${2 * KIB_256 - 1}/${data.length}`,
+      bodyStream: bufferToStream(data.subarray(KIB_256, 2 * KIB_256)),
+    });
+
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, KIB_256);
+
+      const [, paused] = await Promise.all([
+        assert.rejects(stalledChunkPromise, { name: 'AbortError' }),
+        pauseUploadJob(jobId),
+      ]);
+      assert.deepEqual(paused, {
+        jobId,
+        status: 'paused',
+        pauseReason: 'USER_PAUSED',
+        offsetBytes: KIB_256,
+        totalBytes: data.length,
+      });
+      assert.equal(fakeDrive.getState().barriers.find((b) => b.id === barrier)?.released, false);
+      assert.deepEqual(getResumableUploadDebugSnapshot(), {
+        activeUploadReservations: {},
+        activeHashJobIds: [],
+        inFlightUploadPaths: [],
+        inFlightChunkBytesTotal: 0,
+        chunkBudgetWaiterCount: 0,
+      });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+
+    const probe = await probeOrResumeUploadJob(jobId, { localMd5 });
+    assert.ok(probe.offsetBytes >= KIB_256 && probe.offsetBytes < data.length);
+    const completed = await uploadResumableChunk({
+      jobId,
+      contentRangeHeader: `bytes ${probe.offsetBytes}-${data.length - 1}/${data.length}`,
+      localMd5Header: localMd5,
+      bodyStream: bufferToStream(data.subarray(probe.offsetBytes)),
+    });
+    assert.equal(completed.completed, true);
+    assert.equal(completed.file?.hash, localMd5);
+    assert.equal(fakeDrive.getFile(completed.file!.driveFileId)?.content.equals(data), true);
+    assert.equal(sumUploadTransferLogs(acc.accountId), data.length);
+  });
+
+  it('aborts initChunkedResumableUpload during session open or folder prep without leaking reservations, path claims, or transfer_jobs rows', async () => {
+    const acc = registerAccount('init-abort', 'init-abort@example.com');
+    const sizeBytes = 2 * KIB_256;
+    const countJobs = () =>
+      (env.sqlite.prepare('SELECT COUNT(*) as cnt FROM transfer_jobs').get() as { cnt: number }).cnt;
+    const countItems = () =>
+      (env.sqlite.prepare('SELECT COUNT(*) as cnt FROM transfer_job_items').get() as { cnt: number }).cnt;
+    const countItemsForPath = (virtualPath: string) =>
+      (
+        env.sqlite
+          .prepare('SELECT COUNT(*) as cnt FROM transfer_job_items WHERE virtual_path = ?')
+          .get(virtualPath) as { cnt: number }
+      ).cnt;
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      initChunkedResumableUpload({
+        virtualPath: '/pre-aborted/init.bin',
+        sizeBytes,
+        chunkSizeBytes: KIB_256,
+        targetAccountId: acc.accountId,
+        signal: preAborted.signal,
+      }),
+      { name: 'AbortError' }
+    );
+    assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, []);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+    assert.equal(countJobs(), 0);
+
+    const sessionBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/upload/drive/v3/files',
+      queryMatch: { uploadType: 'resumable' },
+      once: true,
+    });
+    const sessionAbort = new AbortController();
+    const blockedSessionInit = initChunkedResumableUpload({
+      virtualPath: '/session-abort/init.bin',
+      sizeBytes,
+      chunkSizeBytes: KIB_256,
+      targetAccountId: acc.accountId,
+      signal: sessionAbort.signal,
+    });
+
+    let retriedDirectJobId: string | undefined;
+    try {
+      await fakeDrive.waitForBarrierHit(sessionBarrier);
+      assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, ['1:/session-abort/init.bin']);
+      assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {
+        [acc.accountId]: sizeBytes,
+      });
+
+      sessionAbort.abort();
+      await assert.rejects(blockedSessionInit, { name: 'AbortError' });
+      assert.equal(fakeDrive.getState().barriers.find((b) => b.id === sessionBarrier)?.released, false);
+      assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, []);
+      assert.deepEqual(getResumableUploadDebugSnapshot().activeUploadReservations, {});
+      assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+      assert.equal(countJobs(), 0);
+      assert.equal(countItems(), 0);
+
+      const retryPromise = initChunkedResumableUpload({
+        virtualPath: '/session-abort/init.bin',
+        sizeBytes,
+        chunkSizeBytes: KIB_256,
+        targetAccountId: acc.accountId,
+      });
+      assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, ['1:/session-abort/init.bin']);
+      fakeDrive.releaseBarrier(sessionBarrier);
+      const retried = await retryPromise;
+      assert.equal(retried.skipped, false);
+      retriedDirectJobId = retried.jobId;
+    } finally {
+      sessionAbort.abort();
+      fakeDrive.releaseBarrier(sessionBarrier);
+      if (retriedDirectJobId) {
+        await cancelUploadJob(retriedDirectJobId);
+      }
+    }
+
+    const jobsBeforeRouteAbort = countJobs();
+    const app = env.createApp({ enableHttpLogger: false });
+    const folderBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/drive/v3/files',
+      once: true,
+    });
+    const routeAbort = new AbortController();
+    const requestBody = JSON.stringify({
+      virtualPath: '/route-folder-abort/init.bin',
+      sizeBytes,
+      chunkSizeBytes: KIB_256,
+      targetAccountId: acc.accountId,
+    });
+    const blockedRouteInit = app.request('/api/transfers/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: requestBody,
+      signal: routeAbort.signal,
+    });
+
+    let retriedRouteJobId: string | undefined;
+    try {
+      await fakeDrive.waitForBarrierHit(folderBarrier);
+      assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, ['1:/route-folder-abort/init.bin']);
+      assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {
+        [acc.accountId]: sizeBytes,
+      });
+
+      routeAbort.abort();
+      await blockedRouteInit;
+      assert.equal(fakeDrive.getState().barriers.find((b) => b.id === folderBarrier)?.released, false);
+      assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, []);
+      assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+      assert.equal(countJobs(), jobsBeforeRouteAbort);
+      assert.equal(countItemsForPath('/route-folder-abort/init.bin'), 0);
+
+      const retryPromise = app.request('/api/transfers/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: requestBody,
+      });
+      fakeDrive.releaseBarrier(folderBarrier);
+      const retryRes = await retryPromise;
+      assert.equal(retryRes.status, 201);
+      const retryData = (await retryRes.json()) as { skipped: false; jobId: string };
+      assert.equal(retryData.skipped, false);
+      retriedRouteJobId = retryData.jobId;
+    } finally {
+      routeAbort.abort();
+      fakeDrive.releaseBarrier(folderBarrier);
+      if (retriedRouteJobId) {
+        await cancelUploadJob(retriedRouteJobId);
+      }
+    }
+  });
+
+  it('keeps the last confirmed offset when a queued pause follows an aborted PUT', async () => {
+    const acc = registerAccount('partial', 'partial@example.com');
+    const data = makePatternBuffer(2 * KIB_256);
+    const init = await initChunkedResumableUpload({ virtualPath: '/partial.bin', sizeBytes: data.length });
+    assert.equal(init.skipped, false);
+    const { jobId } = init;
+    const barrier = fakeDrive.addBarrier({ method: 'PUT', queryMatch: { upload_id: getJobSessionUploadId(jobId) } });
+    const abort = new AbortController();
+    const partial = data.subarray(0, 64 * 1024);
+    const chunk = uploadResumableChunk({
+      jobId, contentRangeHeader: `bytes 0-${KIB_256 - 1}/${data.length}`,
+      bodyStream: new ReadableStream({ start(controller) { controller.enqueue(partial); } }),
+      signal: abort.signal,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      const pause = pauseUploadJob(jobId);
+      abort.abort();
+      const [, paused] = await Promise.all([assert.rejects(chunk, { name: 'AbortError' }), pause]);
+      assert.equal(paused.offsetBytes, 0);
+    } finally {
+      abort.abort();
+      fakeDrive.releaseBarrier(barrier);
+    }
+    assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+    assert.equal(sumUploadTransferLogs(acc.accountId), partial.length);
+    assert.equal((await uploadDirectly(jobId, acc.accessToken, data.subarray(0, KIB_256), data.length)).status, 308);
+    const probe = await probeOrResumeUploadJob(jobId, { localMd5: md5Hex(data) });
+    assert.equal(probe.offsetBytes, KIB_256);
+    assert.equal(sumUploadTransferLogs(acc.accountId), KIB_256);
+    await cancelUploadJob(jobId);
+  });
+
   it('Finding #15a: serializes probeOrResumeUploadJob and cancelUploadJob with active chunk PUTs', async () => {
     const acc = registerAccount('acc-f15a', 'f15a@example.com');
     const payload = makePatternBuffer(2 * KIB_256, 41);
@@ -606,19 +915,41 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     await fakeDrive.waitForBarrierHit(barrierChunk0);
 
     const probePromise = probeOrResumeUploadJob(init1.jobId);
-    const cancelPromise = cancelUploadJob(init1.jobId);
     await new Promise((r) => setTimeout(r, 25));
 
     const reqsWhileBlocked = fakeDrive
       .getRequests({ pathPrefix: '/upload/drive/v3/files' })
       .filter((r) => r.query.upload_id === uploadId1);
-    assert.equal(reqsWhileBlocked.length, 1, 'probe/cancel must wait behind in-flight chunk PUT');
+    assert.equal(reqsWhileBlocked.length, 1, 'probe must wait behind in-flight chunk PUT');
 
     fakeDrive.releaseBarrier(barrierChunk0);
-    const [chunk0Res, probeRes, cancelRes] = await Promise.all([chunk0Promise, probePromise, cancelPromise]);
+    const [chunk0Res, probeRes] = await Promise.all([chunk0Promise, probePromise]);
     assert.equal(chunk0Res.offsetBytes, KIB_256);
     assert.equal(probeRes.offsetBytes, KIB_256);
-    assert.equal(cancelRes.status, 'cancelled');
+
+    const barrierChunk1 = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      queryMatch: { upload_id: uploadId1 },
+      once: true,
+    });
+    const chunk1Promise = uploadResumableChunk({
+      jobId: init1.jobId,
+      contentRangeHeader: `bytes ${KIB_256}-${payload.byteLength - 1}/${payload.byteLength}`,
+      bodyStream: bufferToStream(payload.subarray(KIB_256)),
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(barrierChunk1);
+      const [, cancelRes] = await Promise.all([
+        assert.rejects(chunk1Promise, { name: 'AbortError' }),
+        cancelUploadJob(init1.jobId),
+      ]);
+      assert.equal(cancelRes.status, 'cancelled');
+      assert.equal(fakeDrive.getState().barriers.find((b) => b.id === barrierChunk1)?.released, false);
+      assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+    } finally {
+      fakeDrive.releaseBarrier(barrierChunk1);
+    }
 
     await assert.rejects(
       uploadResumableChunk({
@@ -638,27 +969,72 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     });
     assert.equal(init2.skipped, false);
     const uploadId2 = getJobSessionUploadId(init2.jobId);
-    const barrierFinal = fakeDrive.addBarrier({
+    const barrierInFlightFinal = fakeDrive.addBarrier({
       method: 'PUT',
       pathPrefix: '/upload/drive/v3/files',
       queryMatch: { upload_id: uploadId2 },
       once: true,
     });
 
-    const finalChunkPromise = uploadResumableChunk({
+    const inFlightFinalPromise = uploadResumableChunk({
       jobId: init2.jobId,
       contentRangeHeader: `bytes 0-${KIB_256 - 1}/${KIB_256}`,
-      bodyStream: bufferToStream(payload.subarray(0, KIB_256)),
+      bodyStream: new ReadableStream({
+        start(controller) {
+          controller.enqueue(payload.subarray(0, 64 * 1024));
+        },
+      }),
     });
-    await fakeDrive.waitForBarrierHit(barrierFinal);
+    try {
+      await fakeDrive.waitForBarrierHit(barrierInFlightFinal);
+      const [, pausedBeforeCommit] = await Promise.all([
+        assert.rejects(inFlightFinalPromise, { name: 'AbortError' }),
+        pauseUploadJob(init2.jobId),
+      ]);
+      assert.deepEqual(pausedBeforeCommit, {
+        jobId: init2.jobId,
+        status: 'paused',
+        offsetBytes: 0,
+        totalBytes: KIB_256,
+        pauseReason: 'USER_PAUSED',
+      });
+    } finally {
+      fakeDrive.releaseBarrier(barrierInFlightFinal);
+    }
 
+    assert.equal(
+      (await uploadDirectly(init2.jobId, acc.accessToken, payload.subarray(0, KIB_256), KIB_256)).status,
+      200
+    );
+    const barrierFinalCommit = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      queryMatch: { upload_id: uploadId2 },
+      once: true,
+    });
+    const finalCommitPromise = probeOrResumeUploadJob(init2.jobId, {
+      localMd5: md5Hex(payload.subarray(0, KIB_256)),
+    });
+    await fakeDrive.waitForBarrierHit(barrierFinalCommit);
+
+    const racingPausePromise = pauseUploadJob(init2.jobId);
     const racingCancelPromise = cancelUploadJob(init2.jobId);
     await new Promise((r) => setTimeout(r, 25));
-    fakeDrive.releaseBarrier(barrierFinal);
+    fakeDrive.releaseBarrier(barrierFinalCommit);
 
-    const [finalRes, lateCancel] = await Promise.all([finalChunkPromise, racingCancelPromise]);
+    const [finalRes, latePause, lateCancel] = await Promise.all([
+      finalCommitPromise,
+      racingPausePromise,
+      racingCancelPromise,
+    ]);
+    assert.deepEqual(latePause, {
+      jobId: init2.jobId, status: 'completed', offsetBytes: KIB_256, totalBytes: KIB_256, pauseReason: null,
+    });
+    assert.ok(finalRes.file);
+    assert.ok(fakeDrive.getFile(finalRes.file.driveFileId));
+    assert.equal(fakeDrive.getRequests({ method: 'DELETE' }).some((req) => req.query.upload_id === uploadId2), false);
     assert.equal(lateCancel.status, 'completed');
-    assert.equal(finalRes.completed, true);
+    assert.equal(finalRes.status, 'completed');
 
     const job2Row = env.sqlite
       .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
@@ -701,6 +1077,7 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       contentRangeHeader: `bytes 0-${KIB_256 - 1}/${payload.byteLength}`,
       bodyStream: bufferToStream(payload.subarray(0, KIB_256)),
     }), UploadJobStateError);
+    assert.equal((await pauseUploadJob(initExpire.jobId)).pauseReason, 'SESSION_EXPIRED');
     const restarted = await probeOrResumeUploadJob(initExpire.jobId);
     assert.equal(restarted.sessionRestarted, true);
     assert.equal(restarted.offsetBytes, 0);
@@ -811,6 +1188,60 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       body: new Uint8Array(payload),
     });
   }
+
+  it('checks the whole-file MD5 on the final PUT and on a completed Drive probe after pausing', async () => {
+    const acc = registerAccount('md5', 'md5@example.com');
+    const app = env.createApp({ enableHttpLogger: false });
+    const data = makePatternBuffer(2 * KIB_256);
+    const digest = md5Hex(data);
+    for (const finish of ['probe', 'chunk']) {
+      for (const localMd5 of [digest, '0'.repeat(32)]) {
+        const init = await initChunkedResumableUpload({
+          virtualPath: `/${finish}-${localMd5}.bin`, sizeBytes: data.length, mtimeMs: 42,
+        });
+        assert.equal(init.skipped, false);
+        const { jobId } = init;
+        const base = `/api/transfers/${jobId}`;
+        const direct = await uploadDirectly(
+          jobId, acc.accessToken, finish === 'probe' ? data : data.subarray(0, KIB_256), data.length
+        );
+        assert.equal(direct.status, finish === 'probe' ? 200 : 308);
+        await pauseUploadJob(jobId);
+        const query = `sizeBytes=${data.length}&mtimeMs=42&localMd5=${localMd5}`;
+        let result = await app.request(`${base}/probe?${query}`);
+        if (finish === 'chunk') {
+          assert.equal(result.status, 200);
+          const probe = await result.json() as { offsetBytes: number };
+          assert.equal(probe.offsetBytes, KIB_256);
+          result = await app.request(`${base}/chunk`, {
+            method: 'PUT', body: data.subarray(probe.offsetBytes),
+            headers: {
+              'Content-Range': `bytes ${probe.offsetBytes}-${data.length - 1}/${data.length}`,
+              'X-Tsubasa-Local-Md5': localMd5,
+            },
+          });
+        }
+        const job = env.sqlite.prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?').get(jobId);
+        if (localMd5 === digest) {
+          assert.equal(result.status, 200);
+          assert.deepEqual(job, { status: 'completed', pause_reason: null });
+          const completed = await result.json() as { file: { hash: string; driveFileId: string } };
+          assert.equal(completed.file.hash, digest);
+          assert.equal(fakeDrive.getFile(completed.file.driveFileId)?.content.equals(data), true);
+        } else {
+          assert.equal(result.status, 502);
+          assert.equal((await result.json() as { code: string }).code, 'CHECKSUM_MISMATCH');
+          assert.deepEqual(job, { status: 'failed', pause_reason: null });
+          assert.equal(getRemoteNonFolderFiles().some((file) => file.name === init.virtualPath.slice(1)), false);
+          const pause = await app.request(`/api/jobs/${jobId}/pause`, { method: 'POST' });
+          assert.equal(pause.status, 409);
+          assert.deepEqual(await pause.json(), {
+            error: `Upload job '${jobId}' is failed and cannot be paused`, code: 'JOB_NOT_ACTIVE',
+          });
+        }
+      }
+    }
+  });
 
   it('adopts the synced identity and preserves edits, quota and transfer totals on probe retry', async () => {
     const acc = registerAccount('synced', 'synced@example.com');

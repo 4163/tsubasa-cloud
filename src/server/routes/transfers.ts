@@ -169,6 +169,7 @@ const router = new Hono()
             : typeof body.hash === 'string'
               ? body.hash
               : undefined,
+        signal: c.req.raw.signal,
       });
 
       return c.json(result, result.skipped ? 200 : 201);
