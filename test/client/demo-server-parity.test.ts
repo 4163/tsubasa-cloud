@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { createDemoFetch, resetDemoState, runDemoUpload } from '../../src/client/demo/index.js';
 import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers/index.js';
 import { loadDemoState, runStoreMutation } from '../../src/client/demo/db.js';
@@ -37,39 +38,129 @@ function collectClientSourceFiles(dir: string): string[] {
 }
 
 interface DiscoveredRoute {
-  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   pattern: string;
+}
+
+function extractClientSourceRoutes(content: string, filePath: string): DiscoveredRoute[] {
+  const discovered = new Map<string, DiscoveredRoute>();
+  const rpcRegex =
+    /client\.api((?:\.[A-Za-z0-9_$]+|\['[^']+'\]|\["[^"]+"\])+)\.\$(get|post|put|patch|delete|path)\b/g;
+  const source = ts.createSourceFile(filePath, content, ts.ScriptTarget.Latest, true);
+  const consumedUrls = new Set<ts.Node>();
+
+  function addRoute(method: string, pattern: string): void {
+    assert.ok(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method), `${filePath}: unsupported HTTP method ${method}`);
+    discovered.set(`${method} ${pattern}`, { method: method as DiscoveredRoute['method'], pattern });
+  }
+
+  function rpcPattern(chain: string): string {
+    const segments = Array.from(chain.matchAll(/\.([A-Za-z0-9_$]+)|\[['"]([^'"]+)['"]\]/g), (match) => match[1] ?? match[2]);
+    return `/api/${segments.join('/')}`;
+  }
+
+  function resolveUrl(expression: ts.Expression): string | undefined {
+    if (ts.isStringLiteralLike(expression) || ts.isTemplateExpression(expression)) {
+      const raw = ts.isTemplateExpression(expression)
+        ? expression.head.text + expression.templateSpans.map((span) => `:param${span.literal.text}`).join('')
+        : expression.text;
+      if (!raw.startsWith('/api/')) return undefined;
+      consumedUrls.add(expression);
+      return raw.split('?')[0];
+    }
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return resolveUrl(expression.left);
+    }
+    if (ts.isIdentifier(expression)) {
+      for (let scope: ts.Node | undefined = expression.parent; scope; scope = scope.parent) {
+        if (!ts.isBlock(scope) && !ts.isSourceFile(scope)) continue;
+        for (const statement of scope.statements) {
+          if (!ts.isVariableStatement(statement)) continue;
+          const declaration = statement.declarationList.declarations.find((candidate) =>
+            ts.isIdentifier(candidate.name) && candidate.name.text === expression.text
+          );
+          if (declaration?.initializer) return resolveUrl(declaration.initializer);
+        }
+      }
+      return undefined;
+    }
+    if (ts.isCallExpression(expression)) {
+      const match = Array.from(expression.getText(source).matchAll(rpcRegex))[0];
+      if (match?.[2] === 'path') {
+        consumedUrls.add(expression);
+        return rpcPattern(match[1]);
+      }
+    }
+    return undefined;
+  }
+
+  function visit(node: ts.Node): void {
+    if (ts.isCallExpression(node)) {
+      const callee = node.expression.getText(source);
+      const isFetch = callee === 'fetch';
+      const isXhr = ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'open' && callee !== 'window.open';
+      const isBeacon = callee === 'navigator.sendBeacon';
+      const isNavigation = callee === 'triggerNativeDownload' || callee === 'window.open';
+      const url = node.arguments[isXhr ? 1 : 0];
+      if ((isFetch || isXhr || isBeacon || isNavigation) && url) {
+        const pattern = resolveUrl(url);
+        if (pattern) {
+          let method = isBeacon ? 'POST' : 'GET';
+          if (isFetch && node.arguments[1]) {
+            const options = node.arguments[1];
+            assert.ok(ts.isObjectLiteralExpression(options), `${filePath}: unresolved fetch options`);
+            assert.ok(options.properties.every((property) => !ts.isSpreadAssignment(property) && !ts.isComputedPropertyName(property.name)), `${filePath}: unresolved fetch options`);
+            const property = options.properties.find((candidate) =>
+              candidate.name && (ts.isIdentifier(candidate.name) || ts.isStringLiteralLike(candidate.name)) && candidate.name.text === 'method'
+            );
+            if (property) {
+              assert.ok(ts.isPropertyAssignment(property) && ts.isStringLiteralLike(property.initializer), `${filePath}: unresolved fetch method`);
+              method = property.initializer.text.toUpperCase();
+            }
+          }
+          if (isXhr) {
+            const verb = node.arguments[0];
+            assert.ok(verb && ts.isStringLiteralLike(verb), `${filePath}: unresolved XHR method`);
+            method = verb.text.toUpperCase();
+          }
+          addRoute(method, pattern);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(source);
+  for (const match of content.matchAll(rpcRegex)) {
+    if (match[2] !== 'path') addRoute(match[2].toUpperCase(), rpcPattern(match[1]));
+  }
+
+  function assertConsumedUrls(node: ts.Node): void {
+    if (ts.isPropertyAccessExpression(node) && node.name.text === '$path' && /^client\.api(?:\.|\[)/.test(node.getText(source))) {
+      assert.ok(ts.isCallExpression(node.parent) && consumedUrls.has(node.parent), `${filePath}: unresolved RPC path ${node.getText(source)}`);
+    }
+    const raw = ts.isTemplateExpression(node) ? node.head.text : ts.isStringLiteralLike(node) ? node.text : undefined;
+    if (raw?.startsWith('/api/')) {
+      assert.ok(consumedUrls.has(node), `${filePath}: unresolved API URL ${node.getText(source)}`);
+    }
+    if (ts.isTemplateExpression(node)) {
+      for (const span of node.templateSpans) assertConsumedUrls(span.expression);
+      return;
+    }
+    ts.forEachChild(node, assertConsumedUrls);
+  }
+
+  assertConsumedUrls(source);
+  return Array.from(discovered.values());
 }
 
 function extractClientApiRoutes(clientRoot: string): DiscoveredRoute[] {
   const discovered = new Map<string, DiscoveredRoute>();
-  const rpcRegex =
-    /client\.api((?:\.[A-Za-z0-9_$]+|\['[^']+'\]|\["[^"]+"\])+)\.\$(get|post|patch|delete|path)\b/g;
-  const rawUrlRegex = /['"`](\/api\/[^'"`?\s]+)(?:\?[^'"`]*)?['"`]/g;
-
   for (const filePath of collectClientSourceFiles(clientRoot)) {
-    const content = fs.readFileSync(filePath, 'utf8');
-
-    for (const match of content.matchAll(rpcRegex)) {
-      const chain = match[1];
-      const verb = match[2];
-      const segments: string[] = [];
-      for (const segMatch of chain.matchAll(/\.([A-Za-z0-9_$]+)|\[['"]([^'"]+)['"]\]/g)) {
-        segments.push(segMatch[1] ?? segMatch[2]);
-      }
-      const pattern = `/api/${segments.join('/')}`;
-      const method: DiscoveredRoute['method'] =
-        verb === 'path' ? 'POST' : (verb.toUpperCase() as DiscoveredRoute['method']);
-      discovered.set(`${method} ${pattern}`, { method, pattern });
-    }
-
-    for (const match of content.matchAll(rawUrlRegex)) {
-      const raw = match[1].replace(/\$\{[^}]+\}/g, ':param');
-      const method: DiscoveredRoute['method'] = raw.includes('/upload') ? 'POST' : 'GET';
-      discovered.set(`${method} ${raw}`, { method, pattern: raw });
+    for (const route of extractClientSourceRoutes(fs.readFileSync(filePath, 'utf8'), filePath)) {
+      discovered.set(`${route.method} ${route.pattern}`, route);
     }
   }
-
   return Array.from(discovered.values()).sort((a, b) =>
     `${a.method} ${a.pattern}`.localeCompare(`${b.method} ${b.pattern}`)
   );
@@ -81,6 +172,73 @@ const DEMO_INTERCEPTED_BINARY_ROUTES = new Set([
   'POST /api/items/download',
   'GET /api/items/download/:param',
 ]);
+
+const DEMO_SIMULATED_UPLOAD_ROUTES = new Set([
+  'POST /api/transfers/upload',
+  'GET /api/transfers/:param/probe',
+  'PUT /api/transfers/:param/chunk',
+  'POST /api/jobs/:param/pause',
+  'POST /api/jobs/:param/cancel',
+]);
+
+describe('client route discovery', () => {
+  it('reads fetch, XHR, RPC and navigation methods from their callers', () => {
+    const routes = extractClientSourceRoutes([
+      "fetch(`/api/jobs/${id}/pause`, { method: 'POST' });",
+      "fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });",
+      "fetch(`/api/transfers/${id}/probe?sizeBytes=${size}`, { method: 'GET' });",
+      "fetch('/api/transfers/upload', { 'method': 'POST' });",
+      'function chunk() {',
+      '  const url = `/api/transfers/${id}/chunk`;',
+      "  xhr.open('PUT', url, true);",
+      '}',
+      'function small() {',
+      '  const url = `/api/files/upload?sizeBytes=${size}` + `&poolId=${pool}`;',
+      "  xhr.open('POST', url, true);",
+      '}',
+      'function release() {',
+      '  const url = client.api.instance.release.$path();',
+      '  navigator.sendBeacon(url, payload);',
+      "  fetch(url, { method: 'DELETE' });",
+      '}',
+      "client.api.files[':id'].$put();",
+      'const download = `/api/files/${id}/download`;',
+      'triggerNativeDownload(download);',
+      "fetch('/api/health');",
+    ].join('\n'), 'routes.ts');
+    assert.deepEqual(routes.map((route) => `${route.method} ${route.pattern}`).sort(), [
+      'DELETE /api/instance/release',
+      'GET /api/files/:param/download',
+      'GET /api/health',
+      'GET /api/transfers/:param/probe',
+      'POST /api/files/upload',
+      'POST /api/instance/release',
+      'POST /api/jobs/:param/cancel',
+      'POST /api/jobs/:param/pause',
+      'POST /api/transfers/upload',
+      'PUT /api/files/:id',
+      'PUT /api/transfers/:param/chunk',
+    ]);
+  });
+
+  it('rejects unresolved API literals and request methods', () => {
+    for (const content of [
+      "fetch('/api/jobs/pause', { method });",
+      "fetch('/api/jobs/pause', options);",
+      "fetch('/api/jobs/pause', { method: 'OPTIONS' });",
+      "const unused = '/api/jobs/pause';",
+      "fetch('/api/jobs/pause'); const unused = '/api/jobs/pause';",
+      'const unused = `/api/jobs/${id}/pause`;',
+      "fetch('/api/jobs/pause', { ...options });",
+      "fetch('/api/jobs/pause', { ['method']: 'POST' });",
+      "xhr.open(method, '/api/transfers/chunk');",
+      'const unused = client.api.instance.release.$path();',
+      "const unused = client.api['instance'].release.$path();",
+    ]) {
+      assert.throws(() => extractClientSourceRoutes(content, 'invalid.ts'), /unresolved|unsupported/);
+    }
+  });
+});
 
 function assertKeySuperset(
   actual: Record<string, unknown>,
@@ -459,12 +617,14 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     },
   ];
 
-  it('requires an explicit paired fixture or binary exception for every discovered client route', () => {
+  it('requires an explicit paired fixture or demo transfer exception for every discovered client route', () => {
     const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
     const routes = extractClientApiRoutes(path.join(repoRoot, 'src', 'client'));
     assert.ok(routes.length >= 35);
-    const covered = new Set([...pairedScenarioRoutes, ...routeFixtures.map((fixture) => fixture.route), 'POST /api/sync/rebalance/batch/stream', ...DEMO_INTERCEPTED_BINARY_ROUTES]);
-    assert.deepEqual(routes.map((route) => `${route.method} ${route.pattern}`).filter((route) => !covered.has(route)), []);
+    const discovered = new Set(routes.map((route) => `${route.method} ${route.pattern}`));
+    for (const route of DEMO_SIMULATED_UPLOAD_ROUTES) assert.ok(discovered.has(route), `Stale demo upload exception: ${route}`);
+    const covered = new Set([...pairedScenarioRoutes, ...routeFixtures.map((fixture) => fixture.route), 'POST /api/sync/rebalance/batch/stream', ...DEMO_INTERCEPTED_BINARY_ROUTES, ...DEMO_SIMULATED_UPLOAD_ROUTES]);
+    assert.deepEqual(Array.from(discovered).filter((route) => !covered.has(route)), []);
     assert.equal(new Set(routeFixtures.map((fixture) => fixture.route)).size, routeFixtures.length);
     for (const fixture of routeFixtures) assert.equal(pairedScenarioRoutes.has(fixture.route), false, fixture.route);
   });

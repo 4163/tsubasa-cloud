@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
 import { runCapture, DEFAULT_SURFACES } from '../../scripts/capture-frontend-audit.mjs';
+import { SMALL_UPLOAD_FAST_PATH_BYTES } from '../../src/shared/storageLimits.js';
 import {
   applyTheme,
   assertGeometryParity,
@@ -757,9 +758,15 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(newFolderBtn).toBeFocused();
 
       const fileInput = page.locator('input[type="file"]:not([webkitdirectory]):not([accept*=".json"])');
+      const apiRequests: string[] = [];
+      page.on('request', (request) => {
+        const { pathname } = new URL(request.url());
+        if (pathname.startsWith('/api/')) apiRequests.push(`${request.method()} ${pathname}`);
+      });
+      const largePayload = Buffer.alloc(SMALL_UPLOAD_FAST_PATH_BYTES + 1, 65);
       const payload = Buffer.alloc(2 * 1024 * 1024, 65);
       await fileInput.setInputFiles([
-        { name: 'bg-upload-1.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'bg-upload-1.bin', mimeType: 'application/octet-stream', buffer: largePayload },
         { name: 'bg-upload-2.bin', mimeType: 'application/octet-stream', buffer: payload },
         { name: 'bg-upload-3.bin', mimeType: 'application/octet-stream', buffer: payload },
         { name: 'bg-upload-4.bin', mimeType: 'application/octet-stream', buffer: payload },
@@ -812,6 +819,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(uploadPill).toBeHidden({ timeout: 15_000 });
       await expect(activityBar).toBeHidden({ timeout: 15_000 });
       await expect(
+        page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'bg-upload-1.bin' })
+      ).toHaveCount(1);
+      await expect(
         page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'bg-upload-6.bin' })
       ).toHaveCount(1);
       await expect(
@@ -819,7 +829,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       ).toHaveCount(1);
 
       await fileInput.setInputFiles([
-        { name: 'cancel-check-1.bin', mimeType: 'application/octet-stream', buffer: payload },
+        { name: 'cancel-check-1.bin', mimeType: 'application/octet-stream', buffer: largePayload },
         { name: 'cancel-check-2.bin', mimeType: 'application/octet-stream', buffer: payload },
         { name: 'cancel-check-3.bin', mimeType: 'application/octet-stream', buffer: payload },
         { name: 'cancel-check-4.bin', mimeType: 'application/octet-stream', buffer: payload },
@@ -853,6 +863,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
       await uploadPill.getByRole('button', { name: 'Dismiss upload' }).click();
       await expect(activityBar).toBeHidden();
+      expect(apiRequests).toEqual([]);
     });
   });
 
