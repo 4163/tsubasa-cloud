@@ -350,7 +350,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     }
   });
 
-  test('policy toggles reach new and open home frames while standalone demos keep their choice', async ({ page, context }) => {
+  test('visiting Home forwards the Data Policy theme to existing and new demo tabs', async ({ page, context }) => {
     const origin = requirePreviewOrigin();
     const demo = await context.newPage();
     const policy = await context.newPage();
@@ -361,25 +361,40 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
       await page.goto(`${origin}/data-policy`);
       await page.getByRole('button', { name: 'Switch to dark theme' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-      await page.goto(origin);
+      await demo.reload();
+      await expect(demo.getByRole('button', { name: 'Light mode' })).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await page.getByRole('link', { name: 'Home', exact: true }).click();
       const frame = await waitForEmbeddedDemoReady(page, guards[0]);
       const shell = frame.locator('#root > [data-theme]');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
       await expect(shell).toHaveAttribute('data-theme', 'dark');
-      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'light');
+      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'dark');
+      const [popup] = await Promise.all([
+        context.waitForEvent('page'),
+        frame.getByRole('link', { name: 'Open full demo in new tab' }).click(),
+      ]);
+      guards.push(attachPageErrorGuards(popup));
+      await expect(popup.getByRole('button', { name: 'Dark mode' })).toHaveAttribute('aria-pressed', 'true');
 
       await policy.goto(`${origin}/data-policy`);
-      for (const theme of ['light', 'dark']) {
+      for (const [theme, previous] of [['light', 'dark'], ['dark', 'light']]) {
         await policy.getByRole('button', { name: `Switch to ${theme} theme` }).click();
         await expect(shell).toHaveAttribute('data-theme', theme);
         await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+        await expect(demo.locator('html')).toHaveAttribute('data-theme', previous);
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+        await expect(demo.locator('html')).toHaveAttribute('data-theme', theme);
       }
-      await demo.reload();
-      await expect(demo.getByRole('button', { name: 'Light mode' })).toHaveAttribute('aria-pressed', 'true');
-      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'light');
       await page.getByRole('button', { name: 'Switch to light theme' }).click();
       await expect(shell).toHaveAttribute('data-theme', 'light');
+      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'light');
       await page.getByRole('button', { name: 'Switch to dark theme' }).click();
       await expect(demo.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await popup.getByRole('button', { name: 'Light mode' }).click();
+      await expect(shell).toHaveAttribute('data-theme', 'light');
+      await expect(policy.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
       for (const guard of guards) guard.assertNoErrors();
     } finally {
       for (const guard of guards) guard.dispose();
