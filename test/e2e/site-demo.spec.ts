@@ -162,6 +162,38 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     expect(builtParity.fileCount).toBeGreaterThan(0);
   });
 
+  for (const [theme, background] of [
+    ['light', 'rgb(247, 250, 245)'],
+    ['dark', 'rgb(18, 33, 29)'],
+  ] as const) {
+    test(`paints the ${theme} demo surface before the iframe responds`, async ({ page }) => {
+      const guard = attachPageErrorGuards(page);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      try {
+        await page.addInitScript(({ siteKey, demoKey, theme }) => {
+          if (window.self !== window.top) return;
+          localStorage.setItem(siteKey, theme === 'light' ? 'dark' : 'light');
+          localStorage.setItem(demoKey, theme);
+        }, { siteKey: SITE_THEME_STORAGE_KEY, demoKey: DEMO_THEME_STORAGE_KEY, theme });
+        await page.route('**/demo/index.html', async (route) => {
+          await pending;
+          await route.continue();
+        });
+        await guard.race(page.goto(`${requirePreviewOrigin()}/`, { waitUntil: 'domcontentloaded' }));
+        for (const selector of ['[data-demo-window]', DEMO_IFRAME_SELECTOR, '[data-demo-cover]']) {
+          await guard.race(expect(page.locator(selector)).toHaveCSS('background-color', background));
+        }
+        release();
+        await waitForEmbeddedDemoReady(page, guard);
+        guard.assertNoErrors();
+      } finally {
+        release();
+        guard.dispose();
+      }
+    });
+  }
+
   test('unmounts [data-demo-cover] via same-origin tsubasa:demo-ready before 250ms fallback and renders live demo workspace', async ({
     browser,
   }) => {
