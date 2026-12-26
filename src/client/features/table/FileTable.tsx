@@ -1,10 +1,11 @@
-import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography } from '../../tokens.stylex.js';
 import { IconUpload } from '../../primitives/Icons.js';
 import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
 import { useCopiedFeedback } from '../../hooks/useCopiedFeedback.js';
+import { useUploadHoverScroll } from '../../hooks/useUploadHoverScroll.js';
 import {
   getParentDir,
   normalizeVirtualPath,
@@ -99,6 +100,7 @@ interface FileTableProps {
   onShareItem?: (item: { kind: 'file' | 'folder'; id: string; name: string; virtualPath: string }) => void;
   isSharePoolActive?: boolean;
   isLoading?: boolean;
+  uploadContextKey?: number | null;
   shareLinksByBatch?: Record<string, Array<{ webViewLink: string; accountId: string }>>;
   onCopyShareLinks?: (batchFolderName: string) => Promise<boolean> | void;
 }
@@ -113,8 +115,21 @@ type UploadDragTarget = 'gutter' | 'zone' | null;
 
 function getUploadDragTarget(target: EventTarget | null): UploadDragTarget {
   if (!(target instanceof Element)) return null;
-  if (target.matches('[data-marquee-gutter], [data-file-table-track]')) return 'gutter';
+  if (
+    target.matches('[data-marquee-gutter], [data-file-table-track]') ||
+    target.closest('[data-file-row="true"]')
+  ) {
+    return 'gutter';
+  }
   return target.closest('[data-upload-drop-zone]') ? 'zone' : null;
+}
+
+function isTableRowGap(target: EventTarget | null): boolean {
+  return target instanceof Element && target.matches('[data-file-table-track] > [role="row"]');
+}
+
+function isUploadScrollTarget(target: EventTarget | null): boolean {
+  return getUploadDragTarget(target) === 'gutter';
 }
 
 const styles = stylex.create({
@@ -251,6 +266,13 @@ const styles = stylex.create({
     userSelect: 'none',
     padding: spacing.space6,
   },
+  dropBoxInList: {
+    position: 'absolute',
+    inset: spacing.space2,
+    minHeight: 0,
+    width: 'auto',
+    padding: spacing.space2,
+  },
   dropTitle: {
     fontFamily: typography.fontFamilyBrand,
     fontSize: typography.fontSizeTitle,
@@ -318,13 +340,13 @@ export function FileTable({
   onShareItem,
   isSharePoolActive = false,
   isLoading = false,
+  uploadContextKey = 0,
   shareLinksByBatch,
   onCopyShareLinks,
 }: FileTableProps) {
   const parentRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
-  const [uploadDragTarget, setUploadDragTarget] = useState<UploadDragTarget>(null);
-  const isDropZoneActive = uploadDragTarget !== null;
+  const [isDropZoneActive, setDropZoneActive] = useState(false);
   const [dragOverRowId, setDragOverRowId] = useState<string | null>(null);
   const { copiedKey: copiedBatchId, markCopied: markCopiedBatch } = useCopiedFeedback<string>();
   const lastSelectedIdRef = useRef<string | null>(null);
@@ -409,6 +431,16 @@ export function FileTable({
   };
 
   const cleanPath = normalizeVirtualPath(currentPath);
+  const { updateHover, cancelHover, resetHover } = useUploadHoverScroll({
+    viewportRef: parentRef,
+    enabled: !isTrashView && !isSharePoolActive && uploadContextKey !== null,
+    contextKey: `${uploadContextKey}:${cleanPath}`,
+    isEligibleTarget: isUploadScrollTarget,
+  });
+
+  useEffect(() => {
+    setDropZoneActive(false);
+  }, [uploadContextKey, cleanPath, isTrashView, isSharePoolActive]);
 
   const processDropTarget = useCallback(
     async (e: React.DragEvent, targetVirtualPath: string) => {
@@ -417,7 +449,8 @@ export function FileTable({
       e.stopPropagation();
       markDropHandled(e);
       setActiveInternalDragPayload(null);
-      setUploadDragTarget(null);
+      setDropZoneActive(false);
+      resetHover();
       setDragOverRowId(null);
 
       if (!e.dataTransfer) return;
@@ -446,7 +479,7 @@ export function FileTable({
         }
       }
     },
-    [isTrashView, isSharePoolActive, onMoveItems, onCopyItems, onStageDroppedUpload, onDropFiles]
+    [isTrashView, isSharePoolActive, onMoveItems, onCopyItems, onStageDroppedUpload, onDropFiles, resetHover]
   );
 
   const handleDrop = useCallback(
@@ -457,22 +490,19 @@ export function FileTable({
   const handleUploadDrag = (e: React.DragEvent<HTMLDivElement>) => {
     if (isTrashView || isSharePoolActive || !isExternalFileDrag(e)) return;
     const target = getUploadDragTarget(e.target);
-    if (target !== uploadDragTarget) setUploadDragTarget(target);
+    if (!target && isTableRowGap(e.target)) {
+      cancelHover();
+      return;
+    }
+    setDropZoneActive(target !== null);
+    if (target === 'gutter') updateHover(e.clientX, e.clientY);
+    else if (target === 'zone') cancelHover();
+    else resetHover();
     if (!target) return;
     e.preventDefault();
     e.stopPropagation();
     e.dataTransfer.dropEffect = 'copy';
   };
-
-  useLayoutEffect(() => {
-    if (uploadDragTarget !== 'gutter') return;
-    const viewport = parentRef.current;
-    if (!viewport || viewport.scrollHeight <= viewport.clientHeight) return;
-    viewport.scrollTo({
-      top: viewport.scrollHeight,
-      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
-    });
-  }, [uploadDragTarget]);
 
   const handleRowDrop = useCallback(
     (e: React.DragEvent, targetVirtualPath: string) => processDropTarget(e, targetVirtualPath),
@@ -664,19 +694,22 @@ export function FileTable({
   useEffect(() => {
     const handleGlobalDragEnd = () => {
       setActiveInternalDragPayload(null);
-      setUploadDragTarget(null);
+      setDropZoneActive(false);
+      resetHover();
       setDragOverRowId(null);
       hideMarqueeBox();
     };
 
     const handleGlobalDragLeave = (e: DragEvent) => {
-      if (
-        !e.relatedTarget ||
-        e.clientY <= 0 ||
-        e.clientX <= 0 ||
-        e.clientX >= window.innerWidth ||
-        e.clientY >= window.innerHeight
-      ) {
+      if (!e.relatedTarget) {
+        handleGlobalDragEnd();
+      }
+    };
+
+    const handleGlobalDragEnter = (e: DragEvent) => {
+      if (!isExternalFileDrag(e)) return;
+      const grid = parentRef.current?.parentElement;
+      if (grid && e.target instanceof Node && !grid.contains(e.target)) {
         handleGlobalDragEnd();
       }
     };
@@ -685,16 +718,20 @@ export function FileTable({
       hideMarqueeBox();
     };
 
+    window.addEventListener('dragenter', handleGlobalDragEnter, true);
     window.addEventListener('dragleave', handleGlobalDragLeave);
     window.addEventListener('dragend', handleGlobalDragEnd);
+    window.addEventListener('drop', handleGlobalDragEnd);
     window.addEventListener('mouseup', handleGlobalMouseUp);
 
     return () => {
+      window.removeEventListener('dragenter', handleGlobalDragEnter, true);
       window.removeEventListener('dragleave', handleGlobalDragLeave);
       window.removeEventListener('dragend', handleGlobalDragEnd);
+      window.removeEventListener('drop', handleGlobalDragEnd);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
     };
-  }, [hideMarqueeBox]);
+  }, [hideMarqueeBox, resetHover]);
 
   useEffect(() => {
     anchorIndexRef.current = -1;
@@ -894,7 +931,16 @@ export function FileTable({
       onDragEnterCapture={handleUploadDrag}
       onDragOverCapture={handleUploadDrag}
       onDragLeave={(e) => {
-        if (isDropZoneActive && !getUploadDragTarget(e.relatedTarget)) setUploadDragTarget(null);
+        if (
+          isDropZoneActive &&
+          !getUploadDragTarget(e.relatedTarget) &&
+          !isTableRowGap(e.relatedTarget)
+        ) {
+          setDropZoneActive(false);
+          resetHover();
+        } else if (getUploadDragTarget(e.relatedTarget) !== 'gutter') {
+          cancelHover();
+        }
       }}
       onDrop={(e) => {
         if (isExternalFileDrag(e) && getUploadDragTarget(e.target) === 'gutter') handleDrop(e);
@@ -1160,7 +1206,7 @@ export function FileTable({
               onDrop={handleDrop}
             >
               {isDropZoneActive && !isTrashView && !isSharePoolActive && (
-                <div {...stylex.props(styles.dropBox)}>
+                <div {...stylex.props(styles.dropBox, styles.dropBoxInList)}>
                   <IconUpload size={32} color={colors.accentGold} strokeWidth={2.5} />
                   <h3 {...stylex.props(styles.dropTitle)}>Drop files to upload</h3>
                   <p {...stylex.props(styles.dropSubtitle)}>

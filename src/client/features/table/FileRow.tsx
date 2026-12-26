@@ -145,6 +145,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
       />
       <div
         data-row="true"
+        data-file-row="true"
         draggable={!isTrashView && !isTransferring}
         onDragStart={(e) =>
           onRowDragStart(e, {

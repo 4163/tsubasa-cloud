@@ -1427,6 +1427,7 @@ export function App() {
             >
               <FileTable
                 files={displayedFiles}
+                uploadContextKey={currentNav === 'files' ? activePoolId : null}
                 folders={displayedFolders}
                 isLoading={isTableLoading && currentNav === 'files'}
                 currentPath={currentPath}

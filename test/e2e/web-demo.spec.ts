@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import { expect, test, type Browser, type Page } from '@playwright/test';
+import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
 import { runCapture, DEFAULT_SURFACES } from '../../scripts/capture-frontend-audit.mjs';
 import {
   applyTheme,
@@ -49,6 +49,22 @@ async function switchDemoPool(page: Page, poolId: string, guard: PageErrorGuard)
   const poolSelect = page.locator('select[aria-label="Select active storage pool"]');
   await poolSelect.selectOption(poolId);
   await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+}
+
+async function dragPoint(target: Locator): Promise<{ x: number; y: number }> {
+  return target.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+}
+
+async function rowBorderPoint(row: Locator): Promise<{ x: number; y: number }> {
+  return row.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const position = { x: rect.left + rect.width / 2, y: Math.ceil(rect.bottom) - 1 };
+    if (document.elementFromPoint(position.x, position.y) !== element) throw new Error('Missing row gap');
+    return position;
+  });
 }
 
 async function createIsolatedContext(
@@ -450,6 +466,225 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(uploadDrawer).toContainText('dropped-e2e.txt');
       await uploadDrawer.getByRole('button', { name: 'Cancel' }).click();
       await expect(uploadDrawer).toBeHidden();
+    });
+  });
+
+  for (const targetKind of ['file label', 'folder body'] as const) {
+    test(`external drop on ${targetKind} preserves upload feedback and destination`, async ({ page }) => {
+      await page.setViewportSize({ width: 1366, height: 400 });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await withGuardedDemoPage(page, async (guard) => {
+        const rows = page.locator('[data-file-table-viewport="true"] [role="row"]');
+        if (targetKind === 'file label') {
+          await rows.filter({ hasText: 'Documents' }).dblclick();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        }
+
+        const name = targetKind === 'file label' ? 'Apartment-Lease-2026.pdf' : 'Documents';
+        const target = rows.filter({ hasText: name }).getByText(name, { exact: true });
+        const viewport = page.locator('[data-file-table-viewport="true"]');
+        await expect.poll(() => viewport.evaluate((element) => element.scrollHeight - element.clientHeight))
+          .toBeGreaterThan(0);
+
+        const dataTransfer = await page.evaluateHandle(() => {
+          const transfer = new DataTransfer();
+          transfer.items.add(new File(['row drop bytes'], 'row-drop-e2e.txt', { type: 'text/plain' }));
+          return transfer;
+        });
+
+        try {
+          await target.dispatchEvent('dragenter', { dataTransfer });
+          await target.dispatchEvent('dragover', { dataTransfer });
+
+          const prompt = page.getByRole('heading', { name: 'Drop files to upload', exact: true });
+          if (targetKind === 'folder body') {
+            await expect(prompt).toHaveCount(0);
+            expect(await viewport.evaluate((element) => element.scrollTop)).toBe(0);
+          } else {
+            await expect(prompt).toBeVisible();
+            expect(await viewport.evaluate((element) => element.scrollTop)).toBe(0);
+          }
+
+          await target.dispatchEvent('drop', { dataTransfer });
+          const drawer = page.locator('dialog[aria-label="Upload files"][open]');
+          await expect(drawer).toBeVisible();
+          await expect(drawer).toContainText('row-drop-e2e.txt');
+          await expect(drawer.getByText('/Documents', { exact: true })).toBeVisible();
+          await drawer.getByRole('button', { name: 'Cancel', exact: true }).click();
+          await expect(drawer).toBeHidden();
+        } finally {
+          await dataTransfer.dispose();
+        }
+      });
+    });
+  }
+
+  test('external upload reveal waits for stationary dwell and cancels pending movement', async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 400 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await withGuardedDemoPage(page, async (guard) => {
+      const rows = page.locator('[data-file-table-viewport="true"] [role="row"]');
+      await rows.filter({ hasText: 'Documents' }).dblclick();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      const viewport = page.locator('[data-file-table-viewport="true"]');
+      const file = rows.filter({ hasText: 'Apartment-Lease-2026.pdf' });
+      const anchor = await dragPoint(file.getByText('Apartment-Lease-2026.pdf', { exact: true }));
+      const gap = await rowBorderPoint(file);
+      const exit = await dragPoint(page.getByRole('textbox', { name: 'Search pooled files and directories' }));
+      const folder = await dragPoint(rows.getByText('.. (Parent directory)', { exact: true }));
+      const transfer = await page.evaluateHandle(() => {
+        const data = new DataTransfer();
+        data.items.add(new File(['dwell'], 'dwell.txt', { type: 'text/plain' }));
+        return data;
+      });
+      await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+      await page.clock.pauseAt(new Date('2030-01-01T00:00:01Z'));
+      const move = async (position: { x: number; y: number }) => {
+        await page.evaluate(({ position: next, transfer: dataTransfer }) => {
+          const target = document.elementFromPoint(next.x, next.y);
+          if (!target) throw new Error('Drag coordinate has no target');
+          for (const type of ['dragenter', 'dragover']) {
+            target.dispatchEvent(new DragEvent(type, {
+              bubbles: true, cancelable: true, clientX: next.x, clientY: next.y, dataTransfer,
+            }));
+          }
+        }, { position, transfer });
+      };
+      const scrollTop = () => viewport.evaluate((element) => element.scrollTop);
+      const reset = async () => {
+        await move(exit);
+        await viewport.evaluate((element) => { element.scrollTop = 0; });
+        await page.clock.runFor(16);
+      };
+      try {
+        for (const start of [anchor, await dragPoint(file.locator('[data-marquee-gutter="true"]'))]) {
+          await move(start);
+          await expect(page.getByRole('heading', { name: 'Drop files to upload', exact: true })).toBeVisible();
+          await page.clock.runFor(399);
+          expect(await scrollTop()).toBe(0);
+          await move({ x: start.x, y: start.y + 8 });
+          await page.clock.runFor(1);
+          expect(await scrollTop()).toBeGreaterThan(0);
+          await viewport.evaluate((element) => { element.scrollTop = 0; });
+          await move(start);
+          await page.clock.runFor(400);
+          expect(await scrollTop()).toBe(0);
+          await reset();
+        }
+
+        await move(anchor);
+        await page.clock.runFor(200);
+        await move({ x: anchor.x + 5, y: anchor.y });
+        await page.clock.runFor(199);
+        await move({ x: anchor.x + 10, y: anchor.y });
+        await page.clock.runFor(399);
+        expect(await scrollTop()).toBe(0);
+        await page.clock.runFor(1);
+        expect(await scrollTop()).toBeGreaterThan(0);
+        await reset();
+
+        const zone = await page.locator('[data-upload-drop-zone]').evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + 4 };
+        });
+        for (const cancel of [gap, folder, zone, exit]) {
+          await move(anchor);
+          await page.clock.runFor(399);
+          await move(cancel);
+          await page.clock.runFor(400);
+          expect(await scrollTop()).toBe(0);
+          await reset();
+        }
+      } finally {
+        await transfer.dispose();
+      }
+    });
+  });
+
+  test('held external file drag keeps feedback and geometry stable across file rows', async ({ page }) => {
+    await page.setViewportSize({ width: 1366, height: 400 });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await withGuardedDemoPage(page, async (guard) => {
+      await switchDemoPool(page, '2', guard);
+      const search = page.getByRole('textbox', { name: 'Search pooled files and directories' });
+      await search.fill('.flac');
+      await search.press('Enter');
+      await expect.poll(async () => Number(await page.getByRole('grid', { name: 'Files', exact: true })
+        .getAttribute('aria-rowcount'))).toBeGreaterThan(50);
+      const rows = page.locator('[data-file-table-viewport="true"] [role="row"]');
+      const viewport = page.locator('[data-file-table-viewport="true"]');
+      const prompt = page.getByRole('heading', { name: 'Drop files to upload', exact: true });
+      const file = rows.first();
+      const fileLabel = file.getByText(/\.flac$/i);
+      const geometry = () => viewport.evaluate((element) => {
+        const zone = element.querySelector<HTMLElement>('[data-upload-drop-zone]');
+        if (!zone) throw new Error('Upload drop zone missing');
+        return { scrollHeight: element.scrollHeight, viewportHeight: element.clientHeight,
+          zoneHeight: zone.getBoundingClientRect().height };
+      });
+      const initialGeometry = await geometry();
+      expect(initialGeometry.scrollHeight).toBeGreaterThan(initialGeometry.viewportHeight);
+      await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+      await page.clock.pauseAt(new Date('2030-01-01T00:00:01Z'));
+      const payloadPath = test.info().outputPath('held-file.txt');
+      fs.writeFileSync(payloadPath, 'external held file');
+      const session = await page.context().newCDPSession(page);
+      const data = { items: [], files: [payloadPath], dragOperationsMask: 1 };
+      const move = async (position: { x: number; y: number }) => {
+        await session.send('Input.dispatchDragEvent', { type: 'dragOver', ...position, data });
+        await page.clock.runFor(16);
+      };
+      const resetScroll = async () => {
+        await viewport.evaluate((element) => { element.scrollTop = 0; });
+        await page.clock.runFor(16);
+        await expect(rows.first()).toHaveAttribute('aria-rowindex', '2');
+      };
+      const initialLabel = await fileLabel.evaluateHandle((element) => element);
+      try {
+        const border = await rowBorderPoint(file);
+        await session.send('Input.dispatchDragEvent', { type: 'dragEnter', ...border, data });
+        await move(border);
+        await expect(prompt).toHaveCount(0);
+        expect(await viewport.evaluate((element) => element.scrollTop)).toBe(0);
+
+        await move(await dragPoint(fileLabel));
+        await page.clock.runFor(400);
+        await expect(prompt).toBeInViewport();
+        await expect.poll(() => viewport.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+        expect(await geometry()).toEqual(initialGeometry);
+        await expect.poll(() => initialLabel.evaluate((element) => element.isConnected)).toBe(false);
+        await move(await dragPoint(search));
+        await expect(prompt).toHaveCount(0);
+        expect(await geometry()).toEqual(initialGeometry);
+
+        await resetScroll();
+        await move(await dragPoint(fileLabel));
+        await page.clock.runFor(400);
+        await expect(prompt).toBeInViewport();
+        await move(await dragPoint(page.locator('[data-upload-drop-zone]')));
+        await expect(prompt).toBeInViewport();
+        await resetScroll();
+        for (const position of [
+          await dragPoint(file.getByRole('checkbox')),
+          await rowBorderPoint(file),
+          await dragPoint(rows.nth(1).getByText(/\.flac$/i)),
+        ]) {
+          await move(position);
+          await page.clock.runFor(400);
+          await expect(prompt).toBeVisible();
+          expect(await geometry()).toEqual(initialGeometry);
+          expect(await viewport.evaluate((element) => element.scrollTop)).toBe(0);
+        }
+
+        await move(await dragPoint(search));
+        await expect(prompt).toHaveCount(0);
+        expect(await geometry()).toEqual(initialGeometry);
+      } finally {
+        await session.send('Input.dispatchDragEvent', { type: 'dragCancel', x: 0, y: 0, data });
+        await session.detach();
+        await initialLabel.dispose();
+        fs.unlinkSync(payloadPath);
+      }
     });
   });
 
