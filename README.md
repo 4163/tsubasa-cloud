@@ -30,7 +30,21 @@ node scripts/sync-demo.mjs --check # Verify SHA-256 parity between dist/demo/ an
 - **Pages and dither surfaces.** `SiteLayout` wraps `/` (`HomePage`) and `/data-policy` (`DataPolicyPage`) with `SiteHeader`, `RevealingFooter`, and `DitherCanvas` (`home-top` and `home-bottom` on `/`, `policy` on `/data-policy`). `ditherRenderer.ts` owns Bayer 4x4 palette selection, surface caching, and `ImageData` drawing. `ditherCursor.ts` owns the shared pointer listener that toggles the `text` cursor on transition pixels outside `header`, `footer`, `a`, `button`, and `[data-demo-window]`.
 - **Responsive demo frame and grain exclusion.** `DemoWindow` embeds `public/demo/index.html` in a `16:9` frame up to `1280px` wide (`min-height: 640px`) on desktop, switching to a full-width `540px` tall frame at `<= 768px`. It masks host grain with `.grain-masked-none` to prevent double-graining while staying above `.grain-overlay` and below `SiteHeader`, and pins `color-scheme: light dark` on the iframe so `/demo/` `'auto'` mode follows OS `prefers-color-scheme`.
 - **Ready gate and fallback.** `DemoWindow` holds a themed, grained `[data-demo-cover]` overlay over the iframe until `DemoReadyGate` (`useDemoReadySignal`) posts same-origin `tsubasa:demo-ready` on its first animation frame. A `250 ms` fallback timer starts on iframe `onLoad`, or on `tsubasa:demo-ready` when a theme sync is queued, and reveals the iframe if the ready signal or theme ack does not arrive in time.
-- **Theme transitions and cross-frame sync.** `theme.ts` manages `tsubasa-site-theme`, OS `prefers-color-scheme` fallback, cross-tab `storage` sync deferred until the tab is visible, and toggle subscriptions. `themeTransition.ts` runs View Transitions, using a `radial` clip-path on toggles and a `sync` cross-fade on cross-tab updates, and cancels stale in-flight transitions. When `/` toggles or receives a cross-tab theme sync, `DemoWindow` posts same-origin `tsubasa:site-theme-sync` to switch `/demo/` to explicit `'light'` or `'dark'` and save `tsubasa-demo-theme-choice`, which also syncs popped-out `/demo/` tabs via `storage`. Pre-ready toggles queue until `tsubasa:demo-ready`, resend `tsubasa:site-theme-sync`, and keep `[data-demo-cover]` up until `/demo/` replies with matching `tsubasa:site-theme-applied` or the `250 ms` fallback fires.
+- **Theme transitions and cross-frame sync.** Home and Data Policy share `tsubasa-site-theme` and default to the system theme. On both pages, toggles use a radial reveal. Changes from another tab cross-fade when the page is visible.
+
+  ```mermaid
+  flowchart LR
+      home["Home"] <--> policy["Data Policy"]
+      policy --> frame["Demo iframe"]
+      home --> frame
+      home --> tab["Demo new tab"]
+      tab <--> frame
+  ```
+
+  Changing the theme on Data Policy sets `tsubasa-demo-embedded-theme` for the Home iframe, even if you open Home later. Standalone demo tabs keep their shared preference. Choosing a theme on Home or in either demo clears the override and updates `tsubasa-demo-theme-choice`.
+
+  Home sends `tsubasa:site-theme-sync` to the iframe. If the iframe is still loading, `DemoWindow` resends the latest choice on `tsubasa:demo-ready` and waits for a matching `tsubasa:site-theme-applied` or the `250 ms` fallback.
+
 - **Client-only demo runtime and shared backdrop.** Demo builds run without a backend. `createDemoFetch()` intercepts Hono RPC calls in-browser with zero network requests and stores metadata-only state in IndexedDB (`tsubasa-demo-v1`), never saving real file bytes. While IndexedDB initializes or resets, the demo renders `DemoWorkspaceBackdrop`, re-exported from the shared `GhostWorkspaceBackdrop` (`src/client/shell/GhostWorkspaceBackdrop.tsx`).
 
 ## Project structure

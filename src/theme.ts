@@ -10,6 +10,8 @@ import {
 } from './themeTransition';
 
 export const SITE_THEME_STORAGE_KEY = 'tsubasa-site-theme';
+export const DEMO_THEME_STORAGE_KEY = 'tsubasa-demo-theme-choice';
+export const EMBEDDED_THEME_STORAGE_KEY = 'tsubasa-demo-embedded-theme';
 export const SITE_THEME_SYNC_MESSAGE_TYPE = 'tsubasa:site-theme-sync';
 
 export type SiteTheme = 'light' | 'dark';
@@ -63,8 +65,13 @@ export function resolveStoredTheme(storageKey: string): SiteTheme {
   return readStoredTheme(storageKey) ?? readSystemTheme();
 }
 
-function writeStoredTheme(theme: SiteTheme): void {
+export function resolveEmbeddedTheme(): SiteTheme {
+  return readStoredTheme(EMBEDDED_THEME_STORAGE_KEY) ?? resolveStoredTheme(DEMO_THEME_STORAGE_KEY);
+}
+
+function writeStoredTheme(theme: SiteTheme, backdrop: SiteCanvasBackdrop): void {
   try {
+    if (backdrop === 'policy') localStorage.setItem(EMBEDDED_THEME_STORAGE_KEY, theme);
     localStorage.setItem(SITE_THEME_STORAGE_KEY, theme);
   } catch {
     return;
@@ -142,7 +149,6 @@ export function ThemeProvider({
     (next: SiteTheme) => {
       if (next === themeRef.current) return;
       themeRef.current = next;
-      notifySiteThemeToggle(next);
       runThemeTransition(next, 'sync');
     },
     [runThemeTransition],
@@ -178,7 +184,6 @@ export function ThemeProvider({
 
     const current = resolveStoredTheme(SITE_THEME_STORAGE_KEY);
     if (current !== themeRef.current) {
-      notifySiteThemeToggle(current);
       commitThemeImmediate(current);
     }
 
@@ -220,7 +225,7 @@ export function ThemeProvider({
 
       const next: SiteTheme = themeRef.current === 'dark' ? 'light' : 'dark';
       themeRef.current = next;
-      writeStoredTheme(next);
+      writeStoredTheme(next, backdropRef.current);
       notifySiteThemeToggle(next);
 
       const animateRadial = createRadialClipAnimator(getTransitionOrigin(event));

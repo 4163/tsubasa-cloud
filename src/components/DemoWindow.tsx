@@ -2,14 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, radius, surfaces } from '../tokens.stylex';
 import {
-  resolveStoredTheme,
+  DEMO_THEME_STORAGE_KEY,
+  EMBEDDED_THEME_STORAGE_KEY,
+  resolveEmbeddedTheme,
   SITE_THEME_SYNC_MESSAGE_TYPE,
   type SiteTheme,
   subscribeSiteThemeToggle,
 } from '../theme';
 import { siteUrl } from '../url';
 
-const DEMO_THEME_STORAGE_KEY = 'tsubasa-demo-theme-choice';
 const DEMO_READY_MESSAGE_TYPE = 'tsubasa:demo-ready';
 const SITE_THEME_APPLIED_MESSAGE_TYPE = 'tsubasa:site-theme-applied';
 const READY_FALLBACK_MS = 250;
@@ -72,9 +73,7 @@ export function DemoWindow() {
   const awaitingThemeAckRef = useRef<SiteTheme | null>(null);
   const isReadyRef = useRef(false);
   const hasDemoSignaledReadyRef = useRef(false);
-  const [demoTheme, setDemoTheme] = useState<SiteTheme>(() =>
-    resolveStoredTheme(DEMO_THEME_STORAGE_KEY),
-  );
+  const [demoTheme, setDemoTheme] = useState<SiteTheme>(resolveEmbeddedTheme);
   const [isReady, setIsReady] = useState(false);
   const canvasStyle = demoTheme === 'dark' ? styles.canvasDark : styles.canvasLight;
   const frameProps = stylex.props(styles.frame, canvasStyle);
@@ -132,6 +131,12 @@ export function DemoWindow() {
       revealIframe();
     };
 
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === EMBEDDED_THEME_STORAGE_KEY || event.key === DEMO_THEME_STORAGE_KEY) {
+        setDemoTheme(resolveEmbeddedTheme());
+      }
+    };
+    window.addEventListener('storage', onStorage);
     window.addEventListener('message', onMessage);
     const unsubscribeTheme = subscribeSiteThemeToggle((theme) => {
       setDemoTheme(theme);
@@ -149,6 +154,7 @@ export function DemoWindow() {
     });
 
     return () => {
+      window.removeEventListener('storage', onStorage);
       window.removeEventListener('message', onMessage);
       unsubscribeTheme();
       clearFallbackTimer();
