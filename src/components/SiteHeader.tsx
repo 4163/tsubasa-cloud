@@ -1,4 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
+import { useEffect, useState } from 'react';
 import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex';
 import { useSiteTheme } from '../theme';
 import { siteUrl } from '../url';
@@ -118,12 +119,12 @@ const styles = stylex.create({
     userSelect: 'none',
     transform: 'rotate(0deg)',
     transition: 'background-color 100ms ease-out, border-color 100ms ease-out, transform 100ms ease-out',
-    ':hover': {
+    ':where(:hover, [data-mouse-hover]):not(.theme-transitioning *)': {
       borderColor: colors.brandAccent,
       backgroundColor: colors.brandAccentSurface,
       transform: 'rotate(15deg)',
     },
-    ':active': {
+    ':where(:active):not(.theme-transitioning *)': {
       backgroundColor: colors.selectionBg,
       transition: motion.transitionTap,
     },
@@ -185,6 +186,27 @@ function MoonIcon() {
 
 export function SiteHeader({ activeRoute }: SiteHeaderProps) {
   const { isDark, toggleTheme } = useSiteTheme();
+  const [hoveredToggle, setHoveredToggle] = useState<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!hoveredToggle) return;
+    const controller = new AbortController();
+    const options = { signal: controller.signal };
+    const clearHover = () => setHoveredToggle(null);
+    window.addEventListener('pointermove', (event) => {
+      if (event.target === document.documentElement) {
+        const { x, y, width, height } = hoveredToggle.getBoundingClientRect();
+        const distance = Math.hypot(event.clientX - x - width / 2, event.clientY - y - height / 2);
+        if (distance <= hoveredToggle.offsetWidth / 2) return;
+      }
+      clearHover();
+    }, options);
+    window.addEventListener('blur', clearHover, options);
+    window.addEventListener('resize', clearHover, options);
+    document.addEventListener('pointerleave', clearHover, options);
+    return () => controller.abort();
+  }, [hoveredToggle]);
+
   const nextLabel = isDark ? 'Switch to light theme' : 'Switch to dark theme';
   const headerProps = stylex.props(styles.header);
 
@@ -194,6 +216,10 @@ export function SiteHeader({ activeRoute }: SiteHeaderProps) {
         <div {...stylex.props(styles.leftSlot)}>
           <button
             type="button"
+            data-mouse-hover={hoveredToggle ? '' : undefined}
+            onPointerDown={(event) => {
+              if (event.pointerType === 'mouse' && event.button === 0) setHoveredToggle(event.currentTarget);
+            }}
             onMouseDown={(event) => event.preventDefault()}
             onClick={toggleTheme}
             aria-label={nextLabel}

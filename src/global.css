@@ -205,7 +205,7 @@ a[href] {
   z-index: 2;
 }
 
-/* Suppress descendant CSS transitions during cross-tab root cross-fade */
+.theme-transitioning header button,
 .theme-sync-transitioning,
 .theme-sync-transitioning *,
 .theme-sync-transitioning *::before,
