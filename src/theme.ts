@@ -65,8 +65,12 @@ export function resolveStoredTheme(storageKey: string): SiteTheme {
   return readStoredTheme(storageKey) ?? readSystemTheme();
 }
 
+export function readEmbeddedThemeOverride(): SiteTheme | null {
+  return readStoredTheme(EMBEDDED_THEME_STORAGE_KEY);
+}
+
 export function resolveEmbeddedTheme(): SiteTheme {
-  return readStoredTheme(EMBEDDED_THEME_STORAGE_KEY) ?? resolveStoredTheme(DEMO_THEME_STORAGE_KEY);
+  return readEmbeddedThemeOverride() ?? resolveStoredTheme(DEMO_THEME_STORAGE_KEY);
 }
 
 function writeStoredTheme(theme: SiteTheme, backdrop: SiteCanvasBackdrop): void {

@@ -4,6 +4,7 @@ import { colors, radius, surfaces } from '../tokens.stylex';
 import {
   DEMO_THEME_STORAGE_KEY,
   EMBEDDED_THEME_STORAGE_KEY,
+  readEmbeddedThemeOverride,
   resolveEmbeddedTheme,
   SITE_THEME_SYNC_MESSAGE_TYPE,
   type SiteTheme,
@@ -99,6 +100,26 @@ export function DemoWindow() {
   };
 
   useEffect(() => {
+    const syncTheme = (theme: SiteTheme) => {
+      setDemoTheme(theme);
+      if (!hasDemoSignaledReadyRef.current) {
+        pendingThemeSyncRef.current = theme;
+      } else if (!isReadyRef.current) {
+        awaitingThemeAckRef.current = theme;
+        ensureFallbackTimer();
+      }
+      iframeRef.current?.contentWindow?.postMessage(
+        { type: SITE_THEME_SYNC_MESSAGE_TYPE, theme },
+        window.location.origin,
+      );
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'visible' || !hasDemoSignaledReadyRef.current) return;
+      const theme = readEmbeddedThemeOverride();
+      if (theme !== null) syncTheme(theme);
+    };
+
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       const targetWindow = iframeRef.current?.contentWindow;
@@ -117,15 +138,11 @@ export function DemoWindow() {
       if (data.type !== DEMO_READY_MESSAGE_TYPE) return;
 
       hasDemoSignaledReadyRef.current = true;
-      const pendingTheme = pendingThemeSyncRef.current;
+      const pendingTheme = pendingThemeSyncRef.current ??
+        (document.visibilityState === 'visible' ? readEmbeddedThemeOverride() : null);
       if (pendingTheme !== null) {
-        awaitingThemeAckRef.current = pendingTheme;
         pendingThemeSyncRef.current = null;
-        targetWindow.postMessage(
-          { type: SITE_THEME_SYNC_MESSAGE_TYPE, theme: pendingTheme },
-          window.location.origin,
-        );
-        ensureFallbackTimer();
+        syncTheme(pendingTheme);
         return;
       }
       revealIframe();
@@ -138,24 +155,13 @@ export function DemoWindow() {
     };
     window.addEventListener('storage', onStorage);
     window.addEventListener('message', onMessage);
-    const unsubscribeTheme = subscribeSiteThemeToggle((theme) => {
-      setDemoTheme(theme);
-      const targetWindow = iframeRef.current?.contentWindow;
-      if (!hasDemoSignaledReadyRef.current) {
-        pendingThemeSyncRef.current = theme;
-      } else if (!isReadyRef.current && awaitingThemeAckRef.current !== null) {
-        awaitingThemeAckRef.current = theme;
-      }
-      if (!targetWindow) return;
-      targetWindow.postMessage(
-        { type: SITE_THEME_SYNC_MESSAGE_TYPE, theme },
-        window.location.origin,
-      );
-    });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    const unsubscribeTheme = subscribeSiteThemeToggle(syncTheme);
 
     return () => {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('message', onMessage);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubscribeTheme();
       clearFallbackTimer();
     };

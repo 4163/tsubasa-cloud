@@ -41,7 +41,9 @@ node scripts/sync-demo.mjs --check # Verify SHA-256 parity between dist/demo/ an
       tab <--> frame
   ```
 
-  Changing the theme on Data Policy sets `tsubasa-demo-embedded-theme` for the Home iframe, even if you open Home later. Standalone demo tabs keep their shared preference. Choosing a theme on Home or in either demo clears the override and updates `tsubasa-demo-theme-choice`.
+  Data Policy sets `tsubasa-demo-embedded-theme` for the Home iframe. When you open Home or return to its tab, the iframe saves that choice to `tsubasa-demo-theme-choice` and clears the override. Existing and new demo tabs then share the theme. Going straight to a standalone demo leaves the override pending.
+
+  Choosing a theme in either demo clears the override and updates both demos. Home and Data Policy keep their site theme.
 
   Home sends `tsubasa:site-theme-sync` to the iframe. If the iframe is still loading, `DemoWindow` resends the latest choice on `tsubasa:demo-ready` and waits for a matching `tsubasa:site-theme-applied` or the `250 ms` fallback.
 
