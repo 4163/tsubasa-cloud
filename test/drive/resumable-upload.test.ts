@@ -715,6 +715,144 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     assert.equal(sumUploadTransferLogs(acc.accountId), data.length);
   });
 
+  for (const action of ['pause', 'cancel'] as const) {
+    it(`returns an upload interruption for an active HTTP chunk on ${action}`, async (t) => {
+      const acc = registerAccount(`http-${action}`, `${action}@example.com`);
+      const data = makePatternBuffer(2 * KIB_256, 37);
+      const init = await initChunkedResumableUpload({
+        virtualPath: `/http-${action}.bin`, sizeBytes: data.length, targetAccountId: acc.accountId,
+      });
+      assert.equal(init.skipped, false);
+      const uploadId = getJobSessionUploadId(init.jobId);
+      const barrier = fakeDrive.addBarrier({ method: 'PUT', queryMatch: { upload_id: uploadId }, once: true });
+      const server = await env.startServer();
+      const errors: unknown[][] = [];
+      t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args); });
+      const chunk = fetch(`${server.url}/api/transfers/${init.jobId}/chunk`, {
+        method: 'PUT', body: data.subarray(0, KIB_256),
+        headers: { 'Content-Range': `bytes 0-${KIB_256 - 1}/${data.length}` },
+      });
+      try {
+        await fakeDrive.waitForBarrierHit(barrier);
+        const control = await fetch(`${server.url}/api/jobs/${init.jobId}/${action}`, { method: 'POST' });
+        assert.equal(control.status, 200);
+        assert.equal((await control.json() as { status: string }).status, action === 'pause' ? 'paused' : 'cancelled');
+        const interrupted = await chunk;
+        assert.equal(interrupted.status, 499);
+        assert.equal((await interrupted.json() as { code: string }).code, 'UPLOAD_ABORTED');
+        assert.equal(fakeDrive.getState().barriers.find((entry) => entry.id === barrier)?.released, false);
+        assert.deepEqual(getResumableUploadDebugSnapshot(), {
+          activeUploadReservations: {}, activeHashJobIds: [], inFlightUploadPaths: [],
+          inFlightChunkBytesTotal: 0, chunkBudgetWaiterCount: 0,
+        });
+        assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+        assert.deepEqual(errors, []);
+        fakeDrive.releaseBarrier(barrier);
+        if (action === 'pause') {
+          const probe = await probeOrResumeUploadJob(init.jobId, { localMd5: md5Hex(data) });
+          assert.ok(probe.offsetBytes >= 0 && probe.offsetBytes < data.length);
+          const completed = await uploadResumableChunk({
+            jobId: init.jobId, contentRangeHeader: `bytes ${probe.offsetBytes}-${data.length - 1}/${data.length}`,
+            localMd5Header: md5Hex(data), bodyStream: bufferToStream(data.subarray(probe.offsetBytes)),
+          });
+          assert.ok(completed.file);
+          assert.equal(completed.file.hash, md5Hex(data));
+          assert.equal(fakeDrive.getFile(completed.file.driveFileId)?.content.equals(data), true);
+          assert.equal(sumUploadTransferLogs(acc.accountId), data.length);
+        } else {
+          await assert.rejects(probeOrResumeUploadJob(init.jobId), UploadJobStateError);
+          assert.equal(fakeDrive.getState().uploadSessions.find((entry) => entry.uploadId === uploadId)?.status, 'cancelled');
+          assert.deepEqual(getRemoteNonFolderFiles(), []);
+        }
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+        try {
+          await chunk;
+          await cancelUploadJob(init.jobId);
+        } finally {
+          await server.close();
+        }
+      }
+    });
+  }
+
+  it('handles a real HTTP client disconnect without reporting a server failure', async (t) => {
+    registerAccount('http-disconnect', 'disconnect@example.com');
+    const init = await initChunkedResumableUpload({ virtualPath: '/disconnect.bin', sizeBytes: 2 * KIB_256 });
+    assert.equal(init.skipped, false);
+    const barrier = fakeDrive.addBarrier({ method: 'PUT', queryMatch: { upload_id: getJobSessionUploadId(init.jobId) } });
+    const server = await env.startServer();
+    const errors: unknown[][] = [];
+    t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args); });
+    const abort = new AbortController();
+    const requestInit: RequestInit & { duplex: 'half' } = {
+      method: 'PUT', duplex: 'half', signal: abort.signal,
+      body: new ReadableStream({ start(controller) { controller.enqueue(Buffer.alloc(64 * 1024)); } }),
+      headers: { 'Content-Range': `bytes 0-${KIB_256 - 1}/${2 * KIB_256}` },
+    };
+    const request = fetch(`${server.url}/api/transfers/${init.jobId}/chunk`, requestInit);
+    const disconnected = assert.rejects(request, { name: 'AbortError' });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier);
+      abort.abort();
+      await disconnected;
+      for (let attempt = 0; attempt < 100 && getResumableUploadDebugSnapshot().inFlightChunkBytesTotal !== 0; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+      assert.equal(fakeDrive.getState().barriers.find((entry) => entry.id === barrier)?.released, false);
+      assert.deepEqual(errors, []);
+      assert.deepEqual(env.sqlite.prepare('SELECT status, transferred_bytes FROM transfer_jobs WHERE id = ?').get(init.jobId), {
+        status: 'running', transferred_bytes: 0,
+      });
+      await cancelUploadJob(init.jobId);
+      assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+    } finally {
+      abort.abort();
+      fakeDrive.releaseBarrier(barrier);
+      try {
+        await disconnected;
+        await cancelUploadJob(init.jobId);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it('keeps Drive failures and unrelated stream AbortErrors visible as server failures', async (t) => {
+    registerAccount('visible-errors', 'errors@example.com');
+    const app = env.createApp({ enableHttpLogger: false });
+    const errors: unknown[][] = [];
+    t.mock.method(console, 'error', (...args: unknown[]) => { errors.push(args); });
+    for (const failure of ['drive', 'body'] as const) {
+      const init = await initChunkedResumableUpload({ virtualPath: `/${failure}-failure.bin`, sizeBytes: 2 * KIB_256 });
+      assert.equal(init.skipped, false);
+      if (failure === 'drive') {
+        fakeDrive.addFault({
+          method: 'PUT', queryMatch: { upload_id: getJobSessionUploadId(init.jobId) },
+          status: 500, message: 'Drive storage failure', once: true,
+        });
+      }
+      const requestInit: RequestInit & { duplex: 'half' } = {
+        method: 'PUT', duplex: 'half',
+        headers: { 'Content-Range': `bytes 0-${KIB_256 - 1}/${2 * KIB_256}` },
+        body: failure === 'drive'
+          ? Buffer.alloc(KIB_256)
+          : partialFailStream(Buffer.alloc(64 * 1024), new DOMException('Unrelated stream failure', 'AbortError')),
+      };
+      try {
+        const response = await app.request(new Request(`http://localhost/api/transfers/${init.jobId}/chunk`, requestInit));
+        assert.equal(response.status, 500);
+        assert.equal((await response.json() as { code?: string }).code, undefined);
+        assert.equal(errors.length, failure === 'drive' ? 1 : 2);
+        assert.equal(errors.at(-1)?.[0], '[server] Unhandled route error:');
+        assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+      } finally {
+        await cancelUploadJob(init.jobId);
+      }
+    }
+  });
+
   it('aborts initChunkedResumableUpload during session open or folder prep without leaking reservations, path claims, or transfer_jobs rows', async () => {
     const acc = registerAccount('init-abort', 'init-abort@example.com');
     const sizeBytes = 2 * KIB_256;
@@ -825,8 +963,12 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
         [acc.accountId]: sizeBytes,
       });
 
-      routeAbort.abort();
-      await blockedRouteInit;
+      routeAbort.abort('Client connection prematurely closed.');
+      const abortedRouteInit = await blockedRouteInit;
+      assert.equal(abortedRouteInit.status, 499);
+      assert.deepEqual(await abortedRouteInit.json(), {
+        error: 'Upload request aborted', code: 'UPLOAD_ABORTED',
+      });
       assert.equal(fakeDrive.getState().barriers.find((b) => b.id === folderBarrier)?.released, false);
       assert.deepEqual(getResumableUploadDebugSnapshot().inFlightUploadPaths, []);
       assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});

@@ -9,6 +9,15 @@ export class UploadConflictError extends Error {}
 export class SharePoolReadOnlyError extends Error {}
 export class UploadValidationError extends Error {}
 
+export class UploadAbortedError extends Error {
+  readonly code = 'UPLOAD_ABORTED' as const;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'AbortError';
+  }
+}
+
 export class AccountAuthUnavailableError extends Error {
   readonly code = 'AUTH_ERROR' as const;
   readonly status = 401 as const;

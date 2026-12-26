@@ -1,8 +1,10 @@
 import type { Context } from 'hono';
+import type { UnofficialStatusCode } from 'hono/utils/http-status';
 import { getPoolRevision } from '../db/index.js';
 import { files, folders } from '../db/schema.js';
 import {
   UploadConflictError,
+  UploadAbortedError,
   UploadValidationError,
   SharePoolReadOnlyError,
   type UploadConflictMode,
@@ -164,6 +166,9 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
 }
 
 export function mapTransferError(c: Context, err: unknown) {
+  if (err instanceof UploadAbortedError) {
+    return c.json({ error: 'Upload request aborted', code: err.code }, 499 as UnofficialStatusCode);
+  }
   if (err instanceof UploadSessionExpiredError) {
     return c.json(
       {

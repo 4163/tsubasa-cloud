@@ -23,6 +23,7 @@ import {
   ItemNotFoundError,
   LocalFileChangedError,
   normalizeMd5,
+  UploadAbortedError,
   UploadConflictError,
   UploadIntegrityError,
   UploadJobStateError,
@@ -158,18 +159,19 @@ interface UploadJobMetadata {
 const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i;
 const DRIVE_308_RANGE_RE = /bytes=\d+-(\d+)/i;
 
-function toUploadAbortError(signal: AbortSignal): Error {
+function toUploadAbortError(signal: AbortSignal): UploadAbortedError {
   const reason = signal.reason;
-  if (reason instanceof Error && reason.name === 'AbortError') {
-    return reason;
-  }
-  const message =
-    reason instanceof Error
-      ? reason.message
-      : typeof reason === 'string' && reason.length > 0
-        ? reason
-        : 'The operation was aborted';
-  return new DOMException(message, 'AbortError');
+  const message = reason instanceof Error
+    ? reason.message
+    : typeof reason === 'string' && reason.length > 0
+      ? reason
+      : 'The operation was aborted';
+  return new UploadAbortedError(message);
+}
+
+function isUploadAbortReason(err: unknown, signal?: AbortSignal): signal is AbortSignal {
+  return signal?.aborted === true && signal.reason !== undefined &&
+    (err === signal.reason || (err instanceof Error && err.cause === signal.reason));
 }
 
 function throwIfUploadAborted(signal?: AbortSignal): void {
@@ -202,7 +204,7 @@ function awaitWithUploadAbort<T>(promise: Promise<T>, signal?: AbortSignal): Pro
       },
       (err) => {
         signal.removeEventListener('abort', onAbort);
-        if (signal.aborted) {
+        if (isUploadAbortReason(err, signal)) {
           reject(toUploadAbortError(signal));
           return;
         }
@@ -517,7 +519,7 @@ async function openDriveResumableSession(params: {
       }
     );
   } catch (err) {
-    if (params.signal?.aborted) {
+    if (isUploadAbortReason(err, params.signal)) {
       throw toUploadAbortError(params.signal);
     }
     throw err;
@@ -1203,6 +1205,11 @@ async function uploadResumableChunkInternal(params: {
       totalBytes: total,
       file: savedFile,
     };
+  } catch (err) {
+    if (isUploadAbortReason(err, signal)) {
+      throw toUploadAbortError(signal);
+    }
+    throw err;
   } finally {
     clearActiveUploadChunk(loaded.jobId, chunkController);
     releaseChunkBudget?.();
