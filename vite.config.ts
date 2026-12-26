@@ -16,7 +16,10 @@ export function transformDemoIndexHtml(html: string): string {
   return html
     .replace(/^[ \t]*<link\b[^>]*href="\/(?:favicon[^"]*|apple-touch-icon\.png)"[^>]*\/?>\r?\n?/gm, '')
     .replace(/^[ \t]*<link\b[^>]*rel="preload"[^>]*href="\/src\/client\/assets\/fonts\/[^"]*"[^>]*\/?>\r?\n?/gm, '')
-    .replaceAll("'tsubasa-theme-choice'", "'tsubasa-demo-theme-choice'");
+    .replaceAll(
+      "localStorage.getItem('tsubasa-theme-choice')",
+      "((window.parent !== window && localStorage.getItem('tsubasa-demo-embedded-theme')) || localStorage.getItem('tsubasa-demo-theme-choice'))"
+    );
 }
 
 function demoHtmlPlugin(): Plugin {

@@ -4,7 +4,8 @@ import {
   type EffectiveTheme,
   type ThemeChoice,
   THEME_STORAGE_KEY,
-  parseThemeChoice,
+  EMBEDDED_THEME_STORAGE_KEY,
+  isEmbeddedDemo,
   resolveEffectiveTheme,
   readInitialTheme,
   readThemeChoice,
@@ -89,13 +90,13 @@ export function useThemeChoice() {
         }
       };
       pendingSyncedThemeRef.current = null;
+      saveThemeChoice(data.theme);
       if (data.theme === themeChoiceRef.current && data.theme === effectiveThemeRef.current) {
         notifyParentThemeApplied();
         return;
       }
       themeChoiceRef.current = data.theme;
       effectiveThemeRef.current = data.theme;
-      saveThemeChoice(data.theme);
       setThemeChoice(data.theme);
       setEffectiveTheme(data.theme);
       applyDocumentTheme(data.theme);
@@ -115,9 +116,11 @@ export function useThemeChoice() {
       } catch {
         return;
       }
-      if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
-      const nextChoice = event.key === null ? 'auto' : parseThemeChoice(event.newValue);
-      if (document.visibilityState !== 'visible') {
+      const embedded = isEmbeddedDemo();
+      if (event.key !== null && event.key !== THEME_STORAGE_KEY &&
+          !(embedded && event.key === EMBEDDED_THEME_STORAGE_KEY)) return;
+      const nextChoice = readThemeChoice();
+      if (!embedded && document.visibilityState !== 'visible') {
         pendingSyncedThemeRef.current = nextChoice === themeChoiceRef.current ? null : nextChoice;
         return;
       }

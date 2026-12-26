@@ -350,6 +350,42 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     }
   });
 
+  test('policy toggles reach new and open home frames while standalone demos keep their choice', async ({ page, context }) => {
+    const origin = requirePreviewOrigin();
+    const demo = await context.newPage();
+    const policy = await context.newPage();
+    const guards = [page, demo, policy].map((tab) => attachPageErrorGuards(tab));
+    try {
+      await demo.goto(`${origin}/demo/index.html`);
+      await demo.getByRole('button', { name: 'Light mode' }).click();
+      await page.goto(`${origin}/data-policy`);
+      await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await page.goto(origin);
+      const frame = await waitForEmbeddedDemoReady(page, guards[0]);
+      const shell = frame.locator('#root > [data-theme]');
+      await expect(shell).toHaveAttribute('data-theme', 'dark');
+      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'light');
+
+      await policy.goto(`${origin}/data-policy`);
+      for (const theme of ['light', 'dark']) {
+        await policy.getByRole('button', { name: `Switch to ${theme} theme` }).click();
+        await expect(shell).toHaveAttribute('data-theme', theme);
+        await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      }
+      await demo.reload();
+      await expect(demo.getByRole('button', { name: 'Light mode' })).toHaveAttribute('aria-pressed', 'true');
+      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'light');
+      await page.getByRole('button', { name: 'Switch to light theme' }).click();
+      await expect(shell).toHaveAttribute('data-theme', 'light');
+      await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+      await expect(demo.locator('html')).toHaveAttribute('data-theme', 'dark');
+      for (const guard of guards) guard.assertNoErrors();
+    } finally {
+      for (const guard of guards) guard.dispose();
+    }
+  });
+
   test('syncs theme toggles in both directions via tsubasa:site-theme-sync', async ({ browser }) => {
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
