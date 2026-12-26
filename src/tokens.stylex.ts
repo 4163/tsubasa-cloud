@@ -3,7 +3,6 @@ import * as stylex from '@stylexjs/stylex';
 export interface ThemeRootColors {
   readonly canvasHome: string;
   readonly canvasPolicy: string;
-  readonly surface: string;
   readonly primaryText: string;
 }
 
@@ -11,21 +10,24 @@ export const themeRootColors: Readonly<Record<'light' | 'dark', ThemeRootColors>
   light: {
     canvasHome: '#cedcd3',
     canvasPolicy: '#f2f6f2',
-    surface: '#f7faf5',
     primaryText: '#111d18',
   },
   dark: {
     canvasHome: '#294138',
     canvasPolicy: '#142520',
-    surface: '#12211d',
     primaryText: '#e5f2eb',
   },
 };
 
+export const surfaces = stylex.defineConsts({
+  light: '#f7faf5',
+  dark: '#12211d',
+});
+
 export const colors = stylex.defineVars({
   canvasHome: themeRootColors.light.canvasHome,
   canvasPolicy: themeRootColors.light.canvasPolicy,
-  surface: themeRootColors.light.surface,
+  surface: surfaces.light,
   surfaceAlt: '#e4ede7',
 
   primaryText: themeRootColors.light.primaryText,
@@ -48,7 +50,7 @@ export const colors = stylex.defineVars({
 export const darkColors = stylex.createTheme(colors, {
   canvasHome: themeRootColors.dark.canvasHome,
   canvasPolicy: themeRootColors.dark.canvasPolicy,
-  surface: themeRootColors.dark.surface,
+  surface: surfaces.dark,
   surfaceAlt: '#162d26',
 
   primaryText: themeRootColors.dark.primaryText,

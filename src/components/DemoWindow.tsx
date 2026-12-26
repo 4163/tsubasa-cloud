@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, radius, themeRootColors } from '../tokens.stylex';
+import { colors, radius, surfaces } from '../tokens.stylex';
 import {
   resolveStoredTheme,
   SITE_THEME_SYNC_MESSAGE_TYPE,
@@ -38,10 +38,10 @@ const styles = stylex.create({
     },
   },
   canvasLight: {
-    backgroundColor: themeRootColors.light.surface,
+    backgroundColor: surfaces.light,
   },
   canvasDark: {
-    backgroundColor: themeRootColors.dark.surface,
+    backgroundColor: surfaces.dark,
   },
   iframe: {
     position: 'absolute',
