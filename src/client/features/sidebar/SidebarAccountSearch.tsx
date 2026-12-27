@@ -46,7 +46,7 @@ const styles = stylex.create({
     ':focus-visible': {
       outlineWidth: '2px',
       outlineStyle: 'solid',
-      outlineColor: colors.accentGold,
+      outlineColor: colors.focusRing,
       outlineOffset: '-2px',
     },
     '@media (pointer: coarse)': {

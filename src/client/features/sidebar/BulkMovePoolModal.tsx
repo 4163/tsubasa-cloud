@@ -1,4 +1,4 @@
-import { useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, layout, spacing, radius, typography } from '../../tokens.stylex.js';
 import { IconFolder, IconTrash } from '../../primitives/Icons.js';
@@ -61,6 +61,17 @@ const styles = stylex.create({
   },
   blocked: { color: colors.danger },
   complete: { color: colors.success },
+  srOnly: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: '0px',
+    margin: '-1px',
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+    borderWidth: '0px',
+  },
 });
 
 type AccountRow = BulkAccountDialog['rows'][number];
@@ -75,7 +86,7 @@ function status(row: AccountRow, dialog: BulkAccountDialog) {
   if (row.state === 'paused') return `Paused: ${row.error}`;
   if (row.state === 'queued') {
     const percent = dialog.badges.get(row.account.id)?.progressPercent;
-    return percent == null ? 'Queued / Moving files...' : `Moving files ${percent}%`;
+    return percent == null ? 'Moving files...' : `Moving files ${percent}%`;
   }
   const files = row.count ? `${row.count} ${row.count === 1 ? 'file' : 'files'} · ${formatBytes(row.bytes ?? 0)}` : '';
   if (row.blocked) return files ? `${files} · ${row.blocked}` : row.blocked;
@@ -93,6 +104,18 @@ export function BulkAccountModal({
 }) {
   const titleId = useId();
   const { rows, running, started, stopping, close, submit, runnable } = dialog;
+  const operationAnnouncement = dialog.operationAnnouncement ?? null;
+  const acknowledgeOperationAnnouncement = dialog.acknowledgeOperationAnnouncement;
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const lastAnnouncementSeqRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!operationAnnouncement) return;
+    if (operationAnnouncement.sequence === lastAnnouncementSeqRef.current) return;
+    lastAnnouncementSeqRef.current = operationAnnouncement.sequence;
+    setLiveAnnouncement(operationAnnouncement.text);
+    acknowledgeOperationAnnouncement?.(operationAnnouncement.sequence);
+  }, [operationAnnouncement, acknowledgeOperationAnnouncement]);
   const move = dialog.action === 'move';
   const locked = move && running;
   const hasFailures = rows.some((row) => row.state === 'failed' || row.state === 'paused');
@@ -114,8 +137,11 @@ export function BulkAccountModal({
         isBusy={locked}
       />
       <div {...stylex.props(modalChromeStyles.body, styles.body)}>
+        <div role="status" aria-live="polite" aria-atomic="true" {...stylex.props(styles.srOnly)}>
+          {liveAnnouncement}
+        </div>
         {children}
-        <ul aria-label="Selected accounts" aria-live="polite" {...stylex.props(styles.list)}>
+        <ul aria-label="Selected accounts" {...stylex.props(styles.list)}>
           {rows.map((row) => (
             <li key={row.account.id} {...stylex.props(styles.row)}>
               <div {...stylex.props(styles.identity)}>
@@ -151,7 +177,9 @@ export function BulkAccountModal({
             onClick={() => submit()}
             disabled={dialog.planning || !runnable}
           >
-            {move ? 'Move' : 'Remove'} {runnable} {runnable === 1 ? 'account' : 'accounts'}
+            {dialog.planning
+              ? 'Checking...'
+              : `${move ? 'Move' : 'Remove'} ${runnable} ${runnable === 1 ? 'account' : 'accounts'}`}
           </button>
         ) : !move && (
           <>
@@ -189,7 +217,7 @@ export function BulkMovePoolModal({ dialog }: { dialog: BulkAccountDialog }) {
           {dialog.destinations.map((pool) => <option key={pool.id} value={pool.id}>{pool.name}</option>)}
         </SelectField>
       </div>
-      <div>Only empty accounts can change pools. Files in Trash also count.</div>
+      <div>Only empty accounts can move pools. Files in Trash also count.</div>
     </BulkAccountModal>
   );
 }

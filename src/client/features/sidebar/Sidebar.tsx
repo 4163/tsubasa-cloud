@@ -647,6 +647,17 @@ const styles = stylex.create({
   hiddenInput: {
     display: 'none',
   },
+  srOnly: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: '0px',
+    margin: '-1px',
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
+    borderWidth: '0px',
+  },
   progressScale: (scale: number) => ({
     transform: `scaleX(${scale})`,
   }),
@@ -715,6 +726,11 @@ export function Sidebar({
   const [dragOverNav, setDragOverNav] = useState<'files' | 'trash' | null>(null);
   const [isDragOverOAuth, setIsDragOverOAuth] = useState(false);
   const [accountSearchQuery, setAccountSearchQuery] = useState('');
+  const operationAnnouncement = bulkActions?.operationAnnouncement ?? null;
+  const acknowledgeOperationAnnouncement = bulkActions?.acknowledgeOperationAnnouncement;
+  const [liveAnnouncement, setLiveAnnouncement] = useState('');
+  const [mobileFallbackAnnouncement, setMobileFallbackAnnouncement] = useState('');
+  const lastAnnouncementSeqRef = useRef<number | null>(null);
   const isMobileViewport = useMediaQuery('(max-width: 768px)');
 
   useEffect(() => {
@@ -841,6 +857,49 @@ export function Sidebar({
     skipExitAnimation: !isMobileViewport,
     requireTargetSelfForBackdrop: false,
   });
+
+  useEffect(() => {
+    if (!operationAnnouncement) return;
+    if (operationAnnouncement.sequence === lastAnnouncementSeqRef.current) return;
+
+    const deliver = () => {
+      if (lastAnnouncementSeqRef.current === operationAnnouncement.sequence) return;
+      lastAnnouncementSeqRef.current = operationAnnouncement.sequence;
+      if (isMobileViewport && !mobileDialogRef.current?.open) {
+        setMobileFallbackAnnouncement(operationAnnouncement.text);
+        setLiveAnnouncement('');
+      } else {
+        setLiveAnnouncement(operationAnnouncement.text);
+        setMobileFallbackAnnouncement('');
+      }
+      acknowledgeOperationAnnouncement?.(operationAnnouncement.sequence);
+    };
+
+    const hasBlockingDialog = () =>
+      Boolean(
+        document.querySelector(
+          'dialog[data-tsubasa-dialog="modal"][open], dialog[data-tsubasa-dialog="drawer-sheet"][open]'
+        )
+      );
+
+    if (!hasBlockingDialog()) {
+      deliver();
+      return;
+    }
+
+    const observer = new MutationObserver(() => {
+      if (hasBlockingDialog()) return;
+      observer.disconnect();
+      deliver();
+    });
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['open'],
+    });
+    return () => observer.disconnect();
+  }, [operationAnnouncement, acknowledgeOperationAnnouncement, isMobileViewport, mobileDialogRef]);
 
   useEffect(() => {
     const handleDragEnd = () => {
@@ -1062,7 +1121,6 @@ export function Sidebar({
             <button
               ref={selectToggleRef}
               type="button"
-              aria-pressed={isSelectionMode}
               onClick={toggleSelectionMode}
               {...stylex.props(
                 styles.selectToggleBtn,
@@ -1149,7 +1207,7 @@ export function Sidebar({
         )}
 
         {accounts.length > 0 && filteredIndexedAccounts.length === 0 && (
-          <div {...stylex.props(styles.emptyNotice)}>
+          <div role="status" {...stylex.props(styles.emptyNotice)}>
             No matching accounts
           </div>
         )}
@@ -1243,36 +1301,44 @@ export function Sidebar({
             </div>
           )}
         </div>
+        <div role="status" aria-live="polite" aria-atomic="true" {...stylex.props(styles.srOnly)}>
+          {liveAnnouncement}
+        </div>
     </>
   );
 
   if (isMobileViewport) {
     return (
-      <dialog
-        ref={mobileDialogRef}
-        id="mobile-sidebar-dialog"
-        data-tsubasa-dialog="drawer-left"
-        aria-label="Navigation sidebar"
-        onCancel={handleMobileDialogCancel}
-        onClose={handleMobileDialogClose}
-        onPointerDown={handleMobileDialogPointerDown}
-        onPointerUp={handleMobileDialogPointerUp}
-        {...stylex.props(styles.mobileDialog)}
-      >
-        <aside
-          onKeyDown={handleSidebarKeyDown}
-          onDragOver={handleSidebarDragOver}
-          onDragLeave={handleSidebarDragLeave}
-          onDrop={handleSidebarDrop}
-          {...stylex.props(styles.mobileDialogAside)}
+      <>
+        <div role="status" aria-live="polite" aria-atomic="true" {...stylex.props(styles.srOnly)}>
+          {mobileFallbackAnnouncement}
+        </div>
+        <dialog
+          ref={mobileDialogRef}
+          id="mobile-sidebar-dialog"
+          data-tsubasa-dialog="drawer-left"
+          aria-label="Navigation sidebar"
+          onCancel={handleMobileDialogCancel}
+          onClose={handleMobileDialogClose}
+          onPointerDown={handleMobileDialogPointerDown}
+          onPointerUp={handleMobileDialogPointerUp}
+          {...stylex.props(styles.mobileDialog)}
         >
-          {sidebarContent}
-        </aside>
-        <div
-          aria-hidden="true"
-          {...stylex.props(styles.mobileDimScrim, isDimmed && styles.mobileDimScrimVisible)}
-        />
-      </dialog>
+          <aside
+            onKeyDown={handleSidebarKeyDown}
+            onDragOver={handleSidebarDragOver}
+            onDragLeave={handleSidebarDragLeave}
+            onDrop={handleSidebarDrop}
+            {...stylex.props(styles.mobileDialogAside)}
+          >
+            {sidebarContent}
+          </aside>
+          <div
+            aria-hidden="true"
+            {...stylex.props(styles.mobileDimScrim, isDimmed && styles.mobileDimScrimVisible)}
+          />
+        </dialog>
+      </>
     );
   }
 

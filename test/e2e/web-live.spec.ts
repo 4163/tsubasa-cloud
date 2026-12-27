@@ -31,6 +31,7 @@ import {
 
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const DESKTOP_VIEWPORT = { width: 1366, height: 768 } as const;
+const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
 interface SeededAccount {
   id: string;
@@ -428,7 +429,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
   for (const scenario of [
     { name: 'fine desktop', viewport: DESKTOP_VIEWPORT, hasTouch: false, rowHeight: 36, actionSize: 26 },
     { name: 'coarse desktop', viewport: DESKTOP_VIEWPORT, hasTouch: true, rowHeight: 44, actionSize: 36 },
-    { name: 'coarse mobile', viewport: { width: 390, height: 844 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse mobile', viewport: MOBILE_VIEWPORT, hasTouch: true, rowHeight: 64, actionSize: 36 },
   ]) {
     test(`two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry (${scenario.name})`, async ({
       browser,
@@ -1227,12 +1228,19 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await waitForWorkspaceIdle(page, { errorGuard: guard });
       const fileRow = page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'bulk-carry.txt' });
       await expect(fileRow).toBeVisible();
+      const find = page.getByRole('textbox', { name: 'Find accounts', exact: true });
+      const cardMove = page.getByRole('button', { name: 'Move pool', exact: true });
+      await find.fill('alpha');
+      await expect(page.getByText('Bulk Alpha', { exact: true })).toBeVisible();
+      await expect(cardMove).toHaveCount(0);
+      await find.fill('beta');
+      await expect(cardMove).toBeEnabled();
+      await find.clear();
       await page.getByRole('button', { name: 'Select', exact: true }).click();
       const bar = page.getByRole('region', { name: 'Bulk account actions' });
       await expect(page.getByRole('button', { name: 'Done', exact: true })).toHaveCount(1);
       await expect(bar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(0);
       await bar.getByRole('button', { name: 'Select all', exact: true }).click();
-      const find = page.getByRole('textbox', { name: 'Find accounts', exact: true });
       await expect(find).toHaveAttribute('placeholder', 'Find...');
       await find.fill('alpha');
       await expect(page.getByRole('checkbox', { name: 'Select Bulk Alpha', exact: true })).toHaveAttribute('aria-checked', 'true');
@@ -1319,7 +1327,8 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await expect(bar).toContainText('2 selected');
       await bar.getByRole('button', { name: 'Remove', exact: true }).click();
       await expect(modal.getByRole('button', { name: 'Remove 2 accounts', exact: true })).toBeEnabled();
-      barrier = rt.fakeDrive.addBarrier({ method: 'POST', pathRegex: '/drive/v3/files/[^/]+/copy(?:\\?|$)', once: true });
+      const copyRule = { method: 'POST', pathRegex: '/drive/v3/files/[^/]+/copy(?:\\?|$)', once: true };
+      barrier = rt.fakeDrive.addBarrier(copyRule);
       const queued = watchResponse(page, (response) => response.url().endsWith('/api/accounts/acc-remove-a/evacuate') && response.request().method() === 'POST');
       await modal.getByRole('button', { name: 'Remove 2 accounts', exact: true }).click();
       const response = await guard.race(queued);
@@ -1334,6 +1343,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       expect(rt.env.sqlite.prepare('SELECT DISTINCT target_account_id AS accountId FROM transfer_job_items WHERE job_id = ?').all(result.jobId))
         .toEqual([{ accountId: 'acc-receiver' }]);
       await expect(modal.getByRole('button', { name: 'Hide progress', exact: true })).toBeVisible();
+      const announcement = modal.getByRole('status').filter({ hasText: 'remove-a@example.com' });
+      await expect(announcement).toContainText('Removal started');
+      rt.fakeDrive.releaseBarrier(barrier);
+      barrier = rt.fakeDrive.addBarrier(copyRule);
+      await guard.race(rt.fakeDrive.waitForBarrierHit(barrier, 15000));
+      await expect(announcement).toHaveText('remove-a@example.com. Account removed. remove-b@example.com. Removal started.');
       rt.fakeDrive.releaseBarrier(barrier);
       await expect(modal).toBeHidden({ timeout: 30000 });
       expect(rt.env.sqlite.prepare('SELECT id FROM accounts').all()).toEqual([{ id: 'acc-receiver' }]);
@@ -1346,6 +1361,136 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       guard.assertNoErrors();
     } finally {
       if (barrier) rt.fakeDrive.releaseBarrier(barrier);
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  async function startHiddenRemoval(page: Page, guard: PageErrorGuard, source: SeededAccount, barrier: string) {
+    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    await page.getByRole('checkbox', { name: `Select ${source.handle.displayName}`, exact: true }).click();
+    const bar = page.getByRole('region', { name: 'Bulk account actions' });
+    await bar.getByRole('button', { name: 'Remove', exact: true }).click();
+    const modal = page.getByRole('dialog', { name: 'Remove accounts' });
+    const queued = watchResponse(page, (response) => response.url().endsWith(`/api/accounts/${source.id}/evacuate`));
+    await modal.getByRole('button', { name: 'Remove 1 account', exact: true }).click();
+    const response = await guard.race(queued);
+    expect(response.status()).toBe(202);
+    const { jobId } = await response.json() as { jobId: string };
+    await guard.race(requireRuntime().fakeDrive.waitForBarrierHit(barrier, 10000));
+    await expect(modal.getByRole('status').filter({ hasText: source.handle.email })).toContainText('Removal started');
+    await modal.getByRole('button', { name: 'Hide progress' }).click();
+    await expect(modal).toBeHidden();
+    return jobId;
+  }
+
+  test('mobile removal waits for the upload drawer to close and announces outside the closed sidebar', async ({ browser }) => {
+    const rt = requireRuntime();
+    const source = seedBrowserPoolAccount('acc-mobile', 'mobile@example.com', 'Mobile source');
+    seedBrowserPoolAccount('acc-receiver', 'receiver@example.com', 'Receiver');
+    seedSyncedFile({ id: 'mobile-file', driveFileId: 'drv-mobile', account: source,
+      virtualPath: '/mobile.txt', content: Buffer.from('retained') });
+    const context = await browser.newContext({ viewport: MOBILE_VIEWPORT, hasTouch: true });
+    const barrier = rt.fakeDrive.addBarrier({ method: 'POST', pathRegex: '/drive/v3/files/[^/]+/copy(?:\\?|$)', once: true });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+      const sidebar = page.locator('#mobile-sidebar-dialog');
+      await expect(sidebar).toBeVisible();
+      const jobId = await startHiddenRemoval(page, guard, source, barrier);
+      await sidebar.getByRole('button', { name: 'Done', exact: true }).click();
+      await page.keyboard.press('Escape');
+      await expect(sidebar).toHaveJSProperty('open', false);
+      const showRemovals = page.getByText('Show removals', { exact: true });
+      await expect(showRemovals).toBeVisible();
+      await page.locator('input[type="file"][multiple]:not([webkitdirectory])').setInputFiles({
+        name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft'),
+      });
+      const drawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open][aria-label="Upload files"]');
+      await expect(drawer).toBeVisible();
+      rt.fakeDrive.releaseBarrier(barrier);
+      await expect(showRemovals).toHaveCount(0, { timeout: 30000 });
+      expect(rt.env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?').get(jobId))
+        .toEqual({ status: 'completed' });
+      await expect(drawer).toBeVisible();
+      const completion = `${source.handle.email}. Account removed.`;
+      await expect(page.getByRole('status', { includeHidden: true }).filter({ hasText: completion })).toHaveCount(0);
+      await drawer.getByRole('button', { name: 'Close upload drawer' }).click();
+      await expect(drawer).toHaveCount(0);
+      const announcement = page.getByRole('status').filter({ hasText: completion });
+      await expect(announcement).toHaveText(completion);
+      await expect(announcement).toHaveAttribute('aria-live', 'polite');
+      await expect(announcement).toHaveAttribute('aria-atomic', 'true');
+      await expect(sidebar).toHaveJSProperty('open', false);
+      await expect(sidebar.getByRole('status', { includeHidden: true }).filter({ hasText: completion })).toHaveCount(0);
+      guard.assertNoErrors();
+    } finally {
+      rt.fakeDrive.releaseBarrier(barrier);
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('queued removal settles after switching pools without rechecking the source pool or clearing a new selection', async ({ browser }) => {
+    const rt = requireRuntime();
+    const source = seedBrowserPoolAccount('acc-leaving', 'leaving@example.com', 'Leaving');
+    seedBrowserPoolAccount('acc-receiver', 'receiver@example.com', 'Receiver');
+    seedSyncedFile({ id: 'retained', driveFileId: 'drv-retained', account: source,
+      virtualPath: '/retained.txt', content: Buffer.from('retained') });
+    const created = await fetch(`${rt.server.url}/api/pools`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Other pool' }),
+    });
+    expect(created.status).toBe(201);
+    const other = await created.json() as { id: number };
+    seedAuthorizedAccount('acc-other', 'other@example.com', 'Other account', other.id);
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    const barrier = rt.fakeDrive.addBarrier({ method: 'POST', pathRegex: '/drive/v3/files/[^/]+/copy(?:\\?|$)', once: true });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      const jobId = await startHiddenRemoval(page, guard, source, barrier);
+      const pools = page.getByRole('combobox', { name: 'Select active storage pool' });
+      await pools.selectOption(String(other.id));
+      await page.getByRole('button', { name: 'Select', exact: true }).click();
+      const otherCheckbox = page.getByRole('checkbox', { name: 'Select Other account' });
+      await otherCheckbox.click();
+      const bar = page.getByRole('region', { name: 'Bulk account actions' });
+      const disable = bar.getByRole('button', { name: 'Disable', exact: true });
+      await expect(disable).toBeDisabled();
+      await page.getByRole('button', { name: 'New folder', exact: true }).click();
+      const newFolder = page.getByRole('dialog', { name: 'New folder', exact: true });
+      await expect(newFolder).toBeVisible();
+      const refreshedPools: string[] = [];
+      page.on('request', (request) => {
+        const url = new URL(request.url());
+        if (url.pathname === '/api/accounts/pool') refreshedPools.push(url.searchParams.get('poolId') ?? '');
+      });
+      rt.fakeDrive.releaseBarrier(barrier);
+      await expect.poll(() => refreshedPools, { timeout: 30000 }).toEqual([String(other.id)]);
+      await expect(page.getByRole('status', { includeHidden: true }).filter({ hasText: 'leaving@example.com' })).toHaveCount(0);
+      await newFolder.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(disable).toBeEnabled();
+      await expect(otherCheckbox).toBeChecked();
+      expect(refreshedPools).toEqual([String(other.id)]);
+      await expect(page.getByRole('status').filter({ hasText: 'leaving@example.com' })).toContainText('Account removed');
+      expect(rt.env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?').get(jobId))
+        .toEqual({ status: 'completed' });
+      expect(rt.env.sqlite.prepare('SELECT account_id AS accountId FROM files WHERE id = ?').get('retained'))
+        .toEqual({ accountId: 'acc-receiver' });
+      await pools.selectOption('1');
+      await expect(page.getByText('Receiver', { exact: true })).toBeVisible();
+      await expect(page.getByText('Leaving', { exact: true })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Show removals' })).toHaveCount(0);
+      guard.assertNoErrors();
+    } finally {
+      rt.fakeDrive.releaseBarrier(barrier);
       guard?.dispose();
       await context.close();
     }

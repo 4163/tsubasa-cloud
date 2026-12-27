@@ -58,8 +58,8 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: 'transparent',
     borderRadius: radius.compact,
-    paddingTop: '2px',
-    paddingBottom: '2px',
+    paddingTop: spacing.space1,
+    paddingBottom: spacing.space1,
     paddingLeft: spacing.space2,
     paddingRight: spacing.space2,
     fontFamily: typography.fontFamilyBody,
@@ -72,7 +72,7 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.rowHover,
       borderColor: colors.borderSubtle,
       color: colors.primaryText,
@@ -123,7 +123,7 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.rowHover,
       borderColor: colors.brandAccent,
       color: colors.brandAccent,
@@ -147,7 +147,7 @@ const styles = stylex.create({
   },
   enableBtn: {
     color: colors.success,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.successSurface,
       borderColor: colors.success,
       color: colors.success,
@@ -155,7 +155,7 @@ const styles = stylex.create({
   },
   dangerBtn: {
     color: colors.danger,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.dangerSurface,
       borderColor: colors.danger,
       color: colors.danger,
@@ -194,35 +194,31 @@ export function BulkAccountBar({
   const removeDisabled =
     isPending || removableCount === 0 || !bulkActions.onBulkRemoveAccounts;
 
-  const moveTitle = isPending
-    ? undefined
-    : !canMovePool
-      ? 'Create another storage pool first'
-      : selectedCount === 0
-        ? 'Select accounts to move'
+  const moveTitle =
+    isPending || selectedCount === 0
+      ? undefined
+      : !canMovePool
+        ? 'Create another storage pool first'
         : nonBusySelected.length === 0
           ? 'Selected accounts are busy moving files'
           : movableTargets.length === 0
             ? 'Only empty accounts can move pools'
             : undefined;
-  const enableTitle = isPending
-    ? undefined
-    : selectedCount === 0
-      ? 'Select accounts to enable'
+  const enableTitle =
+    isPending || selectedCount === 0
+      ? undefined
       : enableTargets.length === 0
         ? 'No disabled authorized accounts selected'
         : undefined;
-  const disableTitle = isPending
-    ? undefined
-    : selectedCount === 0
-      ? 'Select accounts to disable'
+  const disableTitle =
+    isPending || selectedCount === 0
+      ? undefined
       : disableTargets.length === 0
         ? 'No active authorized accounts selected'
         : undefined;
-  const removeTitle = isPending
-    ? undefined
-    : selectedCount === 0
-      ? 'Select accounts to remove'
+  const removeTitle =
+    isPending || selectedCount === 0
+      ? undefined
       : removableCount === 0
         ? 'Selected accounts are busy moving files'
         : undefined;

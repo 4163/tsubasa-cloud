@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, motion, radius, spacing, typography } from '../../tokens.stylex.js';
 import type { AccountItem } from '../../types.js';
@@ -157,12 +158,24 @@ const styles = stylex.create({
       color: colors.accentGoldText,
     },
   },
+  evacuationBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: spacing.space1,
+  },
   evacuationRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.space2,
     flexWrap: 'wrap',
+  },
+  evacuationPauseReason: {
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeMeta,
+    lineHeight: typography.lineHeightMeta,
+    color: colors.secondaryText,
+    overflowWrap: 'anywhere',
   },
   evacuationPill: {
     display: 'inline-flex',
@@ -190,6 +203,10 @@ const styles = stylex.create({
     backgroundColor: colors.warningSurface,
     borderColor: colors.warningBorder,
     color: colors.warning,
+  },
+  emailDescWrap: {
+    display: 'flex',
+    minWidth: 0,
   },
   selectableEmail: {
     cursor: 'pointer',
@@ -569,7 +586,7 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.successSurface,
       borderColor: colors.success,
     },
@@ -578,6 +595,13 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
+    },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+      borderColor: colors.borderSubtle,
+      color: colors.secondaryText,
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
@@ -661,6 +685,9 @@ export function SidebarAccountCard({
   onDisableAccount,
   onRemoveAccount,
 }: SidebarAccountCardProps) {
+  const emailDescId = useId();
+  const statusDescId = useId();
+  const evacuationDescId = useId();
   const tsubasaUsedBytes = acc.tsubasaUsedBytes ?? 0;
   const accountCapacityBytes = tsubasaUsedBytes + acc.headroomBytes;
   const storageRatioDisplay = formatStorageRatio(tsubasaUsedBytes, accountCapacityBytes);
@@ -679,6 +706,7 @@ export function SidebarAccountCard({
       ? Math.min(100, Math.max(0, Math.round((tsubasaUsedBytes / accountCapacityBytes) * 100)))
       : 0;
   const hasFiles = (acc.fileCount ?? 0) > 0 || (acc.tsubasaUsedBytes ?? 0) > 0;
+  const hasStatusPill = acc.isDisabled || isBreached || acc.authorized;
   const evacuationLabel = evacuationBadge
     ? evacuationBadge.status === 'paused'
       ? 'Evacuation paused'
@@ -686,6 +714,13 @@ export function SidebarAccountCard({
         ? `Moving files ${Math.round(evacuationBadge.progressPercent)}%`
         : 'Evacuating...'
     : null;
+  const describedByIds = [
+    emailDescId,
+    hasStatusPill ? statusDescId : null,
+    evacuationBadge && evacuationLabel ? evacuationDescId : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   const cardContent = (
     <>
@@ -763,52 +798,58 @@ export function SidebarAccountCard({
                 </button>
               )}
             </div>
-            <RedactedEmail
-              email={acc.email || acc.id}
-              style={isSelectionMode ? styles.selectableEmail : undefined}
-            />
+            <span id={emailDescId} {...stylex.props(styles.emailDescWrap)}>
+              <RedactedEmail
+                email={acc.email || acc.id}
+                style={isSelectionMode ? styles.selectableEmail : undefined}
+              />
+            </span>
           </div>
         </div>
 
         <div {...stylex.props(styles.accountStatusGroup)}>
           {acc.isDisabled ? (
-            <span {...stylex.props(styles.disabledPill)} title="Excluded from storage pool">
+            <span id={statusDescId} {...stylex.props(styles.disabledPill)} title="Excluded from storage pool">
               Disabled
             </span>
           ) : isBreached ? (
-            <span {...stylex.props(styles.fullPill)} title={`${SAFETY_BUFFER_LABEL} buffer breached`}>
+            <span id={statusDescId} {...stylex.props(styles.fullPill)} title={`${SAFETY_BUFFER_LABEL} buffer breached`}>
               Full
             </span>
           ) : acc.authorized ? (
-            <span {...stylex.props(styles.authPill)}>Active</span>
+            <span id={statusDescId} {...stylex.props(styles.authPill)}>Active</span>
           ) : null}
         </div>
       </div>
 
       {evacuationBadge && evacuationLabel && (
-        <div {...stylex.props(styles.evacuationRow)}>
-          <span
-            role="status"
-            aria-live="polite"
-            title={evacuationBadge.pauseReason || undefined}
-            {...stylex.props(
-              styles.evacuationPill,
-              evacuationBadge.status === 'paused'
-                ? styles.evacuationPillPaused
-                : styles.evacuationPillRunning
-            )}
-          >
-            {evacuationLabel}
-          </span>
-          {evacuationBadge.status === 'paused' && !isSelectionMode && onResumeEvacuationJob && (
-            <button
-              type="button"
-              disabled={isResumingEvacuation}
-              {...stylex.props(styles.miniEnableBtn)}
-              onClick={() => onResumeEvacuationJob(evacuationBadge.jobId, acc.id)}
+        <div id={evacuationDescId} {...stylex.props(styles.evacuationBlock)}>
+          <div {...stylex.props(styles.evacuationRow)}>
+            <span
+              {...stylex.props(
+                styles.evacuationPill,
+                evacuationBadge.status === 'paused'
+                  ? styles.evacuationPillPaused
+                  : styles.evacuationPillRunning
+              )}
             >
-              {isResumingEvacuation ? 'Resuming...' : 'Resume'}
-            </button>
+              {evacuationLabel}
+            </span>
+            {evacuationBadge.status === 'paused' && !isSelectionMode && onResumeEvacuationJob && (
+              <button
+                type="button"
+                disabled={isResumingEvacuation}
+                {...stylex.props(styles.miniEnableBtn)}
+                onClick={() => onResumeEvacuationJob(evacuationBadge.jobId, acc.id)}
+              >
+                {isResumingEvacuation ? 'Resuming...' : 'Resume'}
+              </button>
+            )}
+          </div>
+          {evacuationBadge.status === 'paused' && evacuationBadge.pauseReason && (
+            <div {...stylex.props(styles.evacuationPauseReason)}>
+              {evacuationBadge.pauseReason}
+            </div>
           )}
         </div>
       )}
@@ -1013,6 +1054,7 @@ export function SidebarAccountCard({
         role="checkbox"
         aria-checked={isSelected}
         aria-label={`Select ${acc.displayName || acc.id}`}
+        aria-describedby={describedByIds}
         onMouseDown={(e) => {
           if (e.shiftKey) {
             e.preventDefault();
@@ -1031,17 +1073,24 @@ export function SidebarAccountCard({
           onToggleSelect?.(acc.id, e.shiftKey);
         }}
         onKeyDown={(e) => {
+          if (e.key === 'Escape' || e.key === 'Tab') {
+            return;
+          }
           if (e.key === ' ' || e.key === 'Enter') {
             e.preventDefault();
             e.stopPropagation();
             onToggleSelect?.(acc.id, e.shiftKey);
-          } else if (e.key === 'Delete' || e.key === 'Backspace') {
-            e.stopPropagation();
+            return;
           }
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+            e.preventDefault();
+          }
+          e.stopPropagation();
         }}
         {...stylex.props(
           styles.accountCard,
           styles.accountCardSelectable,
+          isFiltered && styles.accountCardFiltered,
           isSelected && styles.accountCardSelected
         )}
       >

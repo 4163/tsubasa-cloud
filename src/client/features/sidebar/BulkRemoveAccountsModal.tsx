@@ -7,7 +7,7 @@ export function BulkRemoveAccountsModal({ dialog }: { dialog: BulkAccountDialog 
     <BulkAccountModal dialog={dialog}>
       <div>
         Files move to other active accounts in this pool before Tsubasa deletes the selected
-        accounts’ credentials. Selected accounts cannot receive files.
+        accounts' credentials. Selected accounts cannot receive files.
       </div>
       {hasTransfers && (
         <div role="status">

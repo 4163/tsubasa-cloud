@@ -1308,6 +1308,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     await page.setViewportSize({ width: 1366, height: 768 });
     await withGuardedDemoPage(page, async (guard) => {
       const sidebar = page.locator('aside');
+      const sidebarLiveRegion = sidebar.locator('[role="status"][aria-live="polite"][aria-atomic="true"]');
+      await expect(sidebarLiveRegion).toHaveCount(1);
+      await expect(sidebarLiveRegion).toHaveText('');
+      await expect(sidebar.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(0);
       const selectBtn = sidebar.getByRole('button', { name: 'Select', exact: true });
       await selectBtn.click();
       await expect(sidebar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(1);
@@ -1326,6 +1330,17 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
       const checkboxes = sidebar.locator('[role="checkbox"]');
       await expect(checkboxes).toHaveCount(5);
+      const selectedFileRows = page.locator(
+        '[data-file-table-viewport="true"] [role="row"][aria-selected="true"]'
+      );
+      const baselineSelectedFiles = await selectedFileRows.count();
+      await checkboxes.nth(0).focus();
+      await expect(checkboxes.nth(0)).toBeFocused();
+      await checkboxes.nth(0).press('Control+a');
+      await checkboxes.nth(0).press('ArrowDown');
+      await expect(selectedFileRows).toHaveCount(baselineSelectedFiles);
+      expect(await page.evaluate(() => window.getSelection()?.toString() ?? '')).toBe('');
+
       await checkboxes.nth(0).click();
       await checkboxes.nth(2).click({ modifiers: ['Shift'] });
       await expect(bulkBar).toContainText('3 selected');
@@ -1374,6 +1389,18 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(movePoolBtn).toHaveAttribute('title', 'Only empty accounts can move pools');
 
       await switchDemoPool(page, '2', guard);
+      const accountCardByName = (name: string) =>
+        sidebar
+          .locator('div')
+          .filter({ has: page.getByText(name, { exact: true }) })
+          .filter({ has: page.getByRole('button', { name: 'Remove', exact: true }) })
+          .last();
+      const emptyPool2Card = accountCardByName('Yotsugi Ononoki');
+      const populatedPool2Card = accountCardByName('Kiss-Shot');
+      await expect(emptyPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
+      await expect(populatedPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
+      await expect(emptyPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(1);
+      await expect(populatedPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(0);
       await sidebar.getByRole('button', { name: 'Select', exact: true }).click();
       await sidebar.getByRole('checkbox', { name: 'Select Yotsugi Ononoki' }).click();
       const pool2BulkBar = sidebar.getByRole('region', { name: 'Bulk account actions' });
