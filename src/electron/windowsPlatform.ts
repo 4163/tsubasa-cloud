@@ -2,6 +2,11 @@ import { execFile } from 'node:child_process';
 import { app } from 'electron';
 
 export const AUTOSTART_ARG = '--autostart';
+export const LAN_ARG = '--lan';
+
+export function hasLanArg(argv: readonly string[]): boolean {
+  return argv.includes(LAN_ARG);
+}
 
 const WHOAMI_TIMEOUT_MS = 5_000;
 

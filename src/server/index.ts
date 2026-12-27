@@ -13,6 +13,8 @@ export interface StartTsubasaServerOptions {
   hostname?: string;
   fallbackToEphemeralPort?: boolean;
   staticDir?: string;
+  lanStaticDir?: string;
+  enableLan?: boolean;
   homeDir?: string;
   enableHttpLogger?: boolean;
   enableCompress?: boolean;
@@ -125,14 +127,12 @@ export async function startTsubasaServer(
   const [
     { sqlite },
     { initializeDatabase },
-    { createApp },
+    { createApp, resolveLanFrontendDir },
     { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup,
       startUploadJobSweeper, stopUploadJobSweeper },
   ] = loadedModules;
 
-  const frontend = options.staticDir ?? path.join(getPackageRootDir(), 'dist');
-  const lanStaticDir = fs.existsSync(path.join(frontend, 'index.html')) ? frontend : undefined;
-  const lan: LanAccess = new LanAccess(lanStaticDir ? async () => {
+  const lan: LanAccess = new LanAccess(async () => {
     const bound = await bindHttpServer(app.fetch, 0, '0.0.0.0');
     return {
       port: bound.port,
@@ -141,7 +141,7 @@ export async function startTsubasaServer(
         if ('closeAllConnections' in bound.server) bound.server.closeAllConnections();
       },
     };
-  } : undefined);
+  }, () => Boolean(resolveLanFrontendDir(options)));
 
   const cleanupResources = () => {
     lan.stop();
@@ -190,7 +190,7 @@ export async function startTsubasaServer(
 
   const app = createApp({
     lan,
-    lanStaticDir,
+    lanStaticDir: options.lanStaticDir,
     enableHttpLogger: options.enableHttpLogger,
     enableCompress: options.enableCompress,
     staticDir: options.staticDir,
@@ -224,7 +224,15 @@ export async function startTsubasaServer(
   const { server, port: boundPort, hostname: boundHostname } = bound;
   writerLock.updateMetadata({ port: boundPort, hostname: boundHostname });
   const url = formatServerUrl(boundHostname, boundPort);
-  await lan.restore().catch((err) => console.warn('LAN listener unavailable:', err));
+  if (options.enableLan) {
+    try {
+      await lan.configure(true, async () => {});
+    } catch (err) {
+      server.close();
+      cleanupResources();
+      throw err;
+    }
+  }
 
   console.log(`Tsubasa server listening on ${url}`);
 
@@ -379,6 +387,8 @@ async function runStandalone(): Promise<void> {
       hostname,
       fallbackToEphemeralPort,
       staticDir,
+      lanStaticDir: process.env.TSUBASA_LAN_STATIC_DIR?.trim() || undefined,
+      enableLan: process.argv.slice(2).includes('--lan'),
       registerSignalHandlers: true,
       onAuthCompleted: hasIpc
         ? (payload) => {

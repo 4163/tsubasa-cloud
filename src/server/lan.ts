@@ -1,6 +1,4 @@
-import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { isIPv4 } from 'node:net';
 import type { IncomingMessage } from 'node:http';
@@ -8,14 +6,14 @@ import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import {
   LAN_SESSION_COOKIE, LAN_SESSION_TTL_MS, PAIRING_CODE_TTL_MS,
-  TSUBASA_ELECTRON_HEADER, type LanPairingCode, type LanStatus,
+  TSUBASA_ELECTRON_HEADER, type DesktopControlEvent, type LanFrontend, type LanPairingCode, type LanStatus,
 } from '../shared/lanAccess.js';
-import { resolveLanAccessPath } from './paths.js';
 import { DEFAULT_WEB_DEV_PORT } from './ports.js';
 
 declare module 'hono' {
   interface ContextVariableMap {
     lanAccess: LanAccess;
+    lanFrontend: LanFrontend;
     uploadInstanceId?: string;
   }
 }
@@ -69,18 +67,25 @@ export interface LanListener {
   close(): void;
 }
 
+interface DesktopSubscriber {
+  key: string;
+  send(event: DesktopControlEvent): void;
+  close(): void;
+}
+
 export class LanAccess {
   private listener: LanListener | null = null;
   private pairing: { code: string; expiresAt: number } | null = null;
   private readonly sessions = new Map<string, number>();
   private readonly desktops = new Map<string, boolean>();
+  private readonly subscribers = new Set<DesktopSubscriber>();
   private failures: { ip: string; at: number }[] = [];
   private pending = Promise.resolve();
   private stopped = false;
 
   constructor(
     private readonly listen?: () => Promise<LanListener>,
-    private readonly configPath = resolveLanAccessPath(),
+    private readonly frontendReady: () => boolean = () => true,
   ) {}
 
   get enabled(): boolean {
@@ -88,7 +93,7 @@ export class LanAccess {
   }
 
   get available(): boolean {
-    return Boolean(this.listen) && !this.stopped;
+    return Boolean(this.listen) && !this.stopped && this.frontendReady();
   }
 
   private addresses(): string[] {
@@ -113,35 +118,13 @@ export class LanAccess {
     };
   }
 
-  async restore(): Promise<void> {
-    if (!this.listen) return;
-    try {
-      if (JSON.parse(fs.readFileSync(this.configPath, 'utf8'))?.enabled !== true) return;
-    } catch {
-      return;
-    }
-    await this.configure(true, async () => {}, false);
-  }
-
-  configure(enabled: boolean, release: () => Promise<void>, persist = true): Promise<void> {
+  configure(enabled: boolean, release: () => Promise<void>): Promise<void> {
     const run = this.pending.then(async () => {
-      if (this.stopped || (enabled && !this.listen)) throw new Error('LAN unavailable');
+      if (this.stopped || (enabled && !this.available)) throw new Error('LAN unavailable');
       const opened = enabled && !this.listener ? await this.listen?.() : undefined;
-      try {
-        if (this.stopped) throw new Error('Server closing');
-        if (persist) {
-          fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
-          const tmp = this.configPath + '.' + randomUUID() + '.tmp';
-          try {
-            fs.writeFileSync(tmp, JSON.stringify({ enabled }), { flag: 'wx', mode: 0o600 });
-            fs.renameSync(tmp, this.configPath);
-          } finally {
-            fs.rmSync(tmp, { force: true });
-          }
-        }
-      } catch (err) {
+      if (this.stopped) {
         opened?.close();
-        throw err;
+        throw new Error('Server closing');
       }
       if (opened) this.listener = opened;
       if (!enabled) {
@@ -150,6 +133,7 @@ export class LanAccess {
         this.revoke();
         await release();
       }
+      if (this.subscribers.size) this.broadcast(this.desktopStatus());
     });
     this.pending = run.catch(() => {});
     return run;
@@ -161,6 +145,7 @@ export class LanAccess {
     this.listener = null;
     this.revoke();
     this.desktops.clear();
+    this.closeSubscribers();
   }
 
   issueCode(): LanPairingCode {
@@ -225,7 +210,51 @@ export class LanAccess {
   }
 
   setDesktopVisibility(key: string, visible: boolean | null): void {
-    if (visible === null) this.desktops.delete(key);
-    else this.desktops.set(key, visible);
+    if (visible === null) {
+      this.desktops.delete(key);
+      this.closeSubscribers(key);
+    } else this.desktops.set(key, visible);
+  }
+
+  private desktopStatus(): DesktopControlEvent {
+    return { type: 'lan-status', enabled: this.enabled, lanAvailable: this.available };
+  }
+
+  subscribeDesktop(subscriber: DesktopSubscriber): () => void {
+    subscriber.send(this.desktopStatus());
+    this.subscribers.add(subscriber);
+    return () => this.subscribers.delete(subscriber);
+  }
+
+  private closeSubscriber(subscriber: DesktopSubscriber): void {
+    this.subscribers.delete(subscriber);
+    try {
+      subscriber.close();
+    } catch {
+    }
+  }
+
+  private closeSubscribers(key?: string): void {
+    for (const subscriber of this.subscribers) {
+      if (key !== undefined && subscriber.key !== key) continue;
+      this.closeSubscriber(subscriber);
+    }
+  }
+
+  private broadcast(event: DesktopControlEvent): boolean {
+    let delivered = false;
+    for (const subscriber of this.subscribers) {
+      try {
+        subscriber.send(event);
+        delivered = true;
+      } catch {
+        this.closeSubscriber(subscriber);
+      }
+    }
+    return delivered;
+  }
+
+  openWindow(): boolean {
+    return this.broadcast({ type: 'open-lan-window' });
   }
 }

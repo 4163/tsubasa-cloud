@@ -228,7 +228,6 @@ export function App({
 
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showElevatedWarning, setShowElevatedWarning] = useState(false);
-  const [isLanAccessOpen, setIsLanAccessOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -1395,7 +1394,6 @@ export function App({
             isMobileMenuOpen={isMobileOpen}
             onResetDemo={__DEMO_MODE__ ? handleResetDemo : undefined}
             isResettingDemo={isResettingDemo}
-            onOpenLanAccess={!__DEMO_MODE__ && clientTier !== 'mobile' ? () => setIsLanAccessOpen(true) : undefined}
           />
 
           <ActionPortal
@@ -1698,8 +1696,6 @@ export function App({
         onConfirmDriveAction={handleExecuteDriveAction}
         driveFilesCount={driveFilesCount}
         driveTotalBytes={driveTotalBytes}
-        isLanAccessOpen={isLanAccessOpen}
-        onCloseLanAccess={() => setIsLanAccessOpen(false)}
       />
     </div>
   );

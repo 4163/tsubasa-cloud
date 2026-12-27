@@ -1,5 +1,31 @@
 export type LeaseTier = 'electron' | 'desktop-web' | 'mobile';
 export type InstanceOwnerKind = 'electron' | 'browser';
+export type LanFrontend = 'dev' | 'static' | 'none';
+export type DesktopControlEvent =
+  | { type: 'open-lan-window' }
+  | { type: 'lan-status'; enabled: boolean; lanAvailable: boolean };
+
+export interface LanWindowResult {
+  opened: boolean;
+}
+
+export const LAN_CONTROL_PATH = '/lan';
+
+export function isLanControlPath(pathname: string): boolean {
+  return pathname === LAN_CONTROL_PATH || pathname === LAN_CONTROL_PATH + '/';
+}
+
+export function buildLanControlUrl(baseUrl: string): string {
+  return new URL(LAN_CONTROL_PATH, baseUrl).href;
+}
+
+export function isLanControlUrl(url: string): boolean {
+  try {
+    return isLanControlPath(new URL(url).pathname);
+  } catch {
+    return false;
+  }
+}
 
 export const TSUBASA_INSTANCE_HEADER = 'x-tsubasa-instance-id';
 export const TSUBASA_ELECTRON_HEADER = 'x-tsubasa-electron-proof';

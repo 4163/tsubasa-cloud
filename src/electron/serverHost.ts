@@ -7,7 +7,12 @@ import {
   resolveWriterLockPath,
   setTsubasaHomeOverride,
 } from '../server/paths.js';
-import { getDefaultServerPort, getDefaultWebDevUrl, isValidPort } from '../server/ports.js';
+import {
+  DEFAULT_SERVER_PORT,
+  getDefaultServerPort,
+  getDefaultWebDevUrl,
+  isValidPort,
+} from '../server/ports.js';
 import {
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
   DEFAULT_HTML_PROBE_TIMEOUT_MS,
@@ -48,10 +53,61 @@ export function resolveHostDbPath(homeDir: string): string {
   return resolveDbPath(homeDir);
 }
 
+function parseUrlPort(rawUrl: string): number | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      return isValidPort(port) ? port : null;
+    }
+    if (parsed.protocol === 'http:') return 80;
+    if (parsed.protocol === 'https:') return 443;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isDefaultWebDevOrigin(candidateUrl: string): boolean {
+  try {
+    return new URL(candidateUrl).origin === new URL(getDefaultWebDevUrl()).origin;
+  } catch {
+    return false;
+  }
+}
+
+async function isMatchingViteProxy(
+  viteDevUrl: string,
+  expectedFingerprint: string,
+  timeoutMs: number
+): Promise<boolean> {
+  let healthUrl: string;
+  try {
+    healthUrl = new URL('/api/health', viteDevUrl).href;
+  } catch {
+    return false;
+  }
+  try {
+    const res = await fetch(healthUrl, {
+      method: 'GET',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return false;
+    }
+    const body = (await res.json()) as { service?: unknown; dbFingerprint?: unknown };
+    return body.service === 'tsubasa-backend' && body.dbFingerprint === expectedFingerprint;
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveAttachedRendererUrl(
   serverUrl: string,
   options: {
     viteDevUrl?: string;
+    expectedFingerprint?: string;
     probeTimeoutMs?: number;
   } = {}
 ): Promise<string> {
@@ -67,21 +123,38 @@ export async function resolveAttachedRendererUrl(
   }
 
   const viteDevUrl = options.viteDevUrl?.trim() || `${getDefaultWebDevUrl()}/`;
-  if (await isHtmlEndpointAvailable(viteDevUrl, timeoutMs)) {
-    return viteDevUrl;
+  if (isDefaultWebDevOrigin(viteDevUrl) && parseUrlPort(serverUrl) !== DEFAULT_SERVER_PORT) {
+    return staticRootUrl;
   }
 
-  return staticRootUrl;
+  if (!(await isHtmlEndpointAvailable(viteDevUrl, timeoutMs))) {
+    return staticRootUrl;
+  }
+
+  if (options.expectedFingerprint) {
+    const matchesBackend = await isMatchingViteProxy(
+      viteDevUrl,
+      options.expectedFingerprint,
+      timeoutMs
+    );
+    if (!matchesBackend) {
+      return staticRootUrl;
+    }
+  }
+
+  return viteDevUrl;
 }
 
 async function createAttachedHandle(
   port: number,
   serverUrl: string,
+  expectedFingerprint: string,
   options: StartServerHostOptions,
   probeTimeoutMs: number
 ): Promise<ServerHostHandle> {
   const rendererUrl = await resolveAttachedRendererUrl(serverUrl, {
     viteDevUrl: options.viteDevUrl,
+    expectedFingerprint,
     probeTimeoutMs,
   });
   return {
@@ -103,7 +176,13 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
 
   const probe = await probeExistingBackend(preferredPort, expectedFingerprint, probeTimeoutMs);
   if (probe.status === 'attach') {
-    return createAttachedHandle(preferredPort, probe.serverUrl, options, probeTimeoutMs);
+    return createAttachedHandle(
+      preferredPort,
+      probe.serverUrl,
+      expectedFingerprint,
+      options,
+      probeTimeoutMs
+    );
   }
 
   const lock = readWriterLock(resolveWriterLockPath(options.homeDir));
@@ -119,7 +198,13 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
   if (isValidPort(lockPort) && lockPort !== preferredPort) {
     const lockProbe = await probeExistingBackend(lockPort, expectedFingerprint, probeTimeoutMs);
     if (lockProbe.status === 'attach') {
-      return createAttachedHandle(lockPort, lockProbe.serverUrl, options, probeTimeoutMs);
+      return createAttachedHandle(
+        lockPort,
+        lockProbe.serverUrl,
+        expectedFingerprint,
+        options,
+        probeTimeoutMs
+      );
     }
     if (lockProbe.status === 'timeout' && lock && lockHolderAlive) {
       throw new Error(

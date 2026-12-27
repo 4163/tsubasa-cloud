@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildLanWeb, LAN_WEB_DIR } from './lanWebBuild.mjs';
+import { controlUrlFor, discoverLanServer, loadLanEnvironment, printLanStatus, requestLanApi } from './dev-lan.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -46,10 +48,14 @@ function pipePrefixed(stream, target, prefix) {
   });
 }
 
-function spawnNpmScript(scriptName) {
-  const command = IS_WIN ? process.env.ComSpec || 'cmd.exe' : 'npm';
-  const args = IS_WIN ? ['/d', '/c', 'npm', 'run', scriptName] : ['run', scriptName];
+function spawnNpmScript(scriptName, lan) {
+  const server = scriptName === 'dev:server';
+  const command = server ? process.execPath : IS_WIN ? process.env.ComSpec || 'cmd.exe' : 'npm';
+  const args = server ? [path.join(PROJECT_ROOT, 'node_modules', 'tsx', 'dist', 'cli.mjs'),
+    'watch', 'src/server/index.ts', ...(lan ? ['--lan'] : [])] :
+    IS_WIN ? ['/d', '/c', 'npm', 'run', scriptName] : ['run', scriptName];
   const env = { ...process.env };
+  if (server) env.TSUBASA_LAN_STATIC_DIR = LAN_WEB_DIR;
   if (process.stdout.isTTY && env.FORCE_COLOR === undefined) {
     env.FORCE_COLOR = '1';
   }
@@ -98,9 +104,34 @@ function requestStop(child, signal) {
   }
 }
 
-function main() {
-  const entries = SERVICES.map((service) => {
-    const child = spawnNpmScript(service.script);
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.some((arg) => arg !== '--lan' && arg !== '--server')) {
+    console.error('Usage: npm run dev -- [--lan]');
+    process.exitCode = 2;
+    return;
+  }
+  const lan = args.includes('--lan');
+  loadLanEnvironment();
+  const controller = new AbortController();
+  let buildInterrupted = 0;
+  const interruptBuild = () => { buildInterrupted = 130; controller.abort(); };
+  const terminateBuild = () => { buildInterrupted = 143; controller.abort(); };
+  process.once('SIGINT', interruptBuild);
+  process.once('SIGTERM', terminateBuild);
+  try {
+    if (lan) await buildLanWeb({ signal: controller.signal });
+  } catch (error) {
+    if (!buildInterrupted) console.error(error.message);
+    process.exitCode = buildInterrupted || 1;
+    return;
+  } finally {
+    process.off('SIGINT', interruptBuild);
+    process.off('SIGTERM', terminateBuild);
+  }
+  const services = args.includes('--server') ? SERVICES.slice(0, 1) : SERVICES;
+  const entries = services.map((service) => {
+    const child = spawnNpmScript(service.script, lan);
     if (child.stdout) {
       pipePrefixed(child.stdout, process.stdout, formatPrefix(service, Boolean(process.stdout.isTTY)));
     }
@@ -131,6 +162,7 @@ function main() {
       return;
     }
     shuttingDown = true;
+    controller.abort();
     finalExitCode = exitCode;
 
     for (const { child } of entries) {
@@ -172,6 +204,33 @@ function main() {
 
   process.once('SIGINT', () => shutdown(130, 'SIGINT'));
   process.once('SIGTERM', () => shutdown(143, 'SIGTERM'));
+  if (lan) void printReadyLan(controller.signal).catch((error) => {
+    if (!controller.signal.aborted) {
+      console.error(`Cannot confirm LAN startup: ${error.message}`);
+      shutdown(1);
+    }
+  });
 }
 
-main();
+async function printReadyLan(signal) {
+  const deadline = Date.now() + 30_000;
+  while (!signal.aborted && Date.now() < deadline) {
+    try {
+      const target = await discoverLanServer({ signal });
+      const status = await requestLanApi(target.serverUrl, '/api/lan/status', { signal });
+      if (status.enabled) {
+        printLanStatus(target.serverUrl, status);
+        console.log(`LAN controls: ${await controlUrlFor(target.serverUrl, 'dev', target.dbFingerprint, signal)}`);
+        return;
+      }
+    } catch (error) { if (signal.aborted) throw error; }
+    await new Promise((resolve) => {
+      const timer = setTimeout(done, 200);
+      function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+  if (!signal.aborted) throw new Error('Timed out waiting for the LAN listener.');
+}
+
+void main().catch((error) => { console.error(error.message); process.exitCode = 1; });

@@ -1894,4 +1894,306 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await deleteDesktopSessionProof(rt.server.url, electronDesktopProof);
     }
   });
+
+  test('renders standalone /lan control view over GhostWorkspaceBackdrop without acquiring a lease or header button', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    seedAuthorizedAccount('acc-lan-view', 'lan-view@example.com', 'LAN View Account');
+
+    const workspaceContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let workspaceGuard: PageErrorGuard | undefined;
+    let workspaceLeaseId: string | null = null;
+    try {
+      const workspacePage = await workspaceContext.newPage();
+      workspaceGuard = attachPageErrorGuards(workspacePage);
+      await workspaceGuard.race(workspacePage.goto(rt.server.url));
+      await waitForWorkspaceIdle(workspacePage, { errorGuard: workspaceGuard });
+      await expect(
+        workspacePage.locator('header').getByRole('button', { name: /LAN access|Mobile browser access/i })
+      ).toHaveCount(0);
+      workspaceLeaseId = (await fetchDebugState()).serverCore.activeInstanceLease?.instanceId ?? null;
+      expect(workspaceLeaseId).not.toBeNull();
+      workspaceGuard.assertNoErrors();
+    } finally {
+      workspaceGuard?.dispose();
+      await workspaceContext.close();
+      if (workspaceLeaseId) {
+        await nativeJsonRequest(
+          rt.server.url,
+          'POST',
+          '/api/instance/release',
+          {},
+          { instanceId: workspaceLeaseId }
+        ).catch(() => {});
+      }
+    }
+
+    await expect.poll(async () => (await fetchDebugState()).serverCore.activeInstanceLease).toBeNull();
+
+    const preClaim = await nativeJsonRequest(
+      rt.server.url,
+      'POST',
+      '/api/instance/claim',
+      {},
+      { instanceId: 'existing-lease-holder', ownerKind: 'browser' }
+    );
+    expect(preClaim.status).toBe(200);
+
+    const lanContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let lanGuard: PageErrorGuard | undefined;
+    const instanceRequests: string[] = [];
+    try {
+      const lanPage = await lanContext.newPage();
+      lanGuard = attachPageErrorGuards(lanPage);
+      lanPage.on('request', (req) => {
+        if (req.url().includes('/api/instance/')) {
+          instanceRequests.push(req.url());
+        }
+      });
+
+      await lanGuard.race(lanPage.goto(`${rt.server.url}/lan`));
+      const dialog = lanPage.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole('heading', { name: 'Mobile browser access' })).toBeVisible();
+      await expect(lanPage).toHaveTitle('Mobile browser access · Tsubasa~ Cloud');
+
+      const backdrop = lanPage.locator('[data-theme] > div[aria-hidden="true"]');
+      await expect(backdrop).toBeVisible();
+      const backdropStyle = await backdrop.evaluate((el) => {
+        const computed = getComputedStyle(el);
+        return { pointerEvents: computed.pointerEvents, filter: computed.filter };
+      });
+      expect(backdropStyle.pointerEvents).toBe('none');
+      expect(backdropStyle.filter).toContain('blur(');
+
+      await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toHaveCount(0);
+      await expect(dialog.getByText('You can close this tab.')).toHaveCount(0);
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.')
+      ).toHaveCount(0);
+      await lanPage.keyboard.press('Escape');
+      await expect(dialog).toBeVisible();
+
+      expect(instanceRequests).toEqual([]);
+      expect((await fetchDebugState()).serverCore.activeInstanceLease?.instanceId).toBe(
+        'existing-lease-holder'
+      );
+
+      await dialog.getByRole('button', { name: 'Turn on', exact: true }).click();
+      await expect(dialog.getByText('Mobile browser access is on', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.', {
+          exact: true,
+        })
+      ).toBeVisible();
+      await expect(dialog.getByText('You can close this tab.')).toHaveCount(0);
+
+      await dialog.getByRole('button', { name: 'Generate code', exact: true }).click();
+      await expect(dialog.getByRole('button', { name: 'Copy pairing code' })).toBeVisible();
+      const lanStatus = (await (await fetch(`${rt.server.url}/api/lan/status`)).json()) as {
+        addresses: string[];
+      };
+      expect(lanStatus.addresses.length).toBeGreaterThanOrEqual(1);
+      const copyLinkButtons = dialog.getByRole('button', { name: /Copy pairing link .*#pair=\d{8}/ });
+      await expect(copyLinkButtons).toHaveCount(lanStatus.addresses.length);
+      await expect(copyLinkButtons.first()).toBeVisible();
+
+      await dialog.getByRole('button', { name: 'Turn off', exact: true }).click();
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.')
+      ).toHaveCount(0);
+
+      lanGuard.assertNoErrors();
+    } finally {
+      await nativeJsonRequest(
+        rt.server.url,
+        'POST',
+        '/api/lan/config',
+        {},
+        { enabled: false }
+      ).catch(() => {});
+      await nativeJsonRequest(
+        rt.server.url,
+        'POST',
+        '/api/instance/release',
+        {},
+        { instanceId: 'existing-lease-holder' }
+      ).catch(() => {});
+      lanGuard?.dispose();
+      await lanContext.close();
+    }
+  });
+
+  test('overlapping silent /api/lan/status refresh clears loading state and drops stale initial response', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    let firstSeenResolve!: () => void;
+    const firstSeen = new Promise<void>((resolve) => {
+      firstSeenResolve = resolve;
+    });
+    let statusCalls = 0;
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await page.route('**/api/lan/status', async (route) => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstSeenResolve();
+          await staleGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              enabled: true,
+              lanAvailable: true,
+              port: 49999,
+              isLoopback: true,
+              paired: true,
+              addresses: ['http://192.0.2.1:49999'],
+              sessionCount: 1,
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            enabled: false,
+            lanAvailable: true,
+            port: null,
+            isLoopback: true,
+            paired: true,
+            addresses: [],
+            sessionCount: 0,
+          }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/lan`));
+      await guard.race(firstSeen);
+
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      const secondResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await guard.race(secondResponse);
+
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+
+      const staleResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+      );
+      releaseStale();
+      await guard.race(staleResponse);
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+
+      guard.assertNoErrors();
+    } finally {
+      releaseStale();
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('failed overlapping silent /api/lan/status refresh still hydrates from initial response', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let firstSeenResolve!: () => void;
+    const firstSeen = new Promise<void>((resolve) => {
+      firstSeenResolve = resolve;
+    });
+    let statusCalls = 0;
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page, {
+        allowedConsoleErrors: [/status of 500/i],
+        allowedServerErrorUrls: [/\/api\/lan\/status$/],
+      });
+      await page.route('**/api/lan/status', async (route) => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstSeenResolve();
+          await initialGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              enabled: false,
+              lanAvailable: true,
+              port: null,
+              isLoopback: true,
+              paired: true,
+              addresses: [],
+              sessionCount: 0,
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Temporary failure' }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/lan`));
+      await guard.race(firstSeen);
+
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      const failedRefresh = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 500
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await guard.race(failedRefresh);
+      await expect(dialog.getByText('Checking status...', { exact: true })).toBeVisible();
+
+      const initialResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 200
+      );
+      releaseInitial();
+      await guard.race(initialResponse);
+
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+      await expect(dialog.getByRole('alert')).toHaveCount(0);
+
+      guard.assertNoErrors();
+    } finally {
+      releaseInitial();
+      guard?.dispose();
+      await context.close();
+    }
+  });
 });

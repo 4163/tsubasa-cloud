@@ -48,6 +48,12 @@ export function runStart(options = {}) {
   const exit = options.exit ?? ((code) => process.exit(code));
   const env = options.env ?? process.env;
   const stdio = options.stdio ?? ['inherit', 'inherit', 'inherit', 'ipc'];
+  const args = options.args ?? process.argv.slice(2);
+  if (args.some((arg) => arg !== '--lan')) {
+    console.error('Usage: npm start -- [--lan]');
+    exit(2);
+    return null;
+  }
 
   const missing = findMissingBuildArtifacts(projectRoot);
   if (missing.length > 0) {
@@ -58,7 +64,7 @@ export function runStart(options = {}) {
   }
 
   const serverEntry = path.join(projectRoot, 'dist', 'server', 'index.js');
-  const child = spawn(process.execPath, [serverEntry], {
+  const child = spawn(process.execPath, [serverEntry, ...(args.includes('--lan') ? ['--lan'] : [])], {
     cwd: projectRoot,
     env: {
       ...env,

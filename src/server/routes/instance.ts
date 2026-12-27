@@ -198,6 +198,7 @@ const router = new Hono()
     return c.json({
       status: 'ok',
       service: 'tsubasa-backend',
+      lanFrontend: c.get('lanFrontend'),
       dbFingerprint,
       timestamp: Date.now(),
       sqlite: {

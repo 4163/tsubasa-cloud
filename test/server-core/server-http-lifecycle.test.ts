@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import type { AuthCompletedEvent } from '../../src/shared/desktop.js';
 import { readWriterLock } from '../../src/server/lock.js';
@@ -652,6 +653,46 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
   });
 
   describe('static SPA serving, cache headers, HEAD, and path traversal rejection', () => {
+    it('picks up a late LAN web build without replacing the dev workspace root', async () => {
+      const lanStaticDir = path.join(env.homeDir, '.build', 'lan-web');
+      const server = await env.startServer({ lanStaticDir });
+      const status = async () => (await fetch(server.url + '/api/lan/status')).json();
+      try {
+        const health = await fetch(server.url + '/api/health');
+        assert.equal((await health.json()).lanFrontend, 'dev');
+        const fallback = fs.existsSync(path.join(getPackageRootDir(), 'dist', 'index.html'));
+        assert.equal((await status()).lanAvailable, fallback);
+        assert.equal((await status()).enabled, false);
+        assert.equal((await rawHttpRequest(server.url, '/lan')).status, fallback ? 200 : 404);
+        fs.mkdirSync(path.join(lanStaticDir, 'assets'), { recursive: true });
+        fs.writeFileSync(path.join(lanStaticDir, 'index.html'), 'LAN control');
+        fs.writeFileSync(path.join(lanStaticDir, 'assets', 'stylex.css'), 'body {}');
+        fs.writeFileSync(path.join(lanStaticDir, 'favicon.svg'), '<svg/>');
+        assert.equal((await status()).lanAvailable, true);
+        const enable = await rawHttpRequest(server.url, '/api/lan/config', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"enabled":true}',
+        });
+        assert.equal(enable.status, 200);
+        assert.equal((await status()).enabled, true);
+        for (const [route, content] of [
+          ['/lan', 'LAN control'], ['/lan/', 'LAN control'], ['/assets/stylex.css', 'body {}'], ['/favicon.svg', '<svg/>'],
+        ]) {
+          const response = await rawHttpRequest(server.url, route);
+          assert.equal(response.status, 200);
+          assert.equal(response.headers['cache-control'], 'no-cache');
+          assert.equal(response.body.toString(), content);
+          const head = await rawHttpRequest(server.url, route, { method: 'HEAD' });
+          assert.equal(head.status, 200);
+          assert.equal(head.body.length, 0);
+        }
+        for (const route of ['/', '/index.html', '/server/index.js', '/assets/missing.css']) {
+          assert.equal((await rawHttpRequest(server.url, route)).status, 404);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+
     it('serves SPA fallback, immutable /assets/*, 404 on missing assets and /api/*, empty HEAD, and blocks traversal', async () => {
       const staticRoot = createTempHomeDir('tsubasa-static-');
       extraTempDirs.push(staticRoot);
@@ -701,6 +742,88 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
   });
 
   describe('server lifecycle: ephemeral fallback, writer.lock port, and standalone IPC', () => {
+    it('dispatches desktop controls only to live native streams and closes them on deletion and shutdown', async () => {
+      const staticDir = path.join(env.homeDir, 'desktop-web');
+      fs.mkdirSync(staticDir);
+      fs.writeFileSync(path.join(staticDir, 'index.html'), 'desktop');
+      const server = await env.startServer({ staticDir });
+      const session = '/api/lan/desktop-session';
+      const events = session + '/events';
+      const open = '/api/lan/open-window';
+      const requestOpen = async () => {
+        const result = await rawHttpRequest(server.url, open, { method: 'POST' });
+        assert.equal(result.status, 200);
+        return JSON.parse(result.body.toString()).opened;
+      };
+      const subscribe = async () => {
+        const enrolled = await rawHttpRequest(server.url, session, {
+          method: 'POST',
+          headers: { 'Sec-Tsubasa-Electron': '1', 'Content-Type': 'application/json' },
+          body: '{"visible":false}',
+        });
+        assert.equal(enrolled.status, 200);
+        const headers = { 'x-tsubasa-electron-proof': JSON.parse(enrolled.body.toString()).proof };
+        const head = await rawHttpRequest(server.url, events, { method: 'HEAD', headers });
+        assert.equal(head.status, 405);
+        const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+          http.get(server.url + events, {
+            signal: AbortSignal.timeout(5_000), headers: { ...headers, 'Accept-Encoding': 'gzip' },
+          }, resolve).on('error', reject);
+        });
+        assert.equal(response.statusCode, 200);
+        assert.equal(response.headers['content-type'], 'text/event-stream; charset=utf-8');
+        assert.equal(response.headers['cache-control'], 'no-store');
+        assert.equal(response.headers['content-encoding'], undefined);
+        const lines = createInterface({ input: response })[Symbol.asyncIterator]();
+        const readEvent = async (event: string) => {
+          assert.equal((await lines.next()).value, 'event: ' + event);
+          const data = (await lines.next()).value;
+          assert.match(data, /^data: /);
+          assert.equal((await lines.next()).value, '');
+          return JSON.parse(data.slice(6));
+        };
+        assert.deepEqual(await readEvent('ready'), {});
+        assert.deepEqual(await readEvent('message'), { type: 'lan-status', enabled: false, lanAvailable: true });
+        return { headers, lines, response, readEvent };
+      };
+      try {
+        for (const rejected of [
+          await rawHttpRequest(server.url, events),
+          await rawHttpRequest(server.url, events, { headers: { 'x-tsubasa-electron-proof': 'invalid' } }),
+          await rawHttpRequest(server.url, open, { method: 'POST', headers: { 'Sec-Fetch-Mode': 'cors' } }),
+        ]) {
+          assert.equal(rejected.status, 403);
+          assert.equal(JSON.parse(rejected.body.toString()).code, 'INVALID_ELECTRON_PROOF');
+        }
+        assert.equal(await requestOpen(), false);
+        const first = await subscribe();
+        assert.equal(await requestOpen(), true);
+        assert.deepEqual(await first.readEvent('message'), { type: 'open-lan-window' });
+        for (const enabled of [true, false]) {
+          const config = await rawHttpRequest(server.url, '/api/lan/config', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }),
+          });
+          assert.equal(config.status, 200);
+          assert.deepEqual(await first.readEvent('message'), { type: 'lan-status', enabled, lanAvailable: true });
+        }
+        const second = await subscribe();
+        const removed = await rawHttpRequest(server.url, session, { method: 'DELETE', headers: first.headers });
+        assert.equal(removed.status, 200);
+        assert.equal((await first.lines.next()).done, true);
+        assert.equal(await requestOpen(), true);
+        assert.deepEqual(await second.readEvent('message'), { type: 'open-lan-window' });
+        second.response.destroy();
+        const deadline = Date.now() + 2000;
+        while (await requestOpen()) assert.ok(Date.now() < deadline, 'Disconnected subscriber was retained');
+        const third = await subscribe();
+        await server.close();
+        assert.equal((await third.lines.next()).done, true);
+        assert.equal(third.response.complete, true);
+      } finally {
+        await server.close();
+      }
+    });
+
     it('falls back to an ephemeral port on EADDRINUSE and records bound port in writer.lock', async () => {
       const blocker = net.createServer();
       await new Promise<void>((resolve) => blocker.listen(0, '127.0.0.1', () => resolve()));
@@ -757,9 +880,14 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       const repoRoot = getPackageRootDir();
       const tsxCli = path.join(repoRoot, 'node_modules', 'tsx', 'dist', 'cli.mjs');
       const serverEntry = path.join(repoRoot, 'src', 'server', 'index.ts');
+      const lanStaticDir = path.join(childHome, 'lan-web');
+      fs.mkdirSync(lanStaticDir);
+      fs.writeFileSync(path.join(lanStaticDir, 'index.html'), 'standalone LAN');
       const childEnv: NodeJS.ProcessEnv = {
         ...process.env,
         TSUBASA_HOME: childHome,
+        TSUBASA_SERVE_STATIC: '0',
+        TSUBASA_LAN_STATIC_DIR: lanStaticDir,
         PORT: '0',
         TSUBASA_HOSTNAME: '127.0.0.1',
         TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
@@ -767,7 +895,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       };
       delete childEnv.TSUBASA_DB_PATH;
 
-      const child = spawn(process.execPath, [tsxCli, serverEntry], {
+      const child = spawn(process.execPath, [tsxCli, serverEntry, '--lan'], {
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
         env: childEnv,
       });
@@ -821,6 +949,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       const childUrl = String(ready.url);
       assert.ok(Number(ready.port) > 0);
       assert.ok(fs.existsSync(resolveWriterLockPath(childHome)));
+      assert.equal((await (await fetch(childUrl + '/api/lan/status')).json()).enabled, true);
+      assert.equal((await rawHttpRequest(childUrl, '/lan')).body.toString(), 'standalone LAN');
 
       const authUrlRes = await rawHttpRequest(childUrl, '/api/accounts/auth-url/ipc-acc');
       assert.equal(authUrlRes.status, 200);
@@ -1059,10 +1189,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     it('rejects remote POST /api/jobs/:id/resume for import_drive jobs with HTTP 403 LOOPBACK_ONLY', async () => {
       const { LanAccess } = await import('../../src/server/lan.js');
       const { TSUBASA_INSTANCE_HEADER } = await import('../../src/shared/lanAccess.js');
-      const lan = new LanAccess(
-        async () => ({ port: 28300, close() {} }),
-        path.join(env.homeDir, 'lan-resume-guard.json')
-      );
+      const lan = new LanAccess(async () => ({ port: 28300, close() {} }));
       await lan.configure(true, async () => {});
       const { code } = lan.issueCode();
       const app = env.createApp({ enableHttpLogger: false, lan });

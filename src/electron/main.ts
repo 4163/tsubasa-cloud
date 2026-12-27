@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, dialog, ipcMain, nativeTheme, shell, Tray, type WebContents } from 'electron';
 import type { DesktopThemeChoice } from '../shared/desktop.js';
+import { buildLanControlUrl } from '../shared/lanAccess.js';
 import { createDesktopSession } from './desktopSession.js';
 import { attachDownloads } from './downloads.js';
 import { attachNavigationPolicy } from './navigationPolicy.js';
@@ -21,15 +22,19 @@ import {
   AUTOSTART_ARG,
   checkIsElevatedOnWindows,
   getAutostartEnabled,
+  hasLanArg,
   isAutostartSupported,
   setAutostartEnabled,
 } from './windowsPlatform.js';
 
 const APP_NAME = 'Tsubasa~ Cloud';
+const LAN_WINDOW_TITLE = 'Mobile browser access · Tsubasa~ Cloud';
+const LAN_TOOLTIP_ACTIVE = 'Tsubasa~ Cloud · Mobile browser access on';
 const APP_USER_MODEL_ID = 'com.tsubasa.cloud';
 const FALLBACK_REVEAL_MS = 2500;
 
 const startedFromAutostart = process.argv.includes(AUTOSTART_ARG);
+const startedWithLan = hasLanArg(process.argv);
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(MODULE_DIR, '..', '..');
@@ -47,13 +52,18 @@ if (customUserDataDir) {
 }
 
 let mainWindow: RimmedWindowHandle | null = null;
+let lanWindow: RimmedWindowHandle | null = null;
 let desktopSession: Awaited<ReturnType<typeof createDesktopSession>> | null = null;
 let disposeDesktopHeaders: (() => void) | undefined;
+let disposeDesktopEvents: (() => void) | undefined;
 let uiVisible = false;
 let visibilityGeneration = 0;
 let lanEnabled = false;
-let lanBusy = false;
-let lanAvailable = false;
+let lanEnablePromise: Promise<void> | null = null;
+let lanActivatingCount = 0;
+let startupReady = false;
+let pendingRestoreMain = false;
+let pendingActivateLan = startedWithLan;
 let disposeDownloads: (() => void) | undefined;
 let tray: Tray | null = null;
 let trayMenu: TrayMenuController | null = null;
@@ -70,6 +80,20 @@ let isElevatedPromise: Promise<boolean> = Promise.resolve(false);
 function isMainWindowSender(sender: WebContents): boolean {
   return Boolean(
     mainWindow && !mainWindow.webContents.isDestroyed() && sender === mainWindow.webContents
+  );
+}
+
+function isLanWindowSender(sender: WebContents): boolean {
+  return Boolean(
+    lanWindow && !lanWindow.webContents.isDestroyed() && sender === lanWindow.webContents
+  );
+}
+
+function hasPendingOrOpenLanWindow(): boolean {
+  return (
+    pendingActivateLan ||
+    lanActivatingCount > 0 ||
+    Boolean(lanWindow && !lanWindow.win.isDestroyed())
   );
 }
 
@@ -90,27 +114,173 @@ function restoreMainWindow(): void {
   }
 }
 
+function focusLanWindow(): void {
+  if (!lanWindow || lanWindow.win.isDestroyed()) {
+    return;
+  }
+  const { win, webContents } = lanWindow;
+  if (win.isMinimized()) {
+    win.restore();
+  }
+  if (!win.isVisible()) {
+    win.show();
+  }
+  win.setAlwaysOnTop(true);
+  win.moveTop();
+  win.focus();
+  win.setAlwaysOnTop(false);
+  if (!webContents.isDestroyed()) {
+    webContents.focus();
+  }
+}
+
 function resolveIsDarkTheme(): boolean {
   if (currentThemeChoice === 'dark') return true;
   if (currentThemeChoice === 'light') return false;
   return nativeTheme.shouldUseDarkColors;
 }
 
-async function refreshLanStatus(): Promise<void> {
-  try {
-    const status = await desktopSession?.status();
-    if (status) { lanEnabled = status.enabled; lanAvailable = status.lanAvailable; }
-  } catch { lanAvailable = false; }
+function syncLanState(nextEnabled?: boolean): void {
+  if (typeof nextEnabled === 'boolean') {
+    lanEnabled = nextEnabled;
+  }
+  tray?.setToolTip(lanEnabled ? LAN_TOOLTIP_ACTIVE : APP_NAME);
   trayMenu?.syncState();
 }
 
-async function toggleLan(): Promise<void> {
-  if (lanBusy || !desktopSession) return;
-  lanBusy = true;
-  trayMenu?.syncState();
-  try { await desktopSession.configure(!lanEnabled); }
-  catch (err) { console.error('Cannot change mobile browser access:', err); }
-  finally { lanBusy = false; await refreshLanStatus(); }
+function notifyLanWindowStatus(): void {
+  if (lanWindow && !lanWindow.webContents.isDestroyed()) {
+    lanWindow.webContents.send('tsubasa:lan-status');
+  }
+}
+
+async function refreshLanStatus(): Promise<void> {
+  try {
+    const status = await desktopSession?.status();
+    if (status) {
+      lanEnabled = status.enabled;
+    }
+  } catch {
+  }
+  syncLanState();
+}
+
+function ensureLanEnabled(): Promise<void> {
+  if (!desktopSession || isQuitting) {
+    return Promise.resolve();
+  }
+  const session = desktopSession;
+  if (!lanEnablePromise) {
+    lanEnablePromise = (async () => {
+      try {
+        const status = await session.configure(true);
+        syncLanState(status.enabled);
+        notifyLanWindowStatus();
+      } catch (err) {
+        console.error('Cannot enable mobile browser access:', err);
+        await refreshLanStatus();
+        notifyLanWindowStatus();
+      } finally {
+        lanEnablePromise = null;
+      }
+    })();
+  }
+  return lanEnablePromise;
+}
+
+function openLanWindow(): void {
+  if (isQuitting || !serverHost) {
+    return;
+  }
+  if (lanWindow && !lanWindow.win.isDestroyed()) {
+    focusLanWindow();
+    notifyLanWindowStatus();
+    void refreshLanStatus();
+    return;
+  }
+
+  const useEmbeddedExeIcon = process.platform === 'win32' && app.isPackaged;
+  const rim = createRimmedWindow({
+    windowOptions: {
+      width: 600 + RIM_INSET_PX * 2,
+      height: 640 + RIM_INSET_PX * 2,
+      minWidth: 520 + RIM_INSET_PX * 2,
+      minHeight: 520 + RIM_INSET_PX * 2,
+      useContentSize: true,
+      show: false,
+      alwaysOnTop: false,
+      title: LAN_WINDOW_TITLE,
+      ...(useEmbeddedExeIcon ? {} : { icon: APP_ICON_PATH }),
+      autoHideMenuBar: true,
+    },
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+    isDark: resolveIsDarkTheme,
+    resolveContentBg: () =>
+      resolveShellBackgroundColor(currentThemeChoice, nativeTheme.shouldUseDarkColors),
+  });
+
+  lanWindow = rim;
+  const { win, webContents } = rim;
+  win.removeMenu();
+
+  attachNavigationPolicy(webContents, {
+    rendererUrl: serverHost.rendererUrl,
+    serverUrl: serverHost.serverUrl,
+  });
+
+  let revealed = false;
+  let fallbackRevealTimer: ReturnType<typeof setTimeout> | null = null;
+  const showOnce = () => {
+    if (revealed || win.isDestroyed()) return;
+    revealed = true;
+    if (fallbackRevealTimer) {
+      clearTimeout(fallbackRevealTimer);
+      fallbackRevealTimer = null;
+    }
+    focusLanWindow();
+  };
+  fallbackRevealTimer = setTimeout(showOnce, FALLBACK_REVEAL_MS);
+  webContents.once('did-finish-load', showOnce);
+
+  win.on('closed', () => {
+    if (fallbackRevealTimer) {
+      clearTimeout(fallbackRevealTimer);
+      fallbackRevealTimer = null;
+    }
+    if (lanWindow === rim) {
+      lanWindow = null;
+      void refreshLanStatus();
+    }
+  });
+
+  const lanUrl = buildLanControlUrl(serverHost.rendererUrl);
+  void webContents.loadURL(lanUrl).catch((err: unknown) => {
+    if (!isQuitting) {
+      console.error('Failed to load LAN control URL:', err);
+    }
+  });
+  void refreshLanStatus();
+}
+
+async function activateLanFromCli(): Promise<void> {
+  if (isQuitting || !serverHost) {
+    return;
+  }
+  lanActivatingCount += 1;
+  try {
+    await ensureLanEnabled();
+    if (!isQuitting) {
+      openLanWindow();
+    }
+  } finally {
+    lanActivatingCount -= 1;
+  }
 }
 
 function updateUiVisibility(visible: boolean): void {
@@ -130,7 +300,7 @@ function updateUiVisibility(visible: boolean): void {
 function createTray(icoFrames: Map<number, Buffer>): void {
   const icon = createTrayIcon(icoFrames, APP_ICON_PATH);
   tray = new Tray(icon);
-  tray.setToolTip(APP_NAME);
+  tray.setToolTip(lanEnabled ? LAN_TOOLTIP_ACTIVE : APP_NAME);
 
   trayMenu = new TrayMenuController({
     appName: APP_NAME,
@@ -139,10 +309,12 @@ function createTray(icoFrames: Map<number, Buffer>): void {
       isDark: resolveIsDarkTheme(),
       autostartEnabled: getAutostartEnabled(),
       autostartAvailable: isAutostartSupported(),
-      lanEnabled, lanBusy, lanAvailable,
+      lanEnabled,
     }),
     beforeOpen: refreshLanStatus,
-    onToggleLan: () => { void toggleLan(); },
+    onOpenLan: () => {
+      openLanWindow();
+    },
     onShow: () => restoreMainWindow(),
     onToggleAutostart: () => {
       if (!isAutostartSupported()) return;
@@ -168,11 +340,18 @@ function createTray(icoFrames: Map<number, Buffer>): void {
 
 function registerIpcHandlers(): void {
   ipcMain.on('tsubasa:set-title', (event, rawTitle: unknown) => {
-    if (!isMainWindowSender(event.sender)) return;
     if (typeof rawTitle !== 'string') return;
     const trimmed = rawTitle.trim();
-    if (!trimmed || !mainWindow || mainWindow.win.isDestroyed()) return;
-    mainWindow.win.setTitle(trimmed);
+    if (!trimmed) return;
+    if (isMainWindowSender(event.sender)) {
+      if (mainWindow && !mainWindow.win.isDestroyed()) {
+        mainWindow.win.setTitle(trimmed);
+      }
+      return;
+    }
+    if (isLanWindowSender(event.sender) && lanWindow && !lanWindow.win.isDestroyed()) {
+      lanWindow.win.setTitle(trimmed);
+    }
   });
 
   ipcMain.on('tsubasa:get-ui-visible', (event) => {
@@ -180,7 +359,10 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.on('tsubasa:get-theme-choice', (event) => {
-    event.returnValue = isMainWindowSender(event.sender) ? currentThemeChoice : 'auto';
+    event.returnValue =
+      isMainWindowSender(event.sender) || isLanWindowSender(event.sender)
+        ? currentThemeChoice
+        : 'auto';
   });
 
   ipcMain.on('tsubasa:set-theme-choice', (event, rawChoice: unknown) => {
@@ -190,7 +372,18 @@ function registerIpcHandlers(): void {
     nativeTheme.themeSource = mapThemeChoiceToNativeSource(rawChoice);
     writeDesktopPrefs(homeDir, { themeChoice: rawChoice });
     mainWindow?.refresh();
+    lanWindow?.refresh();
+    if (lanWindow && !lanWindow.webContents.isDestroyed()) {
+      lanWindow.webContents.send('tsubasa:theme-choice', rawChoice);
+    }
     trayMenu?.syncState();
+  });
+
+  ipcMain.on('tsubasa:close-window', (event) => {
+    if (!isLanWindowSender(event.sender)) return;
+    if (lanWindow && !lanWindow.win.isDestroyed()) {
+      lanWindow.win.close();
+    }
   });
 
   ipcMain.handle('tsubasa:is-elevated', (event) => {
@@ -203,6 +396,7 @@ function registerIpcHandlers(): void {
   nativeTheme.on('updated', () => {
     if (currentThemeChoice !== 'auto') return;
     mainWindow?.refresh();
+    lanWindow?.refresh();
     trayMenu?.syncState();
   });
 }
@@ -247,6 +441,13 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
       if (fallbackRevealTimer) {
         clearTimeout(fallbackRevealTimer);
         fallbackRevealTimer = null;
+      }
+      if (hasPendingOrOpenLanWindow()) {
+        win.showInactive();
+        if (lanWindow && !lanWindow.win.isDestroyed() && lanWindow.win.isVisible()) {
+          focusLanWindow();
+        }
+        return;
       }
       win.show();
       if (!webContents.isDestroyed()) {
@@ -296,6 +497,12 @@ function runTeardown(requestedExitCode = 0): Promise<void> {
   if (!teardownPromise) {
     teardownPromise = (async () => {
       try {
+        disposeDesktopEvents?.();
+        disposeDesktopEvents = undefined;
+        if (lanWindow && !lanWindow.win.isDestroyed()) {
+          lanWindow.win.destroy();
+        }
+        lanWindow = null;
         disposeDesktopHeaders?.();
         disposeDesktopHeaders = undefined;
         if (desktopSession) {
@@ -352,7 +559,22 @@ const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    if (isQuitting) {
+      return;
+    }
+    if (hasLanArg(argv)) {
+      if (!startupReady) {
+        pendingActivateLan = true;
+        return;
+      }
+      void activateLanFromCli();
+      return;
+    }
+    if (!startupReady) {
+      pendingRestoreMain = true;
+      return;
+    }
     restoreMainWindow();
   });
 
@@ -435,15 +657,39 @@ if (!gotSingleInstanceLock) {
       serverHost = startedHost;
 
       desktopSession = await createDesktopSession(serverHost.serverUrl);
+      disposeDesktopEvents = desktopSession.subscribe((event) => {
+        if (isQuitting) return;
+        if (event.type === 'lan-status') {
+          syncLanState(event.enabled);
+          notifyLanWindowStatus();
+          return;
+        }
+        if (event.type === 'open-lan-window') {
+          openLanWindow();
+        }
+      });
       await refreshLanStatus();
       const icoFrames = readIcoPngFrames(APP_ICON_PATH);
       createTray(icoFrames);
+      syncLanState();
       mainWindow = createMainWindow(serverHost);
       void mainWindow.webContents.loadURL(serverHost.rendererUrl).catch((err: unknown) => {
         if (!isQuitting) {
           console.error('Failed to load renderer URL:', err);
         }
       });
+
+      startupReady = true;
+      const shouldRestoreMain = pendingRestoreMain;
+      const shouldActivateLan = pendingActivateLan;
+      pendingRestoreMain = false;
+      pendingActivateLan = false;
+      if (shouldRestoreMain) {
+        restoreMainWindow();
+      }
+      if (shouldActivateLan) {
+        void activateLanFromCli();
+      }
     })
     .catch((err) => {
       if (isQuitting) {

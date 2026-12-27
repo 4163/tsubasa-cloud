@@ -4,9 +4,10 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
-import { TSUBASA_INSTANCE_HEADER } from '../shared/lanAccess.js';
+import { isLanControlPath, TSUBASA_INSTANCE_HEADER } from '../shared/lanAccess.js';
 import { acceptsOrigin, isRemoteRequest, LanAccess } from './lan.js';
-import lanRouter from './routes/lan.js';
+import { getPackageRootDir } from './paths.js';
+import lanRouter, { DESKTOP_EVENTS_PATH } from './routes/lan.js';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
 import { createAccountsRouter } from './routes/accounts.js';
 import debugRouter from './routes/debug.js';
@@ -91,18 +92,42 @@ function createStaticResponse(
   return new Response(body, { status: 200, headers });
 }
 
-function attachStaticFrontend(
-  router: { on: Hono['on'] },
-  staticDir: string
-): void {
-  const resolvedStaticDir = path.resolve(staticDir);
-  const indexHtmlPath = path.join(resolvedStaticDir, 'index.html');
+const distDir = path.join(getPackageRootDir(), 'dist');
 
+function hasFrontend(dir: string): boolean {
+  try {
+    return fs.statSync(path.join(dir, 'index.html'), { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveLanFrontendDir({ staticDir, lanStaticDir }: CreateAppOptions): string | undefined {
+  if (staticDir && hasFrontend(staticDir)) return staticDir;
+  if (lanStaticDir && hasFrontend(lanStaticDir)) return lanStaticDir;
+  return staticDir !== distDir && hasFrontend(distDir) ? distDir : undefined;
+}
+
+function isFrontendAsset(pathname: string): boolean {
+  return /^\/(?:assets\/[\w./-]+|favicon(?:-\d+x\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)$/.test(pathname)
+    && !pathname.includes('..');
+}
+
+function attachStaticFrontend(router: { on: Hono['on'] }, options: CreateAppOptions): void {
   router.on(['GET', 'HEAD'], '*', async (c) => {
     const reqPath = c.req.path;
     if (reqPath === '/api' || reqPath.startsWith('/api/')) {
       return c.notFound();
     }
+
+    const remote = isRemoteRequest(c);
+    const control = isLanControlPath(reqPath);
+    const asset = isFrontendAsset(reqPath);
+    if (!options.staticDir && !remote && !control && !asset) return c.notFound();
+    const dir = remote || control || asset ? resolveLanFrontendDir(options) : options.staticDir;
+    if (!dir) return c.notFound();
+    const resolvedStaticDir = path.resolve(dir);
+    const indexHtmlPath = path.join(resolvedStaticDir, 'index.html');
 
     let decodedPath: string;
     try {
@@ -118,7 +143,7 @@ function attachStaticFrontend(
     const relativePath = decodedPath.replace(/^\/+/, '');
     const isAssetRequest = decodedPath.startsWith('/assets/');
 
-    if (relativePath.length > 0) {
+    if (!control && relativePath.length > 0) {
       const candidatePath = path.resolve(resolvedStaticDir, relativePath);
       if (!isPathWithinDir(resolvedStaticDir, candidatePath)) {
         return c.notFound();
@@ -126,11 +151,11 @@ function attachStaticFrontend(
 
       const content = await readStaticFileIfExists(candidatePath);
       if (content !== null) {
-        const cacheControl = isAssetRequest ? 'public, max-age=31536000, immutable' : 'no-cache';
+        const cacheControl = isAssetRequest && options.staticDir ? 'public, max-age=31536000, immutable' : 'no-cache';
         return createStaticResponse(c.req.method, candidatePath, content, cacheControl);
       }
 
-      if (isAssetRequest) {
+      if (isAssetRequest || asset) {
         return c.notFound();
       }
     }
@@ -145,6 +170,7 @@ function attachStaticFrontend(
 }
 
 function shouldBypassCompression(reqPath: string, formatQuery: string | undefined): boolean {
+  if (reqPath === DESKTOP_EVENTS_PATH) return true;
   if (reqPath === '/api/sync/rebalance/batch/stream') {
     return true;
   }
@@ -182,7 +208,8 @@ export function createApp(options: CreateAppOptions = {}) {
   if (enableHttpLogger) {
     const httpLogger = logger();
     app.use('*', async (c, next) => {
-      if (c.req.path === '/api/instance/heartbeat' || c.req.path === '/api/health' || c.req.path === '/api/auth/callback') {
+      if (c.req.path === DESKTOP_EVENTS_PATH || c.req.path === '/api/instance/heartbeat' ||
+        c.req.path === '/api/health' || c.req.path === '/api/auth/callback') {
         return next();
       }
       return httpLogger(c, next);
@@ -190,9 +217,11 @@ export function createApp(options: CreateAppOptions = {}) {
   }
 
   const lan = options.lan ?? new LanAccess();
+  const lanFrontend = staticDir ? 'static' : options.lanStaticDir ? 'dev' : 'none';
   app.use('*', async (c, next) => {
     if (!acceptsOrigin(c)) return c.json({ error: 'Untrusted host or origin', code: 'ORIGIN_DENIED' }, 403);
     c.set('lanAccess', lan);
+    c.set('lanFrontend', lanFrontend);
     return next();
   });
   app.use('/api/*', cors({
@@ -215,8 +244,7 @@ export function createApp(options: CreateAppOptions = {}) {
       if (read && path === '/api/lan/status') return next();
       if (!lan.enabled) return c.json({ error: 'LAN access disabled', code: 'LAN_ACCESS_DISABLED' }, 403);
       if (!path.startsWith('/api/')) {
-        const frontend = /^\/(?:index\.html|assets\/[\w./-]+|favicon(?:-\d+x\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)?$/;
-        return read && frontend.test(path) && !path.includes('..') ? next() : c.notFound();
+        return read && (path === '/' || path === '/index.html' || isFrontendAsset(path)) ? next() : c.notFound();
       }
       if (path === '/api/lan/pair' && c.req.method === 'POST') return next();
       if (path.startsWith('/api/accounts/auth-url/') || path === '/api/auth/callback') {
@@ -259,11 +287,7 @@ export function createApp(options: CreateAppOptions = {}) {
     routes.route('/', debugRouter);
   }
 
-  const frontendDir = staticDir ?? options.lanStaticDir;
-  if (frontendDir) {
-    if (!staticDir) routes.use('*', async (c, next) => isRemoteRequest(c) ? next() : c.notFound());
-    attachStaticFrontend(routes, frontendDir);
-  }
+  if (staticDir || options.lanStaticDir || options.lan) attachStaticFrontend(routes, options);
 
   return routes;
 }

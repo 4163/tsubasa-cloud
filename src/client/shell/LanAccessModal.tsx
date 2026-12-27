@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import type { LanPairingCode, LanStatus } from '../../shared/lanAccess.js';
 import { client } from '../api.js';
@@ -198,6 +198,21 @@ const styles = stylex.create({
   },
   footerSplit: {
     justifyContent: 'space-between',
+    gap: spacing.space3,
+  },
+  footerActions: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space2,
+    flexShrink: 0,
+  },
+  footerNote: {
+    fontSize: typography.fontSizeMeta,
+    lineHeight: typography.lineHeightMeta,
+    color: colors.secondaryText,
+    margin: 0,
+    flex: 1,
+    minWidth: 0,
   },
   toggleBtn: {
     flexShrink: 0,
@@ -207,7 +222,7 @@ const styles = stylex.create({
 
 export interface LanAccessModalProps {
   isOpen: boolean;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 function formatExpiry(timestampMs: number): string {
@@ -225,33 +240,105 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
   const [isMutating, setIsMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { isCopied, markCopied, clearCopied } = useCopiedFeedback<string>();
+  const statusRef = useRef<LanStatus | null>(null);
+  const statusRequestSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const pendingInitialCountRef = useRef(0);
+  const isMutatingRef = useRef(false);
+  isMutatingRef.current = isMutating;
 
-  const loadStatus = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
+  const commitStatus = useCallback((next: LanStatus | null) => {
+    statusRef.current = next;
+    setStatus(next);
+  }, []);
+
+  const isDismissible = Boolean(onClose);
+  const canControl = Boolean(status?.isLoopback);
+
+  const loadStatus = useCallback(async (silent = false) => {
+    if (silent && isMutatingRef.current) return;
+    const seq = ++statusRequestSeqRef.current;
+    const mutationSeq = mutationSeqRef.current;
+    if (!silent) {
+      pendingInitialCountRef.current += 1;
+      setIsLoading(true);
+      setError(null);
+    }
+    let countedInitial = !silent;
+    const finishInitial = () => {
+      if (!countedInitial) return;
+      countedInitial = false;
+      pendingInitialCountRef.current = Math.max(0, pendingInitialCountRef.current - 1);
+    };
+    const showFailure = (message: string) => {
+      if (mutationSeq !== mutationSeqRef.current || (silent && isMutatingRef.current)) return;
+      if (statusRef.current === null && pendingInitialCountRef.current === 0) {
+        setError(message);
+        setIsLoading(false);
+      } else if (!silent && seq === statusRequestSeqRef.current) {
+        setError(message);
+        setIsLoading(false);
+      }
+    };
     try {
       const res = await client.api.lan.status.$get();
       if (!res.ok) {
-        setError(await readResponseError(res, 'Failed to read LAN access status.'));
+        const message = await readResponseError(res, 'Failed to read mobile browser access status.');
+        finishInitial();
+        showFailure(message);
         return;
       }
-      setStatus(await res.json());
-    } catch {
-      setError('Failed to reach the desktop host.');
-    } finally {
+      const next = await res.json();
+      finishInitial();
+      if (mutationSeq !== mutationSeqRef.current || (silent && isMutatingRef.current)) return;
+      const isLatest = seq === statusRequestSeqRef.current;
+      const canHydrateEmpty = !silent && statusRef.current === null;
+      if (!isLatest && !canHydrateEmpty) return;
+      commitStatus(next);
+      setError(null);
       setIsLoading(false);
+      if (!next.enabled) {
+        setPairing(null);
+      }
+    } catch {
+      finishInitial();
+      showFailure('Failed to reach the desktop host.');
+    } finally {
+      finishInitial();
+      if (
+        mutationSeq === mutationSeqRef.current &&
+        pendingInitialCountRef.current === 0 &&
+        (seq === statusRequestSeqRef.current || statusRef.current === null)
+      ) {
+        setIsLoading(false);
+      }
     }
-  }, []);
+  }, [commitStatus]);
 
   useEffect(() => {
     if (!isOpen) return;
     clearCopied();
     setPairing(null);
-    void loadStatus();
+    void loadStatus(false);
   }, [isOpen, loadStatus, clearCopied]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const refresh = () => {
+      void loadStatus(true);
+    };
+    const unsubscribe = window.tsubasaDesktop?.onLanStatusChanged?.(refresh);
+    window.addEventListener('focus', refresh);
+    return () => {
+      unsubscribe?.();
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isOpen, loadStatus]);
+
   const handleToggleEnabled = useCallback(async () => {
-    if (!status || isMutating) return;
+    if (!status || !status.isLoopback || isMutating) return;
+    statusRequestSeqRef.current += 1;
+    mutationSeqRef.current += 1;
     setIsMutating(true);
     setError(null);
     try {
@@ -259,11 +346,11 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
         json: { enabled: !status.enabled },
       });
       if (!res.ok) {
-        setError(await readResponseError(res, 'Failed to update LAN access setting.'));
+        setError(await readResponseError(res, 'Failed to update mobile browser access setting.'));
         return;
       }
       const next = await res.json();
-      setStatus(next);
+      commitStatus(next);
       if (!next.enabled) {
         setPairing(null);
       }
@@ -272,10 +359,12 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
     } finally {
       setIsMutating(false);
     }
-  }, [status, isMutating]);
+  }, [status, isMutating, commitStatus]);
 
   const handleCreatePairingCode = useCallback(async () => {
-    if (isMutating) return;
+    if (!status?.isLoopback || isMutating) return;
+    statusRequestSeqRef.current += 1;
+    mutationSeqRef.current += 1;
     setIsMutating(true);
     setError(null);
     try {
@@ -291,10 +380,12 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
     } finally {
       setIsMutating(false);
     }
-  }, [isMutating, clearCopied]);
+  }, [status, isMutating, clearCopied]);
 
   const handleRevokeSessions = useCallback(async () => {
-    if (isMutating) return;
+    if (!status?.isLoopback || isMutating) return;
+    statusRequestSeqRef.current += 1;
+    mutationSeqRef.current += 1;
     setIsMutating(true);
     setError(null);
     try {
@@ -303,14 +394,14 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
         setError(await readResponseError(res, 'Failed to revoke mobile sessions.'));
         return;
       }
-      setStatus(await res.json());
+      commitStatus(await res.json());
       setPairing(null);
     } catch {
       setError('Failed to reach the desktop host.');
     } finally {
       setIsMutating(false);
     }
-  }, [isMutating]);
+  }, [status, isMutating, commitStatus]);
 
   const handleCopy = useCallback(
     async (key: string, value: string) => {
@@ -328,18 +419,32 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       ? '1 paired device'
       : `${status.sessionCount} paired devices`
     : '';
+  const statusMeta: string | null = status
+    ? status.enabled
+      ? `${sessionLabel} · Port ${status.port ?? ''}`
+      : status.lanAvailable
+        ? null
+        : 'Run npm run dev:lan or npm run build:web before turning on mobile browser access.'
+    : isLoading
+      ? 'Control access from phones and other devices on your network.'
+      : 'Check that Tsubasa~ Cloud is running and try again.';
+  const footerNote = status?.enabled
+    ? 'Mobile browser access stays on until you turn it off or stop Tsubasa~.'
+    : null;
+  const hasFooterActions = (canControl && Boolean(status?.enabled && status.sessionCount > 0)) || isDismissible;
 
   return (
     <ModalDialog
       isOpen={isOpen}
-      onClose={onClose}
-      isBusy={isMutating}
+      onClose={isDismissible ? onClose! : () => {}}
+      isBusy={isDismissible ? isMutating : true}
+      preventUnloadWhileBusy={isDismissible}
       ariaLabelledBy={titleId}
       surfaceStyle={styles.surface}
     >
       <ModalHeader
         titleId={titleId}
-        title="LAN access"
+        title="Mobile browser access"
         onClose={onClose}
         isBusy={isMutating}
         icon={
@@ -350,94 +455,141 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       />
 
       <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced)}>
-        <div {...stylex.props(styles.rowCard)}>
-          <div {...stylex.props(styles.statusTextCol)}>
-            <p {...stylex.props(styles.statusHeading)}>
-              {isLoading && !status
-                ? 'Checking LAN status...'
-                : status?.enabled
-                  ? 'LAN access is on'
-                  : 'LAN access is off'}
-            </p>
-            <p {...stylex.props(styles.metaText)}>
-              {status
-                ? status.enabled
-                  ? `${sessionLabel} · Port ${status.port ?? ''}`
-                  : status.lanAvailable
-                    ? 'Only this computer can connect.'
-                    : 'Build the web frontend before enabling LAN access.'
-                : 'Control access from phones and other devices on your network.'}
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={isLoading || isMutating || !status || (!status.enabled && !status.lanAvailable)}
-            onClick={() => void handleToggleEnabled()}
-            {...stylex.props(
-              status?.enabled ? modalChromeStyles.cancelBtn : modalChromeStyles.primaryBtn,
-              styles.toggleBtn
-            )}
-          >
-            {toggleLabel}
-          </button>
-        </div>
-
-        {status?.enabled && (
+        {status && !status.isLoopback ? (
+          <p {...stylex.props(styles.noteText)}>
+            Mobile browser access controls are only available on this computer.
+          </p>
+        ) : (
           <>
-            <div {...stylex.props(styles.section)}>
-              <div {...stylex.props(styles.sectionHeader)}>
-                <span {...stylex.props(styles.sectionLabel)}>Pairing code</span>
+            <div {...stylex.props(styles.rowCard)}>
+              <div {...stylex.props(styles.statusTextCol)}>
+                <p {...stylex.props(styles.statusHeading)}>
+                  {status
+                    ? status.enabled
+                      ? 'Mobile browser access is on'
+                      : 'Mobile browser access is off'
+                    : isLoading
+                      ? 'Checking status...'
+                      : 'Unable to load status'}
+                </p>
+                {statusMeta && <p {...stylex.props(styles.metaText)}>{statusMeta}</p>}
+              </div>
+              {!status && !isLoading ? (
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={() => void handleCreatePairingCode()}
-                  {...stylex.props(modalChromeStyles.primaryBtn)}
+                  onClick={() => void loadStatus(false)}
+                  {...stylex.props(modalChromeStyles.primaryBtn, styles.toggleBtn)}
                 >
-                  {pairing ? 'New code' : 'Generate code'}
+                  Retry
                 </button>
-              </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={isLoading || isMutating || !status || !canControl || (!status.enabled && !status.lanAvailable)}
+                  onClick={() => void handleToggleEnabled()}
+                  {...stylex.props(
+                    status?.enabled ? modalChromeStyles.cancelBtn : modalChromeStyles.primaryBtn,
+                    styles.toggleBtn
+                  )}
+                >
+                  {toggleLabel}
+                </button>
+              )}
+            </div>
 
-              {pairing ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopy('code', pairing.code)}
-                    aria-label="Copy pairing code"
-                    {...stylex.props(
-                      styles.copyBox,
-                      isCopied('code') && styles.copyBoxCopied
-                    )}
-                  >
-                    <span {...stylex.props(styles.codeValue)}>{pairing.code}</span>
-                    <span
-                      {...stylex.props(
-                        styles.copyTag,
-                        isCopied('code') && styles.copyTagSuccess
-                      )}
+            {status?.enabled && (
+              <>
+                <div {...stylex.props(styles.section)}>
+                  <div {...stylex.props(styles.sectionHeader)}>
+                    <span {...stylex.props(styles.sectionLabel)}>Pairing code</span>
+                    <button
+                      type="button"
+                      disabled={isMutating || !canControl}
+                      onClick={() => void handleCreatePairingCode()}
+                      {...stylex.props(modalChromeStyles.primaryBtn)}
                     >
-                      {isCopied('code') ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                      {isCopied('code') ? 'Copied' : 'Copy'}
-                    </span>
-                  </button>
-                  <p {...stylex.props(styles.metaText)}>
-                    Single-use code expires at {formatExpiry(pairing.expiresAt)}.
-                  </p>
-                  {pairing.links.length > 0 && (
+                      {pairing ? 'New code' : 'Generate code'}
+                    </button>
+                  </div>
+
+                  {pairing && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy('code', pairing.code)}
+                        aria-label="Copy pairing code"
+                        {...stylex.props(
+                          styles.copyBox,
+                          isCopied('code') && styles.copyBoxCopied
+                        )}
+                      >
+                        <span {...stylex.props(styles.codeValue)}>{pairing.code}</span>
+                        <span
+                          {...stylex.props(
+                            styles.copyTag,
+                            isCopied('code') && styles.copyTagSuccess
+                          )}
+                        >
+                          {isCopied('code') ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                          {isCopied('code') ? 'Copied' : 'Copy'}
+                        </span>
+                      </button>
+                      <p {...stylex.props(styles.metaText)}>
+                        Single-use code expires at {formatExpiry(pairing.expiresAt)}.
+                      </p>
+                      {pairing.links.length > 0 && (
+                        <div {...stylex.props(styles.linkList)}>
+                          {pairing.links.map((link) => {
+                            const key = `link:${link}`;
+                            return (
+                              <button
+                                key={link}
+                                type="button"
+                                onClick={() => void handleCopy(key, link)}
+                                aria-label={`Copy pairing link ${link}`}
+                                {...stylex.props(
+                                  styles.copyBox,
+                                  isCopied(key) && styles.copyBoxCopied
+                                )}
+                              >
+                                <span {...stylex.props(styles.monoText)}>{link}</span>
+                                <span
+                                  {...stylex.props(
+                                    styles.copyTag,
+                                    isCopied(key) && styles.copyTagSuccess
+                                  )}
+                                >
+                                  {isCopied(key) ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                                  {isCopied(key) ? 'Copied' : 'Copy'}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {!pairing && status.addresses.length > 0 && (
+                  <div {...stylex.props(styles.section)}>
+                    <span {...stylex.props(styles.sectionLabel)}>Network addresses</span>
                     <div {...stylex.props(styles.linkList)}>
-                      {pairing.links.map((link) => {
-                        const key = `link:${link}`;
+                      {status.addresses.map((address) => {
+                        const key = `addr:${address}`;
                         return (
                           <button
-                            key={link}
+                            key={address}
                             type="button"
-                            onClick={() => void handleCopy(key, link)}
-                            aria-label={`Copy pairing link ${link}`}
+                            onClick={() => void handleCopy(key, address)}
+                            aria-label={`Copy network address ${address}`}
                             {...stylex.props(
                               styles.copyBox,
                               isCopied(key) && styles.copyBoxCopied
                             )}
                           >
-                            <span {...stylex.props(styles.monoText)}>{link}</span>
+                            <span {...stylex.props(styles.monoText)}>{address}</span>
                             <span
                               {...stylex.props(
                                 styles.copyTag,
@@ -451,52 +603,14 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                         );
                       })}
                     </div>
-                  )}
-                </>
-              ) : (
+                  </div>
+                )}
+
                 <p {...stylex.props(styles.noteText)}>
-                  Generate a short-lived code to pair a mobile browser.
+                  Traffic over local HTTP is unencrypted. Use this only on a trusted network. Google sign-in stays on desktop; import pre-authorized credential JSONs from mobile.
                 </p>
-              )}
-            </div>
-
-            {!pairing && status.addresses.length > 0 && (
-              <div {...stylex.props(styles.section)}>
-                <span {...stylex.props(styles.sectionLabel)}>Network addresses</span>
-                <div {...stylex.props(styles.linkList)}>
-                  {status.addresses.map((address) => {
-                    const key = `addr:${address}`;
-                    return (
-                      <button
-                        key={address}
-                        type="button"
-                        onClick={() => void handleCopy(key, address)}
-                        aria-label={`Copy network address ${address}`}
-                        {...stylex.props(
-                          styles.copyBox,
-                          isCopied(key) && styles.copyBoxCopied
-                        )}
-                      >
-                        <span {...stylex.props(styles.monoText)}>{address}</span>
-                        <span
-                          {...stylex.props(
-                            styles.copyTag,
-                            isCopied(key) && styles.copyTagSuccess
-                          )}
-                        >
-                          {isCopied(key) ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                          {isCopied(key) ? 'Copied' : 'Copy'}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              </>
             )}
-
-            <p {...stylex.props(styles.noteText)}>
-              Traffic over local HTTP is unencrypted. Use this only on a trusted network. Google sign-in stays on desktop; import pre-authorized credential JSONs from mobile.
-            </p>
           </>
         )}
 
@@ -507,26 +621,42 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
         )}
       </div>
 
-      <div {...stylex.props(modalChromeStyles.footer, status?.enabled && status.sessionCount > 0 && styles.footerSplit)}>
-        {status?.enabled && status.sessionCount > 0 && (
-          <button
-            type="button"
-            disabled={isMutating}
-            onClick={() => void handleRevokeSessions()}
-            {...stylex.props(styles.dangerOutlineBtn)}
-          >
-            Revoke devices
-          </button>
-        )}
-        <button
-          type="button"
-          disabled={isMutating}
-          onClick={onClose}
-          {...stylex.props(modalChromeStyles.cancelBtn)}
+      {(footerNote !== null || hasFooterActions) && (
+        <div
+          {...stylex.props(
+            modalChromeStyles.footer,
+            footerNote !== null && styles.footerSplit
+          )}
         >
-          Close
-        </button>
-      </div>
+          {footerNote !== null && (
+            <p {...stylex.props(styles.footerNote)}>{footerNote}</p>
+          )}
+          {hasFooterActions && (
+            <div {...stylex.props(styles.footerActions)}>
+              {canControl && status?.enabled && status.sessionCount > 0 && (
+                <button
+                  type="button"
+                  disabled={isMutating}
+                  onClick={() => void handleRevokeSessions()}
+                  {...stylex.props(styles.dangerOutlineBtn)}
+                >
+                  Revoke devices
+                </button>
+              )}
+              {isDismissible && (
+                <button
+                  type="button"
+                  disabled={isMutating}
+                  onClick={onClose}
+                  {...stylex.props(modalChromeStyles.cancelBtn)}
+                >
+                  Close
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
     </ModalDialog>
   );
 }

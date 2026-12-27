@@ -1,7 +1,7 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
-import { IconMenu, IconSearch, IconClose, IconMonitor, IconSun, IconMoon, IconGitHub, IconExternalLink, IconLink, IconRefreshCw } from '../primitives/Icons.js';
+import { IconMenu, IconSearch, IconClose, IconMonitor, IconSun, IconMoon, IconGitHub, IconExternalLink, IconRefreshCw } from '../primitives/Icons.js';
 import type { ThemeChoice } from '../utils/theme.js';
 import { useMediaQuery } from '../hooks/useBeforeUnload.js';
 import { DEMO_EXTERNAL_LABEL, GITHUB_REPO_URL, getDemoExternalUrl, isEmbeddedDemo } from '../utils/demoLink.js';
@@ -18,7 +18,6 @@ interface HeaderProps {
   mobileMenuControlsId?: string;
   onResetDemo?: () => void;
   isResettingDemo?: boolean;
-  onOpenLanAccess?: () => void;
 }
 
 const styles = stylex.create({
@@ -322,7 +321,6 @@ export function Header({
   mobileMenuControlsId = 'mobile-sidebar-dialog',
   onResetDemo,
   isResettingDemo = false,
-  onOpenLanAccess,
 }: HeaderProps) {
   const isGitHubIconOnly = useMediaQuery('(max-width: 600px)');
   const showExternalDemoLink = isEmbeddedDemo();
@@ -416,19 +414,6 @@ export function Header({
             Dark
           </button>
         </div>
-
-        {!__DEMO_MODE__ && onOpenLanAccess && (
-          <button
-            type="button"
-            {...stylex.props(styles.resetDemoBtn)}
-            onClick={onOpenLanAccess}
-            aria-label="LAN access"
-            title={isGitHubIconOnly ? 'LAN access' : undefined}
-          >
-            <IconLink size={13} />
-            <span {...stylex.props(styles.githubText)}>LAN access</span>
-          </button>
-        )}
 
         {showExternalDemoLink ? (
           <a

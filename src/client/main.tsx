@@ -11,7 +11,14 @@ import { IconAlertTriangle } from './primitives/Icons.js';
 import { installTsubasaDebugHook } from './utils/debugHook.js';
 import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
 import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './hooks/useTabLock.js';
-import { readThemeChoice } from './utils/theme.js';
+import { isLanControlPath } from '../shared/lanAccess.js';
+import {
+  applyDocumentTheme,
+  readThemeChoice,
+  resolveEffectiveTheme,
+  type EffectiveTheme,
+  type ThemeChoice,
+} from './utils/theme.js';
 import { applyWindowTitle, BASE_WINDOW_TITLE } from './utils/windowTitle.js';
 import { GhostWorkspaceBackdrop } from './shell/GhostWorkspaceBackdrop.js';
 import App from './shell/lazyApp.js';
@@ -28,6 +35,32 @@ const PairingGateModal = __DEMO_MODE__
   : React.lazy(() =>
       import('./shell/PairingGateModal.js').then((m) => ({ default: m.PairingGateModal }))
     );
+
+const LanAccessModal = __DEMO_MODE__
+  ? null
+  : React.lazy(() =>
+      import('./shell/LanAccessModal.js').then((m) => ({ default: m.LanAccessModal }))
+    );
+
+const LAN_VIEW_WINDOW_TITLE = 'Mobile browser access · Tsubasa~ Cloud';
+
+function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '[::1]' ||
+    hostname === '::1'
+  );
+}
+
+function shouldRenderStandaloneLanView(): boolean {
+  return (
+    !__DEMO_MODE__ &&
+    typeof window !== 'undefined' &&
+    isLanControlPath(window.location.pathname) &&
+    isLoopbackHostname(window.location.hostname)
+  );
+}
 
 const gateStyles = stylex.create({
   checkingShell: {
@@ -190,6 +223,59 @@ function TabLockGate() {
   );
 }
 
+function StandaloneLanView() {
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readThemeChoice());
+  const [effectiveTheme, setEffectiveTheme] = useState<EffectiveTheme>(() =>
+    resolveEffectiveTheme(readThemeChoice())
+  );
+
+  useEffect(() => {
+    applyWindowTitle(LAN_VIEW_WINDOW_TITLE);
+  }, []);
+
+  useEffect(() => {
+    return window.tsubasaDesktop?.onThemeChoiceChanged?.((choice) => {
+      setThemeChoice(choice);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (themeChoice === 'light' || themeChoice === 'dark') {
+      setEffectiveTheme(themeChoice);
+      applyDocumentTheme(themeChoice);
+      return;
+    }
+
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    const sync = (isDark: boolean) => {
+      const next: EffectiveTheme = isDark ? 'dark' : 'light';
+      setEffectiveTheme(next);
+      applyDocumentTheme(next);
+    };
+
+    sync(mql.matches);
+    const onChange = (event: MediaQueryListEvent) => sync(event.matches);
+    mql.addEventListener('change', onChange);
+    return () => mql.removeEventListener('change', onChange);
+  }, [themeChoice]);
+
+  const handleClose = window.tsubasaDesktop?.closeWindow
+    ? () => window.tsubasaDesktop?.closeWindow?.()
+    : undefined;
+
+  return (
+    <div
+      {...stylex.props(gateStyles.unavailableRoot, effectiveTheme === 'dark' && darkColors)}
+      data-theme={effectiveTheme}
+    >
+      <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={themeChoice} />
+      <React.Suspense fallback={null}>
+        {LanAccessModal && <LanAccessModal isOpen={true} onClose={handleClose} />}
+      </React.Suspense>
+    </div>
+  );
+}
+
 function DemoReadyGate({ children }: { children: React.ReactNode }) {
   useDemoReadySignal();
   return <>{children}</>;
@@ -213,6 +299,8 @@ if (rootEl) {
           <DemoReadyGate>
             <App />
           </DemoReadyGate>
+        ) : shouldRenderStandaloneLanView() ? (
+          <StandaloneLanView />
         ) : (
           <TabLockGate />
         )}

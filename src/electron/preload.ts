@@ -32,6 +32,29 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
       ipcRenderer.send('tsubasa:set-theme-choice', choice);
     }
   },
+  onThemeChoiceChanged(callback: (choice: DesktopThemeChoice) => void): () => void {
+    const listener = (_event: IpcRendererEvent, choice: unknown) => {
+      if (choice === 'auto' || choice === 'light' || choice === 'dark') {
+        callback(choice);
+      }
+    };
+    ipcRenderer.on('tsubasa:theme-choice', listener);
+    return () => {
+      ipcRenderer.removeListener('tsubasa:theme-choice', listener);
+    };
+  },
+  onLanStatusChanged(callback: () => void): () => void {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('tsubasa:lan-status', listener);
+    return () => {
+      ipcRenderer.removeListener('tsubasa:lan-status', listener);
+    };
+  },
+  closeWindow(): void {
+    ipcRenderer.send('tsubasa:close-window');
+  },
   isElevated(): Promise<boolean> {
     return ipcRenderer.invoke('tsubasa:is-elevated');
   },

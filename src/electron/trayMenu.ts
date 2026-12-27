@@ -14,13 +14,13 @@ export interface TrayMenuOptions {
   preloadPath: string;
   getState: () => TrayMenuState;
   beforeOpen: () => Promise<void>;
-  onToggleLan: () => void;
+  onOpenLan: () => void;
   onShow: () => void;
   onToggleAutostart: () => void;
   onQuit: () => void;
 }
 
-const MENU_WIDTH = 188;
+const MENU_WIDTH = 224;
 const MENU_HEIGHT = 99;
 const BLUR_DEBOUNCE_MS = 200;
 
@@ -68,7 +68,7 @@ export class TrayMenuController {
     if (!this.window || this.window.isDestroyed() || event.sender !== this.window.webContents) {
       return;
     }
-    if (rawAction !== 'show' && rawAction !== 'toggle-autostart' && rawAction !== 'toggle-lan' && rawAction !== 'quit') {
+    if (rawAction !== 'show' && rawAction !== 'toggle-autostart' && rawAction !== 'open-lan' && rawAction !== 'quit') {
       return;
     }
     this.hide();
@@ -80,7 +80,10 @@ export class TrayMenuController {
       this.options.onToggleAutostart();
       return;
     }
-    if (rawAction === 'toggle-lan') { this.options.onToggleLan(); return; }
+    if (rawAction === 'open-lan') {
+      this.options.onOpenLan();
+      return;
+    }
     this.options.onQuit();
   };
 

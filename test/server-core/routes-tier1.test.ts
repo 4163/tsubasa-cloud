@@ -8,7 +8,10 @@ import {
 } from '../helpers/serverTestEnv.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
 import { LanAccess } from '../../src/server/lan.js';
-import { INSTANCE_LEASE_TTL_MS, MAX_OAUTH_IMPORT_BYTES, PAIRING_CODE_TTL_MS, LAN_SESSION_TTL_MS } from '../../src/shared/lanAccess.js';
+import {
+  buildLanControlUrl, INSTANCE_LEASE_TTL_MS, isLanControlUrl, LAN_SESSION_TTL_MS,
+  MAX_OAUTH_IMPORT_BYTES, PAIRING_CODE_TTL_MS,
+} from '../../src/shared/lanAccess.js';
 
 const SHARE_POOL_ID = 1_000_000;
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
@@ -660,24 +663,83 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       return { app, remote, issue };
     }
 
-    it('persists LAN preferences even when the data directory does not exist', async () => {
-      const config = path.join(env.homeDir, 'new-home', 'data', 'lan-access.json');
-      const lan = new LanAccess(async () => ({ port: 8000, close: () => {} }), config);
-      assert.equal(fs.existsSync(path.dirname(config)), false);
+    it('resolves the control view without carrying workspace query parameters or fragments', () => {
+      const url = buildLanControlUrl('http://127.0.0.1:9000/folder?auth=success#pair=12345678');
+      assert.equal(url, 'http://127.0.0.1:9000/lan');
+      assert.equal(isLanControlUrl(url), true);
+      assert.equal(isLanControlUrl(url + '/?foo=bar'), true);
+      assert.equal(isLanControlUrl(url + '/extra'), false);
+      assert.equal(isLanControlUrl('/lan'), false);
+    });
+
+    it('drops broken desktop streams without skipping later subscribers or claiming failed delivery', () => {
+      const lan = new LanAccess();
+      let attempts = 0;
+      let received = 0;
+      const subscribeBroken = () => lan.subscribeDesktop({
+        key: 'broken',
+        send(event) {
+          if (event.type !== 'open-lan-window') return;
+          attempts++;
+          throw new Error('Disconnected');
+        },
+        close() { throw new Error('Already closed'); },
+      });
       try {
-        await lan.configure(true, async () => {});
-        assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { enabled: true });
+        subscribeBroken();
+        const unsubscribe = lan.subscribeDesktop({
+          key: 'healthy',
+          send(event) { if (event.type === 'open-lan-window') received++; },
+          close() {},
+        });
+        assert.equal(lan.openWindow(), true);
+        assert.equal(received, 1);
+        unsubscribe();
+        assert.equal(lan.openWindow(), false);
+        assert.equal(attempts, 1);
+        subscribeBroken();
+        assert.equal(lan.openWindow(), false);
+        assert.equal(attempts, 2);
       } finally {
         lan.stop();
       }
     });
 
-    it('keeps the primary server reachable across LAN toggles and restores the preference', async () => {
+    it('closes a listener that finishes binding during shutdown', async () => {
+      let closed = false;
+      const lan = new LanAccess(async () => {
+        lan.stop();
+        return { port: 8000, close: () => { closed = true; } };
+      });
+      await assert.rejects(lan.configure(true, async () => {}), /Server closing/);
+      assert.equal(closed, true);
+      assert.equal(lan.enabled, false);
+    });
+
+    it('enables LAN explicitly without creating a settings file', async () => {
+      const staticDir = path.join(env.homeDir, 'opt-in-web');
+      fs.mkdirSync(staticDir);
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const config = path.join(env.homeDir, 'data', 'lan-access.json');
+      const server = await env.startServer({ staticDir, enableLan: true });
+      try {
+        const status = await fetch(server.url + '/api/lan/status');
+        assert.equal((await status.json()).enabled, true);
+        assert.equal((await (await fetch(server.url + '/api/health')).json()).lanFrontend, 'static');
+        assert.equal((await fetch(server.url + '/api/lan/config', post({ enabled: false }))).status, 200);
+        assert.equal(fs.existsSync(config), false);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('ignores a legacy enabled preference and resets LAN on restart', async () => {
       const staticDir = path.join(env.homeDir, 'web');
       fs.mkdirSync(staticDir, { recursive: true });
       fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
       const config = path.join(env.homeDir, 'data', 'lan-access.json');
-      fs.writeFileSync(config, '{invalid');
+      const legacy = '{"enabled":true,"legacy":true}';
+      fs.writeFileSync(config, legacy);
       let server = await env.startServer({ staticDir });
       try {
         assert.equal(server.hostname, '127.0.0.1');
@@ -688,16 +750,50 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         const { port } = await status();
         assert.ok(port && port !== server.port);
         assert.equal((await fetch('http://127.0.0.1:' + port + '/')).status, 200);
-        assert.deepEqual(JSON.parse(fs.readFileSync(config, 'utf8')), { enabled: true });
+        assert.equal(fs.readFileSync(config, 'utf8'), legacy);
         await server.close();
         server = await env.startServer({ staticDir });
-        assert.equal((await status()).enabled, true);
+        assert.equal((await status()).enabled, false);
+        assert.equal((await status()).port, null);
+        assert.equal((await toggle(true)).status, 200);
         assert.equal((await toggle(false)).status, 200);
+        assert.equal(fs.readFileSync(config, 'utf8'), legacy);
         assert.equal((await status()).port, null);
         assert.equal((await fetch(server.url + '/api/health')).status, 200);
       } finally {
         await server.close();
         fs.rmSync(config, { force: true });
+      }
+    });
+
+    it('serves only compiled assets and the pairing entry remotely and keeps native controls local', async () => {
+      const lanStaticDir = path.join(env.homeDir, 'lan-only');
+      fs.mkdirSync(path.join(lanStaticDir, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(lanStaticDir, 'index.html'), 'pairing');
+      fs.writeFileSync(path.join(lanStaticDir, 'assets', 'stylex.css'), 'body {}');
+      const lan = new LanAccess(async () => ({ port: 8000, close() {} }));
+      const app = env.createApp({ enableHttpLogger: false, lan, lanStaticDir });
+      const remote = (route: string, method = 'GET') => app.request('http://192.0.2.1:8000' + route, { method }, {
+        incoming: { socket: { remoteAddress: '192.0.2.5', localAddress: '192.0.2.1', localPort: 8000 } },
+      });
+      try {
+        await lan.configure(true, async () => {});
+        assert.equal(await (await remote('/')).text(), 'pairing');
+        const css = await remote('/assets/stylex.css');
+        assert.equal(css.headers.get('cache-control'), 'no-cache');
+        assert.equal(await css.text(), 'body {}');
+        for (const route of ['/lan', '/lan/', '/@vite/client', '/src/client/main.tsx', '/server/index.js']) {
+          assert.equal((await remote(route)).status, 404);
+        }
+        for (const res of [
+          await remote('/api/lan/desktop-session/events'),
+          await remote('/api/lan/open-window', 'POST'),
+        ]) {
+          assert.equal(res.status, 403);
+          assert.equal((await res.json()).code, 'LOOPBACK_ONLY');
+        }
+      } finally {
+        lan.stop();
       }
     });
 
