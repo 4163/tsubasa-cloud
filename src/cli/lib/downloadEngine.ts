@@ -28,6 +28,15 @@ export interface DownloadTask {
   destPath: string;
 }
 
+export interface DownloadQueueContext {
+  fields: { queueIndex: number; queueTotal: number; remotePath: string };
+  reportBytes?: (bytes: number) => void;
+}
+
+interface DownloadContext extends CliContext {
+  queue?: DownloadQueueContext;
+}
+
 export interface DownloadResultItem {
   fileId: string;
   poolId: number;
@@ -122,12 +131,13 @@ export function resumableBytes({ file, destPath }: DownloadTask): number {
 async function computeFileHash(
   filePath: string,
   algorithm: 'md5' | 'sha256',
+  signal?: AbortSignal,
   onProgress?: (bytesRead: number) => void
 ): Promise<string> {
   const hash = createHash(algorithm);
   let bytesRead = 0;
   await new Promise<void>((resolve, reject) => {
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { signal });
     stream.on('data', (chunk) => {
       hash.update(chunk);
       bytesRead += chunk.length;
@@ -140,7 +150,7 @@ async function computeFileHash(
 }
 
 function emitDownloadStart(
-  ctx: CliContext,
+  ctx: DownloadContext,
   opts: {
     fileId: string;
     virtualPath: string;
@@ -155,6 +165,7 @@ function emitDownloadStart(
   }
   ctx.stderr.write(
     formatStderrEvent({
+      ...ctx.queue?.fields,
       event: 'download_start',
       fileId: opts.fileId,
       virtualPath: opts.virtualPath,
@@ -167,7 +178,7 @@ function emitDownloadStart(
 }
 
 function emitProgress(
-  ctx: CliContext,
+  ctx: DownloadContext,
   opts: {
     fileId: string;
     virtualPath: string;
@@ -187,6 +198,7 @@ function emitProgress(
   if (ctx.flags.json) {
     ctx.stderr.write(
       formatStderrEvent({
+        ...ctx.queue?.fields,
         event: opts.done ? 'download_complete' : 'download_progress',
         ts: opts.ts,
         fileId: opts.fileId,
@@ -198,6 +210,10 @@ function emitProgress(
         speedBytesPerSec: Math.round(opts.speedBytesPerSec),
       })
     );
+    return;
+  }
+  if (ctx.queue?.reportBytes) {
+    ctx.queue.reportBytes(opts.currentBytes);
     return;
   }
   if (ctx.stderr.isTTY) {
@@ -216,7 +232,7 @@ function emitProgress(
 }
 
 function emitVerifyStart(
-  ctx: CliContext,
+  ctx: DownloadContext,
   opts: {
     fileId: string;
     virtualPath: string;
@@ -233,6 +249,7 @@ function emitVerifyStart(
   if (ctx.flags.json) {
     ctx.stderr.write(
       formatStderrEvent({
+        ...ctx.queue?.fields,
         event: 'verify_start',
         fileId: opts.fileId,
         virtualPath: opts.virtualPath,
@@ -250,7 +267,7 @@ function emitVerifyStart(
 }
 
 function emitVerifyProgress(
-  ctx: CliContext,
+  ctx: DownloadContext,
   opts: {
     fileId: string;
     virtualPath: string;
@@ -269,6 +286,7 @@ function emitVerifyProgress(
   if (ctx.flags.json) {
     ctx.stderr.write(
       formatStderrEvent({
+        ...ctx.queue?.fields,
         event: 'verify_progress',
         fileId: opts.fileId,
         virtualPath: opts.virtualPath,
@@ -280,6 +298,10 @@ function emitVerifyProgress(
         speedBytesPerSec: Math.round(opts.speedBytesPerSec),
       })
     );
+    return;
+  }
+  if (ctx.queue?.reportBytes) {
+    ctx.queue.reportBytes(opts.currentBytes);
     return;
   }
   if (ctx.stderr.isTTY) {
@@ -294,7 +316,7 @@ function emitVerifyProgress(
 }
 
 function emitVerifyComplete(
-  ctx: CliContext,
+  ctx: DownloadContext,
   opts: {
     fileId: string;
     virtualPath: string;
@@ -315,6 +337,7 @@ function emitVerifyComplete(
   if (ctx.flags.json) {
     ctx.stderr.write(
       formatStderrEvent({
+        ...ctx.queue?.fields,
         event: 'verify_complete',
         fileId: opts.fileId,
         virtualPath: opts.virtualPath,
@@ -330,7 +353,7 @@ function emitVerifyComplete(
     );
     return;
   }
-  if (!opts.algorithm) {
+  if (!opts.algorithm || ctx.queue?.reportBytes) {
     return;
   }
   if (ctx.stderr.isTTY) {
@@ -348,12 +371,37 @@ function emitVerifyComplete(
   }
 }
 
+export function openDownloadReader(response: Response, signal?: AbortSignal, stdout?: NodeJS.WriteStream) {
+  const reader = response.body?.getReader();
+  let cancellation: Promise<void> | undefined;
+  const abort = () => {
+    cancellation = reader?.cancel(signal?.reason).catch(() => {});
+    if (stdout?.writableNeedDrain) stdout.destroy();
+  };
+  if (reader) {
+    if (signal?.aborted) abort();
+    else signal?.addEventListener('abort', abort, { once: true });
+  }
+  return {
+    reader,
+    async release() {
+      signal?.removeEventListener('abort', abort);
+      await cancellation;
+      reader?.releaseLock();
+    },
+  };
+}
+
 async function readDownloadChunk(
   reader: ReadableStreamDefaultReader<Uint8Array>,
-  file: StatFileItem
+  file: StatFileItem,
+  signal?: AbortSignal
 ) {
   try {
-    return await reader.read();
+    signal?.throwIfAborted();
+    const chunk = await reader.read();
+    signal?.throwIfAborted();
+    return chunk;
   } catch (err) {
     if (!(err instanceof Error) || err.name === 'AbortError' || err instanceof CliError) throw err;
     const cause = err.cause instanceof Error ? err.cause : err;
@@ -372,7 +420,8 @@ async function readDownloadChunk(
 
 export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Promise<void> {
   const response = await ctx.transport.request(
-    `/api/files/${encodeURIComponent(file.id)}/download?poolId=${file.poolId}`
+    `/api/files/${encodeURIComponent(file.id)}/download?poolId=${file.poolId}`,
+    { signal: ctx.signal }
   );
   if (!response.ok) {
     await throwHttpError(response, 'Download failed.');
@@ -387,6 +436,7 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
   const hashAlgo = detectHashAlgorithm(expectedHash);
 
   if (expectedHash && !hashAlgo) {
+    await response.body?.cancel().catch(() => {});
     throw new CliError(
       'RUNTIME_ERROR',
       `Unsupported hash format '${expectedHash}' for '${file.virtualPath}'.`,
@@ -397,11 +447,11 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
   const hasher = hashAlgo ? createHash(hashAlgo) : null;
   let actualBytes = 0;
 
-  if (response.body) {
-    const reader = response.body.getReader();
+  const { reader, release } = openDownloadReader(response, ctx.signal, ctx.stdout);
+  if (reader) {
     try {
       while (true) {
-        const { done, value } = await readDownloadChunk(reader, file);
+        const { done, value } = await readDownloadChunk(reader, file, ctx.signal);
         if (done) break;
         if (value && value.byteLength > 0) {
           actualBytes += value.byteLength;
@@ -413,7 +463,7 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
       await reader.cancel().catch(() => {});
       throw err;
     } finally {
-      reader.releaseLock();
+      await release();
     }
   }
 
@@ -442,7 +492,7 @@ export async function downloadToStdout(ctx: CliContext, file: StatFileItem): Pro
 }
 
 async function verifyLocalFile(
-  ctx: CliContext,
+  ctx: DownloadContext,
   destPath: string,
   partPath: string,
   file: StatFileItem,
@@ -469,7 +519,7 @@ async function verifyLocalFile(
       algorithm: null,
       totalBytes: actualSize,
     });
-    if (!ctx.flags.quiet && !ctx.flags.json) {
+    if (!ctx.flags.quiet && !ctx.flags.json && !ctx.queue?.reportBytes) {
       ctx.stderr.write(
         `Warning: '${file.virtualPath}' has no stored hash; verified byte count (${actualSize} B) only.\n`
       );
@@ -515,6 +565,7 @@ async function verifyLocalFile(
   const actualHash = await computeFileHash(
     partPath,
     algo,
+    ctx.signal,
     progressIntervalMs > 0 && expectedSize > 0
       ? (verifiedBytes) => {
           const now = Date.now();
@@ -564,7 +615,7 @@ async function verifyLocalFile(
 }
 
 async function checkDestination(
-  ctx: CliContext,
+  ctx: DownloadContext,
   task: DownloadTask,
   progressIntervalMs: number,
   verifyOnly: boolean
@@ -593,12 +644,16 @@ async function checkDestination(
 }
 
 export async function downloadFileResumable(
-  ctx: CliContext,
+  context: CliContext,
   task: DownloadTask,
   progressIntervalMs: number,
-  verifyOnly = false
+  verifyOnly = false,
+  queue?: DownloadQueueContext
 ): Promise<DownloadResultItem> {
+  const ctx: DownloadContext = queue ? { ...context, queue } : context;
+  ctx.signal?.throwIfAborted();
   const existing = await checkDestination(ctx, task, progressIntervalMs, verifyOnly);
+  ctx.signal?.throwIfAborted();
   if (existing) return existing;
 
   const { file, destPath } = task;
@@ -607,6 +662,7 @@ export async function downloadFileResumable(
     try {
       return await downloadAttempt(ctx, task, progressIntervalMs);
     } catch (err) {
+      ctx.signal?.throwIfAborted();
       if (
         !(err instanceof InterruptedDownload) &&
         !(err instanceof CliError && err.code === 'SERVER_UNREACHABLE')
@@ -636,23 +692,24 @@ export async function downloadFileResumable(
           }
         );
       }
-      if (!ctx.flags.quiet) {
+      if (!ctx.flags.quiet && !ctx.queue?.reportBytes) {
         const maxAttempts = RETRY_DELAYS_MS.length + 1;
         ctx.stderr.write(
           ctx.flags.json
             ? formatStderrEvent({
+                ...ctx.queue?.fields,
                 event: 'download_retry', ...details, attempt: attempt + 1, maxAttempts, delayMs,
               })
             : `Retrying '${file.virtualPath}' from byte ${resumedFromBytes} in ${delayMs} ms (attempt ${attempt + 1}/${maxAttempts}).\n`
         );
       }
-      await delay(delayMs);
+      await delay(delayMs, undefined, { signal: ctx.signal });
     }
   }
 }
 
 async function downloadAttempt(
-  ctx: CliContext,
+  ctx: DownloadContext,
   task: DownloadTask,
   progressIntervalMs: number
 ): Promise<DownloadResultItem> {
@@ -665,6 +722,7 @@ async function downloadAttempt(
       const verified = await verifyLocalFile(
         ctx, destPath, partPath, file, file.sizeBytes, file.hash, progressIntervalMs
       );
+      ctx.signal?.throwIfAborted();
       fs.renameSync(partPath, destPath);
       fs.rmSync(metaPath, { force: true });
       return downloadResult(task, verified, resumeOffset);
@@ -691,7 +749,7 @@ async function downloadAttempt(
 
   const response = await ctx.transport.request(
     `/api/files/${encodeURIComponent(file.id)}/download?poolId=${file.poolId}`,
-    { headers }
+    { headers, signal: ctx.signal }
   );
 
   if (!response.ok) {
@@ -770,14 +828,15 @@ async function downloadAttempt(
     resumedFromBytes: effectiveOffset,
   });
 
-  const reader = response.body?.getReader();
+  const { reader, release } = openDownloadReader(response, ctx.signal);
   try {
+    ctx.signal?.throwIfAborted();
     const output = await fs.promises.open(partPath, appendMode ? 'a' : 'w');
     try {
       fs.writeFileSync(metaPath, `${JSON.stringify(sidecar, null, 2)}\n`, 'utf8');
       let lastProgressBytes = currentBytes;
       while (reader) {
-        const { done, value } = await readDownloadChunk(reader, file);
+        const { done, value } = await readDownloadChunk(reader, file, ctx.signal);
         if (done) break;
         if (value.byteLength === 0) continue;
         await output.writeFile(value);
@@ -807,9 +866,10 @@ async function downloadAttempt(
     await reader?.cancel().catch(() => {});
     throw err;
   } finally {
-    reader?.releaseLock();
+    await release();
   }
 
+  ctx.signal?.throwIfAborted();
   const completedAt = Date.now();
   const totalElapsedSec = Math.max(0.001, (completedAt - startedAt) / 1000);
   emitProgress(ctx, {
@@ -828,6 +888,7 @@ async function downloadAttempt(
   const hashVerified = await verifyLocalFile(
     ctx, destPath, partPath, file, expectedSize, expectedHash, progressIntervalMs
   );
+  ctx.signal?.throwIfAborted();
   fs.renameSync(partPath, destPath);
   fs.rmSync(metaPath, { force: true });
   return downloadResult(task, hashVerified, effectiveOffset);

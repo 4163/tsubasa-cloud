@@ -79,7 +79,11 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
     [
       { key: 'id', header: 'ID' },
       { key: 'kind', header: 'KIND' },
-      { key: 'status', header: 'STATUS' },
+      {
+        key: 'status',
+        header: 'STATUS',
+        format: (j) => j.status === 'paused' && j.pauseReason ? `paused (${j.pauseReason})` : j.status,
+      },
       {
         key: 'completedItems',
         header: 'ITEMS',
@@ -390,6 +394,55 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
   );
 }
 
+export async function handleJobPause(ctx: CliContext, args: string[]): Promise<void> {
+  for (const token of args) {
+    if (token.startsWith('-')) {
+      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for job pause.`, {
+        exitCode: EXIT_CODES.USAGE,
+      });
+    }
+  }
+  if (args.length !== 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job pause <job-id>', {
+      exitCode: EXIT_CODES.USAGE,
+    });
+  }
+
+  const jobId = args[0];
+  const jobUrl = `/api/jobs/${encodeURIComponent(jobId)}`;
+  if (ctx.flags.dryRun) {
+    const { job } = await ctx.transport.requestJson<JobDetailResponse>(jobUrl);
+    if (job.kind !== 'upload') {
+      throw new CliError('JOB_NOT_PAUSABLE', `Job '${jobId}' (${job.kind}) cannot be paused.`, {
+        exitCode: EXIT_CODES.CONFLICT,
+      });
+    }
+    if (job.status === 'failed' || job.status === 'cancelled') {
+      throw new CliError('JOB_NOT_ACTIVE', `Upload job '${jobId}' is ${job.status} and cannot be paused.`, {
+        exitCode: EXIT_CODES.CONFLICT,
+      });
+    }
+    emitSuccess(
+      ctx,
+      { dryRun: true, action: 'job pause', jobId, kind: job.kind, status: job.status },
+      `[dry-run] pause ${job.kind} job ${jobId} (status=${job.status})`
+    );
+    return;
+  }
+
+  const res = await ctx.transport.requestJson<{
+    jobId: string;
+    status: 'paused' | 'completed';
+    offsetBytes: number;
+    totalBytes: number;
+    pauseReason: string | null;
+  }>(`${jobUrl}/pause`, { method: 'POST' });
+  const message = res.status === 'completed'
+    ? `Upload job ${res.jobId} is already completed.`
+    : `Paused upload job ${res.jobId}: ${res.offsetBytes}/${res.totalBytes} bytes${res.pauseReason ? ` (${res.pauseReason})` : ''}.`;
+  emitSuccess(ctx, res, message);
+}
+
 export async function handleJobCancel(ctx: CliContext, args: string[]): Promise<void> {
   const positionals: string[] = [];
   for (const token of args) {
@@ -438,7 +491,7 @@ export async function handleJobCancel(ctx: CliContext, args: string[]): Promise<
 export async function handleJob(ctx: CliContext, args: string[]): Promise<void> {
   const [subcommand, ...rest] = args;
   if (!subcommand) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job <list|status|resume|cancel>', {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa job <list|status|resume|pause|cancel>', {
       exitCode: EXIT_CODES.USAGE,
     });
   }
@@ -450,12 +503,14 @@ export async function handleJob(ctx: CliContext, args: string[]): Promise<void> 
       return handleJobStatus(ctx, rest);
     case 'resume':
       return handleJobResume(ctx, rest);
+    case 'pause':
+      return handleJobPause(ctx, rest);
     case 'cancel':
       return handleJobCancel(ctx, rest);
     default:
       throw new CliError(
         'USAGE_ERROR',
-        `Unknown job subcommand '${subcommand}'. Expected list, status, resume, or cancel.`,
+        `Unknown job subcommand '${subcommand}'. Expected list, status, resume, pause, or cancel.`,
         { exitCode: EXIT_CODES.USAGE }
       );
   }

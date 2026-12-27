@@ -51,10 +51,15 @@ const CONFLICT_CODES = new Set<string>([
   'ACCOUNT_POOL_LOCKED',
   'POOL_NOT_EMPTY',
   'CONFLICT',
+  'UPLOAD_ABORTED',
+  'JOB_NOT_PAUSABLE',
+  'JOB_NOT_ACTIVE',
+  'JOB_NOT_CANCELLABLE',
 ]);
 
 const AUTH_UPSTREAM_CODES = new Set<string>([
   'AUTH_ERROR',
+  'AUTH_REQUIRED',
   'UPSTREAM_ERROR',
   'SERVER_UNREACHABLE',
   'UNAUTHORIZED',
@@ -73,6 +78,7 @@ export function defaultErrorCodeForHttpStatus(status: number): string {
   if (status === 404) return 'NOT_FOUND';
   if (status === 409 || status === 423) return 'CONFLICT';
   if (status === 429) return 'QUOTA_EXCEEDED';
+  if (status === 499) return 'UPLOAD_ABORTED';
   if (status === 507) return 'INSUFFICIENT_STORAGE';
   if (status === 502 || status === 503 || status === 504) return 'UPSTREAM_ERROR';
   return 'RUNTIME_ERROR';
@@ -92,7 +98,7 @@ export function mapErrorCodeToExitCode(code: string | undefined, httpStatus?: nu
     if (httpStatus === 400 || httpStatus === 422) return EXIT_CODES.USAGE;
     if (httpStatus === 401 || httpStatus === 403) return EXIT_CODES.AUTH_UPSTREAM;
     if (httpStatus === 404) return EXIT_CODES.NOT_FOUND;
-    if (httpStatus === 409 || httpStatus === 423) return EXIT_CODES.CONFLICT;
+    if (httpStatus === 409 || httpStatus === 423 || httpStatus === 499) return EXIT_CODES.CONFLICT;
     if (httpStatus === 507 || httpStatus === 429) return EXIT_CODES.QUOTA;
     if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) {
       return EXIT_CODES.AUTH_UPSTREAM;
@@ -129,6 +135,13 @@ export class CliError extends Error {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (err instanceof CliError && err.code === 'INTERRUPTED') {
+    return true;
+  }
+  return isRecord(err) && err.name === 'AbortError';
 }
 
 export function buildCliErrorFromHttpResponse(

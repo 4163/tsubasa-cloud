@@ -6,7 +6,7 @@ import {
   type GlobalFlags,
 } from './context.js';
 import { createCliTransport, createProbeOnlyTransport } from './transport.js';
-import { CliError, EXIT_CODES, formatCliError } from './lib/errors.js';
+import { CliError, EXIT_CODES, formatCliError, toCliErrorEnvelope } from './lib/errors.js';
 import {
   CLI_HELP_SCHEMA,
   serializeScopedHelpSchema,
@@ -100,7 +100,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return false;
 
     case 'download':
-      return !parseDownloadArgs(subArgs).verifyOnly;
+      return !parseDownloadArgs(subArgs, flags.json).verifyOnly;
 
     case 'mkdir':
     case 'mv':
@@ -110,7 +110,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return true;
 
     case 'job':
-      return sub === 'resume' || sub === 'cancel';
+      return sub === 'resume' || sub === 'cancel' || sub === 'pause';
 
     case 'pool':
       return (
@@ -240,15 +240,41 @@ function renderHumanHelp(commandName?: string, subcommandName?: string): string 
   return `${lines.join('\n')}\n`;
 }
 
+function writeInterruptedOutput(
+  flags: { json: boolean; quiet: boolean; showEmails: boolean },
+  exitCode: 130 | 143
+): void {
+  if (flags.json) {
+    const envelope = toCliErrorEnvelope(
+      new CliError('INTERRUPTED', 'Interrupted.', { exitCode: EXIT_CODES.RUNTIME }),
+      { showEmails: flags.showEmails }
+    );
+    process.stderr.write(
+      `${JSON.stringify({ ok: false, error: { ...envelope.error, exitCode } })}\n`
+    );
+    return;
+  }
+  if (!flags.quiet) {
+    process.stderr.write('Interrupted.\n');
+  }
+}
+
 async function main(): Promise<void> {
-  let flagsForErrors: { json: boolean; showEmails: boolean } = {
+  let flagsForErrors: { json: boolean; quiet: boolean; showEmails: boolean } = {
     json: false,
+    quiet: false,
     showEmails: false,
   };
+  let interruptedExitCode: 130 | 143 | null = null;
+  let detachSignals: (() => void) | undefined;
 
   try {
     const { flags, args } = parseGlobalArgs(process.argv.slice(2));
-    flagsForErrors = { json: flags.json, showEmails: flags.showEmails };
+    flagsForErrors = {
+      json: flags.json,
+      quiet: flags.quiet,
+      showEmails: flags.showEmails,
+    };
 
     if (flags.help || args.length === 0) {
       if (flags.json) {
@@ -272,6 +298,29 @@ async function main(): Promise<void> {
       );
     }
 
+    let signal: AbortSignal | undefined;
+    if (command === 'download') {
+      const shutdownController = new AbortController();
+      const handleSignal = (exitCode: 130 | 143) => {
+        if (interruptedExitCode !== null) {
+          process.exit(exitCode);
+        }
+        interruptedExitCode = exitCode;
+        shutdownController.abort(
+          new CliError('INTERRUPTED', 'Interrupted.', { exitCode: EXIT_CODES.RUNTIME })
+        );
+      };
+      const onSigInt = () => handleSignal(130);
+      const onSigTerm = () => handleSignal(143);
+      process.on('SIGINT', onSigInt);
+      process.on('SIGTERM', onSigTerm);
+      detachSignals = () => {
+        process.off('SIGINT', onSigInt);
+        process.off('SIGTERM', onSigTerm);
+      };
+      signal = shutdownController.signal;
+    }
+
     const transport =
       command === 'ext' || command === 'db'
         ? await createProbeOnlyTransport({
@@ -288,6 +337,7 @@ async function main(): Promise<void> {
             noWaitOutbox: flags.noWaitOutbox,
             json: flags.json,
             quiet: flags.quiet,
+            signal,
           });
 
     const ctx: CliContext = {
@@ -296,6 +346,7 @@ async function main(): Promise<void> {
       stdout: process.stdout,
       stderr: process.stderr,
       isTTY: Boolean(process.stdin.isTTY),
+      signal,
     };
 
     try {
@@ -303,10 +354,22 @@ async function main(): Promise<void> {
     } finally {
       await transport.close();
     }
+
+    if (interruptedExitCode !== null) {
+      writeInterruptedOutput(flagsForErrors, interruptedExitCode);
+      process.exitCode = interruptedExitCode;
+    }
   } catch (err) {
+    if (interruptedExitCode !== null) {
+      writeInterruptedOutput(flagsForErrors, interruptedExitCode);
+      process.exitCode = interruptedExitCode;
+      return;
+    }
     const formatted = formatCliError(err, flagsForErrors);
     process.stderr.write(formatted.text);
     process.exitCode = formatted.exitCode;
+  } finally {
+    detachSignals?.();
   }
 }
 

@@ -1,52 +1,19 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { addAbortSignal } from 'node:stream';
 import {
   emitSuccess,
+  parseBoundedInt,
   readFlagValue,
+  readInlineFlagValue,
   readStdinLines,
-  resolveRemoteTarget,
   type CliContext,
 } from '../context.js';
-import {
-  downloadFileResumable,
-  downloadToStdout,
-  resumableBytes,
-  type DownloadResultItem,
-  type DownloadTask,
-} from '../lib/downloadEngine.js';
-import { CliError, EXIT_CODES } from '../lib/errors.js';
-import {
-  formatBytes,
-  parseProgressIntervalMs,
-  resolveProgressIntervalMs,
-} from '../lib/format.js';
-import {
-  listFolderDescendants,
-  statRequired,
-  type StatFileItem,
-} from '../lib/remoteFiles.js';
-
-function toSafeRelativeSegments(relativePosixPath: string): string[] {
-  return relativePosixPath
-    .split('/')
-    .filter((seg) => seg.length > 0 && seg !== '.' && seg !== '..');
-}
-
-async function collectFolderFiles(
-  ctx: CliContext,
-  poolId: number,
-  folderPath: string
-): Promise<StatFileItem[]> {
-  const entries = await listFolderDescendants(ctx, poolId, folderPath, { kind: 'file' });
-  const results: StatFileItem[] = [];
-  for (const entry of entries) {
-    const st = await statRequired(ctx, poolId, entry.virtualPath);
-    if (st.kind === 'file') {
-      results.push(st.item);
-    }
-  }
-  return results;
-}
+import { downloadArchive } from '../lib/archiveDownload.js';
+import { downloadToStdout, resumableBytes } from '../lib/downloadEngine.js';
+import { planDownloads, resolveDownloadSources } from '../lib/downloadPlan.js';
+import { runDownloadQueue } from '../lib/downloadQueue.js';
+import { CliError } from '../lib/errors.js';
+import { formatBytes, parseProgressIntervalMs, resolveProgressIntervalMs } from '../lib/format.js';
 
 interface ParsedDownloadArgs {
   useStdin: boolean;
@@ -54,107 +21,119 @@ interface ParsedDownloadArgs {
   progressIntervalOverrideMs?: number;
   remotePaths: string[];
   localArg?: string;
+  zip: boolean;
+  concurrency: number;
+  keepGoing: boolean;
 }
 
-export function parseDownloadArgs(args: readonly string[]): ParsedDownloadArgs {
+export function parseDownloadArgs(args: readonly string[], json = false): ParsedDownloadArgs {
   let useStdin = false;
   let verifyOnly = false;
   let progressIntervalOverrideMs: number | undefined;
+  let output: string | undefined;
+  let zip = false;
+  let concurrency = 1;
+  let keepGoing = false;
   const positionals: string[] = [];
 
-  for (let i = 0; i < args.length; i += 1) {
+  for (let i = 0; i < args.length; i++) {
     const token = args[i];
     if (token === '--stdin') {
       useStdin = true;
-      continue;
-    }
-    if (token === '--verify-only') {
+    } else if (token === '--verify-only') {
       verifyOnly = true;
+    } else if (token === '--zip') {
+      zip = true;
+    } else if (token === '--keep-going') {
+      keepGoing = true;
+    } else if (token === '-r' || token === '--recursive') {
       continue;
+    } else if (token === '-o' || token === '--output' || token.startsWith('--output=')) {
+      if (output !== undefined) throw new CliError('USAGE_ERROR', 'Specify --output only once.');
+      if (token.startsWith('--output=')) {
+        output = readInlineFlagValue(token, '--output');
+      } else {
+        output = args[i + 1] === '-' ? '-' : readFlagValue(args, i, token);
+        i++;
+      }
+      if (!output.trim()) throw new CliError('USAGE_ERROR', '--output requires a destination.');
+    } else if (token === '--concurrency' || token.startsWith('--concurrency=')) {
+      const raw = token === '--concurrency'
+        ? readFlagValue(args, i++, token)
+        : readInlineFlagValue(token, '--concurrency');
+      concurrency = parseBoundedInt(raw, '--concurrency', { min: 1, max: 8 });
+    } else if (token === '--progress-interval' || token.startsWith('--progress-interval=')) {
+      const raw = token === '--progress-interval'
+        ? readFlagValue(args, i++, token)
+        : readInlineFlagValue(token, '--progress-interval');
+      progressIntervalOverrideMs = parseProgressIntervalMs(raw);
+    } else if (token.startsWith('-') && token !== '-') {
+      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for download.`);
+    } else {
+      positionals.push(token);
     }
-    if (token === '-r' || token === '--recursive') {
-      continue;
-    }
-    if (token === '--progress-interval') {
-      progressIntervalOverrideMs = parseProgressIntervalMs(
-        readFlagValue(args, i, '--progress-interval'),
-        '--progress-interval'
-      );
-      i += 1;
-      continue;
-    }
-    if (token.startsWith('--progress-interval=')) {
-      progressIntervalOverrideMs = parseProgressIntervalMs(
-        token.slice('--progress-interval='.length),
-        '--progress-interval'
-      );
-      continue;
-    }
-    if (token.startsWith('-') && token !== '-') {
-      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for download.`, {
-        exitCode: EXIT_CODES.USAGE,
-      });
-    }
-    positionals.push(token);
   }
 
-  if (useStdin && positionals.length > 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa download --stdin [local-dir]');
+  if (useStdin && output !== undefined && positionals.length) {
+    throw new CliError('USAGE_ERROR', 'With --stdin, choose either --output or a positional destination.');
   }
-  if (!useStdin && positionals.length === 0) {
+  if (useStdin && positionals.length > 1) {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa download --stdin [destination]');
+  }
+  if (!useStdin && !positionals.length) {
     throw new CliError('USAGE_ERROR', 'Usage: tsubasa download <remote-path> [local-path]');
   }
-  const localArg = useStdin || positionals.length > 1 ? positionals.pop() : undefined;
-  if (verifyOnly && localArg === '-') {
+  const localArg = output ?? (useStdin || positionals.length > 1 ? positionals.pop() : undefined);
+  if (zip && verifyOnly) throw new CliError('USAGE_ERROR', '--zip cannot be combined with --verify-only.');
+  if (zip && keepGoing) throw new CliError('USAGE_ERROR', '--zip cannot be combined with --keep-going.');
+  if (zip && concurrency > 1) throw new CliError('USAGE_ERROR', '--zip uses a single stream. Omit --concurrency.');
+  if (localArg === '-' && verifyOnly) {
     throw new CliError('USAGE_ERROR', '--verify-only requires a local file or directory.');
   }
-  return { useStdin, verifyOnly, progressIntervalOverrideMs, remotePaths: positionals, localArg };
+  if (localArg === '-' && json) {
+    throw new CliError('USAGE_ERROR', "Cannot combine stdout download ('-') with --json.");
+  }
+  return {
+    useStdin, verifyOnly, progressIntervalOverrideMs, remotePaths: positionals, localArg,
+    zip, concurrency, keepGoing,
+  };
 }
 
 export async function handleDownload(ctx: CliContext, args: string[]): Promise<void> {
-  const { useStdin, verifyOnly, progressIntervalOverrideMs, remotePaths, localArg } =
-    parseDownloadArgs(args);
-  const remoteInputs = useStdin ? await readStdinLines() : remotePaths;
-
-  if (remoteInputs.length === 0) {
-    throw new CliError('USAGE_ERROR', 'At least one remote path is required for download.', {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-
+  const options = parseDownloadArgs(args, ctx.flags.json);
+  const { useStdin, verifyOnly, remotePaths, localArg, zip } = options;
   const isStdoutTarget = localArg === '-';
-  if (isStdoutTarget) {
-    if (ctx.flags.json) {
-      throw new CliError(
-        'USAGE_ERROR',
-        "Cannot combine stdout download ('-') with --json.",
-        { exitCode: EXIT_CODES.USAGE }
-      );
-    }
-    if (remoteInputs.length > 1) {
-      throw new CliError(
-        'USAGE_ERROR',
-        "Stdout download ('-') only supports a single remote file.",
-        { exitCode: EXIT_CODES.USAGE }
-      );
-    }
+  if (isStdoutTarget && zip && ctx.stdout.isTTY) {
+    throw new CliError('USAGE_ERROR', 'Refusing to write ZIP bytes to a terminal. Redirect stdout or use -o.');
+  }
+  ctx.signal?.throwIfAborted();
+  if (useStdin && ctx.signal && !process.stdin.isTTY) addAbortSignal(ctx.signal, process.stdin);
+  const remoteInputs = useStdin ? await readStdinLines() : remotePaths;
+  if (!remoteInputs.length) {
+    throw new CliError('USAGE_ERROR', 'At least one remote path is required for download.');
+  }
+  if (isStdoutTarget && !zip && remoteInputs.length > 1) {
+    throw new CliError('USAGE_ERROR', "Stdout download ('-') only supports a single remote file without --zip.");
   }
 
-  const resolvedSources = await Promise.all(
-    remoteInputs.map(async (raw) => {
-      const target = await resolveRemoteTarget(ctx, raw);
-      const stat = await statRequired(ctx, target.pool.id, target.path);
-      return { pool: target.pool, virtualPath: target.path, stat };
-    })
-  );
+  const catalog: CliContext = {
+    ...ctx,
+    transport: {
+      ...ctx.transport,
+      requestJson: (url, init) => ctx.transport.requestJson(url, { ...init, signal: ctx.signal }),
+    },
+  };
+  const resolvedSources = await resolveDownloadSources(catalog, remoteInputs);
+  ctx.signal?.throwIfAborted();
+  const progressIntervalMs = resolveProgressIntervalMs(ctx.flags, options.progressIntervalOverrideMs);
+  if (zip) return downloadArchive(ctx, resolvedSources, localArg, progressIntervalMs);
 
   if (isStdoutTarget) {
     const only = resolvedSources[0];
     if (only.stat.kind !== 'file') {
       throw new CliError(
         'USAGE_ERROR',
-        `Cannot stream folder '${only.virtualPath}' to stdout ('-').`,
-        { exitCode: EXIT_CODES.USAGE }
+        `Cannot stream folder '${only.virtualPath}' to stdout ('-').`
       );
     }
     if (ctx.flags.dryRun) {
@@ -176,50 +155,9 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
     return;
   }
 
-  const tasks: DownloadTask[] = [];
-  const multipleSources = resolvedSources.length > 1;
-  const resolvedLocalBase = localArg ? path.resolve(process.cwd(), localArg) : process.cwd();
-  const localLooksLikeDir =
-    useStdin ||
-    !localArg ||
-    localArg.endsWith('/') ||
-    localArg.endsWith('\\') ||
-    (fs.existsSync(resolvedLocalBase) && fs.statSync(resolvedLocalBase).isDirectory());
-
-  for (const src of resolvedSources) {
-    if (src.stat.kind === 'file') {
-      let destPath: string;
-      if (!localArg) {
-        destPath = path.resolve(process.cwd(), src.stat.item.name);
-      } else if (multipleSources || localLooksLikeDir) {
-        destPath = path.join(resolvedLocalBase, src.stat.item.name);
-      } else {
-        destPath = resolvedLocalBase;
-      }
-      tasks.push({ pool: src.pool, file: src.stat.item, destPath });
-      continue;
-    }
-
-    const folderFiles = await collectFolderFiles(ctx, src.pool.id, src.virtualPath);
-    const folderBaseName =
-      src.virtualPath === '/' ? src.pool.slug : path.posix.basename(src.virtualPath);
-    const rootDestDir = !localArg
-      ? path.resolve(process.cwd(), folderBaseName)
-      : multipleSources || localLooksLikeDir
-        ? path.join(resolvedLocalBase, folderBaseName)
-        : resolvedLocalBase;
-
-    const prefix = src.virtualPath === '/' ? '/' : `${src.virtualPath}/`;
-    for (const file of folderFiles) {
-      const relPosix = file.virtualPath.startsWith(prefix)
-        ? file.virtualPath.slice(prefix.length)
-        : file.name;
-      const segments = toSafeRelativeSegments(relPosix);
-      const destPath = path.join(rootDestDir, ...(segments.length > 0 ? segments : [file.name]));
-      tasks.push({ pool: src.pool, file, destPath });
-    }
-  }
-
+  const { tasks, directories } = await planDownloads(catalog, resolvedSources, localArg, useStdin);
+  ctx.signal?.throwIfAborted();
+  const folderCount = directories.length;
   if (ctx.flags.dryRun) {
     const preview = tasks.map((t) => {
       return {
@@ -236,26 +174,21 @@ export async function handleDownload(ctx: CliContext, args: string[]): Promise<v
     const action = verifyOnly ? 'verify' : 'download';
     emitSuccess(
       ctx,
-      { dryRun: true, action, count: preview.length, totalBytes, files: preview },
+      { dryRun: true, action, count: preview.length, folderCount, totalBytes, files: preview },
       `[dry-run] ${action} ${preview.length} file(s) (${formatBytes(totalBytes)})`
     );
     return;
   }
 
-  const progressIntervalMs = resolveProgressIntervalMs(
-    { json: ctx.flags.json },
-    progressIntervalOverrideMs
-  );
-  const downloaded: DownloadResultItem[] = [];
-  for (const task of tasks) {
-    downloaded.push(await downloadFileResumable(ctx, task, progressIntervalMs, verifyOnly));
+  if (!verifyOnly) {
+    for (const dir of directories) fs.mkdirSync(dir, { recursive: true });
   }
-
+  const downloaded = await runDownloadQueue(ctx, tasks, { ...options, progressIntervalMs });
   const totalBytes = downloaded.reduce((sum, d) => sum + d.sizeBytes, 0);
   const summaryPayload =
-    downloaded.length === 1 && !multipleSources && resolvedSources[0].stat.kind === 'file'
+    downloaded.length === 1 && resolvedSources.length === 1 && resolvedSources[0].stat.kind === 'file'
       ? downloaded[0]
-      : { count: downloaded.length, totalBytes, files: downloaded };
+      : { count: downloaded.length, folderCount, totalBytes, files: downloaded };
 
   const skipped = downloaded.filter((file) => file.skipped).length;
   const summary = verifyOnly

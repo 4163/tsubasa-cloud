@@ -70,6 +70,7 @@ export interface CliContext {
   stdout: NodeJS.WriteStream;
   stderr: NodeJS.WriteStream;
   isTTY: boolean;
+  signal?: AbortSignal;
 }
 
 export type CommandHandler = (ctx: CliContext, args: string[]) => Promise<void>;
@@ -437,12 +438,29 @@ export function selectPoolFromList(pools: readonly PoolInfo[], selector?: string
   });
 }
 
+const poolsCacheByContext = new WeakMap<CliContext, Promise<PoolInfo[]>>();
+
+export function listPoolsCached(ctx: CliContext): Promise<PoolInfo[]> {
+  const existing = poolsCacheByContext.get(ctx);
+  if (existing) {
+    return existing;
+  }
+  const pending = ctx.transport
+    .requestJson<{ pools?: PoolInfo[] }>('/api/pools')
+    .then((payload) => payload.pools ?? [])
+    .catch((err) => {
+      poolsCacheByContext.delete(ctx);
+      throw err;
+    });
+  poolsCacheByContext.set(ctx, pending);
+  return pending;
+}
+
 export async function resolvePoolArg(
   ctx: CliContext,
   explicitPool?: string
 ): Promise<PoolInfo> {
-  const payload = await ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools');
-  const allPools = payload.pools ?? [];
+  const allPools = await listPoolsCached(ctx);
   const selector =
     explicitPool?.trim() ||
     ctx.flags.pool?.trim() ||

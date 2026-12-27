@@ -9,7 +9,7 @@ import {
   SMALL_UPLOAD_FAST_PATH_BYTES,
   toZeroCopyUint8ArrayView,
 } from './chunks.js';
-import { CliError, EXIT_CODES } from './errors.js';
+import { CliError, EXIT_CODES, toCliErrorEnvelope } from './errors.js';
 import {
   formatBytes,
   formatStderrEvent,
@@ -86,11 +86,72 @@ export interface PreloadedUploadJob {
   poolId: number | null;
   totalBytes: number;
   transferredBytes: number;
+  pauseReason?: string | null;
+  accountId?: string | null;
   metadata: Record<string, unknown> | null;
 }
 
 interface UploadJobDetailResponse {
   job: PreloadedUploadJob;
+}
+
+async function readUploadJobState(ctx: CliContext, jobId: string): Promise<PreloadedUploadJob> {
+  const url = `/api/jobs/${encodeURIComponent(jobId)}`;
+  let response: UploadJobDetailResponse;
+  try {
+    response = await ctx.transport.requestJson<UploadJobDetailResponse>(url);
+  } catch (err) {
+    if (!(err instanceof CliError) || err.code !== 'SERVER_UNREACHABLE' || ctx.signal?.aborted) {
+      throw err;
+    }
+    response = await ctx.transport.requestJson<UploadJobDetailResponse>(url);
+  }
+  return response.job;
+}
+
+async function enrichLocalUploadFailure(
+  ctx: CliContext,
+  err: unknown,
+  context: {
+    jobId: string;
+    virtualPath: string;
+    offsetBytes: number;
+    totalBytes: number;
+    status?: string;
+  }
+): Promise<CliError> {
+  const { error } = toCliErrorEnvelope(err, { showEmails: true });
+  const existingDetails = error.details !== null && typeof error.details === 'object' && !Array.isArray(error.details)
+    ? error.details
+    : error.details === null ? {} : { details: error.details };
+  const details: Record<string, unknown> = {
+    ...context,
+    ...existingDetails,
+    jobId: context.jobId,
+    virtualPath: context.virtualPath,
+  };
+  if (!('status' in existingDetails)) {
+    try {
+      const job = await readUploadJobState(ctx, context.jobId);
+      details.status = job.status;
+      details.offsetBytes = job.transferredBytes;
+      details.totalBytes = job.totalBytes;
+      details.pauseReason = job.pauseReason ?? null;
+    } catch {
+    }
+  }
+  const resumable = details.status !== 'cancelled' && details.status !== 'failed' && details.status !== 'completed';
+  if (resumable) {
+    details.resumeCommand = `tsubasa job resume ${context.jobId}`;
+  } else {
+    delete details.resumeCommand;
+  }
+  return new CliError(error.code, error.message, {
+    exitCode: error.exitCode,
+    details,
+    hint: resumable ? error.hint ?? `Run 'tsubasa job resume ${context.jobId}' to resume.` : null,
+    cause: err instanceof Error ? err.cause ?? err : err,
+  });
 }
 
 function emitUploadProgress(
@@ -342,11 +403,53 @@ async function streamUploadChunks(
   const startedAt = Date.now();
   let lastProgressAt = startedAt;
   let offset = opts.initialOffset;
+  let lastConfirmedOffset = offset;
   let highWater = offset;
   let stalled = 0;
-  let hasher = localPath ? await hashLocalFilePrefix(localPath, offset) : createHash('md5');
 
   async function probe(localMd5?: string): Promise<ChunkUploadResponse> {
+    const job = await readUploadJobState(ctx, jobId);
+    lastConfirmedOffset = job.transferredBytes;
+    if (job.status === 'completed') {
+      return {
+        jobId,
+        status: 'completed',
+        completed: true,
+        offsetBytes: job.totalBytes,
+        totalBytes: job.totalBytes,
+        file: {
+          id: job.metadata?.fileId,
+          virtualPath: typeof job.metadata?.virtualPath === 'string' ? job.metadata.virtualPath : opts.virtualPath,
+          accountId: job.accountId,
+        },
+      };
+    }
+    if (job.status !== 'running' && !(job.status === 'paused' && job.pauseReason === 'SESSION_EXPIRED')) {
+      const paused = job.status === 'paused';
+      const quotaPaused = paused && job.pauseReason === 'DAILY_TRANSFER_CAP';
+      const resumeCommand = localPath !== null && paused ? `tsubasa job resume ${jobId}` : null;
+      throw new CliError(
+        quotaPaused ? 'TRANSFER_QUOTA_EXCEEDED' : 'CONFLICT',
+        `Upload job '${jobId}' is ${job.status}${paused && job.pauseReason ? ` (${job.pauseReason})` : ''}.`,
+        {
+          exitCode: quotaPaused ? EXIT_CODES.QUOTA : EXIT_CODES.CONFLICT,
+          details: {
+            jobId,
+            virtualPath: opts.virtualPath,
+            status: job.status,
+            ...(paused ? { pauseReason: job.pauseReason ?? null } : {}),
+            offsetBytes: job.transferredBytes,
+            totalBytes: job.totalBytes,
+            ...(resumeCommand ? { resumeCommand } : {}),
+          },
+          hint: resumeCommand
+            ? quotaPaused
+              ? `Run '${resumeCommand}' after the 24h transfer window resets.`
+              : `Run '${resumeCommand}' to continue.`
+            : null,
+        }
+      );
+    }
     const stats = localPath ? fs.statSync(localPath) : null;
     const params = new URLSearchParams({ sizeBytes: String(stats?.size ?? totalBytes) });
     if (stats) params.set('mtimeMs', String(Math.round(stats.mtimeMs)));
@@ -355,89 +458,101 @@ async function streamUploadChunks(
     return { ...result, completed: result.status === 'completed' };
   }
 
-  while (true) {
-    const length = Math.min(opts.chunkSizeBytes, totalBytes - offset);
-    const end = offset + length;
-    const chunk = localPath
-      ? await readLocalRange(localPath, offset, length)
-      : await readStdin!(offset, length);
-    if (chunk.byteLength !== length) {
-      throw new CliError('LOCAL_FILE_CHANGED', `Local file '${localPath}' shrank unexpectedly during upload.`, {
-        exitCode: EXIT_CODES.CONFLICT,
-      });
-    }
-
-    const nextHash = hasher.copy().update(chunk);
-    const finalMd5 = end === totalBytes ? nextHash.copy().digest('hex') : undefined;
-    let res: ChunkUploadResponse;
-    if (offset === totalBytes && totalBytes > 0) {
-      res = await probe(finalMd5);
-    } else {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/octet-stream',
-        'Content-Range': buildContentRangeHeader(offset, Math.max(0, end - 1), totalBytes),
-      };
-      if (finalMd5) headers['X-Tsubasa-Local-Md5'] = finalMd5;
-      try {
-        res = await ctx.transport.requestJson<ChunkUploadResponse>(`${base}/chunk`, {
-          method: 'PUT',
-          headers,
-          body: length ? toZeroCopyUint8ArrayView(chunk) : undefined,
+  try {
+    let hasher = localPath ? await hashLocalFilePrefix(localPath, offset) : createHash('md5');
+    while (true) {
+      const length = Math.min(opts.chunkSizeBytes, totalBytes - offset);
+      const end = offset + length;
+      const chunk = localPath
+        ? await readLocalRange(localPath, offset, length)
+        : await readStdin!(offset, length);
+      if (chunk.byteLength !== length) {
+        throw new CliError('LOCAL_FILE_CHANGED', `Local file '${localPath}' shrank unexpectedly during upload.`, {
+          exitCode: EXIT_CODES.CONFLICT,
         });
-      } catch (err) {
-        if (!(err instanceof CliError) ||
-            !['UPLOAD_SESSION_EXPIRED', 'JOB_NOT_ACTIVE', 'SERVER_UNREACHABLE'].includes(err.code)) {
-          throw err;
+      }
+
+      const nextHash = hasher.copy().update(chunk);
+      const finalMd5 = end === totalBytes ? nextHash.copy().digest('hex') : undefined;
+      let res: ChunkUploadResponse;
+      if (offset === totalBytes && totalBytes > 0) {
+        res = await probe(finalMd5);
+      } else {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/octet-stream',
+          'Content-Range': buildContentRangeHeader(offset, Math.max(0, end - 1), totalBytes),
+        };
+        if (finalMd5) headers['X-Tsubasa-Local-Md5'] = finalMd5;
+        try {
+          res = await ctx.transport.requestJson<ChunkUploadResponse>(`${base}/chunk`, {
+            method: 'PUT',
+            headers,
+            body: length ? toZeroCopyUint8ArrayView(chunk) : undefined,
+          });
+        } catch (err) {
+          if (!(err instanceof CliError) ||
+              !['UPLOAD_SESSION_EXPIRED', 'UPLOAD_ABORTED', 'JOB_NOT_ACTIVE', 'SERVER_UNREACHABLE'].includes(err.code)) {
+            throw err;
+          }
+          res = await probe(finalMd5);
+        }
+      }
+
+      for (let attempt = 0; !res.completed && res.offsetBytes === totalBytes; attempt++) {
+        if (attempt === 3) {
+          throw new CliError('RUNTIME_ERROR', `Drive did not confirm completion of upload job '${jobId}'.`);
         }
         res = await probe(finalMd5);
       }
-    }
+      const confirmed = res.offsetBytes;
+      if (!Number.isSafeInteger(confirmed) || confirmed < 0 || confirmed > totalBytes ||
+          (res.completed && (res.status !== 'completed' || confirmed !== totalBytes))) {
+        throw new CliError('RUNTIME_ERROR', `Invalid upload response for job '${jobId}'.`);
+      }
+      lastConfirmedOffset = confirmed;
+      if (!res.completed) {
+        if (confirmed > highWater) {
+          highWater = confirmed;
+          stalled = 0;
+        } else if (confirmed <= offset && ++stalled >= 4) {
+          throw new CliError('RUNTIME_ERROR', `Upload job '${jobId}' stalled at byte ${confirmed}.`);
+        }
+        if (confirmed === end) {
+          hasher = nextHash;
+        } else if (localPath) {
+          hasher = await hashLocalFilePrefix(localPath, confirmed);
+        } else if (confirmed >= offset && confirmed < end) {
+          hasher.update(chunk.subarray(0, confirmed - offset));
+        } else {
+          throw new CliError('RUNTIME_ERROR', `Cannot replay stdin at byte ${confirmed}. Run the upload again.`);
+        }
+      }
 
-    for (let attempt = 0; !res.completed && res.offsetBytes === totalBytes; attempt++) {
-      if (attempt === 3) {
-        throw new CliError('RUNTIME_ERROR', `Drive did not confirm completion of upload job '${jobId}'.`);
+      offset = confirmed;
+      const now = Date.now();
+      if (res.completed || (progressIntervalMs > 0 && now - lastProgressAt >= progressIntervalMs)) {
+        const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
+        emitUploadProgress(ctx, {
+          jobId,
+          virtualPath: opts.virtualPath,
+          label: localPath ? path.basename(localPath) : path.posix.basename(opts.virtualPath),
+          currentBytes: offset,
+          totalBytes,
+          speedBytesPerSec: Math.max(0, offset - opts.initialOffset) / elapsedSec,
+          done: res.completed,
+        });
+        lastProgressAt = now;
       }
-      res = await probe(finalMd5);
+      if (res.completed) return res;
     }
-    const confirmed = res.offsetBytes;
-    if (!Number.isSafeInteger(confirmed) || confirmed < 0 || confirmed > totalBytes ||
-        (res.completed && (res.status !== 'completed' || confirmed !== totalBytes))) {
-      throw new CliError('RUNTIME_ERROR', `Invalid upload response for job '${jobId}'.`);
-    }
-    if (!res.completed) {
-      if (confirmed > highWater) {
-        highWater = confirmed;
-        stalled = 0;
-      } else if (confirmed <= offset && ++stalled >= 4) {
-        throw new CliError('RUNTIME_ERROR', `Upload job '${jobId}' stalled at byte ${confirmed}.`);
-      }
-      if (confirmed === end) {
-        hasher = nextHash;
-      } else if (localPath) {
-        hasher = await hashLocalFilePrefix(localPath, confirmed);
-      } else if (confirmed >= offset && confirmed < end) {
-        hasher.update(chunk.subarray(0, confirmed - offset));
-      } else {
-        throw new CliError('RUNTIME_ERROR', `Cannot replay stdin at byte ${confirmed}. Run the upload again.`);
-      }
-    }
-
-    offset = confirmed;
-    const now = Date.now();
-    if (res.completed || (progressIntervalMs > 0 && now - lastProgressAt >= progressIntervalMs)) {
-      const elapsedSec = Math.max(0.001, (now - startedAt) / 1000);
-      emitUploadProgress(ctx, {
-        jobId,
-        virtualPath: opts.virtualPath,
-        label: localPath ? path.basename(localPath) : path.posix.basename(opts.virtualPath),
-        currentBytes: offset,
-        totalBytes,
-        speedBytesPerSec: Math.max(0, offset - opts.initialOffset) / elapsedSec,
-        done: res.completed,
-      });
-      lastProgressAt = now;
-    }
-    if (res.completed) return res;
+  } catch (err) {
+    if (localPath === null) throw err;
+    throw await enrichLocalUploadFailure(ctx, err, {
+      jobId,
+      virtualPath: opts.virtualPath,
+      offsetBytes: lastConfirmedOffset,
+      totalBytes,
+    });
   }
 }
 
@@ -446,13 +561,7 @@ export async function resumeLocalUploadJob(
   jobId: string,
   preloadedJob?: PreloadedUploadJob
 ): Promise<Record<string, unknown>> {
-  const job =
-    preloadedJob ??
-    (
-      await ctx.transport.requestJson<UploadJobDetailResponse>(
-        `/api/jobs/${encodeURIComponent(jobId)}`
-      )
-    ).job;
+  const job = preloadedJob ?? await readUploadJobState(ctx, jobId);
   if (job.kind !== 'upload') {
     throw new CliError('USAGE_ERROR', `Job '${jobId}' is '${job.kind}', not an upload job.`, {
       exitCode: EXIT_CODES.USAGE,
@@ -467,49 +576,60 @@ export async function resumeLocalUploadJob(
       { exitCode: EXIT_CODES.USAGE }
     );
   }
-  if (!fs.existsSync(localPath)) {
-    throw new CliError('NOT_FOUND', `Local source file no longer exists: ${localPath}`, {
-      exitCode: EXIT_CODES.NOT_FOUND,
-    });
-  }
+  const virtualPath = typeof job.metadata?.virtualPath === 'string' ? job.metadata.virtualPath : '';
+  try {
+    if (!fs.existsSync(localPath)) {
+      throw new CliError('NOT_FOUND', `Local source file no longer exists: ${localPath}`, {
+        exitCode: EXIT_CODES.NOT_FOUND,
+      });
+    }
 
-  const stats = fs.statSync(localPath);
-  const probe = await ctx.transport.requestJson<ProbeUploadResponse>(
-    `/api/transfers/${encodeURIComponent(jobId)}/probe?sizeBytes=${stats.size}&mtimeMs=${Math.round(stats.mtimeMs)}`
-  );
+    const stats = fs.statSync(localPath);
+    const probe = await ctx.transport.requestJson<ProbeUploadResponse>(
+      `/api/transfers/${encodeURIComponent(jobId)}/probe?sizeBytes=${stats.size}&mtimeMs=${Math.round(stats.mtimeMs)}`
+    );
 
-  if (probe.status === 'completed') {
-    return {
+    if (probe.status === 'completed') {
+      return {
+        jobId: probe.jobId,
+        status: 'completed',
+        virtualPath: probe.virtualPath,
+        totalBytes: probe.totalBytes,
+        offsetBytes: probe.totalBytes,
+        alreadyCompleted: true,
+        file: probe.file ?? null,
+      };
+    }
+
+    const chunkResult = await streamUploadChunks(ctx, {
       jobId: probe.jobId,
-      status: 'completed',
+      localPath,
       virtualPath: probe.virtualPath,
       totalBytes: probe.totalBytes,
-      offsetBytes: probe.totalBytes,
-      alreadyCompleted: true,
-      file: probe.file ?? null,
+      chunkSizeBytes: probe.chunkSizeBytes || DEFAULT_CHUNK_SIZE_BYTES,
+      initialOffset: probe.offsetBytes,
+    });
+
+    return {
+      jobId: chunkResult.jobId,
+      status: chunkResult.status,
+      virtualPath: chunkResult.file?.virtualPath ?? probe.virtualPath,
+      totalBytes: chunkResult.totalBytes,
+      offsetBytes: chunkResult.offsetBytes,
+      sessionRestarted: probe.sessionRestarted,
+      accountId: probe.accountId,
+      accountRef: toAccountRef(probe.accountId),
+      file: chunkResult.file ?? null,
     };
+  } catch (err) {
+    throw await enrichLocalUploadFailure(ctx, err, {
+      jobId,
+      virtualPath,
+      offsetBytes: job.transferredBytes,
+      totalBytes: job.totalBytes,
+      status: job.status,
+    });
   }
-
-  const chunkResult = await streamUploadChunks(ctx, {
-    jobId: probe.jobId,
-    localPath,
-    virtualPath: probe.virtualPath,
-    totalBytes: probe.totalBytes,
-    chunkSizeBytes: probe.chunkSizeBytes || DEFAULT_CHUNK_SIZE_BYTES,
-    initialOffset: probe.offsetBytes,
-  });
-
-  return {
-    jobId: chunkResult.jobId,
-    status: chunkResult.status,
-    virtualPath: chunkResult.file?.virtualPath ?? probe.virtualPath,
-    totalBytes: chunkResult.totalBytes,
-    offsetBytes: chunkResult.offsetBytes,
-    sessionRestarted: probe.sessionRestarted,
-    accountId: probe.accountId,
-    accountRef: toAccountRef(probe.accountId),
-    file: chunkResult.file ?? null,
-  };
 }
 
 async function uploadResumableLocalFile(

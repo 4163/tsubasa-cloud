@@ -7,6 +7,7 @@ export interface TransportOptions {
   outboxTimeoutMs?: number;
   json?: boolean;
   quiet?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface OAuthCallbackResult {

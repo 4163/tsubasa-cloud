@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
+import yauzl from 'yauzl';
 import { createDefaultGlobalFlags, type CliContext } from '../../src/cli/context.js';
 import { toZeroCopyUint8ArrayView } from '../../src/cli/lib/chunks.js';
 import { downloadFileResumable } from '../../src/cli/lib/downloadEngine.js';
@@ -21,6 +22,7 @@ import type { StartedTsubasaServer } from '../../src/server/index.js';
 import {
   assertJsonCliContract,
   runCli,
+  spawnCli,
   type CliRunResult,
 } from '../helpers/cliTestRunner.js';
 import {
@@ -65,6 +67,31 @@ function getEventsByName(records: readonly unknown[], name: string): NdjsonEvent
       rec !== null &&
       (rec as NdjsonEventRecord).event === name
   );
+}
+
+async function readZipEntries(buf: Buffer): Promise<Map<string, Buffer>> {
+  const zipfile = await yauzl.fromBufferPromise(buf, {
+    validateEntrySizes: true,
+    strictFileNames: true,
+  });
+  const entries = new Map<string, Buffer>();
+  try {
+    for await (const entry of zipfile.eachEntry()) {
+      if (entry.fileName.endsWith('/')) {
+        entries.set(entry.fileName, Buffer.alloc(0));
+        continue;
+      }
+      const stream = await zipfile.openReadStreamPromise(entry);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      entries.set(entry.fileName, Buffer.concat(chunks));
+    }
+  } finally {
+    zipfile.close();
+  }
+  return entries;
 }
 
 describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests', () => {
@@ -2462,5 +2489,741 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     );
     const nonEmptyZeroContract = assertJsonCliContract(nonEmptyZeroRes, { expectExitCode: 2 });
     assert.equal(nonEmptyZeroContract.errorEnvelope?.error.code, 'VALIDATION_ERROR');
+  });
+
+  it('Topic A: supports -o/--output, legacy multi-source, empty folders, collision rejection, and deduplication', async () => {
+    const account = registerAccount('ta-acc', 'ta@example.com');
+    const alphaBuf = Buffer.from('alpha-data', 'utf8');
+    const betaBuf = Buffer.from('beta-data', 'utf8');
+    const nestedBuf = Buffer.from('nested-data', 'utf8');
+    seedIndexedFile({ account, virtualPath: '/alpha.txt', content: alphaBuf });
+    seedIndexedFile({ account, virtualPath: '/beta.txt', content: betaBuf });
+    seedIndexedFile({ account, virtualPath: '/bundle/nested.txt', content: nestedBuf });
+    env.sqlite
+      .prepare(
+        `INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+         VALUES ('folder-1-/bundle/empty', 1, '/bundle/empty', 'empty', 'folder-1-/bundle'),
+                ('folder-1-/empty-top', 1, '/empty-top', 'empty-top', NULL)`
+      )
+      .run();
+
+    const outDir = path.join(workDir, 'out-flag');
+    const outRes = await runCliHttp([
+      'download',
+      '/alpha.txt',
+      '/bundle',
+      '/empty-top',
+      '-o',
+      outDir,
+      '--json',
+    ]);
+    const outContract = assertJsonCliContract<{
+      count: number;
+      folderCount: number;
+      files: Array<{ virtualPath: string; destPath: string }>;
+    }>(outRes, { expectExitCode: 0 });
+    assert.equal(outContract.stdoutJson?.count, 2);
+    assert.equal(outContract.stdoutJson?.folderCount, 3);
+    assert.deepEqual(
+      outContract.stdoutJson?.files.map((f) => f.virtualPath),
+      ['/alpha.txt', '/bundle/nested.txt']
+    );
+    assert.deepEqual(fs.readFileSync(path.join(outDir, 'alpha.txt')), alphaBuf);
+    assert.deepEqual(fs.readFileSync(path.join(outDir, 'bundle', 'nested.txt')), nestedBuf);
+    assert.equal(fs.statSync(path.join(outDir, 'bundle', 'empty')).isDirectory(), true);
+    assert.equal(fs.statSync(path.join(outDir, 'empty-top')).isDirectory(), true);
+
+    const legacyDir = path.join(workDir, 'legacy-dest');
+    const legacyRes = await runCliHttp([
+      'download',
+      '/alpha.txt',
+      '/alpha.txt',
+      '/beta.txt',
+      legacyDir,
+      '--json',
+    ]);
+    const legacyContract = assertJsonCliContract<{
+      count: number;
+      files: Array<{ virtualPath: string }>;
+    }>(legacyRes, { expectExitCode: 0 });
+    assert.equal(legacyContract.stdoutJson?.count, 2);
+    assert.deepEqual(
+      legacyContract.stdoutJson?.files.map((f) => f.virtualPath),
+      ['/alpha.txt', '/beta.txt']
+    );
+
+    seedIndexedFile({ account, virtualPath: '/collide/alpha.txt', content: Buffer.from('other', 'utf8') });
+    const collideDir = path.join(workDir, 'collide-dest');
+    const collideRes = await runCliHttp([
+      'download',
+      '/alpha.txt',
+      '/collide/alpha.txt',
+      '-o',
+      collideDir,
+      '--json',
+    ]);
+    const collideContract = assertJsonCliContract(collideRes, { expectExitCode: 4 });
+    assert.ok(collideContract.errorEnvelope);
+    assert.equal(collideContract.errorEnvelope.error.code, 'CONFLICT');
+    const conflicts = (collideContract.errorEnvelope.error.details as {
+      conflicts: Array<{ first: { remotePath: string }; second: { remotePath: string } }>;
+    }).conflicts;
+    assert.ok(conflicts.length >= 1);
+    assert.equal(conflicts[0].first.remotePath, 'pool-1:/alpha.txt');
+    assert.equal(conflicts[0].second.remotePath, 'pool-1:/collide/alpha.txt');
+    assert.equal(fs.existsSync(collideDir), false);
+  });
+
+  it('Topic A: supports --zip naming, atomic overwrite, stdout streaming, dry-run, and temp cleanup', async () => {
+    const account = registerAccount('zip-acc', 'zip@example.com');
+    const singleBuf = makePatternBuffer(64 * KIB, 17);
+    const folderBuf = makePatternBuffer(32 * KIB, 31);
+    seedIndexedFile({ account, virtualPath: '/single.bin', content: singleBuf });
+    const folderFile = seedIndexedFile({ account, virtualPath: '/docs/readme.txt', content: folderBuf });
+    env.sqlite
+      .prepare(
+        `INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+         VALUES ('folder-1-/docs/empty', 1, '/docs/empty', 'empty', 'folder-1-/docs')`
+      )
+      .run();
+
+    const singleZipDir = path.join(workDir, 'single-zip');
+    fs.mkdirSync(singleZipDir, { recursive: true });
+    const singleZipRes = await runCliHttp(['download', '/single.bin', '--zip', '-o', singleZipDir, '--json']);
+    const singleZipContract = assertJsonCliContract<{
+      mode: string;
+      filename: string;
+      destPath: string;
+      bytesWritten: number;
+    }>(singleZipRes, { expectExitCode: 0 });
+    assert.equal(singleZipContract.stdoutJson?.mode, 'zip');
+    assert.equal(singleZipContract.stdoutJson?.filename, 'single.bin.zip');
+    assert.ok(getEventsByName(singleZipContract.stderrRecords, 'archive_start').length === 1);
+    assert.ok(getEventsByName(singleZipContract.stderrRecords, 'archive_complete').length === 1);
+    const singleEntries = await readZipEntries(fs.readFileSync(path.join(singleZipDir, 'single.bin.zip')));
+    assert.deepEqual(singleEntries.get('single.bin'), singleBuf);
+
+    const folderZipDir = path.join(workDir, 'folder-zip');
+    fs.mkdirSync(folderZipDir, { recursive: true });
+    const folderZipRes = await runCliHttp(['download', '/docs', '--zip', '-o', folderZipDir, '--json']);
+    const folderZipContract = assertJsonCliContract<{ filename: string }>(folderZipRes, { expectExitCode: 0 });
+    assert.equal(folderZipContract.stdoutJson?.filename, 'docs.zip');
+    const folderEntries = await readZipEntries(fs.readFileSync(path.join(folderZipDir, 'docs.zip')));
+    assert.deepEqual(folderEntries.get('docs/readme.txt'), folderBuf);
+
+    const multiZipDir = path.join(workDir, 'multi-zip');
+    fs.mkdirSync(multiZipDir, { recursive: true });
+    const multiZipRes = await runCliHttp(['download', '/single.bin', '/docs', '--zip', '-o', multiZipDir, '--json']);
+    const multiZipContract = assertJsonCliContract<{ filename: string }>(multiZipRes, { expectExitCode: 0 });
+    assert.match(multiZipContract.stdoutJson?.filename ?? '', /^Tsubasa~ Download \d{17}\.zip$/);
+
+    const explicitZip = path.join(workDir, 'custom.zip');
+    fs.writeFileSync(explicitZip, Buffer.from('stale-archive', 'utf8'));
+    const overwriteRes = await runCliHttp(['download', '/single.bin', '--zip', '-o', explicitZip, '--json']);
+    assertJsonCliContract(overwriteRes, { expectExitCode: 0 });
+    const overwrittenEntries = await readZipEntries(fs.readFileSync(explicitZip));
+    assert.deepEqual(overwrittenEntries.get('single.bin'), singleBuf);
+
+    const stdoutZipRes = await runCliHttp(['download', '/single.bin', '--zip', '-o', '-']);
+    assert.equal(stdoutZipRes.exitCode, 0);
+    const stdoutEntries = await readZipEntries(stdoutZipRes.stdoutBuffer);
+    assert.deepEqual(stdoutEntries.get('single.bin'), singleBuf);
+
+    const dryDir = path.join(workDir, 'dry-zip');
+    const reqsBeforeDry = fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${folderFile.driveFileId}` }).length;
+    const dryRes = await runCliHttp(['download', '/docs', '--zip', '-o', dryDir, '--dry-run', '--json']);
+    const dryContract = assertJsonCliContract<{ dryRun: boolean; mode: string }>(dryRes, { expectExitCode: 0 });
+    assert.equal(dryContract.stdoutJson?.dryRun, true);
+    assert.equal(dryContract.stdoutJson?.mode, 'zip');
+    assert.equal(fs.existsSync(dryDir), false);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${folderFile.driveFileId}` }).length,
+      reqsBeforeDry
+    );
+
+    const failTargetDir = path.join(workDir, 'fail-zip');
+    fs.mkdirSync(failTargetDir, { recursive: true });
+    const failTarget = path.join(failTargetDir, 'keep.zip');
+    const sentinel = Buffer.from('original-bytes', 'utf8');
+    fs.writeFileSync(failTarget, sentinel);
+    fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${folderFile.driveFileId}`,
+      abortSocket: 'midStream',
+      once: true,
+    });
+    const failRes = await runCliHttp(['download', '/docs', '--zip', '-o', failTarget, '--json']);
+    assert.notEqual(failRes.exitCode, 0);
+    assert.deepEqual(fs.readFileSync(failTarget), sentinel);
+    assert.deepEqual(fs.readdirSync(failTargetDir), ['keep.zip']);
+  });
+
+  it('Topic B: dispatches --concurrency 2 in rolling FIFO order and keeps output order', async () => {
+    const account = registerAccount('tb-fifo', 'tb-fifo@example.com');
+    const f0Buf = makePatternBuffer(64 * KIB, 11);
+    const f1Buf = makePatternBuffer(64 * KIB, 23);
+    const f2Buf = makePatternBuffer(64 * KIB, 37);
+    const f0 = seedIndexedFile({ account, virtualPath: '/q/0.bin', content: f0Buf });
+    seedIndexedFile({ account, virtualPath: '/q/1.bin', content: f1Buf });
+    const f2 = seedIndexedFile({ account, virtualPath: '/q/2.bin', content: f2Buf });
+
+    const outDir = path.join(workDir, 'fifo-out');
+    const prePath = path.join(outDir, '1.bin');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(prePath, f1Buf);
+
+    const b0 = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${f0.driveFileId}`,
+      once: true,
+    });
+    const b2 = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${f2.driveFileId}`,
+      once: true,
+    });
+
+    const child = spawnCli(
+      ['download', '/q/0.bin', '/q/1.bin', '/q/2.bin', '-o', outDir, '--concurrency', '2', '--json'],
+      {
+        homeDir: env.homeDir,
+        apiUrl: server.url,
+        driveEndpoint: fakeDrive.url,
+        driveRetryScale: '0.01',
+        cwd: workDir,
+      }
+    );
+    let res: CliRunResult;
+    try {
+      await fakeDrive.waitForBarrierHit(b0);
+      await fakeDrive.waitForBarrierHit(b2);
+      fakeDrive.releaseBarrier(b2);
+      await child.waitForOutput('stderr', /"event":"download_item_complete"[^\n]*"queueIndex":2/);
+    } finally {
+      fakeDrive.releaseBarrier(b2);
+      fakeDrive.releaseBarrier(b0);
+      res = await child.waitForExit(30_000);
+    }
+    const contract = assertJsonCliContract<{
+      count: number;
+      files: Array<{ virtualPath: string; skipped: boolean }>;
+    }>(res, { expectExitCode: 0 });
+    assert.equal(contract.stdoutJson?.count, 3);
+    assert.deepEqual(
+      contract.stdoutJson?.files.map((f) => ({ path: f.virtualPath, skipped: f.skipped })),
+      [
+        { path: '/q/0.bin', skipped: false },
+        { path: '/q/1.bin', skipped: true },
+        { path: '/q/2.bin', skipped: false },
+      ]
+    );
+
+    const dispatched = getEventsByName(contract.stderrRecords, 'download_dispatched');
+    assert.deepEqual(dispatched.map((e) => e.queueIndex), [0, 1, 2]);
+    assert.ok(dispatched.every((e) => e.queueTotal === 3));
+
+    const itemDone = getEventsByName(contract.stderrRecords, 'download_item_complete');
+    assert.deepEqual(itemDone.map((e) => e.queueIndex), [1, 2, 0]);
+    assert.deepEqual(
+      itemDone.map((e) => e.status),
+      ['skipped', 'downloaded', 'downloaded']
+    );
+
+    let active = 0;
+    let maxActive = 0;
+    for (const raw of contract.stderrRecords) {
+      const rec = raw as NdjsonEventRecord;
+      if (rec.event === 'download_dispatched') {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+      } else if (rec.event === 'download_item_complete' || rec.event === 'download_item_failed') {
+        active -= 1;
+      }
+    }
+    assert.ok(maxActive <= 2, `Expected max active <= 2, got ${maxActive}`);
+
+    const f0CompleteIdx = contract.stderrRecords.findIndex(
+      (r) => (r as NdjsonEventRecord).event === 'download_complete' && (r as NdjsonEventRecord).queueIndex === 0
+    );
+    const f0VerifyIdx = contract.stderrRecords.findIndex(
+      (r) => (r as NdjsonEventRecord).event === 'verify_start' && (r as NdjsonEventRecord).queueIndex === 0
+    );
+    assert.ok(f0CompleteIdx >= 0 && f0VerifyIdx > f0CompleteIdx);
+  });
+
+  it('Topic B: fail-fast stops admitting new items while --keep-going finishes remaining files', async () => {
+    const account = registerAccount('tb-fail', 'tb-fail@example.com');
+    const okBuf = Buffer.from('ok-data', 'utf8');
+    const badFile = seedIndexedFile({ account, virtualPath: '/ff/bad.bin', content: Buffer.from('bad', 'utf8') });
+    seedIndexedFile({ account, virtualPath: '/ff/second.bin', content: okBuf });
+    seedIndexedFile({ account, virtualPath: '/ff/third.bin', content: okBuf });
+
+    fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${badFile.driveFileId}`,
+      status: 404,
+      once: true,
+    });
+    const ffDir = path.join(workDir, 'ff-out');
+    const ffRes = await runCliHttp([
+      'download',
+      '/ff/bad.bin',
+      '/ff/second.bin',
+      '/ff/third.bin',
+      '-o',
+      ffDir,
+      '--json',
+    ]);
+    const ffContract = assertJsonCliContract(ffRes, { expectExitCode: 5 });
+    const ffDetails = ffContract.errorEnvelope?.error.details as {
+      requested: number;
+      succeeded: number;
+      skipped: number;
+      failed: number;
+      notStarted: number;
+      failures: Array<{ queueIndex: number; remotePath: string }>;
+    };
+    assert.equal(ffContract.errorEnvelope?.error.code, 'UPSTREAM_ERROR');
+    assert.equal(ffDetails.requested, 3);
+    assert.equal(ffDetails.succeeded, 0);
+    assert.equal(ffDetails.failed, 1);
+    assert.equal(ffDetails.notStarted, 2);
+    assert.equal(ffDetails.failures[0].queueIndex, 0);
+    assert.equal(ffDetails.failures[0].remotePath, '/ff/bad.bin');
+    assert.equal(getEventsByName(ffContract.stderrRecords, 'download_item_failed').length, 1);
+
+    fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${badFile.driveFileId}`,
+      status: 404,
+      once: true,
+    });
+    const kgDir = path.join(workDir, 'kg-out');
+    const kgRes = await runCliHttp([
+      'download',
+      '/ff/bad.bin',
+      '/ff/second.bin',
+      '/ff/third.bin',
+      '-o',
+      kgDir,
+      '--keep-going',
+      '--json',
+    ]);
+    const kgContract = assertJsonCliContract(kgRes, { expectExitCode: 5 });
+    assert.equal(kgContract.errorEnvelope?.error.code, 'UPSTREAM_ERROR');
+    const kgDetails = kgContract.errorEnvelope?.error.details as {
+      requested: number;
+      succeeded: number;
+      failed: number;
+      notStarted: number;
+      failures: Array<{ queueIndex: number }>;
+    };
+    assert.equal(kgDetails.requested, 3);
+    assert.equal(kgDetails.succeeded, 2);
+    assert.equal(kgDetails.failed, 1);
+    assert.equal(kgDetails.notStarted, 0);
+    assert.equal(kgDetails.failures[0].queueIndex, 0);
+    assert.deepEqual(fs.readFileSync(path.join(kgDir, 'second.bin')), okBuf);
+    assert.deepEqual(fs.readFileSync(path.join(kgDir, 'third.bin')), okBuf);
+  });
+
+  it('Topic B: reverse-order concurrent failure settles active sibling and exits with lowest failed queueIndex', async () => {
+    const account = registerAccount('tb-rev', 'tb-rev@example.com');
+    const f0 = seedIndexedFile({
+      account,
+      virtualPath: '/rv/0.bin',
+      content: makePatternBuffer(64 * KIB, 41),
+    });
+    const f1 = seedIndexedFile({
+      account,
+      virtualPath: '/rv/1.bin',
+      content: Buffer.from('missing-remote', 'utf8'),
+    });
+    seedIndexedFile({
+      account,
+      virtualPath: '/rv/2.bin',
+      content: Buffer.from('never-started', 'utf8'),
+    });
+    env.sqlite.prepare('UPDATE files SET hash = ? WHERE id = ?').run('0'.repeat(32), f0.fileId);
+
+    const b0 = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${f0.driveFileId}`,
+      once: true,
+    });
+    fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${f1.driveFileId}`,
+      status: 404,
+      once: true,
+    });
+
+    const outDir = path.join(workDir, 'rv-out');
+    const child = spawnCli(
+      ['download', '/rv/0.bin', '/rv/1.bin', '/rv/2.bin', '-o', outDir, '--concurrency', '2', '--json'],
+      {
+        homeDir: env.homeDir,
+        apiUrl: server.url,
+        driveEndpoint: fakeDrive.url,
+        driveRetryScale: '0.01',
+        cwd: workDir,
+      }
+    );
+    let res: CliRunResult;
+    try {
+      await fakeDrive.waitForBarrierHit(b0);
+      await child.waitForOutput('stderr', '"event":"download_item_failed"');
+    } finally {
+      fakeDrive.releaseBarrier(b0);
+      res = await child.waitForExit(30_000);
+    }
+
+    const contract = assertJsonCliContract(res, { expectExitCode: 1 });
+    assert.equal(contract.errorEnvelope?.error.code, 'RUNTIME_ERROR');
+    const details = contract.errorEnvelope?.error.details as {
+      requested: number;
+      succeeded: number;
+      skipped: number;
+      failed: number;
+      notStarted: number;
+      failures: Array<{ queueIndex: number; exitCode: number; code: string; remotePath: string }>;
+    };
+    assert.equal(details.requested, 3);
+    assert.equal(details.succeeded, 0);
+    assert.equal(details.skipped, 0);
+    assert.equal(details.failed, 2);
+    assert.equal(details.notStarted, 1);
+    assert.deepEqual(
+      details.failures.map((f) => ({
+        queueIndex: f.queueIndex,
+        exitCode: f.exitCode,
+        code: f.code,
+        remotePath: f.remotePath,
+      })),
+      [
+        { queueIndex: 0, exitCode: 1, code: 'RUNTIME_ERROR', remotePath: '/rv/0.bin' },
+        { queueIndex: 1, exitCode: 5, code: 'UPSTREAM_ERROR', remotePath: '/rv/1.bin' },
+      ]
+    );
+    const dispatched = getEventsByName(contract.stderrRecords, 'download_dispatched');
+    assert.deepEqual(dispatched.map((e) => e.queueIndex), [0, 1]);
+    const failedEvents = getEventsByName(contract.stderrRecords, 'download_item_failed');
+    assert.deepEqual(failedEvents.map((e) => e.queueIndex), [1, 0]);
+  });
+
+  it('Topic C: mid-chunk job pause handles 499 UPLOAD_ABORTED without probing, shows USER_PAUSED, and resumes', async () => {
+    registerAccount('tc-pause-acc', 'tc-pause@example.com');
+    const payload = makePatternBuffer(5 * MIB + 512 * KIB, 73);
+    const localFile = path.join(workDir, 'pause-mid.bin');
+    fs.writeFileSync(localFile, payload);
+
+    const barrier = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      once: true,
+    });
+
+    const uploadPromise = runCliHttp([
+      'upload',
+      localFile,
+      '/paused/mid.bin',
+      '--chunk-size',
+      '256K',
+      '--json',
+    ]);
+
+    await Promise.race([
+      fakeDrive.waitForBarrierHit(barrier),
+      uploadPromise.then((early) => {
+        throw new Error(`Upload exited early (${early.exitCode}): ${early.stderr}`);
+      }),
+    ]);
+
+    const jobRow = env.sqlite
+      .prepare("SELECT id FROM transfer_jobs WHERE kind = 'upload' ORDER BY created_at DESC LIMIT 1")
+      .get() as { id: string } | undefined;
+    assert.ok(jobRow?.id);
+
+    let pauseRes: CliRunResult;
+    try {
+      pauseRes = await runCliHttp(['job', 'pause', jobRow.id, '--json']);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    const pauseContract = assertJsonCliContract<{
+      jobId: string;
+      status: string;
+      pauseReason: string | null;
+      offsetBytes: number;
+      totalBytes: number;
+    }>(pauseRes, { expectExitCode: 0 });
+    assert.equal(pauseContract.stdoutJson?.jobId, jobRow.id);
+    assert.equal(pauseContract.stdoutJson?.status, 'paused');
+    assert.equal(pauseContract.stdoutJson?.pauseReason, 'USER_PAUSED');
+
+    const uploadRes = await uploadPromise;
+    const uploadContract = assertJsonCliContract(uploadRes, { expectExitCode: 4 });
+    assert.equal(uploadContract.errorEnvelope?.error.code, 'CONFLICT');
+    const details = uploadContract.errorEnvelope?.error.details as {
+      jobId: string;
+      status: string;
+      pauseReason: string | null;
+      offsetBytes: number;
+      totalBytes: number;
+      resumeCommand: string;
+    };
+    assert.equal(details.jobId, jobRow.id);
+    assert.equal(details.status, 'paused');
+    assert.equal(details.pauseReason, 'USER_PAUSED');
+    assert.equal(details.totalBytes, payload.byteLength);
+    assert.equal(details.resumeCommand, `tsubasa job resume ${jobRow.id}`);
+    assert.match(uploadContract.errorEnvelope?.error.hint ?? '', new RegExp(`job resume ${jobRow.id}`));
+
+    const probeRequests = fakeDrive
+      .getRequests({ method: 'PUT', pathPrefix: '/upload/drive/v3/files' })
+      .filter((r) => String(r.headers['content-range'] ?? '').startsWith('bytes */'));
+    assert.equal(probeRequests.length, 0);
+
+    const idempotentPaused = await runCliHttp(['job', 'pause', jobRow.id, '--json']);
+    const idempotentPausedContract = assertJsonCliContract<{ status: string; pauseReason: string | null }>(
+      idempotentPaused,
+      { expectExitCode: 0 }
+    );
+    assert.equal(idempotentPausedContract.stdoutJson?.status, 'paused');
+    assert.equal(idempotentPausedContract.stdoutJson?.pauseReason, 'USER_PAUSED');
+
+    const listRes = await runCliHttp(['job', 'list', '--status', 'paused']);
+    assert.equal(listRes.exitCode, 0);
+    assert.match(listRes.stdout, /paused \(USER_PAUSED\)/);
+
+    const resumeRes = await runCliHttp(['job', 'resume', jobRow.id, '--json']);
+    const resumeContract = assertJsonCliContract<{ status: string; offsetBytes: number }>(
+      resumeRes,
+      { expectExitCode: 0 }
+    );
+    assert.equal(resumeContract.stdoutJson?.status, 'completed');
+    assert.equal(resumeContract.stdoutJson?.offsetBytes, payload.byteLength);
+
+    const idempotentDone = await runCliHttp(['job', 'pause', jobRow.id, '--json']);
+    const idempotentDoneContract = assertJsonCliContract<{ status: string; pauseReason: null }>(
+      idempotentDone,
+      { expectExitCode: 0 }
+    );
+    assert.equal(idempotentDoneContract.stdoutJson?.status, 'completed');
+    assert.equal(idempotentDoneContract.stdoutJson?.pauseReason, null);
+  });
+
+  it('Topic C: between-chunk pause (409 JOB_NOT_ACTIVE) checks job state without auto-unpausing via /probe', async () => {
+    registerAccount('tc-between-acc', 'tc-between@example.com');
+    const payload = makePatternBuffer(5 * MIB + 512 * KIB, 89);
+    const localFile = path.join(workDir, 'pause-between.bin');
+    fs.writeFileSync(localFile, payload);
+    const stats = fs.statSync(localFile);
+
+    const baseTransport = await createCliTransport({
+      homeDir: env.homeDir,
+      server: server.url,
+      write: true,
+    });
+    let pausedJobId: string | null = null;
+    let probeCalls = 0;
+
+    const wrappedTransport: typeof baseTransport = {
+      ...baseTransport,
+      requestJson: async <T>(urlPath: string, init?: RequestInit): Promise<T> => {
+        if (urlPath.includes('/probe')) {
+          probeCalls += 1;
+        }
+        const res = await baseTransport.requestJson<T>(urlPath, init);
+        if (!pausedJobId && urlPath.endsWith('/chunk') && init?.method === 'PUT') {
+          const match = /^\/api\/transfers\/([^/]+)\/chunk$/.exec(urlPath);
+          if (match) {
+            pausedJobId = decodeURIComponent(match[1]);
+            await baseTransport.requestJson(`/api/jobs/${encodeURIComponent(pausedJobId)}/pause`, {
+              method: 'POST',
+            });
+          }
+        }
+        return res;
+      },
+    };
+
+    const ctx: CliContext = {
+      flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+      transport: wrappedTransport,
+      stdout: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+      stderr: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+      isTTY: false,
+    };
+
+    try {
+      await assert.rejects(
+        () =>
+          uploadLocalCandidates(ctx, {
+            poolId: 1,
+            candidates: [
+              {
+                localPath: localFile,
+                relativePath: 'pause-between.bin',
+                virtualPath: '/paused/between.bin',
+                sizeBytes: stats.size,
+                mtimeMs: stats.mtimeMs,
+              },
+            ],
+            conflictMode: 'reject',
+            chunkSizeBytes: 256 * KIB,
+            concurrency: 1,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof CliError);
+          assert.equal(err.code, 'CONFLICT', err.message);
+          assert.equal(err.exitCode, EXIT_CODES.CONFLICT);
+          const details = err.details as {
+            jobId: string;
+            status: string;
+            pauseReason: string | null;
+            offsetBytes: number;
+            resumeCommand: string;
+          };
+          assert.equal(details.jobId, pausedJobId);
+          assert.equal(details.status, 'paused');
+          assert.equal(details.pauseReason, 'USER_PAUSED');
+          assert.equal(details.offsetBytes, 256 * KIB);
+          assert.equal(details.resumeCommand, `tsubasa job resume ${pausedJobId}`);
+          return true;
+        }
+      );
+
+      assert.ok(pausedJobId);
+      assert.equal(probeCalls, 0);
+      const row = env.sqlite
+        .prepare('SELECT status, pause_reason as pauseReason FROM transfer_jobs WHERE id = ?')
+        .get(pausedJobId) as { status: string; pauseReason: string | null };
+      assert.deepEqual(row, { status: 'paused', pauseReason: 'USER_PAUSED' });
+    } finally {
+      await baseTransport.close();
+    }
+  });
+
+  it('Topic C: jobWaiter emits pauseReason-specific exit codes and hints', async () => {
+    const noopStream = new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream;
+    const cases = [
+      {
+        reason: 'DAILY_TRANSFER_CAP',
+        code: 'TRANSFER_QUOTA_EXCEEDED',
+        exitCode: EXIT_CODES.QUOTA,
+        hintRe: /24h transfer window resets/,
+      },
+      {
+        reason: 'USER_PAUSED',
+        code: 'CONFLICT',
+        exitCode: EXIT_CODES.CONFLICT,
+        hintRe: /job resume job-test.*to continue/,
+      },
+      {
+        reason: 'SESSION_EXPIRED',
+        code: 'CONFLICT',
+        exitCode: EXIT_CODES.CONFLICT,
+        hintRe: /restart the expired Drive session/,
+      },
+    ];
+
+    for (const tc of cases) {
+      const ctx: CliContext = {
+        flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+        transport: {
+          mode: 'local',
+          serverUrl: null,
+          homeDir: env.homeDir,
+          dbPath: env.dbPath,
+          oauthsDir: path.join(env.homeDir, '.oauths'),
+          dbFingerprint: 'test',
+          request: () => {
+            throw new Error('unexpected request');
+          },
+          requestJson: async <T>() =>
+            ({
+              job: { pauseReason: tc.reason, lastError: null },
+              targetAccountSummary: [],
+              failedItems: [],
+              failedItemsTotal: 0,
+            }) as T,
+          handleOAuthCallback: () => {
+            throw new Error('unexpected handleOAuthCallback');
+          },
+          backupDatabase: () => {
+            throw new Error('unexpected backupDatabase');
+          },
+          close: async () => {},
+        },
+        stdout: noopStream,
+        stderr: noopStream,
+        isTTY: false,
+      };
+      await assert.rejects(
+        () =>
+          runAndWaitJob(ctx, {
+            wait: true,
+            start: async () => ({
+              jobId: 'job-test',
+              status: 'paused',
+              totalItems: 2,
+              completedItems: 1,
+              failedItems: 0,
+              totalBytes: 200,
+              transferredBytes: 100,
+              pauseReason: tc.reason,
+            }),
+            getJobId: (s) => s.jobId,
+            kind: 'upload',
+            eventName: 'job_progress',
+            labelPrefix: 'upload',
+            getInlineFallback: (s) => buildInlineJobFallback(s),
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof CliError);
+          assert.equal(err.code, tc.code);
+          assert.equal(err.exitCode, tc.exitCode);
+          assert.match(err.hint ?? '', tc.hintRe);
+          return true;
+        }
+      );
+    }
+  });
+
+  it('Topic C: non-retryable local chunked upload failure surfaces jobId, offsetBytes, and resumeCommand', async () => {
+    registerAccount('tc-err-acc', 'tc-err@example.com');
+    const payload = makePatternBuffer(5 * MIB + 512 * KIB, 101);
+    const localFile = path.join(workDir, 'chunk-fail.bin');
+    fs.writeFileSync(localFile, payload);
+
+    fakeDrive.addFault({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      status: 400,
+      once: true,
+    });
+    const res = await runCliHttp([
+      'upload',
+      localFile,
+      '/errors/chunk-fail.bin',
+      '--chunk-size',
+      '256K',
+      '--json',
+    ]);
+    const contract = assertJsonCliContract(res, { expectExitCode: 1 });
+    const details = contract.errorEnvelope?.error.details as {
+      jobId?: string;
+      virtualPath?: string;
+      offsetBytes?: number;
+      totalBytes?: number;
+      resumeCommand?: string;
+    };
+    assert.ok(details.jobId);
+    assert.equal(details.virtualPath, '/errors/chunk-fail.bin');
+    assert.equal(details.offsetBytes, 0);
+    assert.equal(details.totalBytes, payload.byteLength);
+    assert.equal(details.resumeCommand, `tsubasa job resume ${details.jobId}`);
+    assert.match(contract.errorEnvelope?.error.hint ?? '', new RegExp(`job resume ${details.jobId}`));
   });
 });

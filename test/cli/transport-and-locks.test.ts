@@ -9,6 +9,20 @@ import Database from 'better-sqlite3';
 import { acquireWriterLock, readWriterLock } from '../../src/server/lock.js';
 import { computeDbFingerprint, resolveTsubasaPaths } from '../../src/server/paths.js';
 import {
+  createDefaultGlobalFlags,
+  listPoolsCached,
+  resolvePoolArg,
+  type CliContext,
+} from '../../src/cli/context.js';
+import {
+  buildCliErrorFromHttpResponse,
+  CliError,
+  EXIT_CODES,
+  isAbortError,
+  mapErrorCodeToExitCode,
+} from '../../src/cli/lib/errors.js';
+import { createCliTransport } from '../../src/cli/transport.js';
+import {
   assertJsonCliContract,
   parseNdjsonLines,
   REPO_ROOT_DIR,
@@ -858,6 +872,7 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
         ['auth', 'bogus', '--json'],
         ['import', 'tokens', 'bogus', '--json'],
         ['db', 'bogus', '--json'],
+        ['download', '/file.bin', '-', '--json'],
       ];
 
       for (const args of invalidInvocations) {
@@ -873,8 +888,225 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       const realWriteRes = await runCli(['pool', 'create', 'BlockedPool', '--json'], { homeDir });
       const realWriteCheck = assertJsonCliContract(realWriteRes, { expectExitCode: 4 });
       assert.equal(realWriteCheck.errorEnvelope?.error.code, 'WRITER_LOCK_HELD');
+
+      const pauseWriteRes = await runCli(['job', 'pause', 'job-test-123', '--json'], { homeDir });
+      const pauseWriteCheck = assertJsonCliContract(pauseWriteRes, { expectExitCode: 4 });
+      assert.equal(pauseWriteCheck.errorEnvelope?.error.code, 'WRITER_LOCK_HELD');
     } finally {
       await holder.stop();
     }
+  });
+
+  it('maps HTTP 499 / pause / auth error codes and classifies abort errors accurately', () => {
+    const err499 = buildCliErrorFromHttpResponse(499, '');
+    assert.equal(err499.code, 'UPLOAD_ABORTED');
+    assert.equal(err499.exitCode, EXIT_CODES.CONFLICT);
+
+    for (const code of ['UPLOAD_ABORTED', 'JOB_NOT_PAUSABLE', 'JOB_NOT_ACTIVE', 'JOB_NOT_CANCELLABLE']) {
+      assert.equal(mapErrorCodeToExitCode(code), EXIT_CODES.CONFLICT);
+    }
+    assert.equal(mapErrorCodeToExitCode('AUTH_REQUIRED'), EXIT_CODES.AUTH_UPSTREAM);
+    assert.equal(mapErrorCodeToExitCode(undefined, 499), EXIT_CODES.CONFLICT);
+
+    assert.equal(isAbortError(new DOMException('aborted', 'AbortError')), true);
+    assert.equal(isAbortError(new CliError('INTERRUPTED', 'Interrupted.')), true);
+    assert.equal(isAbortError(new CliError('SERVER_UNREACHABLE', 'down')), false);
+    assert.equal(isAbortError(new Error('plain')), false);
+    assert.equal(isAbortError(null), false);
+  });
+
+  it('HTTP transport preserves AbortError instead of wrapping as SERVER_UNREACHABLE, and listPoolsCached caches per context with rejection eviction', async () => {
+    const homeDir = allocTempHome('tsubasa-cli-http-abort-cache-');
+    let poolHits = 0;
+    const pendingSlowResponses = new Set<http.ServerResponse>();
+
+    const srv = http.createServer((req, res) => {
+      if (req.url === '/api/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: 'test-fp' }));
+        return;
+      }
+      if (req.url === '/api/slow') {
+        pendingSlowResponses.add(res);
+        res.on('close', () => pendingSlowResponses.delete(res));
+        return;
+      }
+      if (req.url === '/api/pools') {
+        poolHits += 1;
+        if (poolHits === 1) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'transient failure', code: 'RUNTIME_ERROR' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            pools: [
+              {
+                id: 1,
+                name: 'Main Pool',
+                slug: 'main',
+                sortOrder: 0,
+                driveFolderName: '.tsubasa-pool-1',
+                isSharePool: false,
+                accountCount: 1,
+                fileCount: 0,
+                totalBytes: 0,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const serverUrl = await new Promise<string>((resolve, reject) => {
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') {
+          reject(new Error('Failed to bind test HTTP server'));
+          return;
+        }
+        resolve(`http://127.0.0.1:${addr.port}`);
+      });
+      srv.on('error', reject);
+    });
+
+    const transport = await createCliTransport({ homeDir, server: serverUrl });
+    try {
+      const domAbort = new AbortController();
+      const slowReq1 = transport.request('/api/slow', { signal: domAbort.signal });
+      domAbort.abort();
+      await assert.rejects(slowReq1, (err: unknown) => {
+        assert.equal(isAbortError(err), true);
+        assert.equal(err instanceof CliError && err.code === 'SERVER_UNREACHABLE', false);
+        return true;
+      });
+
+      const interruptedAbort = new AbortController();
+      const interruptedReason = new CliError('INTERRUPTED', 'Interrupted.');
+      const slowReq2 = transport.request('/api/slow', { signal: interruptedAbort.signal });
+      interruptedAbort.abort(interruptedReason);
+      await assert.rejects(slowReq2, (err: unknown) => {
+        assert.equal(err, interruptedReason);
+        assert.equal(isAbortError(err), true);
+        return true;
+      });
+
+      const ctx1: CliContext = {
+        flags: createDefaultGlobalFlags(),
+        transport,
+        stdout: process.stdout,
+        stderr: process.stderr,
+        isTTY: false,
+      };
+
+      await assert.rejects(() => listPoolsCached(ctx1), /transient failure/);
+      assert.equal(poolHits, 1);
+
+      const firstSuccess = await listPoolsCached(ctx1);
+      assert.equal(firstSuccess.length, 1);
+      assert.equal(firstSuccess[0].slug, 'main');
+      assert.equal(poolHits, 2);
+
+      const cachedAgain = await listPoolsCached(ctx1);
+      assert.equal(cachedAgain, firstSuccess);
+      const resolved = await resolvePoolArg(ctx1, 'main');
+      assert.equal(resolved.id, 1);
+      assert.equal(poolHits, 2);
+
+      const ctx2: CliContext = {
+        flags: createDefaultGlobalFlags(),
+        transport,
+        stdout: process.stdout,
+        stderr: process.stderr,
+        isTTY: false,
+      };
+      await listPoolsCached(ctx2);
+      assert.equal(poolHits, 3);
+    } finally {
+      await transport.close();
+      for (const res of pendingSlowResponses) {
+        res.destroy();
+      }
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('cooperative options.signal abort in local write transport skips outbox drain and releases writer lock cleanly', async () => {
+    const homeDir = allocTempHome('tsubasa-cli-coop-abort-');
+    const paths = resolveTsubasaPaths(homeDir);
+    const transportUrl = new URL('../../src/cli/transport.ts', import.meta.url).href;
+    const errorsUrl = new URL('../../src/cli/lib/errors.ts', import.meta.url).href;
+
+    const initRes = await runCli(['--local', 'status', '--json'], { homeDir });
+    assertJsonCliContract(initRes, { expectExitCode: 0 });
+
+    const script = `
+      import fs from 'node:fs';
+      import Database from 'better-sqlite3';
+      import { createCliTransport } from ${JSON.stringify(transportUrl)};
+      import { CliError } from ${JSON.stringify(errorsUrl)};
+      const ac = new AbortController();
+      const transport = await createCliTransport({
+        homeDir: ${JSON.stringify(homeDir)},
+        local: true,
+        write: true,
+        outboxTimeoutMs: 20000,
+        quiet: true,
+        signal: ac.signal,
+      });
+      const db = new Database(${JSON.stringify(paths.dbPath)});
+      db.prepare(
+        "INSERT OR IGNORE INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state) VALUES ('blocked@example.com', 'blocked@example.com', 'Blocked', 1, 1000000, 0, 'root-blocked', 'idle')"
+      ).run();
+      db.prepare(
+        "INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status, attempts, next_retry_at, created_at, updated_at) VALUES ('outbox-abort-test-1', 'blocked@example.com', 1, 'file_delete', '{}', 'pending', 0, (unixepoch() + 3600) * 1000, unixepoch(), unixepoch())"
+      ).run();
+      db.close();
+      const lockExistedDuringRun = fs.existsSync(${JSON.stringify(paths.writerLockPath)});
+      const startedClose = Date.now();
+      ac.abort(new CliError('INTERRUPTED', 'Interrupted.'));
+      await transport.close();
+      const closeDurationMs = Date.now() - startedClose;
+      const lockExistsAfterClose = fs.existsSync(${JSON.stringify(paths.writerLockPath)});
+      process.stdout.write(JSON.stringify({ lockExistedDuringRun, lockExistsAfterClose, closeDurationMs }) + '\\n');
+    `;
+
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+      cwd: REPO_ROOT_DIR,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, TSUBASA_HOME: homeDir },
+    });
+
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => resolve(code));
+    });
+
+    assert.equal(exitCode, 0, `stderr:\n${stderr}`);
+    const parsed = JSON.parse(stdout.trim()) as {
+      lockExistedDuringRun: boolean;
+      lockExistsAfterClose: boolean;
+      closeDurationMs: number;
+    };
+    assert.equal(parsed.lockExistedDuringRun, true);
+    assert.equal(parsed.lockExistsAfterClose, false);
+    assert.ok(
+      parsed.closeDurationMs < 5000,
+      `Expected aborted close() to skip 20s outbox drain, took ${parsed.closeDurationMs}ms`
+    );
+    assert.equal(fs.existsSync(paths.writerLockPath), false);
   });
 });

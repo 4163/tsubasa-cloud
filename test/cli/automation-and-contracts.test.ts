@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import ts from 'typescript';
+import { handleDownload } from '../../src/cli/commands/download.js';
 import {
   createDefaultGlobalFlags,
   emitSuccess,
@@ -859,6 +860,183 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.ok(importTokensFlags.includes('--key'));
     assert.ok(importTokensFlags.includes('--email'));
     assert.ok(importTokensFlags.includes('--client-id'));
+
+    assert.ok(
+      fullHelpCheck.stdoutJson?.commands
+        .find((c) => c.name === 'job')
+        ?.subcommands?.some((s) => s.name === 'pause')
+    );
+    const jobResumeFlags = findSubFlags('job', 'resume');
+    assert.equal(jobResumeFlags.includes('--progress-interval'), false);
+
+    const downloadSchema = CLI_HELP_SCHEMA.commands.find((c) => c.name === 'download');
+    assert.ok(downloadSchema);
+    const downloadFlagNames = (downloadSchema.flags ?? []).map((f) => f.name);
+    const downloadFlagAliases = (downloadSchema.flags ?? []).map((f) => f.alias).filter(Boolean);
+    for (const flag of ['--output', '--recursive', '--zip', '--concurrency', '--keep-going']) {
+      assert.ok(downloadFlagNames.includes(flag), `Missing download flag ${flag}`);
+    }
+    assert.ok(downloadFlagAliases.includes('-o'));
+    assert.ok(downloadFlagAliases.includes('-r'));
+    assert.equal(downloadFlagAliases.includes('-j'), false);
+    assert.equal(downloadFlagNames.includes('--continue-on-error'), false);
+
+    const uploadSchema = CLI_HELP_SCHEMA.commands.find((c) => c.name === 'upload');
+    assert.ok(uploadSchema?.usage.includes('<local-path...|->'));
+  });
+
+  it('validates job pause contracts across dry-run, non-upload, inactive, missing, and bad args', async () => {
+    const acc = seedAccount('acc_jp_1', SECRET_EMAIL, 1);
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, total_items, total_bytes, transferred_bytes, metadata_json)
+         VALUES ('jp_run', 'upload', 'running', 1, ?, 1, 1024, 256, ?),
+                ('jp_fail', 'upload', 'failed', 1, ?, 1, 1024, 0, ?),
+                ('jp_cancel', 'upload', 'cancelled', 1, ?, 1, 1024, 0, ?),
+                ('jp_move', 'cross_pool_move', 'running', 1, ?, 1, 1024, 0, ?)`
+      )
+      .run(
+        acc.accountId,
+        JSON.stringify({ virtualPath: '/run.bin', driveSessionUri: 'https://example.test/run' }),
+        acc.accountId,
+        JSON.stringify({ virtualPath: '/fail.bin', driveSessionUri: 'https://example.test/fail' }),
+        acc.accountId,
+        JSON.stringify({ virtualPath: '/cancel.bin', driveSessionUri: 'https://example.test/cancel' }),
+        acc.accountId,
+        JSON.stringify({})
+      );
+    for (const [id, status] of [
+      ['jp_run', 'running'],
+      ['jp_fail', 'failed'],
+      ['jp_cancel', 'cancelled'],
+    ] as const) {
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_job_items (id, job_id, status, target_account_id, virtual_path, file_name, mime_type, size_bytes, transferred_bytes, drive_session_uri)
+           VALUES (?, ?, ?, ?, ?, ?, 'application/octet-stream', 1024, 256, 'https://example.test/session')`
+        )
+        .run(`item_${id}`, id, status, acc.accountId, `/${id}.bin`, `${id}.bin`);
+    }
+
+    const server = await env.startServer();
+    try {
+      const dryRun = await runCli(
+        ['--server', server.url, 'job', 'pause', 'jp_run', '--dry-run', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const dryCheck = assertJsonCliContract<{
+        dryRun: boolean;
+        action: string;
+        jobId: string;
+        kind: string;
+        status: string;
+      }>(dryRun, { expectExitCode: 0 });
+      assert.deepEqual(dryCheck.stdoutJson, {
+        dryRun: true,
+        action: 'job pause',
+        jobId: 'jp_run',
+        kind: 'upload',
+        status: 'running',
+      });
+
+      for (const extra of [['--dry-run'], []]) {
+        const nonUpload = await runCli(
+          ['--server', server.url, 'job', 'pause', 'jp_move', ...extra, '--json'],
+          { homeDir: env.homeDir }
+        );
+        const nonUploadCheck = assertJsonCliContract(nonUpload, { expectExitCode: 4 });
+        assert.equal(nonUploadCheck.errorEnvelope?.error.code, 'JOB_NOT_PAUSABLE');
+
+        for (const inactiveId of ['jp_fail', 'jp_cancel']) {
+          const inactive = await runCli(
+            ['--server', server.url, 'job', 'pause', inactiveId, ...extra, '--json'],
+            { homeDir: env.homeDir }
+          );
+          const inactiveCheck = assertJsonCliContract(inactive, { expectExitCode: 4 });
+          assert.equal(inactiveCheck.errorEnvelope?.error.code, 'JOB_NOT_ACTIVE');
+        }
+      }
+
+      const missing = await runCli(
+        ['--server', server.url, 'job', 'pause', 'jp_missing', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const missingCheck = assertJsonCliContract(missing, { expectExitCode: 6 });
+      assert.equal(missingCheck.errorEnvelope?.error.code, 'NOT_FOUND');
+
+      for (const badArgs of [
+        ['job', 'pause', '--json'],
+        ['job', 'pause', 'a', 'b', '--json'],
+        ['job', 'pause', 'jp_run', '--bogus', '--json'],
+      ]) {
+        const bad = await runCli(['--server', server.url, ...badArgs], { homeDir: env.homeDir });
+        const badCheck = assertJsonCliContract(bad, { expectExitCode: 2 });
+        assert.equal(badCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('validates download flag combinations and rejects --zip - on a TTY stdout', async () => {
+    const server = await env.startServer();
+    try {
+      const usageCases: Array<{ args: string[]; match: RegExp }> = [
+        { args: ['download', '/a.bin', '--zip', '--verify-only', '--json'], match: /--zip.*--verify-only/i },
+        { args: ['download', '/a.bin', '--zip', '--concurrency', '2', '--json'], match: /--zip|--concurrency/i },
+        { args: ['download', '/a.bin', '--zip', '--keep-going', '--json'], match: /--zip.*--keep-going/i },
+        { args: ['download', '--stdin', './dir', '-o', './other', '--json'], match: /--stdin.*--output/i },
+        { args: ['download', '/a.bin', '--concurrency', '0', '--json'], match: /--concurrency/i },
+        { args: ['download', '/a.bin', '--concurrency', '9', '--json'], match: /--concurrency/i },
+        { args: ['download', '/a.bin', '--zip', '-o', '-', '--json'], match: /stdout|'-'.*--json/i },
+        { args: ['download', '/', '--zip', '--json'], match: /pool root/i },
+      ];
+      for (const tc of usageCases) {
+        const res = await runCli(['--server', server.url, ...tc.args], { homeDir: env.homeDir });
+        const check = assertJsonCliContract(res, { expectExitCode: 2 });
+        assert.match(check.errorEnvelope?.error.message ?? '', tc.match, tc.args.join(' '));
+      }
+
+      const ttyStdout = Object.assign(new PassThrough(), { isTTY: true }) as unknown as NodeJS.WriteStream;
+      const stderr = new PassThrough() as unknown as NodeJS.WriteStream;
+      const ctx: CliContext = {
+        flags: createDefaultGlobalFlags(),
+        transport: {
+          mode: 'http',
+          serverUrl: server.url,
+          homeDir: env.homeDir,
+          dbPath: env.dbPath,
+          oauthsDir: path.join(env.homeDir, '.oauths'),
+          dbFingerprint: 'test',
+          request: () => {
+            throw new Error('Must not call server when stdout is a TTY');
+          },
+          requestJson: () => {
+            throw new Error('Must not call server when stdout is a TTY');
+          },
+          handleOAuthCallback: () => {
+            throw new Error('Must not call server when stdout is a TTY');
+          },
+          backupDatabase: () => {
+            throw new Error('Must not call server when stdout is a TTY');
+          },
+          close: async () => {},
+        },
+        stdout: ttyStdout,
+        stderr,
+        isTTY: true,
+      };
+      await assert.rejects(
+        () => handleDownload(ctx, ['/a.bin', '--zip', '-o', '-']),
+        (err: unknown) =>
+          err instanceof CliError &&
+          err.code === 'USAGE_ERROR' &&
+          err.exitCode === EXIT_CODES.USAGE &&
+          /terminal/i.test(err.message)
+      );
+    } finally {
+      await server.close();
+    }
   });
 
   it('Wave 2 regressions: upload resume guards, job metadata redaction, --format json --quiet, empty inline flags, pool selectors, and bounded int errors', async () => {

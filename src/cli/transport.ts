@@ -15,6 +15,7 @@ import {
   buildCliErrorFromHttpResponse,
   CliError,
   EXIT_CODES,
+  isAbortError,
 } from './lib/errors.js';
 import { formatStderrEvent } from './lib/format.js';
 import type {
@@ -163,21 +164,11 @@ function guardLocalServerConsole(options: { json?: boolean; quiet?: boolean }): 
 
 function bindWriterLockCleanup(
   lock: WriterLockHandle,
-  getSqlite?: () => { close(): unknown } | null
+  getSqlite?: () => { close(): unknown } | null,
+  signal?: AbortSignal
 ): ManagedWriterLock {
   let active: WriterLockHandle | null = lock;
-
-  const release = () => {
-    if (!active) {
-      return;
-    }
-    const handle = active;
-    active = null;
-    process.off('exit', onExit);
-    process.off('SIGINT', onSigInt);
-    process.off('SIGTERM', onSigTerm);
-    handle.release();
-  };
+  let signalsArmed = false;
 
   const cleanupForSignal = (exitCode: number) => {
     try {
@@ -198,9 +189,40 @@ function bindWriterLockCleanup(
     cleanupForSignal(143);
   };
 
+  const armSignalListeners = () => {
+    if (!active || signalsArmed) {
+      return;
+    }
+    signalsArmed = true;
+    process.prependOnceListener('SIGINT', onSigInt);
+    process.prependOnceListener('SIGTERM', onSigTerm);
+  };
+
+  const onAbort = () => {
+    queueMicrotask(armSignalListeners);
+  };
+
+  const release = () => {
+    if (!active) {
+      return;
+    }
+    const handle = active;
+    active = null;
+    process.off('exit', onExit);
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+    signal?.removeEventListener('abort', onAbort);
+    handle.release();
+  };
+
   process.once('exit', onExit);
-  process.once('SIGINT', onSigInt);
-  process.once('SIGTERM', onSigTerm);
+  if (!signal) {
+    armSignalListeners();
+  } else if (signal.aborted) {
+    queueMicrotask(armSignalListeners);
+  } else {
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
 
   return { release };
 }
@@ -238,6 +260,9 @@ function createHttpTransport(
     try {
       return await fetch(`${serverUrl}${normalizedPath}`, init);
     } catch (err) {
+      if (init?.signal?.aborted || isAbortError(err)) {
+        throw init?.signal?.reason ?? err;
+      }
       throw new CliError(
         'SERVER_UNREACHABLE',
         `Failed to reach Tsubasa server at ${serverUrl}: ${err instanceof Error ? err.message : String(err)}`,
@@ -409,7 +434,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
         command: process.argv.join(' '),
         cwd: process.cwd(),
       });
-      writerLock = bindWriterLockCleanup(handle, () => openedSqlite);
+      writerLock = bindWriterLockCleanup(handle, () => openedSqlite, options.signal);
     } catch (err) {
       if (err instanceof WriterLockError) {
         if (!options.local) {
@@ -458,7 +483,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
             command: `${process.argv.join(' ')} (schema-init)`,
             cwd: process.cwd(),
           });
-          migrationLock = bindWriterLockCleanup(handle, () => openedSqlite);
+          migrationLock = bindWriterLockCleanup(handle, () => openedSqlite, options.signal);
         } catch (err) {
           if (err instanceof WriterLockError) {
             if (!options.local) {
@@ -546,7 +571,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
         closed = true;
 
         try {
-          if (options.write && !options.noWaitOutbox) {
+          if (options.write && !options.noWaitOutbox && !options.signal?.aborted) {
             const drainRes = await outboxMod.drainOutbox({
               minId: minOutboxId,
               timeoutMs: options.outboxTimeoutMs ?? 30_000,

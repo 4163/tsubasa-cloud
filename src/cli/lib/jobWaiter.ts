@@ -438,7 +438,7 @@ function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void
   if (input.status === 'paused') {
     message =
       safeLastError ??
-      `${jobLabel} paused (${input.pauseReason ?? 'DAILY_TRANSFER_CAP'}): ${input.completedItems}/${input.totalItems} completed.`;
+      `${jobLabel} paused${input.pauseReason ? ` (${input.pauseReason})` : ''}: ${input.completedItems}/${input.totalItems} completed.`;
   } else if (input.status === 'cancelled') {
     message = `${jobLabel} was cancelled (${input.completedItems}/${input.totalItems} completed).`;
   } else {
@@ -448,7 +448,13 @@ function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput): void
   let hint: string | null = null;
   if (input.jobId) {
     if (input.status === 'paused') {
-      hint = `Run 'tsubasa job resume ${input.jobId}' after the 24h transfer window resets.`;
+      if (input.pauseReason === 'DAILY_TRANSFER_CAP') {
+        hint = `Run 'tsubasa job resume ${input.jobId}' after the 24h transfer window resets.`;
+      } else if (input.pauseReason === 'SESSION_EXPIRED') {
+        hint = `Run 'tsubasa job resume ${input.jobId}' to restart the expired Drive session.`;
+      } else {
+        hint = `Run 'tsubasa job resume ${input.jobId}' to continue.`;
+      }
     } else if (input.status !== 'cancelled') {
       hint = `Run 'tsubasa job status ${input.jobId} --failed' to inspect failures or 'tsubasa job resume ${input.jobId}' to retry failed items.`;
     }
