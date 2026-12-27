@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { AccountItem, StagedItem } from '../../types.js';
 import {
   deriveUploadActivitySummary,
+  mergeDroppedUpload,
   type UploadActivityActions,
   type UploadActivityStatus,
   type UploadActivitySummary,
 } from '../../utils/uploadQueueModel.js';
 import { isModalActive } from '../../utils/workspaceHelpers.js';
+import type { ExtractedDrop } from '../../utils/dataTransfer.js';
 import { useUploadQueue, type UseUploadQueueResult } from './useUploadQueue.js';
 import {
   useUploadRunner,
@@ -43,6 +45,21 @@ export interface UploadSessionDraft {
   accountsSnapshot: AccountItem[];
 }
 
+export interface UploadDropContext {
+  generation: number;
+  draftId: number | null;
+  poolId: number;
+  targetPath: string;
+}
+
+export interface UploadAppendResult {
+  status: 'appended' | 'unchanged' | 'stale' | 'blocked';
+  addedFileCount: number;
+  addedEmptyFolderCount: number;
+  duplicateFileCount: number;
+  conflictingPaths: string[];
+}
+
 export interface UseUploadSessionOptions {
   activePoolId: number;
   activePoolName: string;
@@ -53,6 +70,8 @@ export interface UseUploadSessionOptions {
 }
 
 export interface UploadSessionController {
+  captureDropContext: () => UploadDropContext | null;
+  appendDroppedUpload: (dropped: ExtractedDrop, context: UploadDropContext) => UploadAppendResult;
   draft: UploadSessionDraft | null;
   isDrawerOpen: boolean;
   isUploading: boolean;
@@ -96,6 +115,14 @@ export function useUploadSession({
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
   const nextDraftIdRef = useRef(0);
+  const dropGenerationRef = useRef(0);
+  const dropSourceRef = useRef({ activePoolId, currentPath, isSharePoolActive });
+  if (dropSourceRef.current.activePoolId !== activePoolId ||
+      dropSourceRef.current.currentPath !== currentPath ||
+      dropSourceRef.current.isSharePoolActive !== isSharePoolActive) {
+    dropGenerationRef.current += 1;
+    dropSourceRef.current = { activePoolId, currentPath, isSharePoolActive };
+  }
   const nextItemSeqRef = useRef(0);
   const draftRef = useRef<UploadSessionDraft | null>(draft);
   draftRef.current = draft;
@@ -281,6 +308,7 @@ export function useUploadSession({
     if (isSharePoolActiveRef.current) return false;
     const emptyFolders = input.emptyFolders ?? EMPTY_FOLDERS;
     if (input.files.length === 0 && emptyFolders.length === 0) return false;
+    dropGenerationRef.current += 1;
 
     for (const acc of accountsRef.current) {
       accountCacheRef.current.set(acc.id, acc);
@@ -301,6 +329,54 @@ export function useUploadSession({
     setIsDrawerOpen(true);
     return true;
   }, []);
+
+  const captureDropContext = useCallback((): UploadDropContext | null => {
+    if (!isDrawerOpenRef.current || isSharePoolActiveRef.current) return null;
+    const current = draftRef.current;
+    return {
+      generation: dropGenerationRef.current,
+      draftId: current?.id ?? null,
+      poolId: current?.poolId ?? activePoolIdRef.current,
+      targetPath: current?.targetPath ?? currentPathRef.current,
+    };
+  }, []);
+
+  const appendDroppedUpload = useCallback((dropped: ExtractedDrop, context: UploadDropContext): UploadAppendResult => {
+    const unchanged: UploadAppendResult = {
+      status: 'stale', addedFileCount: 0, addedEmptyFolderCount: 0,
+      duplicateFileCount: 0, conflictingPaths: [],
+    };
+    const target = captureDropContext();
+    if (!target) return { ...unchanged, status: 'blocked' };
+    if (target.generation !== context.generation || target.poolId !== context.poolId ||
+        target.targetPath !== context.targetPath ||
+        (context.draftId !== null && target.draftId !== context.draftId)) return unchanged;
+    const current = draftRef.current;
+    const merged = mergeDroppedUpload(current?.stagedFiles ?? [], current?.stagedEmptyFolders ?? [], dropped, context.targetPath);
+    const changed = merged.addedFileCount > 0 || merged.addedEmptyFolderCount > 0;
+    if (changed) {
+      const nextDraft: UploadSessionDraft = current ? {
+        ...current, stagedFiles: merged.files, stagedEmptyFolders: merged.emptyFolders,
+      } : {
+        id: ++nextDraftIdRef.current,
+        stagedFiles: merged.files,
+        stagedEmptyFolders: merged.emptyFolders,
+        poolId: context.poolId,
+        poolName: activePoolNameRef.current,
+        targetPath: context.targetPath,
+        accountsSnapshot: accountsRef.current,
+      };
+      draftRef.current = nextDraft;
+      setDraft(nextDraft);
+    }
+    return {
+      status: changed ? 'appended' : 'unchanged',
+      addedFileCount: merged.addedFileCount,
+      addedEmptyFolderCount: merged.addedEmptyFolderCount,
+      duplicateFileCount: merged.duplicateFileCount,
+      conflictingPaths: merged.conflictingPaths,
+    };
+  }, [captureDropContext]);
 
   const stageFileList = useCallback(
     (fileList: FileList): boolean => {
@@ -335,7 +411,7 @@ export function useUploadSession({
 
   const commitDraft = useCallback(() => {
     const activeDraft = draftRef.current;
-    if (!activeDraft) return;
+    if (!activeDraft || draftQueue.isPlanning) return;
 
     const newCommittedItems: CommittedUploadItem[] = draftQueue.actionableItems.map((it) => {
       const conflict = draftQueue.conflictsByPath[it.virtualPath];
@@ -373,11 +449,13 @@ export function useUploadSession({
       }));
 
     if (newCommittedItems.length === 0 && newCommittedEmptyFolders.length === 0) return;
+    dropGenerationRef.current += 1;
 
     draftRef.current = null;
     setDraft(null);
     enqueueBatch(newCommittedItems, newCommittedEmptyFolders);
   }, [
+    draftQueue.isPlanning,
     draftQueue.actionableItems,
     draftQueue.conflictsByPath,
     draftQueue.conflictActions,
@@ -387,6 +465,7 @@ export function useUploadSession({
   ]);
 
   const discardDraft = useCallback(() => {
+    dropGenerationRef.current += 1;
     draftRef.current = null;
     setDraft(null);
     if (!hasCommittedItemsRef.current) {
@@ -402,6 +481,7 @@ export function useUploadSession({
   }, []);
 
   const closeDrawer = useCallback(() => {
+    dropGenerationRef.current += 1;
     isDrawerOpenRef.current = false;
     setIsDrawerOpen(false);
     if (draftRef.current !== null) {
@@ -420,6 +500,7 @@ export function useUploadSession({
     ) {
       return;
     }
+    dropGenerationRef.current += 1;
     draftRef.current = null;
     setDraft(null);
     isDrawerOpenRef.current = false;
@@ -428,6 +509,7 @@ export function useUploadSession({
   }, [clearTerminal]);
 
   const resetSession = useCallback(() => {
+    dropGenerationRef.current += 1;
     draftRef.current = null;
     setDraft(null);
     isDrawerOpenRef.current = false;
@@ -460,6 +542,8 @@ export function useUploadSession({
   );
 
   return {
+    captureDropContext,
+    appendDroppedUpload,
     draft,
     isDrawerOpen,
     isUploading,

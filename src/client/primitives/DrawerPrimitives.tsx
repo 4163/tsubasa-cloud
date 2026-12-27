@@ -45,6 +45,7 @@ const styles = stylex.create({
     },
   },
   drawerSurface: {
+    position: 'relative',
     width: '100%',
     height: '100%',
     maxHeight: 'inherit',
@@ -341,7 +342,12 @@ export function DrawerButton({
   );
 }
 
-export interface DrawerSheetProps {
+export type DrawerSheetDragProps = Pick<
+  React.DOMAttributes<HTMLDialogElement>,
+  'onDragEnter' | 'onDragOver' | 'onDragLeave' | 'onDrop'
+>;
+
+export interface DrawerSheetProps extends DrawerSheetDragProps {
   isOpen: boolean;
   isLocked?: boolean;
   onClose: () => void;
@@ -366,6 +372,10 @@ export function DrawerSheet({
   closeAriaLabel = 'Close drawer',
   hideMobileBackdrop = false,
   requestCloseRef,
+  onDragEnter,
+  onDragOver,
+  onDragLeave,
+  onDrop,
   children,
 }: DrawerSheetProps) {
   useBeforeUnload(isLocked);
@@ -398,6 +408,10 @@ export function DrawerSheet({
     <dialog
       ref={dialogRef}
       data-tsubasa-dialog="drawer-sheet"
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
       aria-label={ariaLabel}
       onCancel={handleCancel}
       onClose={handleClose}

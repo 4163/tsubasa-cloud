@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef } from 'react';
+import React, { useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { colors, spacing, radius, typography, motion } from '../../tokens.stylex.js';
@@ -18,6 +18,8 @@ import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { DrawerSectionHeader, DrawerButton, DrawerSheet } from '../../primitives/DrawerPrimitives.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import type { UploadDisplayRow } from '../../utils/uploadQueueModel.js';
+import { useUploadDrawerDrop } from './useUploadDrawerDrop.js';
+import { UploadDropTray } from './UploadDropTray.js';
 import {
   UploadFileCard,
   UploadFolderCard,
@@ -44,6 +46,12 @@ type TransferDisplayRow =
   | { kind: 'empty_folder'; key: string; task: CommittedEmptyFolderTask };
 
 const styles = stylex.create({
+  listViewport: {
+    flex: 1,
+    minHeight: 0,
+    display: 'flex',
+    flexDirection: 'column',
+  },
   summaryBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
@@ -145,6 +153,7 @@ const styles = stylex.create({
   },
   fileList: {
     flex: 1,
+    minHeight: 0,
     overflowY: 'auto',
     scrollPaddingTop: spacing.space2,
     scrollPaddingBottom: spacing.space2,
@@ -425,6 +434,7 @@ const styles = stylex.create({
   virtualListInner: {
     position: 'relative',
     width: '100%',
+    flexShrink: 0,
   },
   virtualRow: {
     position: 'absolute',
@@ -473,6 +483,9 @@ export function UploadDrawer({
   activePoolId,
   busyTransferAccountIds,
 }: UploadDrawerProps) {
+  const drop = useUploadDrawerDrop(session);
+  const { cancelPending } = drop;
+  const lastScrolledDrop = useRef(0);
   const requestCloseRef = useRef<((afterClose?: () => void) => void) | null>(null);
   const fileListRef = useRef<HTMLDivElement | null>(null);
 
@@ -667,6 +680,21 @@ export function UploadDrawer({
     overscan: 6,
   });
 
+  useLayoutEffect(() => {
+    const target = drop.scrollTarget;
+    if (!target || lastScrolledDrop.current === target.sequence || !isStaging) return;
+    const index = stagingRows.findIndex((row) => {
+      if (row.kind === 'loose_file' || row.kind === 'folder_child_file') return row.item.virtualPath === target.path;
+      if (row.kind === 'empty_folder') return row.folderPath === target.path;
+      if (row.kind === 'folder_group') return row.group.items.some((item) => item.virtualPath === target.path);
+      return false;
+    });
+    if (index < 0) return;
+    lastScrolledDrop.current = target.sequence;
+    if (shouldVirtualize) rowVirtualizer.scrollToIndex(index, { align: 'start' });
+    else fileListRef.current?.querySelectorAll<HTMLElement>('[data-upload-row]')[index]?.scrollIntoView({ block: 'nearest' });
+  }, [drop.scrollTarget, isStaging, stagingRows, shouldVirtualize, rowVirtualizer]);
+
   useScrollableKeyboardNav({
     scrollRef: fileListRef,
     enabled: isOpen,
@@ -693,6 +721,7 @@ export function UploadDrawer({
   }, [dismissSession]);
 
   const handleDiscardDraft = useCallback(() => {
+    cancelPending();
     if (!hasCommittedQueue) {
       if (requestCloseRef.current) {
         requestCloseRef.current(() => discardDraft());
@@ -702,7 +731,7 @@ export function UploadDrawer({
       return;
     }
     discardDraft();
-  }, [hasCommittedQueue, discardDraft]);
+  }, [hasCommittedQueue, discardDraft, cancelPending]);
 
   const renderStagingRow = (row: UploadDisplayRow) => {
     if (row.kind === 'section_header') {
@@ -884,6 +913,8 @@ export function UploadDrawer({
       isOpen={isOpen}
       isLocked={false}
       onClose={closeDrawer}
+      onCloseStart={drop.cancelPending}
+      {...drop.dragProps}
       ariaLabel="Upload files"
       title={isStaging ? 'Upload & allocation' : 'Upload queue'}
       icon={<IconUpload size={16} strokeWidth={2.25} />}
@@ -997,6 +1028,7 @@ export function UploadDrawer({
         </div>
       )}
 
+      <div {...stylex.props(styles.listViewport)}>
       <div ref={fileListRef} tabIndex={-1} {...stylex.props(styles.fileList)}>
         {isStaging && planError && (
           <div {...stylex.props(styles.planErrorBanner)}>
@@ -1047,13 +1079,25 @@ export function UploadDrawer({
           </div>
         ) : isStaging ? (
           stagingRows.map((row) => (
-            <React.Fragment key={row.key}>{renderStagingRow(row)}</React.Fragment>
+            <div key={row.key} data-upload-row="true">{renderStagingRow(row)}</div>
           ))
         ) : (
           transferRows.map((row) => (
             <React.Fragment key={row.key}>{renderTransferRow(row)}</React.Fragment>
           ))
         )}
+      {(drop.hoverCount !== undefined || drop.isExtracting) && (
+        <UploadDropTray
+          count={drop.hoverCount === undefined ? drop.readingCount : drop.hoverCount}
+          isExtracting={drop.isExtracting}
+        />
+      )}
+      </div>
+      {(drop.error || drop.notice) && (
+        <div role={drop.error ? 'alert' : 'status'} {...stylex.props(styles.queueContextBanner)}>
+          {drop.error ?? drop.notice}
+        </div>
+      )}
       </div>
 
       <div {...stylex.props(styles.footer)}>
@@ -1070,8 +1114,8 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={commitDraft}
-              disabled={startUploadDisabled}
+              onClick={() => { if (!drop.isBusy()) commitDraft(); }}
+              disabled={startUploadDisabled || isPlanning || drop.isExtracting}
               title={startUploadTitle}
             >
               <IconUpload size={16} strokeWidth={2.5} />

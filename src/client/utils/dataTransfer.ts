@@ -55,10 +55,26 @@ export function isExternalFileDrag(e: DragEventLike): boolean {
   return types.includes('Files') && !types.includes('application/x-tsubasa-items');
 }
 
+export function countExternalDragItems(dataTransfer: DataTransfer | null): number | null {
+  if (!isExternalFileDrag({ dataTransfer })) return 0;
+  let count = 0;
+  const items = dataTransfer?.items;
+  for (let index = 0; items && index < items.length; index += 1) {
+    if (items[index].kind === 'file') count += 1;
+  }
+  return count > 0 ? count : null;
+}
+
+export interface ExtractedDrop {
+  files: Array<{ file: File; virtualPath: string }>;
+  emptyFolders: string[];
+  basePath: string;
+}
+
 export async function extractDataTransferEntries(
   dataTransfer: DataTransfer,
   basePath: string
-): Promise<{ files: Array<{ file: File; virtualPath: string }>; emptyFolders: string[]; basePath: string }> {
+): Promise<ExtractedDrop> {
   const cleanBase = basePath === '/' ? '' : basePath.replace(/\/+$/, '');
   const normalizedBase = cleanBase === '' ? '/' : cleanBase.startsWith('/') ? cleanBase : `/${cleanBase}`;
   const resultFiles: Array<{ file: File; virtualPath: string }> = [];

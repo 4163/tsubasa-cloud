@@ -13,6 +13,7 @@ import {
   splitStorageSize,
 } from '../../src/shared/storageFormat.js';
 import { evaluateAccountTransferCandidate } from '../../src/client/utils/accountTransfer.js';
+import { countExternalDragItems } from '../../src/client/utils/dataTransfer.js';
 import { formatBytes, formatSignedBytes } from '../../src/client/utils/format.js';
 import {
   applyMoveProgressEvent,
@@ -32,6 +33,8 @@ import {
   computeFolderSummaries,
   computePoolTransferBudgets,
   deriveUploadActivitySummary,
+  mergeDroppedUpload,
+  normalizeStagedFiles,
   subtractPendingAccountBytes,
   type NormalizedUploadItem,
 } from '../../src/client/utils/uploadQueueModel.js';
@@ -812,5 +815,65 @@ describe('storageFormat and accountTransfer unit formatting', () => {
     assert.equal(formatBytes(5141.8 * GIB), '5 TB');
     assert.equal(formatBytes(PIB), '1 PB');
     assert.equal(formatSignedBytes(-1023.96 * GIB), '-1 TB');
+  });
+});
+
+describe('countExternalDragItems and mergeDroppedUpload', () => {
+  function makeTransfer(types: string[], kinds: Array<'file' | 'string'>): DataTransfer {
+    const items = kinds.map((kind) => ({ kind }));
+    return { types, items } as unknown as DataTransfer;
+  }
+
+  it('counts external file drag items, returns null when protected, and 0 for non-file or internal drags', () => {
+    assert.equal(countExternalDragItems(null), 0);
+    assert.equal(countExternalDragItems(makeTransfer(['text/plain'], ['string'])), 0);
+    assert.equal(
+      countExternalDragItems(makeTransfer(['Files', 'application/x-tsubasa-items'], ['file', 'file'])),
+      0
+    );
+    assert.equal(countExternalDragItems(makeTransfer(['Files'], [])), null);
+    assert.equal(countExternalDragItems(makeTransfer(['Files'], ['string'])), null);
+    assert.equal(countExternalDragItems(makeTransfer(['Files'], ['file'])), 1);
+    assert.equal(countExternalDragItems(makeTransfer(['Files'], ['file', 'string', 'file', 'file'])), 3);
+  });
+
+  it('appends new drops with stable existing keys, skips exact duplicates, retains originals on conflicts, and prunes occupied empty folders', () => {
+    const baseFile = new File(['hello'], 'alpha.txt', { type: 'text/plain', lastModified: 100 });
+    const exactDup = new File(['hello'], 'alpha.txt', { type: 'text/plain', lastModified: 100 });
+    const diffFile = new File(['hello world'], 'alpha.txt', { type: 'text/plain', lastModified: 100 });
+    const diffMtime = new File(['hello'], 'alpha.txt', { type: 'text/plain', lastModified: 200 });
+    const nestedFile = new File(['nested'], 'note.md', { type: 'text/markdown', lastModified: 300 });
+    const rootFile = new File(['root'], 'beta.txt', { type: 'text/plain', lastModified: 400 });
+
+    const initialKeys = normalizeStagedFiles([baseFile], '/Docs').map((item) => item.key);
+    const merged = mergeDroppedUpload(
+      [baseFile],
+      ['/Docs/EmptyA', '/Docs/Sub'],
+      {
+        files: [
+          { file: exactDup, virtualPath: '//Docs//alpha.txt' },
+          { file: diffFile, virtualPath: '/Docs/alpha.txt' },
+          { file: diffMtime, virtualPath: '/Docs/alpha.txt' },
+          { file: nestedFile, virtualPath: '/Docs/Sub/note.md' },
+          { file: rootFile, virtualPath: '/Docs/beta.txt' },
+        ],
+        emptyFolders: ['/Docs/EmptyA/', '/Docs/Sub/Inner/', '/Docs/Sub/', '/Docs/EmptyB/'],
+      },
+      '/Docs'
+    );
+
+    assert.equal(merged.addedFileCount, 2);
+    assert.equal(merged.duplicateFileCount, 1);
+    assert.deepEqual(merged.conflictingPaths, ['/Docs/alpha.txt', '/Docs/alpha.txt']);
+    assert.equal(merged.files[0], baseFile);
+    assert.equal(merged.addedEmptyFolderCount, 2);
+    assert.deepEqual(merged.emptyFolders, ['/Docs/EmptyA', '/Docs/Sub/Inner', '/Docs/EmptyB']);
+
+    const mergedKeys = normalizeStagedFiles(merged.files, '/Docs').map((item) => item.key);
+    assert.deepEqual(mergedKeys.slice(0, initialKeys.length), initialKeys);
+    assert.deepEqual(mergedKeys.slice(initialKeys.length), [
+      '/Docs/Sub/note.md::1',
+      '/Docs/beta.txt::2',
+    ]);
   });
 });

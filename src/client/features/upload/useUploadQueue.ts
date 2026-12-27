@@ -67,6 +67,8 @@ export function useUploadQueue({
     () => (hasDraft ? normalizeStagedFiles(stagedFiles, targetPath) : []),
     [hasDraft, stagedFiles, targetPath]
   );
+  const plannedItemsRef = useRef<NormalizedUploadItem[] | null>(null);
+  const isAllocationPending = isPlanning || (hasDraft && plannedItemsRef.current !== normalizedItems);
 
   const conflictsByPath = useMemo(() => {
     if (inFlightVirtualPaths.size === 0) return serverConflictsByPath;
@@ -222,6 +224,7 @@ export function useUploadQueue({
 
   useEffect(() => {
     if (!hasDraft || normalizedItems.length === 0) {
+      plannedItemsRef.current = normalizedItems;
       setPreviews([]);
       setPlanError(null);
       setIsPlanning(false);
@@ -252,6 +255,7 @@ export function useUploadQueue({
       }));
 
     if (eligibleRequestItems.length === 0) {
+      plannedItemsRef.current = normalizedItems;
       setPreviews(items);
       setIsPlanning(false);
       return;
@@ -309,7 +313,10 @@ export function useUploadQueue({
         setPreviews(items);
       })
       .finally(() => {
-        if (!signal.aborted) setIsPlanning(false);
+        if (!signal.aborted) {
+          plannedItemsRef.current = normalizedItems;
+          setIsPlanning(false);
+        }
       });
 
     return () => {
@@ -476,7 +483,7 @@ export function useUploadQueue({
     conflictsByPath,
     contentMatchByKey,
     conflictActions,
-    isPlanning,
+    isPlanning: isAllocationPending,
     planError,
     retryPlan,
     selectedAccounts,
