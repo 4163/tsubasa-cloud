@@ -43,6 +43,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
   let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
   let startOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').startOutboxWorker;
+  let planAccountEvacuation: typeof import('../../src/server/drive/jobs/evacuatePlan.js').planAccountEvacuation;
   let startAccountEvacuation: typeof import('../../src/server/drive/jobs/accountEvacuate.js').startAccountEvacuation;
   let resumeAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').resumeAccountEvacuationJob;
   let cancelAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').cancelAccountEvacuationJob;
@@ -92,6 +93,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       authMod,
       debugMod,
       outboxMod,
+      evacPlanMod,
       evacMod,
       cpmPlanMod,
       cpmMod,
@@ -114,6 +116,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
       import('../../src/server/drive/outbox/worker.js'),
+      import('../../src/server/drive/jobs/evacuatePlan.js'),
       import('../../src/server/drive/jobs/accountEvacuate.js'),
       import('../../src/server/drive/jobs/crossPoolMovePlan.js'),
       import('../../src/server/drive/jobs/crossPoolMove.js'),
@@ -139,6 +142,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     drainOutbox = outboxMod.drainOutbox;
     stopOutboxWorker = outboxMod.stopOutboxWorker;
     startOutboxWorker = outboxMod.startOutboxWorker;
+    planAccountEvacuation = evacPlanMod.planAccountEvacuation;
     startAccountEvacuation = evacMod.startAccountEvacuation;
     resumeAccountEvacuationJob = evacMod.resumeAccountEvacuationJob;
     cancelAccountEvacuationJob = evacMod.cancelAccountEvacuationJob;
@@ -746,6 +750,347 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       .prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?')
       .get(dst.accountId) as { quota_used_bytes: number };
     assert.equal(dstAcc.quota_used_bytes, 300 * MIB, 'target account must never breach 512 MiB reserve');
+  });
+
+  it('accountEvacuate: planAccountEvacuation and POST /evacuate/plan exclude receiver IDs and reject conflicting targetAccountId', async () => {
+    const src = registerAccount('evac-excl-src', 'evac-excl-src@example.com');
+    const excluded = registerAccount('evac-excl-skip', 'evac-excl-skip@example.com');
+    const keep = registerAccount('evac-excl-keep', 'evac-excl-keep@example.com');
+
+    seedManagedFile({
+      id: 'excl-plan-src-file',
+      account: src,
+      virtualPath: '/shared/report.txt',
+      content: 'planned evacuation payload',
+    });
+    seedManagedFile({
+      id: 'excl-plan-affinity-file',
+      account: excluded,
+      virtualPath: '/shared/sibling.txt',
+      content: 'folder affinity anchor on excluded receiver',
+    });
+
+    const directPlan = await planAccountEvacuation(src.accountId, {
+      removeAfterEvacuate: true,
+      excludeAccountIds: [excluded.accountId],
+    });
+    assert.equal(directPlan.canProceed, true);
+    assert.equal(directPlan.blockedReason, null);
+    assert.deepEqual(
+      directPlan.targetAccountSummary.map((entry) => entry.accountId),
+      [keep.accountId]
+    );
+
+    const app = env.createApp({ enableHttpLogger: false });
+
+    const filteredRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ removeAfter: true, excludeAccountIds: [excluded.accountId] }),
+    });
+    assert.equal(filteredRes.status, 200);
+    const filteredBody = (await filteredRes.json()) as {
+      canProceed: boolean;
+      targetAccountSummary: Array<{ accountId: string }>;
+    };
+    assert.equal(filteredBody.canProceed, true);
+    assert.deepEqual(
+      filteredBody.targetAccountSummary.map((entry) => entry.accountId),
+      [keep.accountId]
+    );
+
+    const blockedRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        removeAfter: true,
+        excludeAccountIds: [excluded.accountId, keep.accountId],
+      }),
+    });
+    assert.equal(blockedRes.status, 200);
+    const blockedBody = (await blockedRes.json()) as {
+      canProceed: boolean;
+      blockedReason: string | null;
+      targetAccountSummary: Array<{ accountId: string }>;
+    };
+    assert.equal(blockedBody.canProceed, false);
+    assert.ok(blockedBody.blockedReason);
+    assert.deepEqual(blockedBody.targetAccountSummary, []);
+
+    const conflictRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetAccountId: excluded.accountId,
+        excludeAccountIds: [excluded.accountId],
+      }),
+    });
+    assert.equal(conflictRes.status, 400);
+    const conflictBody = (await conflictRes.json()) as { code?: string };
+    assert.equal(conflictBody.code, 'VALIDATION_ERROR');
+  });
+
+  it('accountEvacuate: startAccountEvacuation and POST /evacuate never place files onto excluded accounts', async () => {
+    const src = registerAccount('evac-exec-src', 'evac-exec-src@example.com');
+    const excluded = registerAccount('evac-exec-skip', 'evac-exec-skip@example.com');
+    const keep = registerAccount('evac-exec-keep', 'evac-exec-keep@example.com');
+
+    seedManagedFile({
+      id: 'excl-exec-src-file',
+      account: src,
+      virtualPath: '/batch/data.bin',
+      content: 'bulk removal evacuation payload',
+    });
+    seedManagedFile({
+      id: 'excl-exec-affinity-file',
+      account: excluded,
+      virtualPath: '/batch/anchor.bin',
+      content: 'affinity anchor on excluded receiver',
+    });
+
+    const app = env.createApp({ enableHttpLogger: false });
+
+    const conflictRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetAccountId: excluded.accountId,
+        excludeAccountIds: [excluded.accountId],
+        wait: true,
+      }),
+    });
+    assert.equal(conflictRes.status, 400);
+
+    await assert.rejects(
+      startAccountEvacuation(src.accountId, {
+        removeAfterEvacuate: true,
+        wait: true,
+        excludeAccountIds: [excluded.accountId, keep.accountId],
+      }),
+      InsufficientStorageError
+    );
+
+    const execRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        removeAfter: true,
+        excludeAccountIds: [excluded.accountId],
+        wait: true,
+      }),
+    });
+    assert.equal(execRes.status, 200);
+    const execBody = (await execRes.json()) as {
+      status: string;
+      removed: boolean;
+      filesMoved: number;
+      targetAccountSummary?: Array<{ accountId: string | null }>;
+    };
+    assert.equal(execBody.status, 'completed');
+    assert.equal(execBody.removed, true);
+    assert.equal(execBody.filesMoved, 1);
+    assert.deepEqual(
+      (execBody.targetAccountSummary ?? []).map((entry) => entry.accountId),
+      [keep.accountId]
+    );
+
+    const movedRow = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE id = ?')
+      .get('excl-exec-src-file') as { account_id: string };
+    assert.equal(movedRow.account_id, keep.accountId);
+    assert.equal(
+      env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(src.accountId),
+      undefined
+    );
+  });
+
+  it('accountEvacuate: automatic receiver selection ignores enabled SQLite accounts missing OAuth credentials', async () => {
+    const src = registerAccount('evac-unauth-src', 'evac-unauth-src@example.com');
+    const unauth = registerAccount('evac-unauth-skip', 'evac-unauth-skip@example.com');
+    const authDst = registerAccount('evac-unauth-dst', 'evac-unauth-dst@example.com');
+
+    seedManagedFile({
+      id: 'unauth-src-file',
+      account: src,
+      virtualPath: '/docs/guarded.txt',
+      content: 'must skip unauthorized receiver',
+    });
+    seedManagedFile({
+      id: 'unauth-affinity-file',
+      account: unauth,
+      virtualPath: '/docs/anchor.txt',
+      content: 'folder affinity on revoked receiver',
+    });
+
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    fs.rmSync(path.join(oauthDir, `${unauth.accountId}.tokens.json`), { force: true });
+    fs.rmSync(path.join(oauthDir, `${unauth.accountId}.json`), { force: true });
+    authPool.scan();
+
+    const plan = await planAccountEvacuation(src.accountId, { removeAfterEvacuate: true });
+    assert.equal(plan.canProceed, true);
+    assert.deepEqual(
+      plan.targetAccountSummary.map((entry) => entry.accountId),
+      [authDst.accountId]
+    );
+
+    const blockedPlan = await planAccountEvacuation(src.accountId, {
+      removeAfterEvacuate: true,
+      excludeAccountIds: [authDst.accountId],
+    });
+    assert.equal(blockedPlan.canProceed, false);
+    assert.ok(blockedPlan.blockedReason);
+    assert.deepEqual(blockedPlan.targetAccountSummary, []);
+
+    const execRes = await startAccountEvacuation(src.accountId, {
+      removeAfterEvacuate: true,
+      wait: true,
+    });
+    assert.equal(execRes.status, 'completed');
+    assert.equal(execRes.removed, true);
+    const movedRow = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE id = ?')
+      .get('unauth-src-file') as { account_id: string };
+    assert.equal(movedRow.account_id, authDst.accountId);
+  });
+
+  it('accountEvacuate: DELETE query excludeAccountIds, empty synchronous evacuate removal, and persisted excludeAccountIds across restart/resume', async () => {
+    const src = registerAccount('evac-del-src', 'evac-del-src@example.com');
+    const excluded = registerAccount('evac-del-skip', 'evac-del-skip@example.com');
+    const keep = registerAccount('evac-del-keep', 'evac-del-keep@example.com');
+    const emptyAcc = registerAccount('evac-del-empty', 'evac-del-empty@example.com');
+
+    seedManagedFile({
+      id: 'del-excl-src-file',
+      account: src,
+      virtualPath: '/del/item.bin',
+      content: 'delete query exclude payload',
+    });
+    seedManagedFile({
+      id: 'del-excl-affinity-file',
+      account: excluded,
+      virtualPath: '/del/anchor.bin',
+      content: 'affinity anchor on excluded receiver',
+    });
+
+    const app = env.createApp({ enableHttpLogger: false });
+
+    const delRes = await app.request(
+      `/api/accounts/${encodeURIComponent(src.accountId)}?wait=true&excludeAccountIds=${encodeURIComponent(`${excluded.accountId},${emptyAcc.accountId}`)}`,
+      { method: 'DELETE' }
+    );
+    assert.equal(delRes.status, 200);
+    const delBody = (await delRes.json()) as { removed: boolean; filesMoved: number };
+    assert.equal(delBody.removed, true);
+    assert.equal(delBody.filesMoved, 1);
+    const movedRow = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE id = ?')
+      .get('del-excl-src-file') as { account_id: string };
+    assert.equal(movedRow.account_id, keep.accountId);
+
+    const emptyEvacRes = await app.request(
+      `/api/accounts/${encodeURIComponent(emptyAcc.accountId)}/evacuate`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ removeAfter: true, excludeAccountIds: [excluded.accountId] }),
+      }
+    );
+    assert.equal(emptyEvacRes.status, 200);
+    const emptyEvacBody = (await emptyEvacRes.json()) as {
+      status: string;
+      removed: boolean;
+      queued: boolean;
+    };
+    assert.equal(emptyEvacBody.status, 'completed');
+    assert.equal(emptyEvacBody.removed, true);
+    assert.equal(emptyEvacBody.queued, false);
+    assert.equal(
+      env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(emptyAcc.accountId),
+      undefined
+    );
+
+    const resumeSrc = registerAccount('evac-res-src', 'evac-res-src@example.com');
+    const resumeFile = seedManagedFile({
+      id: 'resume-excl-file',
+      account: resumeSrc,
+      virtualPath: '/res/payload.bin',
+      content: 'persisted exclude metadata payload',
+    });
+    const started = await startAccountEvacuation(resumeSrc.accountId, {
+      removeAfterEvacuate: false,
+      wait: false,
+      excludeAccountIds: [excluded.accountId],
+    });
+    assert.ok(started.jobId);
+    await waitUntil(() => {
+      const row = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(started.jobId) as { status: string } | undefined;
+      return row?.status === 'completed';
+    });
+    const jobRow = env.sqlite
+      .prepare('SELECT metadata_json FROM transfer_jobs WHERE id = ?')
+      .get(started.jobId) as { metadata_json: string };
+    const parsedMeta = JSON.parse(jobRow.metadata_json) as { excludeAccountIds?: string[] };
+    assert.deepEqual(parsedMeta.excludeAccountIds, [excluded.accountId]);
+
+    const crashedSrc = registerAccount('evac-crash-excl-src', 'evac-crash-excl-src@example.com');
+    const crashedFile = seedManagedFile({
+      id: 'crash-excl-file',
+      account: crashedSrc,
+      virtualPath: '/res/crash.bin',
+      content: 'guard on resume after restart',
+    });
+    const crashedJobId = 'evac-crash-excl-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES (?, 'account_evacuate', 'running', 1, ?, 'replace', 'copy', 1, ?, ?)`
+      )
+      .run(
+        crashedJobId,
+        crashedSrc.accountId,
+        crashedFile.sizeBytes,
+        JSON.stringify({
+          sourceAccountId: crashedSrc.accountId,
+          removeAfterEvacuate: false,
+          excludeAccountIds: [excluded.accountId],
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, source_account_id, target_account_id, source_file_id, source_drive_file_id, virtual_path, file_name, size_bytes, expected_hash)
+         VALUES ('crash-excl-item', ?, 'running', ?, ?, 'crash-excl-file', ?, '/res/crash.bin', 'crash.bin', ?, ?)`
+      )
+      .run(
+        crashedJobId,
+        crashedSrc.accountId,
+        excluded.accountId,
+        crashedFile.driveFileId,
+        crashedFile.sizeBytes,
+        crashedFile.hash
+      );
+    assert.ok(resumeFile.driveFileId);
+    fakeDrive.clearRequests();
+    await recoverOrphanedTransferJobsOnStartup();
+    const resumed = await resumeAccountEvacuationJob(crashedJobId, true);
+    assert.equal(resumed.status, 'failed');
+    assert.equal(resumed.failedItems, 1);
+    assert.match(resumed.lastError ?? '', /excluded/i);
+    const permissionPosts = fakeDrive.getRequests({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${crashedSrc.tsubasaRootFolderId}/permissions`,
+    });
+    assert.equal(permissionPosts.length, 0);
+    const shareRows = env.sqlite
+      .prepare('SELECT COUNT(*) as cnt FROM transfer_job_shares WHERE job_id = ?')
+      .get(crashedJobId) as { cnt: number };
+    assert.equal(shareRows.cnt, 0);
+    const untouchedRow = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE id = ?')
+      .get('crash-excl-file') as { account_id: string };
+    assert.equal(untouchedRow.account_id, crashedSrc.accountId);
   });
 
 

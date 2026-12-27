@@ -14,6 +14,7 @@ import {
   handleDeletePool,
   handleEjectAllExternalFiles,
   handleEmptyTrash,
+  handleEvacuateAccount,
   handleGetAccounts,
   handleGetAuthUrl,
   handleGetExternalChanges,
@@ -28,7 +29,9 @@ import {
   handleMoveToRoot,
   handlePlacementBatch,
   handlePlacementFile,
+  handlePlanAccountEvacuation,
   handlePurgeFile,
+  type DemoEvacuateExecuteOptions,
   handleRebalanceBatch,
   handleRebalanceFile,
   prepareDemoRebalanceBatch,
@@ -94,7 +97,85 @@ function parseOptionalPoolId(raw: unknown): number | undefined {
   return parsed;
 }
 
-async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<Record<string, unknown>> {
+function parseDemoExcludeAccountIdsQuery(rawValues: string[]): string[] | undefined {
+  if (rawValues.length === 0) {
+    return undefined;
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const rawValue of rawValues) {
+    for (const segment of rawValue.split(',')) {
+      const trimmed = segment.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  return deduped.length > 0 ? deduped : undefined;
+}
+
+function parseDemoEvacuationBody(raw: unknown): DemoEvacuateExecuteOptions {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new DemoHttpError(400, 'Invalid JSON request body', 'VALIDATION_ERROR');
+  }
+  const body = raw as Record<string, unknown>;
+  const removeAfterEvacuate = body.removeAfter === true || body.removeAfterEvacuate === true;
+  const keepEnabled = body.keepEnabled === true;
+  const wait = body.wait === true;
+
+  let targetAccountId: string | undefined;
+  if (body.targetAccountId !== undefined && body.targetAccountId !== null) {
+    if (typeof body.targetAccountId !== 'string' || !body.targetAccountId.trim()) {
+      throw new DemoHttpError(400, 'targetAccountId must be a non-empty string', 'VALIDATION_ERROR');
+    }
+    targetAccountId = body.targetAccountId.trim();
+  }
+
+  let excludeAccountIds: string[] | undefined;
+  if (body.excludeAccountIds !== undefined && body.excludeAccountIds !== null) {
+    if (!Array.isArray(body.excludeAccountIds)) {
+      throw new DemoHttpError(
+        400,
+        'excludeAccountIds must be an array of non-empty strings',
+        'VALIDATION_ERROR'
+      );
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of body.excludeAccountIds) {
+      if (typeof rawId !== 'string' || !rawId.trim()) {
+        throw new DemoHttpError(400, 'Each excludeAccountId must be a non-empty string', 'VALIDATION_ERROR');
+      }
+      const trimmed = rawId.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        deduped.push(trimmed);
+      }
+    }
+    if (deduped.length > 0) {
+      excludeAccountIds = deduped;
+    }
+  }
+
+  if (targetAccountId && excludeAccountIds?.includes(targetAccountId)) {
+    throw new DemoHttpError(
+      400,
+      `targetAccountId '${targetAccountId}' cannot be included in excludeAccountIds`,
+      'VALIDATION_ERROR'
+    );
+  }
+
+  return {
+    removeAfter: removeAfterEvacuate,
+    removeAfterEvacuate,
+    keepEnabled,
+    wait,
+    ...(targetAccountId ? { targetAccountId } : {}),
+    ...(excludeAccountIds ? { excludeAccountIds } : {}),
+  };
+}
+
+async function readRawJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<unknown> {
   let rawText = '';
   if (init?.body !== undefined && init.body !== null) {
     if (typeof init.body === 'string') {
@@ -112,11 +193,17 @@ async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promi
 
   if (!rawText.trim()) return {};
   try {
-    const parsed = JSON.parse(rawText);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    return JSON.parse(rawText);
   } catch {
-    throw new DemoHttpError(400, 'Invalid JSON payload');
+    throw new DemoHttpError(400, 'Invalid JSON payload', 'VALIDATION_ERROR');
   }
+}
+
+async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<Record<string, unknown>> {
+  const parsed = await readRawJsonBody(input, init);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 function resolveRequestMeta(input: RequestInfo | URL, init?: RequestInit): {
@@ -261,6 +348,24 @@ async function dispatchDemoRequest(
   if (method === 'GET' && authUrlMatch) {
     return jsonResponse(handleGetAuthUrl(decodeURIComponent(authUrlMatch[1])));
   }
+  const hydrateMatch = /^\/api\/accounts\/hydrate\/([^/]+)$/.exec(pathname);
+  if (method === 'POST' && hydrateMatch) {
+    return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
+  }
+  const accountEvacuatePlanMatch = /^\/api\/accounts\/([^/]+)\/evacuate\/plan$/.exec(pathname);
+  if (method === 'POST' && accountEvacuatePlanMatch) {
+    const accountId = decodeURIComponent(accountEvacuatePlanMatch[1]);
+    const rawBody = await readRawJsonBody(input, init);
+    const parsed = parseDemoEvacuationBody(rawBody);
+    return jsonResponse(await handlePlanAccountEvacuation(accountId, parsed));
+  }
+  const accountEvacuateMatch = /^\/api\/accounts\/([^/]+)\/evacuate$/.exec(pathname);
+  if (method === 'POST' && accountEvacuateMatch) {
+    const accountId = decodeURIComponent(accountEvacuateMatch[1]);
+    const rawBody = await readRawJsonBody(input, init);
+    const parsed = parseDemoEvacuationBody(rawBody);
+    return jsonResponse(await handleEvacuateAccount(accountId, parsed));
+  }
   const accountActionMatch = /^\/api\/accounts\/([^/]+)\/(disable|enable|pool)$/.exec(pathname);
   if (method === 'POST' && accountActionMatch) {
     const accountId = decodeURIComponent(accountActionMatch[1]);
@@ -280,11 +385,32 @@ async function dispatchDemoRequest(
   }
   const deleteAccountMatch = /^\/api\/accounts\/([^/]+)$/.exec(pathname);
   if (method === 'DELETE' && deleteAccountMatch) {
-    return jsonResponse(await handleRemoveAccount(decodeURIComponent(deleteAccountMatch[1])));
+    const excludeAccountIds = parseDemoExcludeAccountIdsQuery(query.getAll('excludeAccountIds'));
+    return jsonResponse(
+      await handleRemoveAccount(decodeURIComponent(deleteAccountMatch[1]), excludeAccountIds)
+    );
   }
-  const hydrateMatch = /^\/api\/accounts\/hydrate\/([^/]+)$/.exec(pathname);
-  if (method === 'POST' && hydrateMatch) {
-    return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
+
+  if (method === 'GET' && pathname === '/api/jobs') {
+    const rawLimit = query.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new DemoHttpError(400, 'limit must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      }
+    }
+    return jsonResponse({ jobs: [] });
+  }
+  const jobResumeMatch = /^\/api\/jobs\/([^/]+)\/resume$/.exec(pathname);
+  if (method === 'POST' && jobResumeMatch) {
+    await readJsonBody(input, init);
+    const jobId = decodeURIComponent(jobResumeMatch[1]);
+    return jsonResponse({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+  }
+  const jobByIdMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+  if (method === 'GET' && jobByIdMatch) {
+    const jobId = decodeURIComponent(jobByIdMatch[1]);
+    return jsonResponse({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
   }
 
   if (method === 'GET' && pathname === '/api/files') {

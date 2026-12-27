@@ -486,6 +486,33 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverBody: { poolId: 1 },
     },
     {
+      route: 'POST /api/accounts/:id/evacuate/plan',
+      serverPath: '/api/accounts/acc-1/evacuate/plan',
+      demoPath: ({ accountId }) => `/api/accounts/${accountId}/evacuate/plan`,
+      serverBody: { removeAfter: true },
+    },
+    {
+      route: 'POST /api/accounts/:id/evacuate',
+      serverPath: '/api/accounts/acc-2/evacuate',
+      demoPath: ({ emptyAccountId }) => `/api/accounts/${emptyAccountId}/evacuate`,
+      serverBody: { removeAfter: false, keepEnabled: true, wait: true },
+    },
+    {
+      route: 'GET /api/jobs',
+      serverPath: '/api/jobs',
+    },
+    {
+      route: 'GET /api/jobs/:id',
+      serverPath: '/api/jobs/missing-job',
+      status: 404,
+    },
+    {
+      route: 'POST /api/jobs/:id/resume',
+      serverPath: '/api/jobs/missing-job/resume',
+      serverBody: {},
+      status: 404,
+    },
+    {
       route: 'POST /api/accounts/hydrate/:id',
       serverPath: '/api/accounts/hydrate/acc-1',
       demoPath: ({ accountId }) => `/api/accounts/hydrate/${accountId}`,
@@ -1798,6 +1825,115 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const movedTrashed = stateAfterRemove.files.find((f) => f.id === 'dup-evac-trashed');
     assert.ok(movedActive && movedActive.accountId !== 'demo-acc-5');
     assert.ok(movedTrashed && movedTrashed.accountId !== 'demo-acc-5');
+
+    await resetDemoState();
+    const exclState = await loadDemoState();
+    const pool1Accounts = exclState.accounts
+      .filter((a) => a.poolId === 1 && a.authorized && !a.isDisabled)
+      .sort((a, b) => a.quotaUsedBytes - b.quotaUsedBytes);
+    assert.ok(pool1Accounts.length >= 3);
+    const receiverAcc = pool1Accounts[0];
+    const excludedAcc = pool1Accounts[1];
+    const sourceAcc = pool1Accounts.find(
+      (a) => a.id !== receiverAcc.id && a.id !== excludedAcc.id && exclState.files.some((f) => f.accountId === a.id)
+    );
+    assert.ok(sourceAcc);
+
+    const conflictPlanRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetAccountId: excludedAcc.id, excludeAccountIds: [excludedAcc.id] }),
+    });
+    assert.equal(conflictPlanRes.status, 400);
+
+    const excludeAllOthers = pool1Accounts.filter((a) => a.id !== sourceAcc.id).map((a) => a.id);
+    const blockedPlanRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ removeAfter: true, excludeAccountIds: excludeAllOthers }),
+    });
+    assert.equal(blockedPlanRes.status, 200);
+    const blockedPlan = (await blockedPlanRes.json()) as { canProceed: boolean; blockedReason: string | null };
+    assert.equal(blockedPlan.canProceed, false);
+    assert.ok(blockedPlan.blockedReason);
+
+    const excludeExceptReceiver = pool1Accounts
+      .filter((a) => a.id !== sourceAcc.id && a.id !== receiverAcc.id)
+      .map((a) => a.id);
+    const execEvacRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ removeAfter: true, excludeAccountIds: excludeExceptReceiver }),
+    });
+    assert.equal(execEvacRes.status, 200);
+    const execEvacBody = (await execEvacRes.json()) as {
+      status: string;
+      removed: boolean;
+      queued: boolean;
+      targetAccountSummary: Array<{ accountId: string | null }>;
+    };
+    assert.equal(execEvacBody.status, 'completed');
+    assert.equal(execEvacBody.removed, true);
+    assert.equal(execEvacBody.queued, false);
+    assert.ok(execEvacBody.targetAccountSummary.length > 0);
+    assert.ok(execEvacBody.targetAccountSummary.every((entry) => entry.accountId === receiverAcc.id));
+
+    await seedServerParityFixture();
+    await authorizeServerFixture();
+    await resetDemoState();
+    const invalidBodyState = await loadDemoState();
+    const demoCheckAcc = invalidBodyState.accounts.find((a) => a.poolId === 1 && a.authorized);
+    assert.ok(demoCheckAcc);
+
+    for (const rawPayload of ['null', '123', '[]']) {
+      for (const suffix of ['evacuate/plan', 'evacuate']) {
+        const [srvInvalidRes, demoInvalidRes]: [Response, Response] = await Promise.all([
+          serverApp.request(`/api/accounts/acc-1/${suffix}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: rawPayload,
+          }),
+          demoFetch(`/api/accounts/${encodeURIComponent(demoCheckAcc.id)}/${suffix}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: rawPayload,
+          }),
+        ]);
+        assert.equal(srvInvalidRes.status, 400, `server /${suffix} should reject ${rawPayload}`);
+        assert.equal(demoInvalidRes.status, 400, `demo /${suffix} should reject ${rawPayload}`);
+        const srvErr = (await srvInvalidRes.json()) as { code?: string };
+        const demoErr = (await demoInvalidRes.json()) as { code?: string };
+        assert.equal(srvErr.code, 'VALIDATION_ERROR');
+        assert.equal(demoErr.code, 'VALIDATION_ERROR');
+      }
+    }
+
+    const delExclPool1 = invalidBodyState.accounts
+      .filter((a) => a.poolId === 1 && a.authorized && !a.isDisabled)
+      .sort((a, b) => a.quotaUsedBytes - b.quotaUsedBytes);
+    const delReceiver = delExclPool1[0];
+    const delSource = delExclPool1.find(
+      (a) => a.id !== delReceiver.id && invalidBodyState.files.some((f) => f.accountId === a.id)
+    );
+    assert.ok(delSource);
+    const delSourceFileIds = invalidBodyState.files
+      .filter((f) => f.accountId === delSource.id)
+      .map((f) => f.id);
+    const delExcludeIds = delExclPool1
+      .filter((a) => a.id !== delSource.id && a.id !== delReceiver.id)
+      .map((a) => a.id);
+    const demoDeleteExclRes = await demoFetch(
+      `/api/accounts/${encodeURIComponent(delSource.id)}?excludeAccountIds=${encodeURIComponent(delExcludeIds.join(','))}`,
+      { method: 'DELETE' }
+    );
+    assert.equal(demoDeleteExclRes.status, 200);
+    const afterDemoDeleteExcl = await loadDemoState();
+    for (const fileId of delSourceFileIds) {
+      assert.equal(
+        afterDemoDeleteExcl.files.find((f) => f.id === fileId)?.accountId,
+        delReceiver.id
+      );
+    }
   });
 
   it('enforces V7 copy counter numbering, upload validation, folder collision, keep_both numbering, and replace size credit', async () => {

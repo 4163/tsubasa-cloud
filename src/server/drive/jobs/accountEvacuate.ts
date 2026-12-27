@@ -23,7 +23,7 @@ import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from '../core/mir
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
 import { drainOutboxForAccount, insertOutboxEntries } from '../outbox/queue.js';
-import { resolveEvacuationCandidates } from './evacuatePlan.js';
+import { normalizeExcludeAccountIds, resolveEvacuationCandidates } from './evacuatePlan.js';
 import {
   assertJobCopyAvailable,
   assertMoveSourceUnchanged,
@@ -69,6 +69,7 @@ export interface StartAccountEvacuationOptions {
   wait?: boolean;
   targetAccountId?: string;
   keepEnabled?: boolean;
+  excludeAccountIds?: readonly string[];
 }
 
 export interface AccountEvacuationResult {
@@ -94,6 +95,7 @@ interface EvacuationJobMetadata {
   removeAfterEvacuate: boolean;
   targetAccountId?: string;
   keepEnabled?: boolean;
+  excludeAccountIds?: string[];
 }
 
 export function findActiveAccountEvacuationJob(accountId: string): { id: string; status: string } | null {
@@ -297,10 +299,38 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
   let fatalError: string | null = null;
   let removed = false;
 
-  const recovery = await prepareCopyRecovery(pendingItems, poolId);
+  const excludedTargets = new Set(normalizeExcludeAccountIds(meta.excludeAccountIds));
+  const runnableItems = excludedTargets.size === 0 ? pendingItems : [];
+  if (excludedTargets.size > 0) {
+    const excludedItems: typeof pendingItems = [];
+    for (const item of pendingItems) {
+      if (excludedTargets.has(item.targetAccountId)) {
+        excludedItems.push(item);
+      } else {
+        runnableItems.push(item);
+      }
+    }
+    if (excludedItems.length > 0) {
+      sqlite.transaction(() => {
+        const failItemStmt = sqlite.prepare(
+          `UPDATE transfer_job_items
+           SET status = 'failed', last_error = ?, updated_at = unixepoch()
+           WHERE id = ?`
+        );
+        for (const item of excludedItems) {
+          const msg = `Target account '${item.targetAccountId}' is excluded from receiving evacuated files`;
+          fatalError = fatalError ?? msg;
+          failItemStmt.run(msg, item.id);
+          incrementTransferJobProgress(jobId, { failedDelta: 1 });
+        }
+      }).immediate();
+    }
+  }
+
+  const recovery = await prepareCopyRecovery(runnableItems, poolId);
   try {
     await revokeJobShares(jobId);
-    if (sourceAccountRow && pendingItems.length > 0) {
+    if (sourceAccountRow && runnableItems.length > 0) {
       let sourceRootFolderId: string | null = sourceAccountRow.rootFolderId;
       if (!sourceRootFolderId) {
         try {
@@ -311,7 +341,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
       }
 
       if (sourceRootFolderId) {
-        for (const item of pendingItems) {
+        for (const item of runnableItems) {
           if (cancelledEvacuationJobs.has(jobId)) {
             break;
           }
@@ -341,7 +371,7 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
       }
     }
 
-    await runBoundedConcurrency(pendingItems, EVACUATE_CONCURRENCY, async (item) => {
+    await runBoundedConcurrency(runnableItems, EVACUATE_CONCURRENCY, async (item) => {
       if (cancelledEvacuationJobs.has(jobId)) {
         return;
       }
@@ -621,10 +651,22 @@ export async function startAccountEvacuation(
   accountId: string,
   options: StartAccountEvacuationOptions = {}
 ): Promise<AccountEvacuationResult> {
-  const { removeAfterEvacuate = false, wait = false, targetAccountId, keepEnabled = false } = options;
+  const {
+    removeAfterEvacuate = false,
+    wait = false,
+    targetAccountId,
+    keepEnabled = false,
+    excludeAccountIds,
+  } = options;
+  const normalizedExcludes = normalizeExcludeAccountIds(excludeAccountIds);
 
   if (keepEnabled && removeAfterEvacuate) {
     throw new UploadValidationError('Cannot combine keepEnabled with account removal');
+  }
+  if (targetAccountId && normalizedExcludes.includes(targetAccountId)) {
+    throw new UploadValidationError(
+      `Target account '${targetAccountId}' cannot be included in excludeAccountIds`
+    );
   }
 
   const existingActive = findActiveAccountEvacuationJob(accountId);
@@ -681,7 +723,7 @@ export async function startAccountEvacuation(
 
   if (accountFiles.length === 0) {
     if (targetAccountId) {
-      await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+      await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId, normalizedExcludes);
     }
     if (removeAfterEvacuate) {
       await drainAndRemoveEmptyAccountFromSystem(accountId, account.poolId, account.rootFolderId);
@@ -706,7 +748,12 @@ export async function startAccountEvacuation(
     };
   }
 
-  const otherEligible = await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+  const otherEligible = await resolveEvacuationCandidates(
+    accountId,
+    account.poolId,
+    targetAccountId,
+    normalizedExcludes
+  );
 
   const plan = await simulateBatchPlacement(
     accountFiles.map((f) => ({ virtualPath: f.virtualPath, sizeBytes: f.sizeBytes })),
@@ -728,6 +775,7 @@ export async function startAccountEvacuation(
     removeAfterEvacuate,
     ...(targetAccountId ? { targetAccountId } : {}),
     ...(keepEnabled ? { keepEnabled: true } : {}),
+    ...(normalizedExcludes.length > 0 ? { excludeAccountIds: normalizedExcludes } : {}),
   };
 
   sqlite.transaction(() => {

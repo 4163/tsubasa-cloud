@@ -1,3 +1,8 @@
+import type {
+  AccountEvacuationPlan,
+  AccountEvacuationPlanTargetSummary,
+  VirtualPathLimitViolation,
+} from '../../../shared/domainTypes.js';
 import { sqlite } from '../../db/index.js';
 import {
   FileExceedsCeilingError,
@@ -5,46 +10,56 @@ import {
   InsufficientStorageError,
   simulateBatchPlacement,
 } from '../../storage/index.js';
-import type { VirtualPathLimitViolation } from '../core/appProperties.js';
 import { authPool } from '../core/auth.js';
 import { ItemNotFoundError, UploadValidationError } from '../core/errors.js';
+
+export type { AccountEvacuationPlan, AccountEvacuationPlanTargetSummary };
+export type AccountEvacuationPlanResult = AccountEvacuationPlan;
 
 export interface PlanAccountEvacuationOptions {
   removeAfterEvacuate?: boolean;
   targetAccountId?: string;
   keepEnabled?: boolean;
+  excludeAccountIds?: readonly string[];
 }
 
-export interface AccountEvacuationPlanTargetSummary {
-  accountId: string;
-  filesCount: number;
-  bytesAllocated: number;
-  headroomBeforeBytes: number;
-  headroomAfterBytes: number;
+export function normalizeExcludeAccountIds(excludeAccountIds?: readonly string[]): string[] {
+  if (!excludeAccountIds || excludeAccountIds.length === 0) {
+    return [];
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of excludeAccountIds) {
+    const trimmed = rawId.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    deduped.push(trimmed);
+  }
+  return deduped;
 }
 
-export interface AccountEvacuationPlanResult {
-  canProceed: boolean;
-  blockedReason: string | null;
-  sourceAccountId: string;
-  poolId: number;
-  totalItems: number;
-  totalBytes: number;
-  willDisableSource: boolean;
-  targetAccountSummary: AccountEvacuationPlanTargetSummary[];
-  availableDailyBudgetBytes: number;
-  dailyCapPauseExpected: boolean;
-  pathLimitViolations: VirtualPathLimitViolation[];
+function isAccountAuthorized(accountId: string): boolean {
+  return Boolean(authPool.getRecord(accountId)?.authorized);
 }
 
 export async function resolveEvacuationCandidates(
   sourceAccountId: string,
   poolId: number,
-  targetAccountId?: string
+  targetAccountId?: string,
+  excludeAccountIds?: readonly string[]
 ) {
+  authPool.ensureScanned();
+  const normalizedExcludes = normalizeExcludeAccountIds(excludeAccountIds);
+  const excludedSet = new Set<string>(normalizedExcludes);
+
   if (targetAccountId) {
     if (targetAccountId === sourceAccountId) {
       throw new UploadValidationError('Target account must be different from source account');
+    }
+    if (excludedSet.has(targetAccountId)) {
+      throw new UploadValidationError(
+        `Target account '${targetAccountId}' cannot be included in excludeAccountIds`
+      );
     }
 
     const targetRow = sqlite
@@ -62,7 +77,7 @@ export async function resolveEvacuationCandidates(
     if (targetRow.isDisabled) {
       throw new UploadValidationError(`Target account '${targetAccountId}' is disabled`);
     }
-    if (!authPool.getRecord(targetAccountId)?.authorized) {
+    if (!isAccountAuthorized(targetAccountId)) {
       throw new UploadValidationError(`Target account '${targetAccountId}' is not authorized`);
     }
 
@@ -75,7 +90,10 @@ export async function resolveEvacuationCandidates(
     return eligible;
   }
 
-  const otherEligible = (await getEligibleAccounts(poolId)).filter((c) => c.id !== sourceAccountId);
+  excludedSet.add(sourceAccountId);
+  const otherEligible = (await getEligibleAccounts(poolId)).filter(
+    (c) => !excludedSet.has(c.id) && isAccountAuthorized(c.id)
+  );
   if (otherEligible.length === 0) {
     throw new InsufficientStorageError(
       'No other active account available in this pool to evacuate files to'
@@ -88,10 +106,21 @@ export async function planAccountEvacuation(
   accountId: string,
   options: PlanAccountEvacuationOptions = {}
 ): Promise<AccountEvacuationPlanResult> {
-  const { removeAfterEvacuate = false, targetAccountId, keepEnabled = false } = options;
+  const {
+    removeAfterEvacuate = false,
+    targetAccountId,
+    keepEnabled = false,
+    excludeAccountIds,
+  } = options;
+  const normalizedExcludes = normalizeExcludeAccountIds(excludeAccountIds);
 
   if (keepEnabled && removeAfterEvacuate) {
     throw new UploadValidationError('Cannot combine keepEnabled with account removal');
+  }
+  if (targetAccountId && normalizedExcludes.includes(targetAccountId)) {
+    throw new UploadValidationError(
+      `Target account '${targetAccountId}' cannot be included in excludeAccountIds`
+    );
   }
 
   const account = sqlite
@@ -121,7 +150,7 @@ export async function planAccountEvacuation(
 
   if (totalItems === 0) {
     if (targetAccountId) {
-      await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+      await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId, normalizedExcludes);
     }
     return {
       canProceed: true,
@@ -141,7 +170,12 @@ export async function planAccountEvacuation(
   let candidates: Awaited<ReturnType<typeof getEligibleAccounts>> = [];
   let blockedReason: string | null = null;
   try {
-    candidates = await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId);
+    candidates = await resolveEvacuationCandidates(
+      accountId,
+      account.poolId,
+      targetAccountId,
+      normalizedExcludes
+    );
   } catch (err) {
     if (err instanceof InsufficientStorageError) {
       blockedReason = err.message;

@@ -89,6 +89,113 @@ const validateBatchPoolMove = validator(
   }
 );
 
+interface EvacuatePlanBody {
+  removeAfter?: boolean;
+  removeAfterEvacuate?: boolean;
+  targetAccountId?: string;
+  keepEnabled?: boolean;
+  excludeAccountIds?: string[];
+}
+
+interface EvacuateExecuteBody extends EvacuatePlanBody {
+  wait?: boolean;
+}
+
+function parseEvacuationBody(
+  value: unknown,
+  c: Context,
+  includeWait: boolean
+): EvacuateExecuteBody | Response {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+  }
+  const body = value as Record<string, unknown>;
+  const removeAfterEvacuate = body.removeAfter === true || body.removeAfterEvacuate === true;
+  const keepEnabled = body.keepEnabled === true;
+
+  let targetAccountId: string | undefined;
+  if (body.targetAccountId !== undefined && body.targetAccountId !== null) {
+    if (typeof body.targetAccountId !== 'string' || !body.targetAccountId.trim()) {
+      return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+    }
+    targetAccountId = body.targetAccountId.trim();
+  }
+
+  let excludeAccountIds: string[] | undefined;
+  if (body.excludeAccountIds !== undefined && body.excludeAccountIds !== null) {
+    if (!Array.isArray(body.excludeAccountIds)) {
+      return c.json(
+        { error: 'excludeAccountIds must be an array of non-empty strings', code: 'VALIDATION_ERROR' },
+        400
+      );
+    }
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of body.excludeAccountIds) {
+      if (typeof rawId !== 'string' || !rawId.trim()) {
+        return c.json(
+          { error: 'Each excludeAccountId must be a non-empty string', code: 'VALIDATION_ERROR' },
+          400
+        );
+      }
+      const trimmed = rawId.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        deduped.push(trimmed);
+      }
+    }
+    if (deduped.length > 0) {
+      excludeAccountIds = deduped;
+    }
+  }
+
+  if (targetAccountId && excludeAccountIds?.includes(targetAccountId)) {
+    return c.json(
+      {
+        error: `targetAccountId '${targetAccountId}' cannot be included in excludeAccountIds`,
+        code: 'VALIDATION_ERROR',
+      },
+      400
+    );
+  }
+
+  return {
+    removeAfter: removeAfterEvacuate,
+    removeAfterEvacuate,
+    keepEnabled,
+    ...(targetAccountId ? { targetAccountId } : {}),
+    ...(excludeAccountIds ? { excludeAccountIds } : {}),
+    ...(includeWait ? { wait: body.wait === true } : {}),
+  };
+}
+
+function parseExcludeAccountIdsQuery(rawValues: string[] | undefined): string[] | undefined {
+  if (!rawValues || rawValues.length === 0) {
+    return undefined;
+  }
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const rawValue of rawValues) {
+    for (const segment of rawValue.split(',')) {
+      const trimmed = segment.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      deduped.push(trimmed);
+    }
+  }
+  return deduped.length > 0 ? deduped : undefined;
+}
+
+const validateEvacuatePlan = validator(
+  'json',
+  (value, c): EvacuatePlanBody | Response => parseEvacuationBody(value, c, false)
+);
+
+const validateEvacuateExecute = validator(
+  'json',
+  (value, c): EvacuateExecuteBody | Response => parseEvacuationBody(value, c, true)
+);
+
 export interface AccountsRouterOptions {
   serveStatic?: boolean;
   onAuthCompleted?: (payload: AuthCompletedEvent) => void;
@@ -299,75 +406,36 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       }
     }
   )
-  .post('/api/accounts/:id/evacuate/plan', async (c) => {
+  .post('/api/accounts/:id/evacuate/plan', validateEvacuatePlan, async (c) => {
     const accountId = c.req.param('id');
-    let removeAfterEvacuate = false;
-    let targetAccountId: string | undefined;
-    let keepEnabled = false;
-
-    try {
-      const rawBody = await c.req.text();
-      if (rawBody.trim()) {
-        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-        removeAfterEvacuate = parsed.removeAfter === true || parsed.removeAfterEvacuate === true;
-        keepEnabled = parsed.keepEnabled === true;
-        if (parsed.targetAccountId !== undefined && parsed.targetAccountId !== null) {
-          if (typeof parsed.targetAccountId !== 'string' || !parsed.targetAccountId.trim()) {
-            return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
-          }
-          targetAccountId = parsed.targetAccountId.trim();
-        }
-      }
-    } catch {
-      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
-    }
+    const { removeAfterEvacuate = false, targetAccountId, keepEnabled = false, excludeAccountIds } =
+      c.req.valid('json');
 
     try {
       const plan = await planAccountEvacuation(accountId, {
         removeAfterEvacuate,
         targetAccountId,
         keepEnabled,
+        excludeAccountIds,
       });
       return c.json(plan, 200);
     } catch (err) {
       return mapDomainErrorToResponse(c, err);
     }
   })
-  .post('/api/accounts/:id/evacuate', async (c) => {
+  .post('/api/accounts/:id/evacuate', validateEvacuateExecute, async (c) => {
     const accountId = c.req.param('id');
-    let wait = false;
-    let removeAfterEvacuate = false;
-    let targetAccountId: string | undefined;
-    let keepEnabled = false;
-
-    try {
-      const rawBody = await c.req.text();
-      if (rawBody.trim()) {
-        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
-        wait = parsed.wait === true;
-        removeAfterEvacuate = parsed.removeAfter === true || parsed.removeAfterEvacuate === true;
-        keepEnabled = parsed.keepEnabled === true;
-        if (parsed.targetAccountId !== undefined && parsed.targetAccountId !== null) {
-          if (typeof parsed.targetAccountId !== 'string' || !parsed.targetAccountId.trim()) {
-            return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
-          }
-          targetAccountId = parsed.targetAccountId.trim();
-        }
-      }
-    } catch {
-      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    if (c.req.query('wait') === 'true' || c.req.query('wait') === '1') {
-      wait = true;
-    }
+    const body = c.req.valid('json');
+    const wait =
+      body.wait === true || c.req.query('wait') === 'true' || c.req.query('wait') === '1';
 
     try {
       const result = await startAccountEvacuation(accountId, {
-        removeAfterEvacuate,
+        removeAfterEvacuate: body.removeAfterEvacuate === true,
         wait,
-        targetAccountId,
-        keepEnabled,
+        targetAccountId: body.targetAccountId,
+        keepEnabled: body.keepEnabled === true,
+        excludeAccountIds: body.excludeAccountIds,
       });
       return c.json(result, result.queued ? 202 : 200);
     } catch (err) {
@@ -383,11 +451,13 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
   .delete('/api/accounts/:id', async (c) => {
     const accountId = c.req.param('id');
     const wait = c.req.query('wait') === 'true' || c.req.query('wait') === '1';
+    const excludeAccountIds = parseExcludeAccountIdsQuery(c.req.queries('excludeAccountIds'));
 
     try {
       const result = await startAccountEvacuation(accountId, {
         removeAfterEvacuate: true,
         wait,
+        ...(excludeAccountIds ? { excludeAccountIds } : {}),
       });
 
       if (result.queued) {
