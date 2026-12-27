@@ -1,11 +1,18 @@
 # Google Drive OAuth setup
 
-Tsubasa accesses Google Drive through an OAuth credential JSON file from Google Cloud Console. This setup must be done manually for every Google account you want to add.
+Tsubasa connects to Google Drive through a Desktop app OAuth JSON file created in Google Cloud Console. You can reuse one OAuth JSON file for all of your accounts, or create a separate Cloud project and JSON file per account.
+
+**One OAuth JSON file for all accounts** works for most personal pools. You configure Google Cloud Console once and keep one JSON file to reuse for every account or on a new machine.
+
+- **100-account lifetime cap.** Being unverified limits the project to 100 distinct Google accounts total, and revoking an account does not free a slot.
+- **Shared project dependency and quota.** Linked accounts share the project's Drive API request quota, and deleting the Cloud project or losing its owning account stops token refresh for all of them until you re-authorize with a new project. Limits like the 750 GB daily upload cap are still tracked individually per account.
+
+**Separate OAuth JSON file per account** keeps every account isolated. Each account gets its own Cloud project request quota with no shared 100-account cap, and losing one account or project never affects the rest. The tradeoff is repeating the Cloud Console setup for each account (which is very tedious).
 
 ## 1. Enable the Google Drive API
 
 1. Open the [Google Drive API page](https://console.cloud.google.com/marketplace/product/google/drive.googleapis.com) in Google Cloud Console.
-2. Switch to the Google account you want to add to Tsubasa. If prompted with the welcome modal, select your country, check **Terms of Service**, and click **Agree and continue**.
+2. Switch to the Google account that will own this Cloud project. If you are reusing one OAuth JSON file, use one account such as your main account. If you want separate projects per account, switch to the account you want to add. If prompted with the welcome modal, select your country, check **Terms of Service**, and click **Agree and continue**.
 
    <p align="center">
      <img src="screenshots/1a.png" alt="Google Cloud Terms of Service dialog" />
@@ -109,7 +116,7 @@ Tsubasa is strictly self-hosted, collects no user data, and keeps all credential
 
 ## 5. Sign in and authorize your account
 
-1. Click **Add account** or drag and drop the downloaded JSON file onto the Tsubasa sidebar. Under **Connected accounts**, click **Copy** next to **AUTHORIZE LINK** and open it in a new tab in the browser signed into the Google account you created the credential for.
+1. Click **Add account** or drag and drop the downloaded JSON file onto the Tsubasa sidebar. Under **Connected accounts**, click **Copy** next to **AUTHORIZE LINK** and open it in a new tab in the browser signed into the Google account you want to link. Google prompts you to choose an account, and it does not have to match the account that owns the Cloud project.
 
    You can also place the JSON file directly in `.oauths/`, or run `npm run tsubasa -- auth add <credentials.json>` to print the URL and open the sign-in page in your default browser automatically.
 
@@ -135,7 +142,7 @@ Tsubasa is strictly self-hosted, collects no user data, and keeps all credential
      <img src="screenshots/5d.png" alt="Google Drive scope permission screen" />
    </p>
 
-5. Once **Account linked** appears, close the browser tab and return to Tsubasa.
+5. Once **Account linked** appears, close the browser tab and return to Tsubasa. Tsubasa saves `<email>.json` and `<email>.tokens.json` in `.oauths/`. To add another account with the same OAuth JSON file, import your downloaded JSON file again and sign into the next Google account.
 
    <p align="center">
      <img src="screenshots/5e.png" alt="Account linked confirmation screen" />

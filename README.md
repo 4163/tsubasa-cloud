@@ -27,12 +27,12 @@
 1. **Install or run Tsubasa.**
    - **Windows desktop app:** Download the [latest release](https://github.com/4163/tsubasa-cloud/releases/latest), then install the app, or choose the portable `.zip` and launch the `.exe`.
    - **From source:** Run or build Tsubasa locally using [Node.js](https://nodejs.org/) and `npm`. See [Development](#development) for details.
-2. **Set up Google Drive OAuth.** Generate OAuth credentials in Google Cloud Console using the Google Drive API. See [docs/oauth-setup/](docs/oauth-setup/) for the full walkthrough with screenshots.
-3. **Add Google accounts.** Click **Add account** or drag and drop the generated OAuth JSON file onto the sidebar, place it in `.oauths/`, or run:
+2. **Set up Google Drive OAuth.** Create a Desktop app OAuth JSON file in Google Cloud Console with the Google Drive API enabled. You can reuse one OAuth JSON file across accounts or create a separate Cloud project per account. See [docs/oauth-setup/](docs/oauth-setup/) for the tradeoffs and full walkthrough with screenshots.
+3. **Add Google accounts.** Click **Add account** or drag and drop the OAuth JSON file onto the sidebar, place it in `.oauths/`, or run:
    ```bash
    npm run tsubasa -- auth add <credentials.json>
    ```
-   Complete [browser sign-in](docs/oauth-setup/README.md#5-sign-in-and-authorize-your-account) to write `<email>.tokens.json` to `.oauths/` and hydrate the account.
+   Complete [browser sign-in](docs/oauth-setup/README.md#5-sign-in-and-authorize-your-account) to write `<email>.json` and `<email>.tokens.json` to `.oauths/` and hydrate the account. If you reuse one JSON file across accounts, finish sign-in for each account before importing it again.
 
 ## CLI and extensions
 
