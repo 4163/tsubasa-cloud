@@ -54,6 +54,7 @@ function markRemainingMoveItemsFailed(
 }
 
 export interface UseSyncAndRebalanceOptions {
+  evacuationAccountIds: ReadonlySet<string>;
   activePoolId: number;
   activePoolIdRef: React.MutableRefObject<number>;
   isSharePoolActive: boolean;
@@ -81,6 +82,7 @@ export interface UseSyncAndRebalanceOptions {
 }
 
 export function useSyncAndRebalance({
+  evacuationAccountIds,
   activePoolId,
   activePoolIdRef,
   isSharePoolActive,
@@ -129,7 +131,7 @@ export function useSyncAndRebalance({
     const folderMap = new Map<string, AccountMoveJob>();
     const runningFiles = new Set<string>();
     const runningFolders = new Set<string>();
-    const busyAccounts = new Set<string>();
+    const busyAccounts = new Set(evacuationAccountIds);
 
     for (const job of accountMoveJobs) {
       if (job.status === 'running') {
@@ -173,7 +175,7 @@ export function useSyncAndRebalance({
       transferringFolderIds: stableFolders,
       busyTransferAccountIds: stableBusyAccounts,
     };
-  }, [accountMoveJobs]);
+  }, [accountMoveJobs, evacuationAccountIds]);
 
   const transferringFileIdsRef = useRef(transferringFileIds);
   transferringFileIdsRef.current = transferringFileIds;

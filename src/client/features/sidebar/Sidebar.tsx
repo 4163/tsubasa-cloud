@@ -5,6 +5,14 @@ import { IconFolder, IconTrash, IconPlus, IconAlertTriangle, IconClose } from '.
 import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import { SidebarAccountCard } from './SidebarAccountCard.js';
 import { SidebarPoolSection } from './SidebarPoolSection.js';
+import { SidebarAccountSearch } from './SidebarAccountSearch.js';
+import { BulkAccountBar } from './BulkAccountBar.js';
+import { useAccountSelection } from './useAccountSelection.js';
+import type {
+  AccountEvacuationBadge,
+  BulkAccountActionOutcome,
+  SidebarBulkActionCallbacks,
+} from './bulkAccountTypes.js';
 import { useDialogLifecycle } from '../../hooks/useDialogLifecycle.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import { sortPools } from '../../utils/format.js';
@@ -18,6 +26,12 @@ import type {
   PoolSummary,
   AccountItem,
 } from '../../types.js';
+
+export type {
+  AccountEvacuationBadge,
+  BulkAccountActionOutcome,
+  SidebarBulkActionCallbacks,
+};
 
 export interface SidebarProps {
   accounts: AccountItem[];
@@ -60,6 +74,7 @@ export interface SidebarProps {
   onAuthorizeDemoAccount?: (accountId: string) => void;
   sidebarError?: string | null;
   onDismissSidebarError?: () => void;
+  bulkActions?: SidebarBulkActionCallbacks;
 }
 
 const styles = stylex.create({
@@ -291,16 +306,79 @@ const styles = stylex.create({
     width: '18px',
     height: '18px',
   },
+  sectionHeadingRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space2,
+    paddingTop: spacing.space4,
+    paddingBottom: spacing.space4,
+    paddingLeft: spacing.space4,
+    paddingRight: spacing.space4,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.borderSubtle,
+    backgroundColor: colors.surface,
+    flexShrink: 0,
+    minWidth: 0,
+  },
   sectionHeading: {
     fontSize: typography.fontSizeBadge,
     fontWeight: typography.fontWeightSection,
     color: colors.dimText,
     textTransform: 'uppercase',
     letterSpacing: '0.06em',
-    paddingLeft: spacing.space4,
-    paddingRight: spacing.space4,
-    marginTop: spacing.space4,
-    marginBottom: spacing.space2,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    minWidth: 0,
+  },
+  selectToggleBtn: {
+    backgroundColor: 'transparent',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    borderRadius: radius.compact,
+    paddingTop: '1px',
+    paddingBottom: '1px',
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBadge,
+    fontWeight: typography.fontWeightBadge,
+    lineHeight: typography.lineHeightBadge,
+    color: colors.secondaryText,
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+    outline: 'none',
+    transition: motion.transitionFast,
+    ':hover': {
+      backgroundColor: colors.rowHover,
+      borderColor: colors.brandAccent,
+      color: colors.primaryText,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '1px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
+    },
+  },
+  selectToggleBtnActive: {
+    backgroundColor: colors.brandAccentSurface,
+    borderColor: colors.brandAccent,
+    color: colors.brandAccent,
+    ':hover': {
+      backgroundColor: colors.brandAccentSurface,
+      borderColor: colors.brandAccentHover,
+      color: colors.brandAccentHover,
+    },
   },
   addAccountWrapper: {
     paddingLeft: spacing.space4,
@@ -493,7 +571,8 @@ const styles = stylex.create({
   accountsScrollArea: {
     flex: 1,
     overflowY: 'auto',
-    scrollPaddingTop: spacing.space2,
+    paddingTop: spacing.space4,
+    scrollPaddingTop: spacing.space4,
     scrollPaddingBottom: spacing.space2,
     minHeight: 0,
     display: 'flex',
@@ -628,12 +707,118 @@ export function Sidebar({
   onAuthorizeDemoAccount,
   sidebarError,
   onDismissSidebarError,
+  bulkActions,
 }: SidebarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const accountsScrollRef = useRef<HTMLDivElement>(null);
+  const selectToggleRef = useRef<HTMLButtonElement>(null);
   const [dragOverNav, setDragOverNav] = useState<'files' | 'trash' | null>(null);
   const [isDragOverOAuth, setIsDragOverOAuth] = useState(false);
+  const [accountSearchQuery, setAccountSearchQuery] = useState('');
   const isMobileViewport = useMediaQuery('(max-width: 768px)');
+
+  useEffect(() => {
+    setAccountSearchQuery('');
+  }, [activePoolId]);
+
+  useEffect(() => {
+    if (accounts.length === 0) {
+      setAccountSearchQuery('');
+    }
+  }, [accounts.length]);
+
+  useEffect(() => {
+    if (accountsScrollRef.current) {
+      accountsScrollRef.current.scrollTop = 0;
+    }
+  }, [accountSearchQuery]);
+
+  const indexedAccounts = useMemo(
+    () => accounts.map((account, originalIndex) => ({ account, originalIndex })),
+    [accounts]
+  );
+
+  const normalizedSearchQuery = accountSearchQuery.trim().toLowerCase();
+  const filteredIndexedAccounts = useMemo(() => {
+    if (!normalizedSearchQuery) return indexedAccounts;
+    return indexedAccounts.filter(({ account }) => {
+      const displayName = account.displayName?.toLowerCase() ?? '';
+      const email = account.email?.toLowerCase() ?? '';
+      if (displayName.includes(normalizedSearchQuery) || email.includes(normalizedSearchQuery)) {
+        return true;
+      }
+      const isFallbackId =
+        !account.displayName ||
+        account.displayName === account.id ||
+        !account.email ||
+        account.email === account.id;
+      return isFallbackId && account.id.toLowerCase().includes(normalizedSearchQuery);
+    });
+  }, [indexedAccounts, normalizedSearchQuery]);
+
+  const visibleAccountIds = useMemo(
+    () => filteredIndexedAccounts.map(({ account }) => account.id),
+    [filteredIndexedAccounts]
+  );
+
+  const {
+    isSelectionMode,
+    selectedIds: selectedAccountIds,
+    selectedAccounts,
+    hiddenSelectedIds,
+    allVisibleSelected,
+    exitSelectionMode,
+    toggleSelectionMode,
+    toggleAccount,
+    selectVisible,
+    handleBulkSettled,
+  } = useAccountSelection({
+    accounts,
+    activePoolId,
+    visibleAccountIds,
+  });
+
+  const handlePreserveSidebarFocus = useCallback(() => {
+    selectToggleRef.current?.focus();
+  }, []);
+
+  const handleExitSelectionMode = useCallback(() => {
+    exitSelectionMode();
+    selectToggleRef.current?.focus();
+  }, [exitSelectionMode]);
+
+  const handleClearAccountSearch = useCallback(() => {
+    setAccountSearchQuery('');
+  }, []);
+
+  const handleSidebarKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>) => {
+      if (e.nativeEvent.isComposing || e.key !== 'Escape') return;
+      if (accountSearchQuery.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        setAccountSearchQuery('');
+        return;
+      }
+      if (isSelectionMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleExitSelectionMode();
+      }
+    },
+    [accountSearchQuery, isSelectionMode, handleExitSelectionMode]
+  );
+
+  const handleSearchEscapeKey = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (isSelectionMode) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleExitSelectionMode();
+      }
+    },
+    [isSelectionMode, handleExitSelectionMode]
+  );
 
   useScrollableKeyboardNav({
     scrollRef: accountsScrollRef,
@@ -869,10 +1054,27 @@ export function Sidebar({
           </button>
         </nav>
 
-        <div ref={accountsScrollRef} tabIndex={-1} {...stylex.props(styles.accountsScrollArea)}>
+        <div {...stylex.props(styles.sectionHeadingRow)}>
           <div {...stylex.props(styles.sectionHeading)}>
             Connected accounts ({authorizedCount})
           </div>
+          {bulkActions && accounts.length > 0 && (
+            <button
+              ref={selectToggleRef}
+              type="button"
+              aria-pressed={isSelectionMode}
+              onClick={toggleSelectionMode}
+              {...stylex.props(
+                styles.selectToggleBtn,
+                isSelectionMode && styles.selectToggleBtnActive
+              )}
+            >
+              {isSelectionMode ? 'Done' : 'Select'}
+            </button>
+          )}
+        </div>
+
+        <div ref={accountsScrollRef} tabIndex={-1} {...stylex.props(styles.accountsScrollArea)}>
 
         {onImportOAuth && (
           <div {...stylex.props(styles.addAccountWrapper)}>
@@ -946,36 +1148,77 @@ export function Sidebar({
           </div>
         )}
 
+        {accounts.length > 0 && filteredIndexedAccounts.length === 0 && (
+          <div {...stylex.props(styles.emptyNotice)}>
+            No matching accounts
+          </div>
+        )}
+
         <div {...stylex.props(styles.accountsList)}>
-          {accounts.map((acc, index) => (
-            <SidebarAccountCard
-              key={acc.id}
-              account={acc}
-              index={index}
-              isFiltered={Boolean(filteredAccountIds?.has(acc.id))}
-              canMovePool={Boolean(pools && pools.length > 1)}
-              isSharePool={Boolean(activePool?.isSharePool)}
-              authUrl={authUrls?.[acc.id]}
-              hasAuthUrlError={authUrlErrors?.[acc.id]}
-              isAuthUrlCopied={copiedAuthUrlId === acc.id}
-              onCopyAuthUrl={onCopyAuthUrl}
-              isAuthorizing={authorizingAccountId === acc.id}
-              onAuthorizeDemoAccount={onAuthorizeDemoAccount}
-              onToggleAccountFilter={onToggleAccountFilter}
-              onRefreshStorage={onRefreshStorage}
-              onSyncAccount={onSyncAccount}
-              isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
-              isSyncDisabled={Boolean(isSyncingAll)}
-              isTransferBusy={Boolean(busyTransferAccountIds?.has(acc.id))}
-              onOpenExternalChanges={onOpenExternalChanges}
-              onOpenMovePool={onOpenMovePool}
-              onEnableAccount={onEnableAccount}
-              onDisableAccount={onDisableAccount}
-              onRemoveAccount={onRemoveAccount}
-            />
-          ))}
+          {filteredIndexedAccounts.map(({ account: acc, originalIndex }) => {
+            const evacuationBadge = bulkActions?.evacuationBadgesByAccountId?.get(acc.id);
+            return (
+              <SidebarAccountCard
+                key={acc.id}
+                account={acc}
+                index={originalIndex}
+                isFiltered={Boolean(filteredAccountIds?.has(acc.id))}
+                canMovePool={Boolean(pools && pools.length > 1)}
+                isSharePool={Boolean(activePool?.isSharePool)}
+                isSelectionMode={isSelectionMode && Boolean(bulkActions)}
+                isSelected={selectedAccountIds.has(acc.id)}
+                onToggleSelect={toggleAccount}
+                evacuationBadge={evacuationBadge}
+                onResumeEvacuationJob={bulkActions?.onResumeEvacuationJob}
+                isResumingEvacuation={Boolean(
+                  evacuationBadge && bulkActions?.resumingJobIds?.has(evacuationBadge.jobId)
+                )}
+                authUrl={authUrls?.[acc.id]}
+                hasAuthUrlError={authUrlErrors?.[acc.id]}
+                isAuthUrlCopied={copiedAuthUrlId === acc.id}
+                onCopyAuthUrl={onCopyAuthUrl}
+                isAuthorizing={authorizingAccountId === acc.id}
+                onAuthorizeDemoAccount={onAuthorizeDemoAccount}
+                onToggleAccountFilter={onToggleAccountFilter}
+                onRefreshStorage={onRefreshStorage}
+                onSyncAccount={onSyncAccount}
+                isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
+                isSyncDisabled={Boolean(isSyncingAll)}
+                isTransferBusy={Boolean(busyTransferAccountIds?.has(acc.id))}
+                onOpenExternalChanges={onOpenExternalChanges}
+                onOpenMovePool={onOpenMovePool}
+                onEnableAccount={onEnableAccount}
+                onDisableAccount={onDisableAccount}
+                onRemoveAccount={onRemoveAccount}
+              />
+            );
+          })}
         </div>
         </div>
+
+        {isSelectionMode && bulkActions && (
+          <BulkAccountBar
+            selectedAccounts={selectedAccounts}
+            hiddenSelectedIds={hiddenSelectedIds}
+            visibleCount={filteredIndexedAccounts.length}
+            allVisibleSelected={allVisibleSelected}
+            canMovePool={Boolean(pools && pools.length > 1)}
+            busyTransferAccountIds={busyTransferAccountIds}
+            bulkActions={bulkActions}
+            onSelectVisible={selectVisible}
+            onSettled={handleBulkSettled}
+            onPreserveFocus={handlePreserveSidebarFocus}
+          />
+        )}
+
+        {accounts.length > 0 && (
+          <SidebarAccountSearch
+            value={accountSearchQuery}
+            onChange={setAccountSearchQuery}
+            onClear={handleClearAccountSearch}
+            onEscapeKey={handleSearchEscapeKey}
+          />
+        )}
 
         <div {...stylex.props(styles.footer)}>
           <div {...stylex.props(styles.footerTitle)}>Pooled storage</div>
@@ -1017,6 +1260,7 @@ export function Sidebar({
         {...stylex.props(styles.mobileDialog)}
       >
         <aside
+          onKeyDown={handleSidebarKeyDown}
           onDragOver={handleSidebarDragOver}
           onDragLeave={handleSidebarDragLeave}
           onDrop={handleSidebarDrop}
@@ -1034,6 +1278,7 @@ export function Sidebar({
 
   return (
     <aside
+      onKeyDown={handleSidebarKeyDown}
       onDragOver={handleSidebarDragOver}
       onDragLeave={handleSidebarDragLeave}
       onDrop={handleSidebarDrop}
