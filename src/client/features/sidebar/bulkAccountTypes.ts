@@ -14,6 +14,8 @@ export interface AccountEvacuationBadge {
 }
 
 export interface SidebarBulkActionCallbacks {
+  operationAnnouncement?: { sequence: number; text: string } | null;
+  acknowledgeOperationAnnouncement?: (sequence: number) => void;
   onBulkMovePool?: (
     accounts: AccountItem[],
     hiddenSelectedIds: ReadonlySet<string>,

@@ -16,45 +16,44 @@ export function useAccountSelection({
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const anchorIdRef = useRef<string | null>(null);
+  const selectionRevisionRef = useRef(0);
+  const [selectionRevision, setSelectionRevision] = useState(0);
 
-  useEffect(() => {
-    setIsSelectionMode(false);
-    setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
-    anchorIdRef.current = null;
-  }, [activePoolId]);
-
-  useEffect(() => {
-    const validIds = new Set(accounts.map((a) => a.id));
-    if (anchorIdRef.current && !validIds.has(anchorIdRef.current)) {
-      anchorIdRef.current = null;
-    }
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (validIds.has(id)) {
-          next.add(id);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    if (accounts.length === 0) {
-      setIsSelectionMode(false);
-    }
-  }, [accounts]);
-
-  const enterSelectionMode = useCallback(() => {
-    setIsSelectionMode(true);
+  const advanceSelection = useCallback(() => {
+    selectionRevisionRef.current += 1;
+    setSelectionRevision(selectionRevisionRef.current);
   }, []);
 
   const exitSelectionMode = useCallback(() => {
+    advanceSelection();
     setIsSelectionMode(false);
     setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
     anchorIdRef.current = null;
-  }, []);
+  }, [advanceSelection]);
+
+  useEffect(() => {
+    exitSelectionMode();
+  }, [activePoolId, exitSelectionMode]);
+
+  const validIds = useMemo(() => new Set(accounts.map((a) => a.id)), [accounts]);
+  useEffect(() => {
+    if (!isSelectionMode) return;
+    if (anchorIdRef.current && !validIds.has(anchorIdRef.current)) {
+      anchorIdRef.current = null;
+    }
+    const remaining = new Set([...selectedIds].filter((id) => validIds.has(id)));
+    if (!validIds.size || (selectedIds.size && !remaining.size)) {
+      exitSelectionMode();
+    } else if (remaining.size !== selectedIds.size) {
+      advanceSelection();
+      setSelectedIds(remaining);
+    }
+  }, [validIds, selectedIds, isSelectionMode, advanceSelection, exitSelectionMode]);
+
+  const enterSelectionMode = useCallback(() => {
+    advanceSelection();
+    setIsSelectionMode(true);
+  }, [advanceSelection]);
 
   const toggleSelectionMode = useCallback(() => {
     if (isSelectionMode) {
@@ -66,6 +65,7 @@ export function useAccountSelection({
 
   const toggleAccount = useCallback(
     (accountId: string, shiftKey = false) => {
+      advanceSelection();
       if (shiftKey && anchorIdRef.current) {
         const anchorIdx = visibleAccountIds.indexOf(anchorIdRef.current);
         const targetIdx = visibleAccountIds.indexOf(accountId);
@@ -96,7 +96,7 @@ export function useAccountSelection({
         return next;
       });
     },
-    [visibleAccountIds]
+    [advanceSelection, visibleAccountIds]
   );
 
   const allVisibleSelected = useMemo(() => {
@@ -106,6 +106,7 @@ export function useAccountSelection({
 
   const selectVisible = useCallback(() => {
     if (visibleAccountIds.length === 0) return;
+    advanceSelection();
     setSelectedIds((prev) => {
       const everySelected = visibleAccountIds.every((id) => prev.has(id));
       const next = new Set(prev);
@@ -120,39 +121,17 @@ export function useAccountSelection({
       }
       return next;
     });
-  }, [visibleAccountIds]);
-
-  const clearSelection = useCallback(() => {
-    anchorIdRef.current = null;
-    setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
-  }, []);
+  }, [advanceSelection, visibleAccountIds]);
 
   const handleBulkSettled = useCallback((outcome: BulkAccountActionOutcome) => {
-    if (outcome.keepSelection) {
-      return;
-    }
-
-    if (outcome.failedIds.length > 0) {
-      setSelectedIds(new Set(outcome.failedIds));
-      anchorIdRef.current = null;
-      return;
-    }
-
-    const succeededSet = new Set(outcome.succeededIds);
-    setSelectedIds((prev) => {
-      const next = new Set<string>();
-      for (const id of prev) {
-        if (!succeededSet.has(id)) {
-          next.add(id);
-        }
-      }
-      if (next.size === 0) {
-        setIsSelectionMode(false);
-        anchorIdRef.current = null;
-      }
-      return next;
-    });
-  }, []);
+    if (outcome.keepSelection || !isSelectionMode || selectionRevision !== selectionRevisionRef.current) return;
+    const next = new Set(outcome.failedIds.length ? outcome.failedIds : selectedIds);
+    for (const id of outcome.succeededIds) next.delete(id);
+    if (!next.size) return exitSelectionMode();
+    advanceSelection();
+    setSelectedIds(next);
+    anchorIdRef.current = null;
+  }, [advanceSelection, exitSelectionMode, isSelectionMode, selectedIds, selectionRevision]);
 
   const selectedAccounts = useMemo(() => {
     if (selectedIds.size === 0) return [];
@@ -182,7 +161,6 @@ export function useAccountSelection({
     toggleSelectionMode,
     toggleAccount,
     selectVisible,
-    clearSelection,
     handleBulkSettled,
   };
 }

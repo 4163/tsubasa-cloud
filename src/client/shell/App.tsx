@@ -624,7 +624,7 @@ export function App() {
     }
   }, [activePoolIdRef, currentPathRef, invalidateAccountPool, loadClusterData, loadFiles, loadTrashFiles, setFilteredAccountIds]);
 
-  const jobs = useAccountOperationJobs(refreshAccountData);
+  const jobs = useAccountOperationJobs(refreshAccountData, storage?.accounts);
 
   const {
     isSyncing,

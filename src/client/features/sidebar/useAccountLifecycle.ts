@@ -16,6 +16,17 @@ export async function requestAccountEnabled(id: string, enabled: boolean) {
   }
 }
 
+export function parseAccountRemovalResult(result: {
+  queued: boolean;
+  jobId?: string | null;
+  removed: boolean;
+  lastError?: string | null;
+}) {
+  if (result.queued === true && typeof result.jobId === 'string' && result.jobId.trim()) return result.jobId;
+  if (result.queued === false && result.removed === true) return null;
+  throw new Error(result.lastError || 'Account removal was not confirmed');
+}
+
 export async function requestAccountRemoval(id: string, excludeAccountIds?: string[]) {
   const res = excludeAccountIds
     ? await client.api.accounts[':id'].evacuate.$post({
@@ -23,12 +34,7 @@ export async function requestAccountRemoval(id: string, excludeAccountIds?: stri
       })
     : await client.api.accounts[':id'].$delete({ param: { id } });
   if (!res.ok) throw new Error(await readResponseError(res, 'Failed to remove drive'));
-  const result = await res.json();
-  if (result.queued && result.jobId) return result.jobId;
-  if (result.queued || !result.removed) {
-    throw new Error(('lastError' in result && result.lastError) || 'Account removal was not confirmed');
-  }
-  return null;
+  return parseAccountRemovalResult(await res.json());
 }
 
 export interface DriveActionModalState {
@@ -78,6 +84,12 @@ export function useAccountLifecycle({
     errorMessage: null,
   });
   const executingDriveActionRef = useRef(false);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const [authUrls, setAuthUrls] = useState<Record<string, string>>({});
   const authUrlsRef = useRef(authUrls);
@@ -383,7 +395,7 @@ export function useAccountLifecycle({
 
   const handleConfirmDriveAction = useCallback(async () => {
     const { account } = driveActionModal;
-    if (!account || executingDriveActionRef.current) return;
+    if (!mountedRef.current || !account || executingDriveActionRef.current) return;
     executingDriveActionRef.current = true;
     const poolId = activePoolIdRef.current;
 
@@ -391,19 +403,25 @@ export function useAccountLifecycle({
 
     try {
       const jobId = await requestAccountRemoval(account.id);
+      if (!mountedRef.current) return;
       setDriveActionModal((prev) => ({ ...prev, isOpen: false, isLoading: false }));
       if (jobId) {
         void trackEvacuation(account.id, jobId).then((job) => {
-          if (activePoolIdRef.current === poolId && job.status !== 'completed') {
+          if (mountedRef.current && activePoolIdRef.current === poolId && job.status !== 'completed') {
             setSidebarError(job.pauseReason || job.lastError || `Evacuation ${job.status}`);
           }
         }).catch((error) => {
-          if (activePoolIdRef.current === poolId) setSidebarError(extractErrorMessage(error, 'Could not check removal'));
-        }).finally(() => refreshAccountData(poolId));
+          if (mountedRef.current && activePoolIdRef.current === poolId) {
+            setSidebarError(extractErrorMessage(error, 'Could not check removal'));
+          }
+        }).finally(() => {
+          if (mountedRef.current) return refreshAccountData(poolId);
+        });
         return;
       }
       await refreshAccountData(poolId);
     } catch (err) {
+      if (!mountedRef.current) return;
       if (activePoolIdRef.current === poolId) {
         setDriveActionModal((prev) => ({
           ...prev,
