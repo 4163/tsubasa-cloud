@@ -1217,7 +1217,7 @@ export function GhostWorkspaceBackdrop({
           </div>
         </div>
 
-        <div {...stylex.props(styles.accountSearchMock)}>Find...</div>
+        <div {...stylex.props(styles.accountSearchMock)}>Find accounts...</div>
 
         <div {...stylex.props(styles.sidebarQuotaFooter)}>
           <div {...stylex.props(styles.footerTitle)}>Pooled storage</div>

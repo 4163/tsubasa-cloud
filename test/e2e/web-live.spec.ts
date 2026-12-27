@@ -1241,7 +1241,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await expect(page.getByRole('button', { name: 'Done', exact: true })).toHaveCount(1);
       await expect(bar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(0);
       await bar.getByRole('button', { name: 'Select all', exact: true }).click();
-      await expect(find).toHaveAttribute('placeholder', 'Find...');
+      await expect(find).toHaveAttribute('placeholder', 'Find accounts...');
       await find.fill('alpha');
       await expect(page.getByRole('checkbox', { name: 'Select Bulk Alpha', exact: true })).toHaveAttribute('aria-checked', 'true');
       await expect(page.getByRole('checkbox', { name: 'Select Bulk Beta', exact: true })).toHaveCount(0);

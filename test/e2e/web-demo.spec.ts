@@ -1238,7 +1238,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
-  test('Sidebar Find... filters accounts without affecting file table or pool metrics, keeps avatar color, clears on Escape, and resets on pool switch', async ({
+  test('Sidebar Find accounts... filters accounts without affecting file table or pool metrics, keeps avatar color, clears on Escape, and resets on pool switch', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -1246,7 +1246,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       const sidebar = page.locator('aside');
       const findInput = sidebar.getByRole('textbox', { name: 'Find accounts' });
       await expect(findInput).toBeVisible();
-      await expect(findInput).toHaveAttribute('placeholder', 'Find...');
+      await expect(findInput).toHaveAttribute('placeholder', 'Find accounts...');
 
       const footerTitle = sidebar.getByText('Pooled storage', { exact: true });
       const searchBox = await findInput.boundingBox();

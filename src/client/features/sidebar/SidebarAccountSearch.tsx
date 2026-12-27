@@ -110,7 +110,7 @@ export function SidebarAccountSearch({
         ref={inputRef}
         type="text"
         value={value}
-        placeholder="Find..."
+        placeholder="Find accounts..."
         aria-label="Find accounts"
         autoComplete="off"
         spellCheck={false}
