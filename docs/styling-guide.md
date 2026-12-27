@@ -107,7 +107,13 @@ During external drags onto `UploadDrawer`:
 
 ### Ghost workspace backdrop (`src/client/shell/GhostWorkspaceBackdrop.tsx`)
 
-One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`src/client/shell/TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Its idle sidebar mirrors the `Select` toggle chip from `Sidebar.tsx` and the bottom `Find accounts...` bar from `SidebarAccountSearch.tsx`. Leave the backdrop alone during work-in-progress UI edits. Align its idle layout once changes to `shell/{App,Header,ActionPortal,ActionPortalBars}.tsx`, `features/sidebar/{Sidebar,SidebarPoolSection,SidebarAccountCard,SidebarAccountSearch,AccountTransferGauge}.tsx`, or `features/table/{FileTable,FileTableHeader,FolderRow,FileRow,rowStyles.ts}` are done, or before running `npm run sync:demo`. `scripts/sync-demo.mjs` tracks drift for those files except `SidebarAccountSearch.tsx`, so check the backdrop by hand when `SidebarAccountSearch.tsx` changes.
+One blurred, non-interactive workspace shell backs duplicate-tab blocking, pairing, connection errors, and loopback `/lan` controls via `LanAccessModal`. It also backs the demo loading or reset placeholder in `src/client/demo/backdrop.ts`, which standard builds strip.
+
+Its idle sidebar mirrors the `Select` toggle chip from `Sidebar.tsx` and the bottom `Find accounts...` bar from `SidebarAccountSearch.tsx`. Leave the backdrop alone during work-in-progress UI edits. Align its idle layout once changes to `shell/{App,Header,ActionPortal,ActionPortalBars}.tsx`, `features/sidebar/{Sidebar,SidebarPoolSection,SidebarAccountCard,SidebarAccountSearch,AccountTransferGauge}.tsx`, `features/table/{FileTable,FileTableHeader,FolderRow,FileRow}.tsx`, or `features/table/rowStyles.ts` are done, or before running `npm run sync:demo`. `scripts/sync-demo.mjs` tracks drift for those files except `SidebarAccountSearch.tsx`, so check the backdrop by hand when `SidebarAccountSearch.tsx` changes.
+
+### Electron tray popup (`src/electron/trayMenu.ts`, `src/electron/trayMenuTemplate.ts`)
+
+The `224x99` tray popup includes a `Mobile browser access` menu item that opens or focuses the secondary LAN window. While LAN is on, the item shows a right-aligned `Active` indicator and `src/electron/main.ts` sets the tray tooltip to `Tsubasa~ Cloud · Mobile browser access on`.
 
 ### Buttons and account meters
 

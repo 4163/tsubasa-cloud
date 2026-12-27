@@ -3,6 +3,7 @@
 ## Sub-features
 
 - Browser multi-tab lease coordination (`src/client/hooks/useTabLock.ts`), `TabBlockedModal` (`src/client/shell/TabBlockedModal.tsx`), and non-interactive `GhostWorkspaceBackdrop` geometry parity (`src/client/shell/GhostWorkspaceBackdrop.tsx`).
+- Session-only LAN access, lease-free loopback `/lan` controls over `GhostWorkspaceBackdrop`, the Electron LAN window, and `npm run dev:lan` against a running server.
 - Electron `BaseWindow` + `WebContentsView` shell (`src/electron/main.ts`, `src/electron/serverHost.ts`), sandboxed preloads (`dist/electron/preload.cjs`, `dist/electron/trayPreload.cjs`), `window.tsubasaDesktop` IPC (`getUiVisible`, `onUiVisibilityChanged`, `getThemeChoice`, `setThemeChoice` writing `desktop-prefs.json`, `setTitle`, `isElevated`, `onAuthCompleted`), `electron` lease preemption (HTTP 409 on browser), and clean `before-quit` teardown.
 - Demo build theme switching and reset (`src/client/shell/Header.tsx`), plus static site `DemoWindow` sync, `tsubasa:demo-ready` cover unmount, `tsubasa:site-theme-sync`, and `/data-policy` route (`site/src/components/DemoWindow.tsx`, `scripts/sync-demo.mjs`).
 
@@ -16,6 +17,8 @@
    - Multi-tab modal headings: `"Tsubasa~ Cloud is already open"` and `"Account linked"` (`src/client/shell/TabBlockedModal.tsx`).
    - Theme controls in `Header`: `[role="group"][aria-label="Theme mode"]`, `button[aria-label="Auto mode"]`, `button[aria-label="Light mode"]`, `button[aria-label="Dark mode"]` (`src/client/shell/Header.tsx`).
    - Demo reset trigger: `button[aria-label="Reset demo"]` (switches to `Resetting demo`, `src/client/shell/Header.tsx`).
+   - Electron tray LAN entry: `[role="menuitem"][data-action="open-lan"]`, with `aria-label` set to `Mobile browser access` or `Mobile browser access, active`. While LAN is on, the `224x99` `data:text/html` tray popup sets `[data-active="true"]` and displays right-aligned `Active` text.
+   - Loopback `/lan` dialog in `src/client/shell/LanAccessModal.tsx`: `dialog[open]` named `Mobile browser access`, status headings `Mobile browser access is on` and `Mobile browser access is off`, action buttons `Turn on`, `Turn off`, `Retry`, `Generate code`, `New code`, `Revoke devices`, Electron-only `Close` and `Close dialog`, plus copy buttons `button[aria-label="Copy pairing code"]`, `button[aria-label^="Copy pairing link "]` for multi-NIC hosts, and `button[aria-label^="Copy network address "]`.
    - Site demo iframe and cover: `iframe[title="Tsubasa~ Cloud interactive demo"]` and `[data-demo-cover]` (`site/src/components/DemoWindow.tsx`).
 
 ## Driving it with Playwright and CDP
@@ -27,22 +30,34 @@
 2. Electron desktop IPC and teardown (isolated via CDP):
    - Pick an unused loopback CDP port and launch `npx electron dist/electron/main.js --remote-debugging-port=<cdpPort>` with stripped `TSUBASA_*`/`PORT`/`ELECTRON_RUN_AS_NODE`/`NODE_OPTIONS` and `env` from `run.json` (`TSUBASA_HOME`, `TSUBASA_ELECTRON_USER_DATA`, `TSUBASA_NO_ERROR_DIALOG=1`, `TSUBASA_DRIVE_ENDPOINT`).
    - Run `node scripts/verify-env.mjs doctor --run <runDir> --cdp-port <cdpPort>`.
-   - Connect Playwright (`chromium.connectOverCDP`) to inspect `BaseWindow`'s `WebContentsView`, confirm `window.tsubasaDesktop.isElectron === true`, toggle `Light mode` / `Dark mode` in `Header`, and assert `desktop-prefs.json` inside `TSUBASA_ELECTRON_USER_DATA` updates.
+   - Connect Playwright (`chromium.connectOverCDP`) to inspect `BaseWindow`'s `WebContentsView`, confirm `window.tsubasaDesktop.isElectron === true`, toggle `Light mode` / `Dark mode` in `Header`, and assert `data/desktop-prefs.json` inside `TSUBASA_HOME` updates.
    - Download a file and a ZIP in Electron. In `Transfer activity`, pause and resume a download, cancel while paused, retry, show in folder and dismiss. Clear two finished downloads and check that active downloads remain. Confirm `startDownload`, `pauseDownload`, `resumeDownload`, `cancelDownload`, `revealDownload` and `dismissDownload` use attempt IDs and `onDownloadUpdated` never exposes a local path. Cancel Save As and retry the ZIP with a fresh ticket. Browser downloads use the browser's own controls.
    - Confirm an active browser tab gets preempted with HTTP `409` when the visible Electron renderer claims `/api/instance/claim` with its main-process proof. A browser-supplied `ownerKind` cannot grant Electron priority.
-   - Enable `Mobile browser access` in the tray. Confirm the checkbox follows server state and pairing links use the separate LAN port. Close the main window to the tray and confirm its lease releases after uploads pause. Show the window again and confirm it reclaims ownership. An autostart-hidden window must leave mobile access available.
-   - Quit Electron cleanly and confirm zero orphaned Electron/server PIDs and zero leftover `data/tsubasa.writer.lock`.
-3. Site preview and demo sync (when `site/package.json` exists):
+   - Open `Mobile browser access` via `[data-action="open-lan"]` and confirm it opens or focuses the `/lan` renderer without changing LAN state. Select `Turn on` in that window, verify pairing links use the separate LAN port, and assert `[data-action="open-lan"][data-active="true"]` and `aria-label="Mobile browser access, active"` over CDP. Native `Tray` tooltips are unreadable over CDP, so verify `Tsubasa~ Cloud · Mobile browser access on` with a manual OS hover check.
+   - Launch Electron cold with `--lan` and confirm LAN starts on and brings the LAN window to the foreground. Hide the main window and launch a second instance with the same `TSUBASA_ELECTRON_USER_DATA` and `--lan`. Confirm only the LAN window focuses while the main window stays hidden. Close and reopen the LAN window, then confirm LAN stays on and existing mobile sessions still work.
+   - Restore the main window, then close it to the tray and confirm uploads pause and its lease releases. Open the LAN window and confirm it neither reclaims the desktop lease nor preempts a mobile lease. Show the main window again and confirm it reclaims ownership. Confirm an autostart-hidden window with an explicitly enabled LAN listener leaves LAN reachable, while `--autostart` alone leaves LAN off.
+   - Quit Electron cleanly. Against an Electron-owned server, confirm zero orphaned Electron or server PIDs and zero leftover `data/tsubasa.writer.lock`. Against an attached `verify-env up` server, confirm that server, its lock, and its LAN session stay running until `verify-env down` stops it.
+3. LAN control and development commands:
+   - Open loopback `/lan` alongside an active workspace. Confirm `LanAccessModal` renders over `GhostWorkspaceBackdrop`, neither the live nor ghost workspace header has a LAN button, `/lan` sends no `/api/instance/claim` or heartbeat requests, and the active workspace lease stays unchanged.
+   - In an isolated development stack, confirm plain `npm run dev` and `npm start` leave LAN off. Confirm `npm run dev -- --lan` builds `.build/lan-web`, starts with LAN on, and prints `LAN controls:` and `LAN URL:` lines without opening a browser tab. Confirm `npm start -- --lan` turns LAN on, and `npm run dev:electron -- --lan` turns LAN on and brings the LAN window to the foreground.
+   - Against a running isolated development server with no Electron app attached, run `npm run dev:lan -- --home <dir> --server <url> --no-open`, or set `TSUBASA_NO_OPEN=1` instead of `--no-open`, so it never targets the repository root or launches the host OS browser. Confirm it builds `.build/lan-web`, turns LAN on, prints the control URL, and exits while LAN stays on.
+   - With Electron attached to that same server, run `npm run dev:lan -- --home <dir> --server <url> --no-open` and confirm `--no-open` suppresses only the browser fallback while still opening or focusing the Electron LAN window. Do not overlap `dev:lan` and `dev -- --lan` runs because `.build/lan-web` is a single repository-root output directory. Confirm a temporary frontend edit refreshes `.build/lan-web` on rerun without restarting the server, then revert that edit.
+   - Restart the server without `--lan`, confirm `GET /api/lan/status` returns `enabled === false`, and confirm turning LAN on writes no preference file.
+4. Site preview and demo sync (when `site/package.json` exists):
    - Run `npm run sync:demo` and confirm `node scripts/sync-demo.mjs --check` exits `0`.
    - Serve `site/dist` via Vite preview, verify `GET /data-policy` returns HTTP `200`, open `/`, confirm `tsubasa:demo-ready` unmounts `[data-demo-cover]` before the `250 ms` fallback, toggle site theme to verify `tsubasa:site-theme-sync` updates the iframe `data-theme`, and click `button[aria-label="Reset demo"]` inside the demo frame.
-4. Concrete side-effect proof:
-   - `desktop-prefs.json` matches the selected theme choice.
+5. Concrete side-effect proof:
+   - `data/desktop-prefs.json` inside `TSUBASA_HOME` matches the selected theme choice.
    - `GET /api/debug/state` reports `serverCore.activeInstanceLease.ownerKind === "electron"` after Electron claim.
+   - With `TSUBASA_DEBUG=1`, `instanceId` and `ownerKind` from `GET /api/debug/state` stay unchanged across `/lan` opening, ignoring heartbeat updates to `expiresAtMs`.
+   - `GET /api/lan/status` returns `enabled === true` after closing the LAN window and `enabled === false` after a server restart without `--lan`.
+   - Main and LAN window visibility checks confirm second-instance `--lan` focuses only the LAN window while the main window stays hidden.
    - `node scripts/sync-demo.mjs --check` passes with matching file count and SHA-256 digests.
-   - Save desktop/mobile screenshots, `desktop-prefs.json`, and CDP/site check logs under `.agents/verification-evidence/<run-id>-07-desktop-site/`.
+   - Save desktop/mobile screenshots, `data/desktop-prefs.json`, LAN and lease snapshots, and CDP/site check logs under `.agents/verification-evidence/<run-id>-07-desktop-site/` before `verify-env down` removes the run directory.
 
 ## Gotchas
 
 - `BaseWindow` renders the app inside a child `WebContentsView`, so Playwright's `_electron.launch().firstWindow()` misses the renderer. Always connect via `--remote-debugging-port=<port>` and `chromium.connectOverCDP`.
+- Match the main renderer by renderer origin, which can be Vite `:28301` in dev-attached Electron runs, and workspace pathname. Match the LAN renderer by `/lan`, and ignore the `data:text/html` tray popup target. Both workspace and LAN views expose `window.tsubasaDesktop`, so taking the first page for an origin can target the wrong window.
 - Always set `TSUBASA_ELECTRON_USER_DATA` to `$RUN_DIR/userdata` and `TSUBASA_NO_ERROR_DIALOG=1`; otherwise `app.requestSingleInstanceLock()` collides with a live desktop Tsubasa tray app and startup errors hang on native modal dialogs.
 - `site/` is an optional orphan git worktree on the `site` branch. Guard site sync/preview steps on `site/package.json` existing on disk.

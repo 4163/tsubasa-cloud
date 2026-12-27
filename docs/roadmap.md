@@ -4,8 +4,6 @@
 
 Tsubasa is a local file manager that combines personal Google Drive accounts into storage pools backed by a local SQLite WAL index (`data/tsubasa.db`). Each pool syncs its folder structure with Google Drive, files stay intact on single accounts, and all navigation, search, and directory queries hit indexed local tables. One Desktop app OAuth client (`installed`) can authorize multiple accounts across pools using loopback redirects without pre-registered redirect URIs. See [README.md](../README.md#stack) for the full technology stack.
 
-A mobile Electron port is YAGNI. Mobile browsers use the desktop host through opt-in LAN access and pairing. The primary server stays on `127.0.0.1`; enabling LAN adds a listener with its own port. One server and SQLite index serve both interfaces.
-
 The `tsubasa` CLI routes to a running server over HTTP or falls back to in-process Hono, using `data/tsubasa.writer.lock` for standalone writes and migrations. `db backup` reads SQLite directly, and `ext` runs subprocesses that call back through `tsubasa` (see [src/cli/README.md](../src/cli/README.md)).
 
 ```mermaid
@@ -127,9 +125,16 @@ The public site ([tsubasa.moe.page](https://tsubasa.moe.page)) lives on the stan
 - **Ready gate and theme sync.** A themed `[data-demo-cover]` overlay covers the iframe until `DemoReadyGate` posts `tsubasa:demo-ready`, with a `250 ms` fallback timer starting on iframe `onLoad` or when a queued theme sync awaits ack. Home toggles send `tsubasa:site-theme-sync` to the iframe and update all demo tabs. Data Policy sets an iframe override. Opening Home or returning to its tab shares that choice with standalone demos. A direct demo choice clears the override and leaves the site theme unchanged. Pre-ready updates queue until `tsubasa:demo-ready`, resend `tsubasa:site-theme-sync`, and hold `[data-demo-cover]` until matching `tsubasa:site-theme-applied` or the `250 ms` fallback fires.
 - **Static sync and deployment.** `npm run sync:demo` (`scripts/sync-demo.mjs`) builds `dist/demo/` and mirrors it into `site/public/demo/`, committed on `site` so static hosts deploy without checking out `main`. `VITE_SITE_ORIGIN` rewrites canonical links, `robots.txt`, `sitemap.xml`, and asset base paths at build time.
 
-## 5. Open roadmap (Phase 8+)
+## 5. Mobile browser access
 
-Mobile access uses the browser UI on the running desktop host. Native mobile packaging remains out of scope under YAGNI.
+A mobile Electron port is YAGNI. Mobile browsers use the running desktop host through session-only LAN access and pairing, sharing one server and SQLite index.
+
+- **Dual-listener networking and sessions.** Primary traffic stays on `127.0.0.1` for Electron and the CLI. Turning LAN on adds a second plain HTTP listener on its own port. LAN state, single-use pairing codes, and server-side mobile sessions stay in memory only and reset when the server stops, while paired mobile browsers hold an `HttpOnly` cookie for up to 24 hours.
+- **Control route and desktop window.** Loopback `/lan` renders `LanAccessModal` over `GhostWorkspaceBackdrop` before `TabLockGate`, claiming no workspace lease. The tray opens or focuses a dedicated secondary `/lan` window, and closing that window leaves LAN on. Launching Electron with `--lan` brings the LAN window to the foreground, and a second `--lan` launch turns LAN on if needed and focuses only the LAN window while leaving a hidden main window hidden.
+- **Development bundle.** Development serves mobile browsers from a one-shot Vite build in `.build/lan-web`, separate from `dist/`. `npm run dev:lan` locates a matching running server without opening SQLite, rebuilds `.build/lan-web` only for development targets, turns LAN on, and refreshes the bundle on rerun without restarting the server.
+- **Lease handoff and limits.** Closing desktop browser tabs or hiding Electron to the tray releases the desktop lease for mobile, and reopening Electron reclaims it. Lease handoff pauses resumable uploads and aborts direct uploads. Interactive Google OAuth runs on desktop only, while mobile browsers can import pre-authorized credential JSON files.
+
+## 6. Open roadmap (Phase 8+)
 
 Remaining extension and export items after Phase 8:
 
@@ -138,7 +143,7 @@ Remaining extension and export items after Phase 8:
 - [ ] Add `accounts.rootFolderId` to `standard` and `full` `tsubasa export` account records if extensions need account root Drive folder IDs.
 - [ ] Sync Google Drive `modifiedTime` into `files.updatedAt` if downstream tools need upstream modification timestamps instead of local SQLite index time.
 
-## 6. Completed milestones (Phases 1 to 9)
+## 7. Completed milestones (Phases 1 to 9)
 
 ```mermaid
 flowchart TD

@@ -54,6 +54,7 @@ Requires [Node.js](https://nodejs.org/) with `npm`. Run `npm install` first.
 npm run dev          # API (:28300) + Vite UI (:28301) via dev:server and dev:web
 npm run dev:server   # Watch-mode Hono server on :28300
 npm run dev:web      # Vite frontend dev server on :28301
+npm run dev:lan      # Enable LAN access on a running server and open LAN controls
 npm run dev:electron # Build web, server, and Electron shell, then launch desktop app
 npm run build        # Typecheck src/ and vite.config.ts, build frontend, and compile server into dist/
 npm start            # Serve compiled dist/ on :28300 in browser mode (requires build)
@@ -66,11 +67,15 @@ Individual build targets: `build:web`, `build:server`, `build:cli`, `build:elect
 
 ### Mobile browser access
 
-Build the web frontend, then run `npm start` or open the desktop app. Enable **Mobile browser access** in the desktop browser UI or Electron tray menu. Open the pairing link shown in the desktop UI on your phone, or enter its short-lived pairing code. Paired browsers receive an HttpOnly session cookie. LAN access is off by default and its setting lives in `<homeDir>/data/lan-access.json`.
+LAN access is off by default and resets when the server stops. Controls live under **Mobile browser access** in the Tsubasa taskbar tray, at `http://localhost:28301/lan` under `npm run dev`, and at `http://localhost:28300/lan` under `npm start`. Startup scripts also accept `-- --lan`:
 
-Keep the desktop host running. Close desktop browser tabs, or close the Electron window to the tray, to hand control to mobile. Showing Electron again reclaims control and pauses the mobile upload. Quitting Electron also stops a server it started; a separately started server continues running. Interactive Google sign-in stays on desktop; mobile can import pre-authorized credential JSONs.
+```bash
+npm run dev -- --lan           # Build .build/lan-web and start development with LAN on
+npm start -- --lan             # Serve dist/ with LAN on; requires npm run build
+npm run dev:electron -- --lan  # Build and launch the desktop app with LAN on and the LAN window open
+```
 
-The LAN listener uses a separate port shown in the pairing link. Plain HTTP pairing controls access but does not encrypt network traffic. Use a trusted network. The localhost listener remains available to Electron and the CLI.
+Pairing links and single-use codes authorize mobile browsers over plain HTTP on a separate port, for trusted networks only.
 
 ## Static checks
 
