@@ -15,9 +15,6 @@ const PLACEHOLDER_WIDTHS = [
 
 const styles = stylex.create({
   tray: {
-    position: 'sticky',
-    bottom: 0,
-    zIndex: 1,
     flexShrink: 0,
     backgroundColor: colors.surface,
   },

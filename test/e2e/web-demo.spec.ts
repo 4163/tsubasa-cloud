@@ -1141,9 +1141,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         );
         return dt;
       });
-      const fiveTransfer = await page.evaluateHandle(() => {
+      const eightTransfer = await page.evaluateHandle(() => {
         const dt = new DataTransfer();
-        for (let i = 1; i <= 5; i += 1) {
+        for (let i = 1; i <= 8; i += 1) {
           dt.items.add(new File([`item-${i}`], `ghost-${i}.txt`, { type: 'text/plain' }));
         }
         return dt;
@@ -1186,11 +1186,19 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await alphaSelect.selectOption(alternateAccount);
         await expect(alphaSelect).toHaveValue(alternateAccount);
 
-        await drawer.dispatchEvent('dragenter', { dataTransfer: fiveTransfer });
-        await drawer.dispatchEvent('dragover', { dataTransfer: fiveTransfer });
+        await drawer.dispatchEvent('dragenter', { dataTransfer: eightTransfer });
+        await drawer.dispatchEvent('dragover', { dataTransfer: eightTransfer });
         const ghostTray = drawer.locator('[data-upload-ghost-tray="true"]');
         await expect(ghostTray).toBeVisible();
-        await expect(ghostTray.locator('[data-upload-ghost-card="true"]')).toHaveCount(5);
+        await expect(ghostTray.locator('[data-upload-ghost-card="true"]')).toHaveCount(8);
+
+        const stagedRow = drawer.locator('[data-upload-row="true"]', { hasText: 'alpha-drawer.txt' });
+        const stagedRowBox = await stagedRow.boundingBox();
+        const ghostTrayBox = await ghostTray.boundingBox();
+        if (!stagedRowBox || !ghostTrayBox) {
+          throw new Error('Missing staged row or ghost tray bounding box');
+        }
+        expect(ghostTrayBox.y).toBeGreaterThanOrEqual(stagedRowBox.y + stagedRowBox.height - 1);
 
         await drawer.evaluate((el) => {
           for (const type of ['dragenter', 'dragover']) {
@@ -1223,7 +1231,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await expect(drawer).toBeHidden();
       } finally {
         await initialTransfer.dispose();
-        await fiveTransfer.dispose();
+        await eightTransfer.dispose();
         await appendTransfer.dispose();
         await duplicateTransfer.dispose();
       }
