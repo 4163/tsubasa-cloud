@@ -2,23 +2,21 @@ import type {
   AccountEvacuationPlan,
   AccountEvacuationPlanTargetSummary,
 } from '../../../shared/domainTypes.js';
+import { normalizeExcludeAccountIds } from '../../../shared/evacuationParams.js';
 import {
   SHARE_POOL_FOLDER_NAME,
   SHARE_POOL_RESERVE_ID,
   SHARE_POOL_SLUG,
   SHARE_POOL_SORT_ORDER,
 } from '../../../shared/poolSlug.js';
-import { getParentDir, normalizeVirtualPath } from '../../utils/virtualPath.js';
 import type {
   DemoAccountRecord,
   DemoDatabaseState,
   DemoFileRecord,
-  DemoFolderRecord,
   DemoPoolRecord,
   DemoTransferLogRecord,
 } from '../schema.js';
 import {
-  formatDemoFolderId,
   generateDemoId,
   getRecordByKey,
   loadDemoState,
@@ -37,7 +35,6 @@ import { DEMO_ROSTER } from '../roster.js';
 import {
   DemoHttpError,
   assertNotSharePool,
-  ensureFolderChainRecords,
   type DemoAuthorizeResult,
 } from './shared.js';
 
@@ -51,6 +48,7 @@ export interface DemoEvacuatePlanOptions {
 
 export interface DemoEvacuateExecuteOptions extends DemoEvacuatePlanOptions {
   wait?: boolean;
+  credentialOnlyPoolId?: number;
 }
 
 export interface DemoEvacuateTargetSummary {
@@ -80,21 +78,6 @@ export interface DemoEvacuateResult {
   targetAccountSummary: DemoEvacuateTargetSummary[];
   failedItemDetails: never[];
   failedItemsTotal: number;
-}
-
-function normalizeDemoExcludeAccountIds(excludeAccountIds?: readonly string[]): string[] {
-  if (!excludeAccountIds || excludeAccountIds.length === 0) {
-    return [];
-  }
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const rawId of excludeAccountIds) {
-    const trimmed = rawId.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    deduped.push(trimmed);
-  }
-  return deduped;
 }
 
 function resolveDemoEvacuationCandidates(
@@ -437,7 +420,7 @@ export async function handlePlanAccountEvacuation(
   const removeAfterEvacuate = Boolean(options.removeAfter || options.removeAfterEvacuate);
   const keepEnabled = Boolean(options.keepEnabled);
   const targetAccountId = options.targetAccountId;
-  const normalizedExcludes = normalizeDemoExcludeAccountIds(options.excludeAccountIds);
+  const normalizedExcludes = normalizeExcludeAccountIds(options.excludeAccountIds);
 
   if (keepEnabled && removeAfterEvacuate) {
     throw new DemoHttpError(400, 'Cannot combine keepEnabled with account removal', 'VALIDATION_ERROR');
@@ -583,7 +566,8 @@ export async function handleEvacuateAccount(
   const removeAfterEvacuate = Boolean(options.removeAfter || options.removeAfterEvacuate);
   const keepEnabled = Boolean(options.keepEnabled);
   const targetAccountId = options.targetAccountId;
-  const normalizedExcludes = normalizeDemoExcludeAccountIds(options.excludeAccountIds);
+  const credentialOnlyPoolId = options.credentialOnlyPoolId;
+  const normalizedExcludes = normalizeExcludeAccountIds(options.excludeAccountIds);
 
   if (keepEnabled && removeAfterEvacuate) {
     throw new DemoHttpError(400, 'Cannot combine keepEnabled with account removal', 'VALIDATION_ERROR');
@@ -599,6 +583,18 @@ export async function handleEvacuateAccount(
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
     const account = state.accounts.find((a) => a.id === accountId);
+
+    if (credentialOnlyPoolId !== undefined) {
+      const hasIndexedFiles = state.files.some((f) => f.accountId === accountId);
+      if (!account || account.authorized || account.poolId !== credentialOnlyPoolId || hasIndexedFiles) {
+        throw new DemoHttpError(
+          409,
+          'This account changed. Reopen the dialog to review it.',
+          'CREDENTIAL_ONLY_PRECONDITION_FAILED'
+        );
+      }
+    }
+
     if (!account) {
       if (removeAfterEvacuate) {
         return {
@@ -699,16 +695,8 @@ export async function handleEvacuateAccount(
       affinityMap
     );
 
-    const existingFoldersByPath = new Map<string, DemoFolderRecord>();
-    for (const folder of state.folders) {
-      if (folder.poolId === account.poolId) {
-        existingFoldersByPath.set(normalizeVirtualPath(folder.virtualPath), folder);
-      }
-    }
-
     const updatedAccounts = new Map<string, DemoAccountRecord>();
     const updatedFiles: DemoFileRecord[] = [];
-    const newFolders: DemoFolderRecord[] = [];
     const newLogs: DemoTransferLogRecord[] = [];
     const targetSummaryMap = new Map<string, DemoEvacuateTargetSummary>();
     let bytesMoved = 0;
@@ -735,18 +723,10 @@ export async function handleEvacuateAccount(
       };
       updatedAccounts.set(targetId, nextTarget);
 
-      const parentDir = getParentDir(normalizeVirtualPath(file.virtualPath));
-      if (parentDir !== '/') {
-        newFolders.push(
-          ...ensureFolderChainRecords(account.poolId, parentDir, existingFoldersByPath, nowIso)
-        );
-      }
-
       updatedFiles.push({
         ...file,
         accountId: targetId,
         driveFileId: generateDemoId('demo-drv'),
-        folderId: parentDir === '/' ? null : formatDemoFolderId(account.poolId, parentDir),
         updatedAt: nowIso,
       });
 
@@ -787,11 +767,10 @@ export async function handleEvacuateAccount(
     };
 
     await runStoreMutation(
-      ['accounts', 'files', 'folders', 'transferLogs', 'discrepancies', 'shareLinks'],
+      ['accounts', 'files', 'transferLogs', 'discrepancies', 'shareLinks'],
       (tx) => {
         const accountsStore = tx.objectStore('accounts');
         const filesStore = tx.objectStore('files');
-        const foldersStore = tx.objectStore('folders');
         const logsStore = tx.objectStore('transferLogs');
         const linksStore = tx.objectStore('shareLinks');
 
@@ -800,9 +779,6 @@ export async function handleEvacuateAccount(
         }
         for (const file of updatedFiles) {
           filesStore.put(file);
-        }
-        for (const folder of newFolders) {
-          foldersStore.put(folder);
         }
         for (const log of newLogs) {
           logsStore.put(log);
@@ -846,11 +822,13 @@ export async function handleEvacuateAccount(
 
 export async function handleRemoveAccount(
   accountId: string,
-  excludeAccountIds?: readonly string[]
+  excludeAccountIds?: readonly string[],
+  credentialOnlyPoolId?: number
 ) {
   const result = await handleEvacuateAccount(accountId, {
     removeAfter: true,
     ...(excludeAccountIds && excludeAccountIds.length > 0 ? { excludeAccountIds } : {}),
+    ...(credentialOnlyPoolId !== undefined ? { credentialOnlyPoolId } : {}),
   });
   return {
     sourceAccountId: result.sourceAccountId,

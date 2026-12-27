@@ -11,12 +11,7 @@ import { runBoundedConcurrency, withDriveRetry } from './errors.js';
 
 const POOL_UID_MAX_BYTES = 124 - POOL_UID_APP_PROPERTY_KEY.length;
 
-export interface VirtualPathLimitViolation {
-  virtualPath: string;
-  byteLength: number;
-  maxBytes: number;
-  excessBytes: number;
-}
+export type { VirtualPathLimitViolation } from '../../../shared/domainTypes.js';
 
 export interface PoolMetaAppPropertiesInput {
   name: string;

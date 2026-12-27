@@ -3,6 +3,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import { hc } from 'hono/client';
+import type { AppType } from '../../src/server/app.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
 import {
   startFakeDriveServer,
@@ -1091,6 +1093,265 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       .prepare('SELECT account_id FROM files WHERE id = ?')
       .get('crash-excl-file') as { account_id: string };
     assert.equal(untouchedRow.account_id, crashedSrc.accountId);
+  });
+
+  it('accountEvacuate: HTTP evacuation routes handle blank JSON, malformed JSON, missing Content-Type, and typed RPC calls', async () => {
+    const src = registerAccount('evac-http-src', 'evac-http-src@example.com');
+    const excluded = registerAccount('evac-http-excl', 'evac-http-excl@example.com');
+    const target = registerAccount('evac-http-target', 'evac-http-target@example.com');
+    const emptyAcc = registerAccount('evac-http-empty', 'evac-http-empty@example.com');
+
+    seedManagedFile({
+      id: 'evac-http-file',
+      account: src,
+      virtualPath: '/http/doc.txt',
+      content: 'body parser regression payload',
+    });
+
+    const app = env.createApp({ enableHttpLogger: false });
+
+    for (const suffix of ['evacuate/plan', 'evacuate'] as const) {
+      const emptyBodyRes = await app.request(`/api/accounts/${encodeURIComponent(emptyAcc.accountId)}/${suffix}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '   ',
+      });
+      assert.equal(emptyBodyRes.status, 200, `blank JSON body on /${suffix}`);
+
+      const malformedRes = await app.request(`/api/accounts/${encodeURIComponent(emptyAcc.accountId)}/${suffix}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"broken":',
+      });
+      assert.equal(malformedRes.status, 400, `malformed JSON on /${suffix}`);
+      assert.match(malformedRes.headers.get('content-type') ?? '', /application\/json/i);
+      const malformedBody = (await malformedRes.json()) as { error?: string; code?: string };
+      assert.equal(malformedBody.code, 'VALIDATION_ERROR');
+      assert.equal(malformedBody.error, 'Invalid JSON request body');
+    }
+
+    const noCtPlanRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate/plan`, {
+      method: 'POST',
+      body: JSON.stringify({
+        removeAfter: false,
+        keepEnabled: true,
+        targetAccountId: target.accountId,
+        excludeAccountIds: [excluded.accountId],
+      }),
+    });
+    assert.equal(noCtPlanRes.status, 200);
+    const noCtPlan = (await noCtPlanRes.json()) as {
+      canProceed: boolean;
+      willDisableSource: boolean;
+      targetAccountSummary: Array<{ accountId: string }>;
+    };
+    assert.equal(noCtPlan.canProceed, true);
+    assert.equal(noCtPlan.willDisableSource, false);
+    assert.deepEqual(
+      noCtPlan.targetAccountSummary.map((entry) => entry.accountId),
+      [target.accountId]
+    );
+
+    const noCtExecRes = await app.request(`/api/accounts/${encodeURIComponent(src.accountId)}/evacuate`, {
+      method: 'POST',
+      body: JSON.stringify({
+        removeAfter: false,
+        keepEnabled: true,
+        targetAccountId: target.accountId,
+        excludeAccountIds: [excluded.accountId],
+        wait: true,
+      }),
+    });
+    assert.equal(noCtExecRes.status, 200);
+    const noCtExec = (await noCtExecRes.json()) as {
+      status: string;
+      removed: boolean;
+      filesMoved: number;
+    };
+    assert.equal(noCtExec.status, 'completed');
+    assert.equal(noCtExec.removed, false);
+    assert.equal(noCtExec.filesMoved, 1);
+    const srcAfter = env.sqlite
+      .prepare('SELECT is_disabled FROM accounts WHERE id = ?')
+      .get(src.accountId) as { is_disabled: number };
+    assert.equal(srcAfter.is_disabled, 0);
+    const movedFile = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE id = ?')
+      .get('evac-http-file') as { account_id: string };
+    assert.equal(movedFile.account_id, target.accountId);
+
+    const rpc = hc<AppType>('http://localhost', {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => app.request(input, init),
+    });
+    const rpcPlanRes = await rpc.api.accounts[':id'].evacuate.plan.$post({
+      param: { id: emptyAcc.accountId },
+      json: { removeAfter: true, excludeAccountIds: [excluded.accountId] },
+    });
+    assert.equal(rpcPlanRes.status, 200);
+    const rpcDelRes = await rpc.api.accounts[':id'].$delete({
+      param: { id: emptyAcc.accountId },
+    });
+    assert.equal(rpcDelRes.status, 200);
+    const rpcDelBody = await rpcDelRes.json();
+    assert.equal('removed' in rpcDelBody && rpcDelBody.removed, true);
+  });
+
+  it('accountEvacuate: DELETE /api/accounts/:id credentialOnlyPoolId validation, preconditions, post-drain race guard, and clean removal', async () => {
+    createPool(2, 'Pool Two', 'pool-two');
+    const authAcc = registerAccount('cred-auth-acc', 'cred-auth-acc@example.com');
+    const app = env.createApp({ enableHttpLogger: false });
+    const oauthDir = path.join(env.homeDir, '.oauths');
+
+    const seedUnauthCredential = (id: string, poolId?: number) => {
+      fs.writeFileSync(
+        path.join(oauthDir, `${id}.json`),
+        JSON.stringify({
+          installed: {
+            client_id: `${id}-client`,
+            client_secret: `${id}-secret`,
+            redirect_uris: ['http://localhost:3001/api/auth/callback'],
+          },
+        }),
+        'utf8'
+      );
+      authPool.scan();
+      if (poolId !== undefined) {
+        authPool.setPreferredPool(id, poolId);
+      }
+    };
+
+    for (const invalidQuery of [
+      '?credentialOnlyPoolId=',
+      '?credentialOnlyPoolId=%20',
+      '?credentialOnlyPoolId=0',
+      '?credentialOnlyPoolId=-2',
+      '?credentialOnlyPoolId=1.2',
+      '?credentialOnlyPoolId=abc',
+      '?credentialOnlyPoolId=9007199254740992',
+      '?credentialOnlyPoolId=1&credentialOnlyPoolId=1',
+    ]) {
+      const badRes = await app.request(`/api/accounts/${encodeURIComponent(authAcc.accountId)}${invalidQuery}`, {
+        method: 'DELETE',
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for ${invalidQuery}`);
+      const badBody = (await badRes.json()) as { error?: string; code?: string };
+      assert.equal(badBody.code, 'VALIDATION_ERROR');
+      assert.equal(badBody.error, 'credentialOnlyPoolId must be a positive integer');
+    }
+
+    const authMismatchRes = await app.request(
+      `/api/accounts/${encodeURIComponent(authAcc.accountId)}?credentialOnlyPoolId=1`,
+      { method: 'DELETE' }
+    );
+    assert.equal(authMismatchRes.status, 409);
+    const authMismatchBody = (await authMismatchRes.json()) as { error?: string; code?: string };
+    assert.equal(authMismatchBody.code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+    assert.equal(authMismatchBody.error, 'This account changed. Reopen the dialog to review it.');
+    assert.ok(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(authAcc.accountId));
+
+    const missingMismatchRes = await app.request('/api/accounts/missing-cred?credentialOnlyPoolId=1', {
+      method: 'DELETE',
+    });
+    assert.equal(missingMismatchRes.status, 409);
+    assert.equal(((await missingMismatchRes.json()) as { code?: string }).code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+
+    seedUnauthCredential('cred-only-pool2', 2);
+    const wrongPoolRes = await app.request('/api/accounts/cred-only-pool2?credentialOnlyPoolId=1', {
+      method: 'DELETE',
+    });
+    assert.equal(wrongPoolRes.status, 409);
+    assert.equal(((await wrongPoolRes.json()) as { code?: string }).code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+    assert.ok(authPool.getRecord('cred-only-pool2'));
+
+    seedUnauthCredential('cred-with-trash', 1);
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, sync_state)
+         VALUES ('cred-with-trash', 'cred-with-trash@example.com', 'Cred Trash', 1, 15000000000, 128, 'idle')`
+      )
+      .run();
+    env.sqlite
+      .prepare(
+        `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
+         VALUES ('cred-trashed-file', 1, '/old.txt', 'old.txt', 128, 'text/plain', 'cred-with-trash', 'drv-cred-trash', 1)`
+      )
+      .run();
+
+    const trashMismatchRes = await app.request('/api/accounts/cred-with-trash?credentialOnlyPoolId=1', {
+      method: 'DELETE',
+    });
+    assert.equal(trashMismatchRes.status, 409);
+    assert.equal(((await trashMismatchRes.json()) as { code?: string }).code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+    assert.ok(authPool.getRecord('cred-with-trash'));
+    assert.ok(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get('cred-with-trash'));
+
+    seedUnauthCredential('cred-db-empty', 1);
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, sync_state)
+         VALUES ('cred-db-empty', 'cred-db-empty@example.com', 'Cred DB Empty', 1, 15000000000, 0, 'idle')`
+      )
+      .run();
+
+    const rpc = hc<AppType>('http://localhost', {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) => app.request(input, init),
+    });
+    const okPool2Res = await rpc.api.accounts[':id'].$delete({
+      param: { id: 'cred-only-pool2' },
+      query: { excludeAccountIds: [authAcc.accountId], credentialOnlyPoolId: '2' },
+    });
+    assert.equal(okPool2Res.status, 200);
+    const okPool2Body = await okPool2Res.json();
+    assert.equal('removed' in okPool2Body && okPool2Body.removed, true);
+    assert.equal(authPool.getRecord('cred-only-pool2'), undefined);
+    assert.equal(fs.existsSync(path.join(oauthDir, 'cred-only-pool2.json')), false);
+
+    const okDbEmptyRes = await app.request('/api/accounts/cred-db-empty?credentialOnlyPoolId=1', {
+      method: 'DELETE',
+    });
+    assert.equal(okDbEmptyRes.status, 200);
+    assert.equal(((await okDbEmptyRes.json()) as { removed: boolean }).removed, true);
+    assert.equal(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get('cred-db-empty'), undefined);
+    assert.equal(authPool.getRecord('cred-db-empty'), undefined);
+
+    seedUnauthCredential('cred-race-drain', 1);
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, sync_state)
+         VALUES ('cred-race-drain', 'cred-race-drain@example.com', 'Cred Race', 1, 15000000000, 0, 'idle')`
+      )
+      .run();
+    env.sqlite
+      .prepare(
+        `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status)
+         VALUES ('race-outbox-1', 'cred-race-drain', 1, 'file_delete', '{}', 'pending')`
+      )
+      .run();
+
+    stopOutboxWorker();
+    try {
+      const deleteRacePromise = app.request('/api/accounts/cred-race-drain?credentialOnlyPoolId=1', {
+        method: 'DELETE',
+      });
+      env.sqlite
+        .prepare('UPDATE accounts SET pool_id = 2 WHERE id = ?')
+        .run('cred-race-drain');
+      env.sqlite.prepare('DELETE FROM drive_outbox WHERE id = ?').run('race-outbox-1');
+      const raceRes = await deleteRacePromise;
+      assert.equal(raceRes.status, 409);
+      assert.equal(((await raceRes.json()) as { code?: string }).code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+      assert.ok(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get('cred-race-drain'));
+      assert.ok(authPool.getRecord('cred-race-drain'));
+    } finally {
+      startOutboxWorker();
+    }
+
+    const omittedQueryRes = await app.request(`/api/accounts/${encodeURIComponent(authAcc.accountId)}?wait=true`, {
+      method: 'DELETE',
+    });
+    assert.equal(omittedQueryRes.status, 200);
+    assert.equal(((await omittedQueryRes.json()) as { removed: boolean }).removed, true);
+    assert.equal(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(authAcc.accountId), undefined);
   });
 
 

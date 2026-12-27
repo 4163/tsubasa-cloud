@@ -1,4 +1,9 @@
 import { isExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
+import {
+  parseCredentialOnlyPoolIdQuery,
+  parseEvacuationRequestBody,
+  parseExcludeAccountIdsQuery,
+} from '../../shared/evacuationParams.js';
 import type { AccountMoveProgressEvent } from '../types.js';
 import {
   DemoHttpError,
@@ -31,7 +36,6 @@ import {
   handlePlacementFile,
   handlePlanAccountEvacuation,
   handlePurgeFile,
-  type DemoEvacuateExecuteOptions,
   handleRebalanceBatch,
   handleRebalanceFile,
   prepareDemoRebalanceBatch,
@@ -95,84 +99,6 @@ function parseOptionalPoolId(raw: unknown): number | undefined {
     throw new DemoHttpError(400, 'poolId must be a positive integer');
   }
   return parsed;
-}
-
-function parseDemoExcludeAccountIdsQuery(rawValues: string[]): string[] | undefined {
-  if (rawValues.length === 0) {
-    return undefined;
-  }
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const rawValue of rawValues) {
-    for (const segment of rawValue.split(',')) {
-      const trimmed = segment.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      deduped.push(trimmed);
-    }
-  }
-  return deduped.length > 0 ? deduped : undefined;
-}
-
-function parseDemoEvacuationBody(raw: unknown): DemoEvacuateExecuteOptions {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new DemoHttpError(400, 'Invalid JSON request body', 'VALIDATION_ERROR');
-  }
-  const body = raw as Record<string, unknown>;
-  const removeAfterEvacuate = body.removeAfter === true || body.removeAfterEvacuate === true;
-  const keepEnabled = body.keepEnabled === true;
-  const wait = body.wait === true;
-
-  let targetAccountId: string | undefined;
-  if (body.targetAccountId !== undefined && body.targetAccountId !== null) {
-    if (typeof body.targetAccountId !== 'string' || !body.targetAccountId.trim()) {
-      throw new DemoHttpError(400, 'targetAccountId must be a non-empty string', 'VALIDATION_ERROR');
-    }
-    targetAccountId = body.targetAccountId.trim();
-  }
-
-  let excludeAccountIds: string[] | undefined;
-  if (body.excludeAccountIds !== undefined && body.excludeAccountIds !== null) {
-    if (!Array.isArray(body.excludeAccountIds)) {
-      throw new DemoHttpError(
-        400,
-        'excludeAccountIds must be an array of non-empty strings',
-        'VALIDATION_ERROR'
-      );
-    }
-    const deduped: string[] = [];
-    const seen = new Set<string>();
-    for (const rawId of body.excludeAccountIds) {
-      if (typeof rawId !== 'string' || !rawId.trim()) {
-        throw new DemoHttpError(400, 'Each excludeAccountId must be a non-empty string', 'VALIDATION_ERROR');
-      }
-      const trimmed = rawId.trim();
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed);
-        deduped.push(trimmed);
-      }
-    }
-    if (deduped.length > 0) {
-      excludeAccountIds = deduped;
-    }
-  }
-
-  if (targetAccountId && excludeAccountIds?.includes(targetAccountId)) {
-    throw new DemoHttpError(
-      400,
-      `targetAccountId '${targetAccountId}' cannot be included in excludeAccountIds`,
-      'VALIDATION_ERROR'
-    );
-  }
-
-  return {
-    removeAfter: removeAfterEvacuate,
-    removeAfterEvacuate,
-    keepEnabled,
-    wait,
-    ...(targetAccountId ? { targetAccountId } : {}),
-    ...(excludeAccountIds ? { excludeAccountIds } : {}),
-  };
 }
 
 async function readRawJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<unknown> {
@@ -356,15 +282,21 @@ async function dispatchDemoRequest(
   if (method === 'POST' && accountEvacuatePlanMatch) {
     const accountId = decodeURIComponent(accountEvacuatePlanMatch[1]);
     const rawBody = await readRawJsonBody(input, init);
-    const parsed = parseDemoEvacuationBody(rawBody);
-    return jsonResponse(await handlePlanAccountEvacuation(accountId, parsed));
+    const parsed = parseEvacuationRequestBody(rawBody, false);
+    if (!parsed.ok) {
+      throw new DemoHttpError(400, parsed.error, 'VALIDATION_ERROR');
+    }
+    return jsonResponse(await handlePlanAccountEvacuation(accountId, parsed.value));
   }
   const accountEvacuateMatch = /^\/api\/accounts\/([^/]+)\/evacuate$/.exec(pathname);
   if (method === 'POST' && accountEvacuateMatch) {
     const accountId = decodeURIComponent(accountEvacuateMatch[1]);
     const rawBody = await readRawJsonBody(input, init);
-    const parsed = parseDemoEvacuationBody(rawBody);
-    return jsonResponse(await handleEvacuateAccount(accountId, parsed));
+    const parsed = parseEvacuationRequestBody(rawBody, true);
+    if (!parsed.ok) {
+      throw new DemoHttpError(400, parsed.error, 'VALIDATION_ERROR');
+    }
+    return jsonResponse(await handleEvacuateAccount(accountId, parsed.value));
   }
   const accountActionMatch = /^\/api\/accounts\/([^/]+)\/(disable|enable|pool)$/.exec(pathname);
   if (method === 'POST' && accountActionMatch) {
@@ -385,9 +317,17 @@ async function dispatchDemoRequest(
   }
   const deleteAccountMatch = /^\/api\/accounts\/([^/]+)$/.exec(pathname);
   if (method === 'DELETE' && deleteAccountMatch) {
-    const excludeAccountIds = parseDemoExcludeAccountIdsQuery(query.getAll('excludeAccountIds'));
+    const excludeAccountIds = parseExcludeAccountIdsQuery(query.getAll('excludeAccountIds'));
+    const credentialOnlyPoolId = parseCredentialOnlyPoolIdQuery(query.getAll('credentialOnlyPoolId'));
+    if (!credentialOnlyPoolId.ok) {
+      throw new DemoHttpError(400, credentialOnlyPoolId.error, 'VALIDATION_ERROR');
+    }
     return jsonResponse(
-      await handleRemoveAccount(decodeURIComponent(deleteAccountMatch[1]), excludeAccountIds)
+      await handleRemoveAccount(
+        decodeURIComponent(deleteAccountMatch[1]),
+        excludeAccountIds,
+        credentialOnlyPoolId.value
+      )
     );
   }
 
@@ -409,6 +349,20 @@ async function dispatchDemoRequest(
   }
   const jobByIdMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
   if (method === 'GET' && jobByIdMatch) {
+    const rawItemsLimit = query.get('itemsLimit');
+    if (rawItemsLimit !== null && rawItemsLimit !== '') {
+      const parsed = Number(rawItemsLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new DemoHttpError(400, 'itemsLimit must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      }
+    }
+    const rawItemsOffset = query.get('itemsOffset');
+    if (rawItemsOffset !== null && rawItemsOffset !== '') {
+      const parsed = Number(rawItemsOffset);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new DemoHttpError(400, 'itemsOffset must be a non-negative integer', 'VALIDATION_ERROR');
+      }
+    }
     const jobId = decodeURIComponent(jobByIdMatch[1]);
     return jsonResponse({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
   }

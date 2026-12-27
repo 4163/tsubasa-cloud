@@ -1,8 +1,17 @@
-import { Hono, type Context } from 'hono';
+import { Hono, type Context, type Env, type MiddlewareHandler } from 'hono';
 import { validator } from 'hono/validator';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import {
+  parseCredentialOnlyPoolIdQuery,
+  parseEvacuationRequestBody,
+  parseExcludeAccountIdsQuery,
+  type EvacuateExecuteBody,
+  type EvacuatePlanBody,
+  type EvacuationParamParseResult,
+} from '../../shared/evacuationParams.js';
+import {
   authPool,
+  CredentialOnlyPreconditionError,
   formatDriveErrorMessage,
   getDriveErrorStatus,
   isRetryableDriveError,
@@ -89,112 +98,74 @@ const validateBatchPoolMove = validator(
   }
 );
 
-interface EvacuatePlanBody {
-  removeAfter?: boolean;
-  removeAfterEvacuate?: boolean;
-  targetAccountId?: string;
-  keepEnabled?: boolean;
-  excludeAccountIds?: string[];
-}
-
-interface EvacuateExecuteBody extends EvacuatePlanBody {
-  wait?: boolean;
-}
-
-function parseEvacuationBody(
-  value: unknown,
-  c: Context,
-  includeWait: boolean
-): EvacuateExecuteBody | Response {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
-  }
-  const body = value as Record<string, unknown>;
-  const removeAfterEvacuate = body.removeAfter === true || body.removeAfterEvacuate === true;
-  const keepEnabled = body.keepEnabled === true;
-
-  let targetAccountId: string | undefined;
-  if (body.targetAccountId !== undefined && body.targetAccountId !== null) {
-    if (typeof body.targetAccountId !== 'string' || !body.targetAccountId.trim()) {
-      return c.json({ error: 'targetAccountId must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
-    }
-    targetAccountId = body.targetAccountId.trim();
-  }
-
-  let excludeAccountIds: string[] | undefined;
-  if (body.excludeAccountIds !== undefined && body.excludeAccountIds !== null) {
-    if (!Array.isArray(body.excludeAccountIds)) {
-      return c.json(
-        { error: 'excludeAccountIds must be an array of non-empty strings', code: 'VALIDATION_ERROR' },
-        400
-      );
-    }
-    const deduped: string[] = [];
-    const seen = new Set<string>();
-    for (const rawId of body.excludeAccountIds) {
-      if (typeof rawId !== 'string' || !rawId.trim()) {
-        return c.json(
-          { error: 'Each excludeAccountId must be a non-empty string', code: 'VALIDATION_ERROR' },
-          400
-        );
-      }
-      const trimmed = rawId.trim();
-      if (!seen.has(trimmed)) {
-        seen.add(trimmed);
-        deduped.push(trimmed);
+function createEvacuationBodyMiddleware<T extends EvacuatePlanBody>(
+  parse: (value: unknown) => EvacuationParamParseResult<T>
+): MiddlewareHandler<Env, string, { in: { json: T }; out: { json: T } }> {
+  return async (c, next) => {
+    const rawText = await c.req.text();
+    let rawValue: unknown = {};
+    if (rawText.trim()) {
+      try {
+        rawValue = JSON.parse(rawText);
+      } catch (err) {
+        if (err instanceof SyntaxError) {
+          return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+        }
+        throw err;
       }
     }
-    if (deduped.length > 0) {
-      excludeAccountIds = deduped;
+    const parsed = parse(rawValue);
+    if (!parsed.ok) {
+      return c.json({ error: parsed.error, code: 'VALIDATION_ERROR' }, 400);
     }
-  }
-
-  if (targetAccountId && excludeAccountIds?.includes(targetAccountId)) {
-    return c.json(
-      {
-        error: `targetAccountId '${targetAccountId}' cannot be included in excludeAccountIds`,
-        code: 'VALIDATION_ERROR',
-      },
-      400
-    );
-  }
-
-  return {
-    removeAfter: removeAfterEvacuate,
-    removeAfterEvacuate,
-    keepEnabled,
-    ...(targetAccountId ? { targetAccountId } : {}),
-    ...(excludeAccountIds ? { excludeAccountIds } : {}),
-    ...(includeWait ? { wait: body.wait === true } : {}),
+    c.req.addValidatedData('json', parsed.value);
+    await next();
   };
 }
 
-function parseExcludeAccountIdsQuery(rawValues: string[] | undefined): string[] | undefined {
-  if (!rawValues || rawValues.length === 0) {
-    return undefined;
-  }
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const rawValue of rawValues) {
-    for (const segment of rawValue.split(',')) {
-      const trimmed = segment.trim();
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      deduped.push(trimmed);
-    }
-  }
-  return deduped.length > 0 ? deduped : undefined;
-}
-
-const validateEvacuatePlan = validator(
-  'json',
-  (value, c): EvacuatePlanBody | Response => parseEvacuationBody(value, c, false)
+const validateEvacuatePlan = createEvacuationBodyMiddleware<EvacuatePlanBody>((value) =>
+  parseEvacuationRequestBody(value, false)
 );
 
-const validateEvacuateExecute = validator(
-  'json',
-  (value, c): EvacuateExecuteBody | Response => parseEvacuationBody(value, c, true)
+const validateEvacuateExecute = createEvacuationBodyMiddleware<EvacuateExecuteBody>((value) =>
+  parseEvacuationRequestBody(value, true)
 );
+
+const validateDeleteAccountQuery: MiddlewareHandler<
+  Env,
+  string,
+  {
+    in: {
+      query?: {
+        credentialOnlyPoolId?: string;
+        excludeAccountIds?: string | string[];
+        wait?: string;
+      };
+    };
+    out: {
+      query: {
+        wait: boolean;
+        excludeAccountIds?: string[];
+        credentialOnlyPoolId?: number;
+      };
+    };
+  }
+> = async (c, next) => {
+  const wait = c.req.query('wait') === 'true' || c.req.query('wait') === '1';
+  const excludeAccountIds = parseExcludeAccountIdsQuery(c.req.queries('excludeAccountIds'));
+  const credentialOnlyPoolId = parseCredentialOnlyPoolIdQuery(c.req.queries('credentialOnlyPoolId'));
+  if (!credentialOnlyPoolId.ok) {
+    return c.json({ error: credentialOnlyPoolId.error, code: 'VALIDATION_ERROR' }, 400);
+  }
+  c.req.addValidatedData('query', {
+    wait,
+    ...(excludeAccountIds ? { excludeAccountIds } : {}),
+    ...(credentialOnlyPoolId.value !== undefined
+      ? { credentialOnlyPoolId: credentialOnlyPoolId.value }
+      : {}),
+  });
+  await next();
+};
 
 export interface AccountsRouterOptions {
   serveStatic?: boolean;
@@ -448,16 +419,16 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       return mapDomainErrorToResponse(c, err);
     }
   })
-  .delete('/api/accounts/:id', async (c) => {
+  .delete('/api/accounts/:id', validateDeleteAccountQuery, async (c) => {
     const accountId = c.req.param('id');
-    const wait = c.req.query('wait') === 'true' || c.req.query('wait') === '1';
-    const excludeAccountIds = parseExcludeAccountIdsQuery(c.req.queries('excludeAccountIds'));
+    const { wait, excludeAccountIds, credentialOnlyPoolId } = c.req.valid('query');
 
     try {
       const result = await startAccountEvacuation(accountId, {
         removeAfterEvacuate: true,
         wait,
         ...(excludeAccountIds ? { excludeAccountIds } : {}),
+        ...(credentialOnlyPoolId !== undefined ? { credentialOnlyPoolId } : {}),
       });
 
       if (result.queued) {
@@ -492,6 +463,15 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         200
       );
     } catch (err) {
+      if (err instanceof CredentialOnlyPreconditionError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+          },
+          409
+        );
+      }
       if (err instanceof EvacuationInProgressError) {
         return c.json(
           {

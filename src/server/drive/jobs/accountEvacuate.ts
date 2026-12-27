@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { normalizeExcludeAccountIds } from '../../../shared/evacuationParams.js';
 import { bumpPoolRevision, sqlite } from '../../db/index.js';
 import {
   FileExceedsCeilingError,
@@ -23,7 +24,7 @@ import { clearRemoteFolderCache, ensureRemoteFolderHierarchy } from '../core/mir
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { invalidateDiscrepancyCache } from '../discrepancies/cache.js';
 import { drainOutboxForAccount, insertOutboxEntries } from '../outbox/queue.js';
-import { normalizeExcludeAccountIds, resolveEvacuationCandidates } from './evacuatePlan.js';
+import { resolveEvacuationCandidates } from './evacuatePlan.js';
 import {
   assertJobCopyAvailable,
   assertMoveSourceUnchanged,
@@ -64,12 +65,22 @@ export function resetAccountEvacuateStateForTests(): void {
   cancelledEvacuationJobs.clear();
 }
 
+export class CredentialOnlyPreconditionError extends Error {
+  readonly code = 'CREDENTIAL_ONLY_PRECONDITION_FAILED' as const;
+
+  constructor(message = 'This account changed. Reopen the dialog to review it.') {
+    super(message);
+    this.name = 'CredentialOnlyPreconditionError';
+  }
+}
+
 export interface StartAccountEvacuationOptions {
   removeAfterEvacuate?: boolean;
   wait?: boolean;
   targetAccountId?: string;
   keepEnabled?: boolean;
   excludeAccountIds?: readonly string[];
+  credentialOnlyPoolId?: number;
 }
 
 export interface AccountEvacuationResult {
@@ -111,10 +122,39 @@ export function findActiveAccountEvacuationJob(accountId: string): { id: string;
   return row ?? null;
 }
 
+function assertCredentialOnlyRemovalPrecondition(
+  accountId: string,
+  expectedPoolId: number
+): number {
+  authPool.ensureScanned();
+  const record = authPool.getRecord(accountId);
+  if (!record || record.authorized) {
+    throw new CredentialOnlyPreconditionError();
+  }
+
+  const dbAccount = sqlite
+    .prepare('SELECT pool_id as poolId FROM accounts WHERE id = ? LIMIT 1')
+    .get(accountId) as { poolId: number } | undefined;
+  const resolvedPoolId = dbAccount?.poolId ?? authPool.getPreferredPool(accountId) ?? 1;
+  if (resolvedPoolId !== expectedPoolId) {
+    throw new CredentialOnlyPreconditionError();
+  }
+
+  const remainingFiles = sqlite
+    .prepare('SELECT COUNT(*) as cnt FROM files WHERE account_id = ?')
+    .get(accountId) as { cnt: number } | undefined;
+  if (Number(remainingFiles?.cnt ?? 0) > 0) {
+    throw new CredentialOnlyPreconditionError();
+  }
+
+  return resolvedPoolId;
+}
+
 async function drainAndRemoveEmptyAccountFromSystem(
   accountId: string,
   poolId: number,
-  rootFolderId: string | null
+  rootFolderId: string | null,
+  credentialOnlyPoolId?: number
 ): Promise<void> {
   const pendingBefore = sqlite
     .prepare(
@@ -131,6 +171,10 @@ async function drainAndRemoveEmptyAccountFromSystem(
   }
 
   sqlite.transaction(() => {
+    if (credentialOnlyPoolId !== undefined) {
+      assertCredentialOnlyRemovalPrecondition(accountId, credentialOnlyPoolId);
+    }
+
     const remainingFiles = sqlite
       .prepare('SELECT COUNT(*) as cnt FROM files WHERE account_id = ?')
       .get(accountId) as { cnt: number } | undefined;
@@ -657,6 +701,7 @@ export async function startAccountEvacuation(
     targetAccountId,
     keepEnabled = false,
     excludeAccountIds,
+    credentialOnlyPoolId,
   } = options;
   const normalizedExcludes = normalizeExcludeAccountIds(excludeAccountIds);
 
@@ -674,6 +719,10 @@ export async function startAccountEvacuation(
     throw new EvacuationInProgressError(existingActive.id);
   }
 
+  if (credentialOnlyPoolId !== undefined) {
+    assertCredentialOnlyRemovalPrecondition(accountId, credentialOnlyPoolId);
+  }
+
   const account = sqlite
     .prepare(
       `SELECT id, pool_id as poolId, is_disabled as isDisabled, root_folder_id as rootFolderId
@@ -685,12 +734,25 @@ export async function startAccountEvacuation(
 
   if (!account) {
     if (removeAfterEvacuate) {
+      let resolvedPoolId = 1;
+      if (credentialOnlyPoolId !== undefined) {
+        resolvedPoolId = sqlite.transaction(() => {
+          const checkedPoolId = assertCredentialOnlyRemovalPrecondition(accountId, credentialOnlyPoolId);
+          const appearedAccount = sqlite
+            .prepare('SELECT id FROM accounts WHERE id = ? LIMIT 1')
+            .get(accountId);
+          if (appearedAccount) {
+            throw new CredentialOnlyPreconditionError();
+          }
+          return checkedPoolId;
+        }).immediate();
+      }
       authPool.removeAccount(accountId);
       return {
         jobId: null,
         status: 'completed',
         sourceAccountId: accountId,
-        poolId: 1,
+        poolId: resolvedPoolId,
         totalItems: 0,
         filesMoved: 0,
         failedItems: 0,
@@ -721,12 +783,21 @@ export async function startAccountEvacuation(
     driveFileId: string;
   }>;
 
+  if (accountFiles.length > 0 && credentialOnlyPoolId !== undefined) {
+    throw new CredentialOnlyPreconditionError();
+  }
+
   if (accountFiles.length === 0) {
     if (targetAccountId) {
       await resolveEvacuationCandidates(accountId, account.poolId, targetAccountId, normalizedExcludes);
     }
     if (removeAfterEvacuate) {
-      await drainAndRemoveEmptyAccountFromSystem(accountId, account.poolId, account.rootFolderId);
+      await drainAndRemoveEmptyAccountFromSystem(
+        accountId,
+        account.poolId,
+        account.rootFolderId,
+        credentialOnlyPoolId
+      );
     } else if (!keepEnabled && !account.isDisabled) {
       sqlite
         .prepare('UPDATE accounts SET is_disabled = 1, updated_at = unixepoch() WHERE id = ?')

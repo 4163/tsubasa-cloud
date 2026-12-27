@@ -3,6 +3,7 @@ import type {
   AccountEvacuationPlanTargetSummary,
   VirtualPathLimitViolation,
 } from '../../../shared/domainTypes.js';
+import { normalizeExcludeAccountIds } from '../../../shared/evacuationParams.js';
 import { sqlite } from '../../db/index.js';
 import {
   FileExceedsCeilingError,
@@ -23,20 +24,7 @@ export interface PlanAccountEvacuationOptions {
   excludeAccountIds?: readonly string[];
 }
 
-export function normalizeExcludeAccountIds(excludeAccountIds?: readonly string[]): string[] {
-  if (!excludeAccountIds || excludeAccountIds.length === 0) {
-    return [];
-  }
-  const deduped: string[] = [];
-  const seen = new Set<string>();
-  for (const rawId of excludeAccountIds) {
-    const trimmed = rawId.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    deduped.push(trimmed);
-  }
-  return deduped;
-}
+export { normalizeExcludeAccountIds };
 
 function isAccountAuthorized(accountId: string): boolean {
   return Boolean(authPool.getRecord(accountId)?.authorized);
