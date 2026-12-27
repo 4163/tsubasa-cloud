@@ -16,7 +16,11 @@ Google Drive styling (bulky row padding, rounded pastel chips, low-density searc
 Fixed `100vw` by `100vh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/shell/App.tsx` with isolated internal scroll containers:
 
 - **Tracks:** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas, conditional bottom transfer bar when active or failed transfers exist).
-- **Sidebar (`src/client/features/sidebar/Sidebar.tsx`):** Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), `<nav>` with All files and Trash, scrollable account cards with status pills, and bottom-anchored pool quota and 24-hour transfer gauges.
+- **Sidebar (`src/client/features/sidebar/Sidebar.tsx`):**
+  - Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), and `<nav>` with All files and Trash.
+  - Connected-accounts header with `Select`/`Done` toggle, above scrollable account cards with status and evacuation pills.
+  - Conditional `BulkAccountBar` during selection mode, above bottom-pinned `SidebarAccountSearch` (`32px` desktop and `44px` coarse input height, inside a wrapper with a `1px` top border) when accounts exist.
+  - Bottom-anchored pool quota and 24-hour transfer gauges.
 - **Header (`src/client/shell/Header.tsx`):** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link on the right.
 - **Action portal (`src/client/shell/ActionPortal.tsx`):** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account/share badges truncate down to `3.5ch` before horizontal scrolling kicks in.
 - **Content canvas:** Flex column hosting the virtualized TanStack `FileTable`.
@@ -42,7 +46,7 @@ Canonical definitions live in `src/client/tokens.stylex.ts`. Primary, secondary,
 | **Border / Subtle** | `#8ea194` / `#c2d1c7` | `#456659` / `#294138` | 1px structural and row dividers |
 | **Brand accent** | `#135349` | `#35c4a8` | Primary CTA fill (`#ffffff` / `#111d18` text), active filters, account pills |
 | **Gold accent** | `#deb76c` | `#d4a13c` | Focus rings, 3px selection bar, folder icons, dark-text pills |
-| **Selection bg** | `#dcebe2` | `#1b3b32` | Selected table rows and active nav items |
+| **Selection bg** | `#dcebe2` | `#1b3b32` | Selected table rows, selected account cards, and active nav items |
 | **Success** | `#116329` | `#2dd4bf` | Operational badges |
 | **Warning** | `#6b3e00` | `#f7d154` | Pending sync, near-limit quota |
 | **Danger** | `#82071e` | `#ff9492` | Buffer breach, errors, purge actions |
@@ -54,8 +58,8 @@ Paired tinted surfaces (`brandAccentSurface`, `successSurface`, `warningSurface`
 Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 contrast). Use gold for:
 
 1. Focus outlines (`2px solid`).
-2. Selected table row and active nav left bars (`3px solid`).
-3. Solid badge pills carrying dark text (`#111d18`, `accentGoldText`).
+2. Selected table row, selected account card, and active nav left bars (`3px solid`).
+3. Solid badge pills and checked account-selection boxes carrying dark text (`#111d18`, `accentGoldText`).
 4. Folder icons and drag/marquee accents.
 
 ## 4. Typography
@@ -93,17 +97,26 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 
 ### Overlays (`src/client/primitives/ModalDialog.tsx`, `DrawerPrimitives.tsx`, `ModalChrome.tsx`)
 
-All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalDialog` (`radius.card` `8px` shell, `1px` `border`), `ModalHeader` (`48px` height), and `modalChromeStyles`.
+All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalDialog` (`radius.card` `8px` shell, `1px` `border`), `ModalHeader` (`48px` height), and `modalChromeStyles`. `BulkMovePoolModal` and `BulkRemoveAccountsModal` reuse `layout.shareModalWidth` (`540px`) and mark search-hidden selections with `accentGold` / `accentGoldText` pills.
+
+During external drags onto `UploadDrawer`:
+
+- **Dragover outline:** The scroll list draws a `2px dashed` `accentGold` outline (`outline-offset: -2px`) while files hover over the drawer.
+- **Ghost drop tray:** `UploadDropTray` (`src/client/features/upload/UploadDropTray.tsx`) renders below existing rows while hovering or extracting, showing up to 8 blurred (`blur(1.5px)`, `opacity: 0.65`), `inert`, `aria-hidden="true"` placeholder cards.
+- **Live status:** `UploadDropTray` pairs those cards with a visually hidden `role="status"` live region.
 
 ### Ghost workspace backdrop (`src/client/shell/GhostWorkspaceBackdrop.tsx`)
 
-One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`src/client/shell/TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Leave it alone during work-in-progress UI edits. Align its idle layout and chrome once changes to `shell/{App,Header,ActionPortal,ActionPortalBars}.tsx`, `features/sidebar/{Sidebar,SidebarPoolSection,SidebarAccountCard,AccountTransferGauge}.tsx`, or `features/table/{FileTable,FileTableHeader,FolderRow,FileRow,rowStyles}` are finalized, or before running `npm run sync:demo`.
+One blurred, non-interactive workspace shell backs both the duplicate-tab blocked screen (`src/client/shell/TabBlockedModal.tsx`) and the demo loading or reset placeholder (`src/client/demo/backdrop.ts`, stripped from standard builds). Its idle sidebar mirrors the `Select` toggle chip from `Sidebar.tsx` and the bottom `Find...` bar from `SidebarAccountSearch.tsx`. Leave the backdrop alone during work-in-progress UI edits. Align its idle layout once changes to `shell/{App,Header,ActionPortal,ActionPortalBars}.tsx`, `features/sidebar/{Sidebar,SidebarPoolSection,SidebarAccountCard,SidebarAccountSearch,AccountTransferGauge}.tsx`, or `features/table/{FileTable,FileTableHeader,FolderRow,FileRow,rowStyles.ts}` are done, or before running `npm run sync:demo`. `scripts/sync-demo.mjs` tracks drift for those files except `SidebarAccountSearch.tsx`, so check the backdrop by hand when `SidebarAccountSearch.tsx` changes.
 
 ### Buttons and account meters
 
 - **Primary button:** `32px` height (`26px` in `DrawerPrimitives`), `brandAccent` background (`#135349` light, `#35c4a8` dark), `brandAccentText` (`#ffffff` light, `#111d18` dark), and `brandAccentHover` on hover. Uses `8px` (`radius.button`) in Action Portal and `4px` (`radius.compact`) in modals and drawers.
 - **Secondary button:** `32px` height with transparent or `surface` background (`26px` on `surface` in `DrawerPrimitives`), `1px` `border`, `rowHover` background on hover. Action Portal secondary buttons also shift border and text to `brandAccent` on hover.
 - **Quota gauges:** Pool meter isolates Tsubasa usage from external Drive items. Account cards show headroom, total Drive usage, and 24-hour upload totals. When `quotaUsedBytes > usableLimitBytes`, cards switch the bar fill to `danger`, replace `Active` with a `Full` pill on enabled accounts, and show an inline `danger` breach notice when `tsubasaUsedBytes > 0`.
+- **Selection mode:** `SidebarAccountCard` renders as a `<button role="checkbox">` with a `16px` checkbox, hides per-card action buttons, sync/filter icons, and authorize controls, and switches to `selectionBg` with a `3px` `accentGold` left border when checked.
+- **Bulk bar:** `BulkAccountBar` sits above `SidebarAccountSearch` with a 2-column action grid whose buttons use a `26px` minimum height on desktop and `36px` on coarse pointers.
+- **Evacuation pills:** Active account evacuations show a `brandAccentSurface` pill (`Evacuating...` or `Moving files <N>%`), and paused evacuations show a `warningSurface` pill (`Evacuation paused`) with the pause reason and an inline `Resume` button outside selection mode.
 - **Email masking:** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) via `RedactedEmail` to prevent layout shift on hover while keeping text selectable. Modals and drawers show full emails.
 
 ### Interaction boundaries
