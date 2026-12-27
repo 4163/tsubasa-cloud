@@ -166,6 +166,12 @@ const styles = stylex.create({
     gap: 0,
     outline: 'none',
   },
+  fileListDropActive: {
+    outlineWidth: '2px',
+    outlineStyle: 'dashed',
+    outlineColor: colors.accentGold,
+    outlineOffset: '-2px',
+  },
   fileCard: {
     position: 'relative',
     paddingTop: spacing.space3,
@@ -1029,7 +1035,11 @@ export function UploadDrawer({
       )}
 
       <div {...stylex.props(styles.listViewport)}>
-      <div ref={fileListRef} tabIndex={-1} {...stylex.props(styles.fileList)}>
+      <div
+        ref={fileListRef}
+        tabIndex={-1}
+        {...stylex.props(styles.fileList, drop.hoverCount !== undefined && styles.fileListDropActive)}
+      >
         {isStaging && planError && (
           <div {...stylex.props(styles.planErrorBanner)}>
             <span {...stylex.props(styles.planErrorNotice)}>{planError}</span>
@@ -1093,9 +1103,13 @@ export function UploadDrawer({
         />
       )}
       </div>
-      {(drop.error || drop.notice) && (
-        <div role={drop.error ? 'alert' : 'status'} {...stylex.props(styles.queueContextBanner)}>
-          {drop.error ?? drop.notice}
+      {drop.error ? (
+        <div role="alert" {...stylex.props(styles.planErrorBanner)}>
+          <span {...stylex.props(styles.planErrorNotice)}>{drop.error}</span>
+        </div>
+      ) : drop.notice && (
+        <div role="status" {...stylex.props(styles.queueContextBanner)}>
+          {drop.notice}
         </div>
       )}
       </div>
@@ -1114,9 +1128,13 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={() => { if (!drop.isBusy()) commitDraft(); }}
+              onClick={() => {
+                if (drop.isBusy()) return;
+                drop.cancelPending();
+                commitDraft();
+              }}
               disabled={startUploadDisabled || isPlanning || drop.isExtracting}
-              title={startUploadTitle}
+              title={drop.isExtracting ? undefined : startUploadTitle}
             >
               <IconUpload size={16} strokeWidth={2.5} />
               {hasCommittedQueue ? 'Add to queue' : 'Start upload'}

@@ -58,6 +58,7 @@ export interface UploadAppendResult {
   addedEmptyFolderCount: number;
   duplicateFileCount: number;
   conflictingPaths: string[];
+  firstAcceptedPath: string | null;
 }
 
 export interface UseUploadSessionOptions {
@@ -344,7 +345,7 @@ export function useUploadSession({
   const appendDroppedUpload = useCallback((dropped: ExtractedDrop, context: UploadDropContext): UploadAppendResult => {
     const unchanged: UploadAppendResult = {
       status: 'stale', addedFileCount: 0, addedEmptyFolderCount: 0,
-      duplicateFileCount: 0, conflictingPaths: [],
+      duplicateFileCount: 0, conflictingPaths: [], firstAcceptedPath: null,
     };
     const target = captureDropContext();
     if (!target) return { ...unchanged, status: 'blocked' };
@@ -375,6 +376,7 @@ export function useUploadSession({
       addedEmptyFolderCount: merged.addedEmptyFolderCount,
       duplicateFileCount: merged.duplicateFileCount,
       conflictingPaths: merged.conflictingPaths,
+      firstAcceptedPath: merged.firstAcceptedPath,
     };
   }, [captureDropContext]);
 

@@ -14,13 +14,11 @@ export function useUploadDrawerDrop(session: UploadSessionController) {
   const [error, setError] = useState<string | null>(null);
   const [scrollTarget, setScrollTarget] = useState<{ path: string; sequence: number } | null>(null);
   const pending = useRef(0);
-  const depth = useRef(0);
   const generation = useRef(0);
   const sequence = useRef(0);
   const serial = useRef<Promise<void>>(Promise.resolve());
 
   const clearHover = useCallback(() => {
-    depth.current = 0;
     setHoverCount(undefined);
   }, []);
 
@@ -29,8 +27,17 @@ export function useUploadDrawerDrop(session: UploadSessionController) {
     pending.current = 0;
     serial.current = Promise.resolve();
     setPendingCount(0);
+    setReadingCount(null);
+    setNotice(null);
+    setError(null);
+    setScrollTarget(null);
     clearHover();
   }, [clearHover]);
+
+  const dropContextGeneration = session.captureDropContext()?.generation;
+  useEffect(() => {
+    cancelPending();
+  }, [cancelPending, dropContextGeneration]);
 
   useEffect(() => {
     const leave = (event: globalThis.DragEvent) => {
@@ -60,14 +67,12 @@ export function useUploadDrawerDrop(session: UploadSessionController) {
 
   const onDragEnter = (event: DragEvent<HTMLDialogElement>) => {
     if (countExternalDragItems(event.dataTransfer) === 0) return;
-    depth.current += 1;
     onDragOver(event);
   };
 
   const onDragLeave = (event: DragEvent<HTMLDialogElement>) => {
     if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
-    depth.current = Math.max(0, depth.current - 1);
-    if (event.relatedTarget || depth.current === 0) clearHover();
+    clearHover();
   };
 
   const onDrop = (event: DragEvent<HTMLDialogElement>) => {
@@ -94,17 +99,13 @@ export function useUploadDrawerDrop(session: UploadSessionController) {
         const currentContext = latest.current.captureDropContext();
         if (!currentContext || currentContext.generation !== context.generation) return;
         if (!extracted.data) throw extracted.error;
-        const previousPaths = new Set(latest.current.draftQueue.normalizedItems.map((item) => item.virtualPath));
-        const previousFolders = new Set(latest.current.draft?.stagedEmptyFolders ?? []);
         const result = latest.current.appendDroppedUpload(extracted.data, context);
         if (result.status === 'stale' || result.status === 'blocked') return;
         setError(null);
         const skipped = result.duplicateFileCount + result.conflictingPaths.length;
         setNotice(skipped > 0 ? `${skipped} already staged, ${result.conflictingPaths.length > 0 ? 'kept originals' : 'skipped'}` : null);
-        if (result.status === 'appended') {
-          const path = extracted.data.files.find((item) => !previousPaths.has(item.virtualPath))?.virtualPath ??
-            extracted.data.emptyFolders.find((folder) => !previousFolders.has(folder));
-          if (path) setScrollTarget({ path, sequence: ++sequence.current });
+        if (result.firstAcceptedPath) {
+          setScrollTarget({ path: result.firstAcceptedPath, sequence: ++sequence.current });
         }
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : 'Failed to read dropped items');

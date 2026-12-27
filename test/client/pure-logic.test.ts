@@ -863,6 +863,7 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     );
 
     assert.equal(merged.addedFileCount, 2);
+    assert.equal(merged.firstAcceptedPath, '/Docs/Sub/note.md');
     assert.equal(merged.duplicateFileCount, 1);
     assert.deepEqual(merged.conflictingPaths, ['/Docs/alpha.txt', '/Docs/alpha.txt']);
     assert.equal(merged.files[0], baseFile);
@@ -875,5 +876,199 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
       '/Docs/Sub/note.md::1',
       '/Docs/beta.txt::2',
     ]);
+  });
+
+  const collisions = [
+    {
+      name: 'file over a staged empty folder',
+      stagedPaths: [], stagedFolders: ['/Reports'],
+      filePaths: ['/Reports'], folderPaths: [],
+      conflictingPaths: ['/Reports'],
+    },
+    {
+      name: 'file over an ancestor of a staged empty folder',
+      stagedPaths: [], stagedFolders: ['/Reports/Empty'],
+      filePaths: ['/Reports'], folderPaths: [],
+      conflictingPaths: ['/Reports'],
+    },
+    {
+      name: 'file under a staged file',
+      stagedPaths: ['/Reports'], stagedFolders: [],
+      filePaths: ['/Reports/a.txt'], folderPaths: [],
+      conflictingPaths: ['/Reports/a.txt'],
+    },
+    {
+      name: 'file over a staged descendant',
+      stagedPaths: ['/Reports/2026/a.txt'], stagedFolders: [],
+      filePaths: ['/Reports', '/Reports/2026'], folderPaths: [],
+      conflictingPaths: ['/Reports', '/Reports/2026'],
+    },
+    {
+      name: 'empty folder at a staged file path',
+      stagedPaths: ['/Reports'], stagedFolders: [],
+      filePaths: [], folderPaths: ['/Reports'],
+      conflictingPaths: ['/Reports'],
+    },
+    {
+      name: 'empty folder under a staged file',
+      stagedPaths: ['/Reports'], stagedFolders: [],
+      filePaths: [], folderPaths: ['/Reports/Empty/Nested'],
+      conflictingPaths: ['/Reports/Empty/Nested'],
+    },
+  ];
+
+  for (const collision of collisions) {
+    it(`rejects ${collision.name} and preserves staged entries`, () => {
+      const file = new File(['original'], 'original.txt', { lastModified: 100 });
+      const staged = collision.stagedPaths.map((virtualPath) => ({ file, virtualPath }));
+      const merged = mergeDroppedUpload(staged, collision.stagedFolders, {
+        files: collision.filePaths.map((virtualPath) => ({ file, virtualPath })),
+        emptyFolders: collision.folderPaths,
+      }, '/');
+
+      assert.deepEqual(merged.conflictingPaths, collision.conflictingPaths);
+      assert.deepEqual(merged.files, staged);
+      assert.deepEqual(merged.emptyFolders, collision.stagedFolders);
+      assert.equal(merged.addedFileCount, 0);
+      assert.equal(merged.addedEmptyFolderCount, 0);
+      assert.equal(merged.duplicateFileCount, 0);
+      assert.equal(merged.firstAcceptedPath, null);
+    });
+  }
+
+  it('checks file ancestors and empty folder collisions within the same drop', () => {
+    const file = new File(['file'], 'file.txt');
+    const merged = mergeDroppedUpload([], [], {
+      files: ['/Reports', '/Reports/a.txt', '/Photos/a.txt', '/Photos'].map((virtualPath) => ({ file, virtualPath })),
+      emptyFolders: ['/Reports', '/Reports/Empty', '/Photos', '/Other/Empty'],
+    }, '/');
+
+    assert.deepEqual(merged.conflictingPaths, ['/Reports/a.txt', '/Photos', '/Reports', '/Reports/Empty']);
+    assert.deepEqual(normalizeStagedFiles(merged.files, '/').map((item) => item.virtualPath), ['/Reports', '/Photos/a.txt']);
+    assert.deepEqual(merged.emptyFolders, ['/Other/Empty']);
+    assert.equal(merged.firstAcceptedPath, '/Reports');
+  });
+
+  it('targets the first accepted normalized file and prunes only folders populated by accepted descendants', () => {
+    const file = new File(['file'], 'file.txt');
+    const merged = mergeDroppedUpload([], ['/Reports', '/Photos'], {
+      files: ['/Reports', '/Photos', '//Photos//2026//a.txt/', '/ReportsArchive'].map((virtualPath) => ({ file, virtualPath })),
+      emptyFolders: [],
+    }, '/');
+
+    assert.deepEqual(merged.conflictingPaths, ['/Reports', '/Photos']);
+    assert.equal(merged.firstAcceptedPath, '/Photos/2026/a.txt');
+    assert.deepEqual(merged.emptyFolders, ['/Reports']);
+    assert.equal(merged.addedFileCount, 2);
+  });
+
+  it('returns no scroll target for unchanged drops and targets accepted folders on folder-only appends', () => {
+    const file = new File(['file'], 'file.txt', { lastModified: 100 });
+    const staged = [{ file, virtualPath: '/file.txt' }];
+    const duplicate = mergeDroppedUpload(staged, [], {
+      files: [{ file: new File(['file'], 'file.txt', { lastModified: 100 }), virtualPath: '/file.txt' }],
+      emptyFolders: [],
+    }, '/');
+    const empty = mergeDroppedUpload(staged, [], { files: [], emptyFolders: [] }, '/');
+    const folders = mergeDroppedUpload(staged, [], { files: [], emptyFolders: ['/Empty'] }, '/');
+
+    assert.equal(duplicate.duplicateFileCount, 1);
+    assert.equal(duplicate.firstAcceptedPath, null);
+    assert.equal(empty.firstAcceptedPath, null);
+    assert.equal(folders.firstAcceptedPath, '/Empty');
+    assert.deepEqual(folders.emptyFolders, ['/Empty']);
+    assert.equal(folders.addedEmptyFolderCount, 1);
+  });
+
+  it('prunes a staged empty parent when an accepted empty descendant populates it', () => {
+    const merged = mergeDroppedUpload([], ['/Reports'], {
+      files: [], emptyFolders: ['/Reports/Archive'],
+    }, '/');
+
+    assert.deepEqual(merged.emptyFolders, ['/Reports/Archive']);
+    assert.equal(merged.addedEmptyFolderCount, 1);
+    assert.equal(merged.firstAcceptedPath, '/Reports/Archive');
+    assert.deepEqual(merged.conflictingPaths, []);
+  });
+
+  it('targets the first surviving new empty folder after pruning parents within a drop', () => {
+    for (const emptyFolders of [['/A', '/A/B'], ['/A/B', '/A']]) {
+      const merged = mergeDroppedUpload([], [], { files: [], emptyFolders }, '/');
+
+      assert.deepEqual(merged.emptyFolders, ['/A/B']);
+      assert.equal(merged.addedEmptyFolderCount, 1);
+      assert.equal(merged.firstAcceptedPath, '/A/B');
+    }
+
+    const merged = mergeDroppedUpload([], [], {
+      files: [], emptyFolders: ['/A', '/Other', '/A/B'],
+    }, '/');
+    assert.deepEqual(merged.emptyFolders, ['/Other', '/A/B']);
+    assert.equal(merged.addedEmptyFolderCount, 2);
+    assert.equal(merged.firstAcceptedPath, '/Other');
+  });
+
+  it('normalizes staged empty folders before collision checks and counting additions', () => {
+    const merged = mergeDroppedUpload([], ['//Reports//Empty///', 'Reports/Empty/', '//Photos///', '/'], {
+      files: [{ file: new File(['blocked'], 'Reports'), virtualPath: '//Reports/' }],
+      emptyFolders: ['/Reports/Empty', '//Photos/', '/Other//Empty///'],
+    }, '/');
+
+    assert.deepEqual(merged.emptyFolders, ['/Reports/Empty', '/Photos', '/Other/Empty']);
+    assert.deepEqual(merged.conflictingPaths, ['/Reports']);
+    assert.equal(merged.addedEmptyFolderCount, 1);
+    assert.equal(merged.firstAcceptedPath, '/Other/Empty');
+
+    const repeated = mergeDroppedUpload([], ['//Reports//Empty///'], {
+      files: [], emptyFolders: ['/Reports/Empty/'],
+    }, '/');
+    assert.deepEqual(repeated.emptyFolders, ['/Reports/Empty']);
+    assert.equal(repeated.addedEmptyFolderCount, 0);
+    assert.equal(repeated.firstAcceptedPath, null);
+  });
+
+  it('keeps staged item keys usable for account allocations and conflict overrides after collisions and appends', () => {
+    const staged = [{ file: new File(['original'], 'a.txt'), virtualPath: '/Reports/a.txt' }];
+    const [original] = normalizeStagedFiles(staged, '/');
+    const allocatedAccount = makeAccount('allocated');
+    const merged = mergeDroppedUpload(staged, [], {
+      files: [
+        { file: new File(['blocked'], 'Reports'), virtualPath: '/Reports' },
+        { file: new File(['accepted'], 'b.txt'), virtualPath: '/Other/b.txt' },
+      ],
+      emptyFolders: [],
+    }, '/');
+    const normalized = normalizeStagedFiles(merged.files, '/');
+    const { folderGroupByKey } = buildUploadDisplayModel(normalized, [], '/', {});
+    const summaries = computeFolderSummaries({
+      folderGroupByKey,
+      accountsCount: 1,
+      accountById: new Map([[allocatedAccount.id, allocatedAccount]]),
+      previewByPath: new Map([[original.virtualPath, {
+        virtualPath: original.virtualPath, sizeBytes: original.file.size,
+        targetAccountId: 'automatic', rejected: false,
+      }]]),
+      conflictsByPath: {
+        [original.virtualPath]: {
+          id: 'existing', virtualPath: original.virtualPath, name: original.file.name,
+          sizeBytes: 4, hash: null, accountId: allocatedAccount.id, updatedAt: 1,
+        },
+      },
+      conflictActions: { [original.key]: 'replace' },
+      fileProgress: {},
+      contentMatchByKey: {},
+      selectedAccounts: { [original.key]: allocatedAccount.id },
+      budgets: computePoolTransferBudgets([allocatedAccount]),
+    });
+    const summary = summaries.get('folder::/Reports');
+
+    assert.equal(merged.files[0], staged[0]);
+    assert.equal(normalized[0].key, original.key);
+    assert.ok(summary);
+    assert.equal(summary.singleTargetAccId, allocatedAccount.id);
+    assert.equal(summary.uniformFolderConflictAction, 'replace');
+    assert.equal(summary.replacedBytes, 4);
+    assert.equal(summary.actionableCount, 1);
+    assert.equal(merged.firstAcceptedPath, '/Other/b.txt');
   });
 });
