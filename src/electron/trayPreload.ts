@@ -14,7 +14,7 @@ contextBridge.exposeInMainWorld('tsubasaTrayMenu', {
     };
   },
   invokeAction(action: TrayMenuAction): void {
-    if (action === 'show' || action === 'toggle-autostart' || action === 'quit') {
+    if (action === 'show' || action === 'toggle-autostart' || action === 'toggle-lan' || action === 'quit') {
       ipcRenderer.send('tsubasa:tray-action', action);
     }
   },

@@ -17,6 +17,7 @@ import { DitherDivider } from '../primitives/DitherDivider.js';
 import { DemoWorkspaceBackdrop } from '../demo/backdrop.js';
 import { IconAlertTriangle, IconClose } from '../primitives/Icons.js';
 import { WorkspaceOverlays } from './WorkspaceOverlays.js';
+import type { LeaseTier } from '../../shared/lanAccess.js';
 import type {
   ClientFileRecord,
   SelectedAccountGroup,
@@ -214,11 +215,20 @@ const styles = stylex.create({
 
 const EMPTY_SELECTED_IDS = new Set<string>();
 
-export function App() {
+export interface AppProps {
+  clientTier?: LeaseTier;
+  suspendedForHidden?: boolean;
+}
+
+export function App({
+  clientTier = 'desktop-web',
+  suspendedForHidden = false,
+}: AppProps = {}) {
   const { themeChoice, effectiveTheme, handleThemeChange } = useThemeChoice();
 
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showElevatedWarning, setShowElevatedWarning] = useState(false);
+  const [isLanAccessOpen, setIsLanAccessOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -700,6 +710,7 @@ export function App() {
     currentPath,
     accounts: accountItems,
     onUploadMutated: handleUploadMutated,
+    suspendedForHidden,
   });
 
   const { closeDrawer: closeUploadDrawer, resetSession: resetUploadSession } = uploadSession;
@@ -730,12 +741,14 @@ export function App() {
     driveTotalBytes,
     authUrls,
     authUrlErrors,
+    desktopOnlyAuthIds,
     copiedAuthUrlId,
     handleCopyAuthUrl,
     authorizingAccountId,
     handleAuthorizeDemoAccount,
   } = useAccountLifecycle({
     activePoolIdRef,
+    clientTier,
     accountItems,
     files,
     trashedFiles,
@@ -1350,6 +1363,8 @@ export function App() {
         onRemoveAccount={handleRemoveAccountItem}
         authUrls={authUrls}
         authUrlErrors={authUrlErrors}
+        desktopOnlyAuthIds={desktopOnlyAuthIds}
+        clientTier={clientTier}
         copiedAuthUrlId={copiedAuthUrlId}
         onCopyAuthUrl={handleCopyAuthUrl}
         authorizingAccountId={authorizingAccountId}
@@ -1380,6 +1395,7 @@ export function App() {
             isMobileMenuOpen={isMobileOpen}
             onResetDemo={__DEMO_MODE__ ? handleResetDemo : undefined}
             isResettingDemo={isResettingDemo}
+            onOpenLanAccess={!__DEMO_MODE__ && clientTier !== 'mobile' ? () => setIsLanAccessOpen(true) : undefined}
           />
 
           <ActionPortal
@@ -1682,6 +1698,8 @@ export function App() {
         onConfirmDriveAction={handleExecuteDriveAction}
         driveFilesCount={driveFilesCount}
         driveTotalBytes={driveTotalBytes}
+        isLanAccessOpen={isLanAccessOpen}
+        onCloseLanAccess={() => setIsLanAccessOpen(false)}
       />
     </div>
   );

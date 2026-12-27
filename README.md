@@ -64,7 +64,15 @@ npm run sync:demo    # Build demo bundle and mirror dist/demo/ into site/public/
 
 Individual build targets: `build:web`, `build:server`, `build:cli`, `build:electron`, and `build:demo`. Drizzle Kit scripts (`db:generate`, `db:migrate`) target `src/server/db/schema.ts`, while runtime DDL and migrations live in `src/server/db/init.ts`.
 
-### Static checks
+### Mobile browser access
+
+Build the web frontend, then run `npm start` or open the desktop app. Enable **Mobile browser access** in the desktop browser UI or Electron tray menu. Open the pairing link shown in the desktop UI on your phone, or enter its short-lived pairing code. Paired browsers receive an HttpOnly session cookie. LAN access is off by default and its setting lives in `<homeDir>/data/lan-access.json`.
+
+Keep the desktop host running. Close desktop browser tabs, or close the Electron window to the tray, to hand control to mobile. Showing Electron again reclaims control and pauses the mobile upload. Quitting Electron also stops a server it started; a separately started server continues running. Interactive Google sign-in stays on desktop; mobile can import pre-authorized credential JSONs.
+
+The LAN listener uses a separate port shown in the pairing link. Plain HTTP pairing controls access but does not encrypt network traffic. Use a trusted network. The localhost listener remains available to Electron and the CLI.
+
+## Static checks
 
 ```bash
 npm run typecheck        # TypeScript check for src/ and vite.config.ts (tsconfig.json)

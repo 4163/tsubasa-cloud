@@ -12,6 +12,7 @@ import {
   handleAccountTransferStats,
   handleAutoRebalance,
   handleClearSharePool,
+  handleConfigureLan,
   handleCopyItems,
   handleCreateFolder,
   handleCreatePool,
@@ -23,15 +24,19 @@ import {
   handleGetAccounts,
   handleGetAuthUrl,
   handleGetExternalChanges,
+  handleGetLanStatus,
   handleImportOAuth,
+  handleIssueDemoPairingCode,
   handleListFiles,
   handleListFolders,
   handleListPools,
   handleListShareLinks,
   handleListTrash,
+  handleLogoutDemoLan,
   handleMoveItems,
   handleHydrateAccount,
   handleMoveToRoot,
+  handlePairDemo,
   handlePlacementBatch,
   handlePlacementFile,
   handlePlanAccountEvacuation,
@@ -47,6 +52,7 @@ import {
   handleResolveConflict,
   handleResolveConflictsBatch,
   handleRestoreFile,
+  handleRevokeDemoLanSessions,
   handleSetAccountDisabled,
   handleShareExecute,
   handleShareInspect,
@@ -173,13 +179,48 @@ async function dispatchDemoRequest(
     });
   }
   if (method === 'POST' && pathname === '/api/instance/claim') {
-    return jsonResponse({ acquired: true, ownerKind: 'browser', leaseTtlMs: 15_000 });
+    return jsonResponse({
+      acquired: true,
+      ownerKind: 'browser',
+      ownerTier: 'desktop-web',
+      clientTier: 'desktop-web',
+      leaseTtlMs: 15_000,
+    });
   }
   if (method === 'POST' && pathname === '/api/instance/heartbeat') {
-    return jsonResponse({ active: true, ownerKind: 'browser', leaseTtlMs: 15_000 });
+    return jsonResponse({
+      active: true,
+      ownerKind: 'browser',
+      ownerTier: 'desktop-web',
+      clientTier: 'desktop-web',
+      leaseTtlMs: 15_000,
+    });
   }
   if (method === 'POST' && pathname === '/api/instance/release') {
     return jsonResponse({ released: true });
+  }
+  if (method === 'GET' && pathname === '/api/lan/status') {
+    return jsonResponse(handleGetLanStatus());
+  }
+  if (method === 'POST' && pathname === '/api/lan/config') {
+    const body = await readJsonBody(input, init);
+    if (typeof body.enabled !== 'boolean') {
+      throw new DemoHttpError(400, 'Expected enabled', 'VALIDATION_ERROR');
+    }
+    return jsonResponse(handleConfigureLan(body.enabled));
+  }
+  if (method === 'POST' && pathname === '/api/lan/pairing-code') {
+    return jsonResponse(handleIssueDemoPairingCode());
+  }
+  if (method === 'POST' && pathname === '/api/lan/pair') {
+    const body = await readJsonBody(input, init);
+    return jsonResponse(handlePairDemo(typeof body.code === 'string' ? body.code : ''));
+  }
+  if (method === 'POST' && pathname === '/api/lan/revoke') {
+    return jsonResponse(handleRevokeDemoLanSessions());
+  }
+  if (method === 'POST' && pathname === '/api/lan/logout') {
+    return jsonResponse(handleLogoutDemoLan());
   }
 
   if (method === 'GET' && pathname === '/api/pools') {

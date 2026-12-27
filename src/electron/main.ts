@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, dialog, ipcMain, nativeTheme, shell, Tray, type WebContents } from 'electron';
 import type { DesktopThemeChoice } from '../shared/desktop.js';
+import { createDesktopSession } from './desktopSession.js';
 import { attachDownloads } from './downloads.js';
 import { attachNavigationPolicy } from './navigationPolicy.js';
 import {
@@ -46,6 +47,13 @@ if (customUserDataDir) {
 }
 
 let mainWindow: RimmedWindowHandle | null = null;
+let desktopSession: Awaited<ReturnType<typeof createDesktopSession>> | null = null;
+let disposeDesktopHeaders: (() => void) | undefined;
+let uiVisible = false;
+let visibilityGeneration = 0;
+let lanEnabled = false;
+let lanBusy = false;
+let lanAvailable = false;
 let disposeDownloads: (() => void) | undefined;
 let tray: Tray | null = null;
 let trayMenu: TrayMenuController | null = null;
@@ -88,6 +96,37 @@ function resolveIsDarkTheme(): boolean {
   return nativeTheme.shouldUseDarkColors;
 }
 
+async function refreshLanStatus(): Promise<void> {
+  try {
+    const status = await desktopSession?.status();
+    if (status) { lanEnabled = status.enabled; lanAvailable = status.lanAvailable; }
+  } catch { lanAvailable = false; }
+  trayMenu?.syncState();
+}
+
+async function toggleLan(): Promise<void> {
+  if (lanBusy || !desktopSession) return;
+  lanBusy = true;
+  trayMenu?.syncState();
+  try { await desktopSession.configure(!lanEnabled); }
+  catch (err) { console.error('Cannot change mobile browser access:', err); }
+  finally { lanBusy = false; await refreshLanStatus(); }
+}
+
+function updateUiVisibility(visible: boolean): void {
+  if (!desktopSession) return;
+  const generation = ++visibilityGeneration;
+  uiVisible = false;
+  if (!visible && mainWindow && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('tsubasa:ui-visible', false);
+  }
+  void desktopSession.setVisible(visible).then(() => {
+    if (generation !== visibilityGeneration || !mainWindow || mainWindow.win.isDestroyed() || mainWindow.win.isVisible() !== visible) return;
+    uiVisible = visible;
+    mainWindow.webContents.send('tsubasa:ui-visible', visible);
+  }).catch((err: unknown) => console.error('Cannot update desktop visibility:', err));
+}
+
 function createTray(icoFrames: Map<number, Buffer>): void {
   const icon = createTrayIcon(icoFrames, APP_ICON_PATH);
   tray = new Tray(icon);
@@ -100,7 +139,10 @@ function createTray(icoFrames: Map<number, Buffer>): void {
       isDark: resolveIsDarkTheme(),
       autostartEnabled: getAutostartEnabled(),
       autostartAvailable: isAutostartSupported(),
+      lanEnabled, lanBusy, lanAvailable,
     }),
+    beforeOpen: refreshLanStatus,
+    onToggleLan: () => { void toggleLan(); },
     onShow: () => restoreMainWindow(),
     onToggleAutostart: () => {
       if (!isAutostartSupported()) return;
@@ -131,6 +173,10 @@ function registerIpcHandlers(): void {
     const trimmed = rawTitle.trim();
     if (!trimmed || !mainWindow || mainWindow.win.isDestroyed()) return;
     mainWindow.win.setTitle(trimmed);
+  });
+
+  ipcMain.on('tsubasa:get-ui-visible', (event) => {
+    event.returnValue = isMainWindowSender(event.sender) && uiVisible;
   });
 
   ipcMain.on('tsubasa:get-theme-choice', (event) => {
@@ -211,6 +257,10 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
     webContents.once('did-finish-load', showOnce);
   }
 
+  disposeDesktopHeaders = desktopSession?.attach(webContents, host.rendererUrl);
+  win.on('show', () => updateUiVisibility(true));
+  win.on('hide', () => updateUiVisibility(false));
+
   attachNavigationPolicy(webContents, {
     rendererUrl: host.rendererUrl,
     serverUrl: host.serverUrl,
@@ -246,6 +296,12 @@ function runTeardown(requestedExitCode = 0): Promise<void> {
   if (!teardownPromise) {
     teardownPromise = (async () => {
       try {
+        disposeDesktopHeaders?.();
+        disposeDesktopHeaders = undefined;
+        if (desktopSession) {
+          await desktopSession.close().catch((err: unknown) => console.error('Cannot release desktop session:', err));
+          desktopSession = null;
+        }
         disposeDownloads?.();
         disposeDownloads = undefined;
         if (trayMenu) {
@@ -378,6 +434,8 @@ if (!gotSingleInstanceLock) {
       }
       serverHost = startedHost;
 
+      desktopSession = await createDesktopSession(serverHost.serverUrl);
+      await refreshLanStatus();
       const icoFrames = readIcoPngFrames(APP_ICON_PATH);
       createTray(icoFrames);
       mainWindow = createMainWindow(serverHost);

@@ -76,11 +76,38 @@ const SELECT_TRANSFER_JOB_COLUMNS = `id, kind, status, pool_id as poolId, source
   metadata_json as metadataJson,
   created_at as createdAt, updated_at as updatedAt, completed_at as completedAt`;
 
-export function formatPersistedTransferJob(row: TransferJobRow): PersistedTransferJob {
+export interface FormatPersistedTransferJobOptions {
+  redactLocalPaths?: boolean;
+}
+
+const ALWAYS_REDACTED_METADATA_KEYS = ['driveSessionUri', 'sourceAuthPath', 'homeDir'] as const;
+
+function sanitizeJobMetadata(
+  raw: Record<string, unknown>,
+  redactLocalPaths: boolean
+): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = { ...raw };
+  for (const key of ALWAYS_REDACTED_METADATA_KEYS) {
+    delete sanitized[key];
+  }
+  if (redactLocalPaths) {
+    delete sanitized.localPath;
+  }
+  return sanitized;
+}
+
+export function formatPersistedTransferJob(
+  row: TransferJobRow,
+  options?: FormatPersistedTransferJobOptions
+): PersistedTransferJob {
+  const redactLocalPaths = options?.redactLocalPaths === true;
   let metadata: Record<string, unknown> | null = null;
   if (row.metadataJson) {
     try {
-      metadata = JSON.parse(row.metadataJson) as Record<string, unknown>;
+      const parsed = JSON.parse(row.metadataJson) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        metadata = sanitizeJobMetadata(parsed as Record<string, unknown>, redactLocalPaths);
+      }
     } catch {
       metadata = null;
     }
@@ -114,6 +141,7 @@ export function listPersistedTransferJobs(options: {
   kind?: string;
   status?: string;
   limit: number;
+  redactLocalPaths?: boolean;
 }): PersistedTransferJob[] {
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -137,7 +165,8 @@ export function listPersistedTransferJobs(options: {
     )
     .all(...params, options.limit) as TransferJobRow[];
 
-  return rows.map(formatPersistedTransferJob);
+  const formatOptions = options.redactLocalPaths ? { redactLocalPaths: true } : undefined;
+  return rows.map((row) => formatPersistedTransferJob(row, formatOptions));
 }
 
 export function getPersistedTransferJobBasic(jobId: string): TransferJobBasicRow | undefined {
@@ -148,7 +177,7 @@ export function getPersistedTransferJobBasic(jobId: string): TransferJobBasicRow
 
 export function getPersistedTransferJobDetails(
   jobId: string,
-  options: { itemStatus?: string; itemsLimit: number; itemsOffset: number }
+  options: { itemStatus?: string; itemsLimit: number; itemsOffset: number; redactLocalPaths?: boolean }
 ): TransferJobDetails | null {
   const row = sqlite
     .prepare(
@@ -216,8 +245,10 @@ export function getPersistedTransferJobDetails(
         : [jobId, options.itemsLimit, options.itemsOffset])
     ) as Array<Record<string, unknown> & { createdAt: number; updatedAt: number }>;
 
+  const redactLocalPaths = options.redactLocalPaths === true;
+
   return {
-    job: formatPersistedTransferJob(row),
+    job: formatPersistedTransferJob(row, redactLocalPaths ? { redactLocalPaths: true } : undefined),
     itemSummary,
     activeShareCount: Number(activeSharesRow?.cnt ?? 0),
     itemsPagination: {
@@ -229,6 +260,7 @@ export function getPersistedTransferJobDetails(
     },
     items: items.map((it) => ({
       ...it,
+      ...(redactLocalPaths ? { localPath: null } : {}),
       createdAt: Number(it.createdAt) * 1000,
       updatedAt: Number(it.updatedAt) * 1000,
     })),

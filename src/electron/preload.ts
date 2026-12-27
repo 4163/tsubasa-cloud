@@ -13,6 +13,16 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
       ipcRenderer.send('tsubasa:set-title', title);
     }
   },
+  getUiVisible(): boolean {
+    return ipcRenderer.sendSync('tsubasa:get-ui-visible') === true;
+  },
+  onUiVisibilityChanged(callback: (visible: boolean) => void): () => void {
+    const listener = (_event: IpcRendererEvent, visible: unknown) => {
+      if (typeof visible === 'boolean') callback(visible);
+    };
+    ipcRenderer.on('tsubasa:ui-visible', listener);
+    return () => { ipcRenderer.removeListener('tsubasa:ui-visible', listener); };
+  },
   getThemeChoice(): DesktopThemeChoice {
     const choice: unknown = ipcRenderer.sendSync('tsubasa:get-theme-choice');
     return choice === 'auto' || choice === 'light' || choice === 'dark' ? choice : 'auto';

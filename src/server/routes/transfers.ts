@@ -21,6 +21,7 @@ import {
   type UploadPlanCandidateItem,
   type UploadPlanConflictPolicy,
 } from '../storage/uploadPlan.js';
+import { getUploadInstanceId, isUploadInstanceActive } from './instance.js';
 import {
   INVALID_POOL_ID_ERROR,
   mapTransferError,
@@ -148,6 +149,7 @@ const router = new Hono()
     const mtimeMs = typeof body.mtimeMs === 'number' ? body.mtimeMs : undefined;
 
     try {
+      const ownerInstanceId = getUploadInstanceId(c);
       const result = await initChunkedResumableUpload({
         virtualPath: body.virtualPath,
         sizeBytes: body.sizeBytes,
@@ -170,6 +172,8 @@ const router = new Hono()
               ? body.hash
               : undefined,
         signal: c.req.raw.signal,
+        ownerInstanceId,
+        isOwnerInstanceActive: isUploadInstanceActive,
       });
 
       return c.json(result, result.skipped ? 200 : 201);
@@ -194,7 +198,14 @@ const router = new Hono()
     }
 
     try {
-      const result = await probeOrResumeUploadJob(jobId, { sizeBytes, mtimeMs, localMd5 });
+      const ownerInstanceId = getUploadInstanceId(c);
+      const result = await probeOrResumeUploadJob(jobId, {
+        sizeBytes,
+        mtimeMs,
+        localMd5,
+        ownerInstanceId,
+        isOwnerInstanceActive: isUploadInstanceActive,
+      });
       return c.json(result, 200);
     } catch (err) {
       return mapTransferError(c, err);
@@ -206,12 +217,15 @@ const router = new Hono()
     const localMd5Header = c.req.header('x-tsubasa-local-md5') ?? c.req.header('x-file-hash') ?? null;
 
     try {
+      const ownerInstanceId = getUploadInstanceId(c);
       const result = await uploadResumableChunk({
         jobId,
         contentRangeHeader,
         localMd5Header,
         bodyStream: c.req.raw.body ?? null,
         signal: c.req.raw.signal,
+        ownerInstanceId,
+        isOwnerInstanceActive: isUploadInstanceActive,
       });
       return c.json(result, 200);
     } catch (err) {

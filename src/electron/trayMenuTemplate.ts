@@ -184,6 +184,10 @@ body {
       </span>
       <span class="label">Start with Windows</span>
     </button>
+    <button type="button" class="item" role="menuitemcheckbox" aria-checked="false" data-action="toggle-lan">
+      <span class="gutter" aria-hidden="true"><span class="checkmark">&#10003;</span></span>
+      <span class="label">Mobile browser access</span>
+    </button>
     <div class="separator" role="separator"></div>
     <button type="button" class="item" role="menuitem" data-action="quit">
       <span class="gutter" aria-hidden="true"></span>
@@ -195,6 +199,7 @@ body {
   const api = window.tsubasaTrayMenu;
   if (!api) return;
 
+  const lanBtn = document.querySelector('[data-action="toggle-lan"]');
   const autostartBtn = document.querySelector('[data-action="toggle-autostart"]');
   const items = Array.from(document.querySelectorAll('button[data-action]'));
 
@@ -210,6 +215,11 @@ body {
 
   function applyState(state) {
     document.documentElement.dataset.theme = state.isDark ? 'dark' : 'light';
+    if (lanBtn) {
+      lanBtn.disabled = !state.lanAvailable || state.lanBusy;
+      lanBtn.setAttribute('aria-disabled', lanBtn.disabled ? 'true' : 'false');
+      lanBtn.setAttribute('aria-checked', state.lanEnabled ? 'true' : 'false');
+    }
     if (autostartBtn) {
       const available = Boolean(state.autostartAvailable);
       const checked = available && Boolean(state.autostartEnabled);
@@ -232,7 +242,7 @@ body {
     btn.addEventListener('click', () => {
       if (btn.disabled) return;
       const action = btn.dataset.action;
-      if (action === 'show' || action === 'toggle-autostart' || action === 'quit') {
+      if (action === 'show' || action === 'toggle-autostart' || action === 'toggle-lan' || action === 'quit') {
         api.invokeAction(action);
       }
     });

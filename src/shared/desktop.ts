@@ -41,6 +41,8 @@ export interface TsubasaDesktopBridge extends DesktopDownloadBridge {
   readonly isElectron: true;
   setTitle(title: string): void;
   getThemeChoice(): DesktopThemeChoice;
+  getUiVisible(): boolean;
+  onUiVisibilityChanged(callback: (visible: boolean) => void): () => void;
   setThemeChoice(choice: DesktopThemeChoice): void;
   isElevated?(): Promise<boolean>;
   onAuthCompleted(callback: (payload: DesktopAuthCompletedPayload) => void): () => void;
@@ -54,10 +56,13 @@ export interface AuthCompletedEvent {
   conflicts: number;
 }
 
-export type TrayMenuAction = 'show' | 'toggle-autostart' | 'quit';
+export type TrayMenuAction = 'show' | 'toggle-autostart' | 'toggle-lan' | 'quit';
 
 export interface TrayMenuState {
   isDark: boolean;
   autostartEnabled: boolean;
   autostartAvailable: boolean;
+  lanEnabled: boolean;
+  lanBusy: boolean;
+  lanAvailable: boolean;
 }

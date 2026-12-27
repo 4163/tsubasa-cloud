@@ -13,13 +13,15 @@ export interface TrayMenuOptions {
   appName: string;
   preloadPath: string;
   getState: () => TrayMenuState;
+  beforeOpen: () => Promise<void>;
+  onToggleLan: () => void;
   onShow: () => void;
   onToggleAutostart: () => void;
   onQuit: () => void;
 }
 
 const MENU_WIDTH = 188;
-const MENU_HEIGHT = 77;
+const MENU_HEIGHT = 99;
 const BLUR_DEBOUNCE_MS = 200;
 
 function clamp(value: number, min: number, max: number): number {
@@ -66,7 +68,7 @@ export class TrayMenuController {
     if (!this.window || this.window.isDestroyed() || event.sender !== this.window.webContents) {
       return;
     }
-    if (rawAction !== 'show' && rawAction !== 'toggle-autostart' && rawAction !== 'quit') {
+    if (rawAction !== 'show' && rawAction !== 'toggle-autostart' && rawAction !== 'toggle-lan' && rawAction !== 'quit') {
       return;
     }
     this.hide();
@@ -78,6 +80,7 @@ export class TrayMenuController {
       this.options.onToggleAutostart();
       return;
     }
+    if (rawAction === 'toggle-lan') { this.options.onToggleLan(); return; }
     this.options.onQuit();
   };
 
@@ -213,6 +216,8 @@ export class TrayMenuController {
       return;
     }
 
+    await this.options.beforeOpen();
+    if (this.destroyed || win.isDestroyed()) return;
     this.pushState(win, this.options.getState());
     const bounds = computePopupBounds(tray);
     win.setBounds(bounds, false);

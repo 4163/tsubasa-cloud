@@ -822,10 +822,16 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       assert.ok(Number(ready.port) > 0);
       assert.ok(fs.existsSync(resolveWriterLockPath(childHome)));
 
+      const authUrlRes = await rawHttpRequest(childUrl, '/api/accounts/auth-url/ipc-acc');
+      assert.equal(authUrlRes.status, 200);
+      const authUrlPayload = JSON.parse(authUrlRes.body.toString('utf8')) as { url: string };
+      const issuedState = new URL(authUrlPayload.url).searchParams.get('state');
+      assert.ok(issuedState);
+
       const authCompletedPromise = waitForIpc('tsubasa-auth-completed');
       const cbRes = await rawHttpRequest(
         childUrl,
-        '/api/auth/callback?code=test-oauth-code&state=ipc-acc'
+        `/api/auth/callback?code=test-oauth-code&state=${encodeURIComponent(issuedState)}`
       );
       assert.equal(cbRes.status, 302);
 
@@ -843,7 +849,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       const claimRes = await rawHttpRequest(childUrl, '/api/instance/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instanceId: 'electron-attached', ownerKind: 'electron' }),
+        body: JSON.stringify({ instanceId: 'desktop-web-attached', ownerKind: 'browser' }),
       });
       assert.equal(claimRes.status, 200);
       const claimBody = JSON.parse(claimRes.body.toString('utf8')) as {
@@ -866,6 +872,265 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       const exitCode = await exitPromise;
       assert.equal(exitCode, 0);
       assert.equal(fs.existsSync(resolveWriterLockPath(childHome)), false);
+    });
+  });
+
+  describe('Job metadata redaction and direct upload abort mapping', () => {
+    it('redacts driveSessionUri, sourceAuthPath, and homeDir while preserving localPath for local callers', async () => {
+      const { formatPersistedTransferJob, getPersistedTransferJobDetails } = await import(
+        '../../src/server/storage/transferJobs.js'
+      );
+      const app = env.createApp({ enableHttpLogger: false });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)
+           VALUES ('redact-upload', 'upload', 'paused', 1, 1, ?)`
+        )
+        .run(
+          JSON.stringify({
+            fileId: 'file-1',
+            virtualPath: '/docs/report.pdf',
+            localPath: 'C:/Users/alice/report.pdf',
+            driveSessionUri: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=secret-token',
+            sourceAuthPath: 'C:/Users/alice/oauth.json',
+            homeDir: 'C:/Users/alice/.tsubasa',
+          })
+        );
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_job_items (id, job_id, status, local_path, virtual_path, file_name)
+           VALUES ('redact-item', 'redact-upload', 'paused', 'C:/Users/alice/report.pdf', '/docs/report.pdf', 'report.pdf')`
+        )
+        .run();
+
+      const listRes = await app.request('/api/jobs?kind=upload');
+      assert.equal(listRes.status, 200);
+      const listBody = (await listRes.json()) as { jobs: Array<{ id: string; metadata: Record<string, unknown> | null }> };
+      const listed = listBody.jobs.find((job) => job.id === 'redact-upload');
+      assert.ok(listed?.metadata);
+      assert.equal('driveSessionUri' in listed.metadata, false);
+      assert.equal('sourceAuthPath' in listed.metadata, false);
+      assert.equal('homeDir' in listed.metadata, false);
+      assert.equal(listed.metadata.localPath, 'C:/Users/alice/report.pdf');
+      assert.equal(listed.metadata.virtualPath, '/docs/report.pdf');
+
+      const detailRes = await app.request('/api/jobs/redact-upload');
+      assert.equal(detailRes.status, 200);
+      const detailBody = (await detailRes.json()) as {
+        job: { metadata: Record<string, unknown> | null };
+        items: Array<{ localPath: string | null }>;
+      };
+      assert.ok(detailBody.job.metadata);
+      assert.equal('driveSessionUri' in detailBody.job.metadata, false);
+      assert.equal(detailBody.job.metadata.localPath, 'C:/Users/alice/report.pdf');
+      assert.equal(detailBody.items[0]?.localPath, 'C:/Users/alice/report.pdf');
+
+      const remoteDetails = getPersistedTransferJobDetails('redact-upload', {
+        itemsLimit: 50,
+        itemsOffset: 0,
+        redactLocalPaths: true,
+      });
+      assert.ok(remoteDetails?.job.metadata);
+      assert.equal('localPath' in remoteDetails.job.metadata, false);
+      assert.equal('driveSessionUri' in remoteDetails.job.metadata, false);
+      assert.equal(remoteDetails.items[0]?.localPath, null);
+
+      const formattedRemote = formatPersistedTransferJob(
+        {
+          id: 'fmt-1',
+          kind: 'upload',
+          status: 'paused',
+          poolId: 1,
+          sourcePoolId: null,
+          accountId: null,
+          conflictPolicy: 'reject',
+          mode: 'chunked',
+          totalItems: 1,
+          completedItems: 0,
+          failedItems: 0,
+          skippedItems: 0,
+          totalBytes: 10,
+          transferredBytes: 0,
+          pauseReason: null,
+          lastError: null,
+          metadataJson: JSON.stringify({
+            localPath: '/tmp/secret.bin',
+            driveSessionUri: 'https://example.test/secret',
+            virtualPath: '/secret.bin',
+          }),
+          createdAt: 1,
+          updatedAt: 1,
+          completedAt: null,
+        },
+        { redactLocalPaths: true }
+      );
+      assert.deepEqual(formattedRemote.metadata, { virtualPath: '/secret.bin' });
+    });
+
+    it('maps aborted direct small uploads to HTTP 499 cleanly', async () => {
+      const { id } = await seedAuthorizedAccount('abort-small', 'abort-small@example.com');
+      const app = env.createApp({ enableHttpLogger: false });
+      const barrier = fakeDrive.addBarrier({
+        method: 'POST',
+        pathPrefix: '/upload/drive/v3/files',
+      });
+      const ac = new AbortController();
+      const uploadPromise = app.request(
+        `/api/files/upload?virtualPath=${encodeURIComponent('/abort-small.bin')}&sizeBytes=32&accountId=${encodeURIComponent(id)}`,
+        {
+          method: 'POST',
+          body: Buffer.alloc(32, 7),
+          signal: ac.signal,
+        }
+      );
+
+      try {
+        await fakeDrive.waitForBarrierHit(barrier, 5000);
+        ac.abort(new Error('client aborted'));
+        fakeDrive.releaseBarrier(barrier);
+        const res = await uploadPromise;
+        assert.equal(res.status, 499);
+        const body = (await res.json()) as { code: string };
+        assert.equal(body.code, 'UPLOAD_ABORTED');
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+      }
+    });
+
+    it('binds ownerInstanceId on POST /api/jobs/:id/resume so lease release pauses resumed uploads', async () => {
+      const { id } = await seedAuthorizedAccount('resume-owner', 'resume-owner@example.com');
+      const { TSUBASA_INSTANCE_HEADER } = await import('../../src/shared/lanAccess.js');
+      const { getActiveUploadCountForInstance } = await import('../../src/server/drive/index.js');
+      const app = env.createApp({ enableHttpLogger: false });
+      const instanceId = 'resume-owner-tab-1';
+
+      const claim = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId, ownerKind: 'browser' }),
+      });
+      assert.equal(claim.status, 200);
+
+      const init = await app.request('/api/transfers/upload', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          [TSUBASA_INSTANCE_HEADER]: instanceId,
+        },
+        body: JSON.stringify({
+          virtualPath: '/resume-owned.bin',
+          sizeBytes: 6 * 1024 * 1024,
+          targetAccountId: id,
+        }),
+      });
+      assert.equal(init.status, 201);
+      const { jobId } = (await init.json()) as { jobId: string };
+
+      const paused = await app.request(`/api/jobs/${jobId}/pause`, { method: 'POST' });
+      assert.equal(paused.status, 200);
+      assert.equal(getActiveUploadCountForInstance(instanceId), 0);
+
+      const resumed = await app.request(`/api/jobs/${jobId}/resume`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          [TSUBASA_INSTANCE_HEADER]: instanceId,
+        },
+        body: JSON.stringify({ sizeBytes: 6 * 1024 * 1024 }),
+      });
+      assert.equal(resumed.status, 200);
+      assert.equal(getActiveUploadCountForInstance(instanceId), 1);
+
+      const released = await app.request('/api/instance/release', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ instanceId }),
+      });
+      assert.equal(released.status, 200);
+      assert.equal(getActiveUploadCountForInstance(instanceId), 0);
+
+      const row = env.sqlite
+        .prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?')
+        .get(jobId) as { status: string; pause_reason: string | null };
+      assert.deepEqual(row, { status: 'paused', pause_reason: 'INSTANCE_RELEASED' });
+    });
+
+    it('rejects remote POST /api/jobs/:id/resume for import_drive jobs with HTTP 403 LOOPBACK_ONLY', async () => {
+      const { LanAccess } = await import('../../src/server/lan.js');
+      const { TSUBASA_INSTANCE_HEADER } = await import('../../src/shared/lanAccess.js');
+      const lan = new LanAccess(
+        async () => ({ port: 28300, close() {} }),
+        path.join(env.homeDir, 'lan-resume-guard.json')
+      );
+      await lan.configure(true, async () => {});
+      const { code } = lan.issueCode();
+      const app = env.createApp({ enableHttpLogger: false, lan });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)
+           VALUES ('remote-import', 'import_drive', 'paused', 1, 1, ?)`
+        )
+        .run(JSON.stringify({ sourceAuthPath: path.join(env.homeDir, 'missing.json') }));
+
+      const remoteEnv = {
+        incoming: {
+          socket: {
+            remoteAddress: '192.168.1.50',
+            localAddress: '192.168.1.10',
+            localPort: 28300,
+          },
+        },
+      };
+
+      const pairRes = await app.fetch(
+        new Request('http://192.168.1.10:28300/api/lan/pair', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://192.168.1.10:28300',
+          },
+          body: JSON.stringify({ code }),
+        }),
+        remoteEnv
+      );
+      assert.equal(pairRes.status, 200);
+      const cookie = pairRes.headers.get('set-cookie')?.split(';', 1)[0];
+      assert.ok(cookie);
+
+      const mobileInstanceId = 'mobile-import-resume-test';
+      const claimRes = await app.fetch(
+        new Request('http://192.168.1.10:28300/api/instance/claim', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://192.168.1.10:28300',
+            Cookie: cookie,
+          },
+          body: JSON.stringify({ instanceId: mobileInstanceId, ownerKind: 'browser' }),
+        }),
+        remoteEnv
+      );
+      assert.equal(claimRes.status, 200);
+
+      const resumeRes = await app.fetch(
+        new Request('http://192.168.1.10:28300/api/jobs/remote-import/resume', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Origin: 'http://192.168.1.10:28300',
+            Cookie: cookie,
+            [TSUBASA_INSTANCE_HEADER]: mobileInstanceId,
+          },
+          body: JSON.stringify({}),
+        }),
+        remoteEnv
+      );
+      assert.equal(resumeRes.status, 403);
+      const resumeBody = (await resumeRes.json()) as { code: string };
+      assert.equal(resumeBody.code, 'LOOPBACK_ONLY');
+      lan.stop();
     });
   });
 });

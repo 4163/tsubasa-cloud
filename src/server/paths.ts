@@ -85,6 +85,10 @@ export function resolveDataDir(homeOverride?: string): string {
   return path.join(resolveTsubasaHome(homeOverride), 'data');
 }
 
+export function resolveLanAccessPath(homeOverride?: string): string {
+  return path.join(resolveDataDir(homeOverride), 'lan-access.json');
+}
+
 export function resolveDbPath(homeOverride?: string): string {
   const explicitArg = homeOverride?.trim();
   if (explicitArg || explicitHomeOverride) {

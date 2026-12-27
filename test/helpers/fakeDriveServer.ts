@@ -83,6 +83,7 @@ export interface FakeDriveOAuthClientInput {
 }
 
 export interface FakeDriveAuthCodeInput {
+  codeChallenge?: string;
   email: string;
   clientId?: string;
   accessToken?: string;
@@ -276,6 +277,7 @@ interface InternalOAuthClient {
 }
 
 interface InternalAuthCode {
+  codeChallenge?: string;
   code: string;
   email: string;
   clientId?: string;
@@ -1423,6 +1425,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
   function issueAuthCode(code: string, input: FakeDriveAuthCodeInput): void {
     authCodes.set(code, {
       code,
+      codeChallenge: input.codeChallenge,
       email: input.email.toLowerCase().trim(),
       clientId: input.clientId,
       accessToken: input.accessToken,
@@ -2069,6 +2072,11 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         }
         if (authCode.clientId && clientId && authCode.clientId !== clientId) {
           sendDriveError(res, 400, 'Client mismatch for authorization code', 'invalid_grant', undefined, true);
+          return true;
+        }
+        if (authCode.codeChallenge &&
+          crypto.createHash('sha256').update(params.get('code_verifier') ?? '').digest('base64url') !== authCode.codeChallenge) {
+          sendDriveError(res, 400, 'Invalid code verifier', 'invalid_grant', undefined, true);
           return true;
         }
         authCode.used = true;

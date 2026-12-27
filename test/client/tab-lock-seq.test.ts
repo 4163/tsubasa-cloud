@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const {
   createAuthCompletedCoordinator,
+  createLeaseLifecycle,
+  getActiveInstanceId,
+  leaseResponseStatus,
   getTabLockDebugState,
   resetTabLockForTests,
   shouldTriggerVisibilityHeartbeat,
@@ -284,6 +287,42 @@ describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
     coordinator.handleHeartbeatResponse(completion('A', 1), 'A');
     coordinator.handleHeartbeatResponse(completion('A', 2), 'A');
     assert.deepEqual(emitted, [completion('A', 1), completion('A', 2)]);
+  });
+
+  it('skips hidden startup, releases on hide and rejects stale claims and heartbeats after reclaim', async () => {
+    const events: string[] = [];
+    const lifecycle = createLeaseLifecycle(() => events.push('claim'), () => events.push('hidden'));
+    lifecycle.setVisible(false);
+    assert.equal(lifecycle.hidden, true);
+    assert.deepEqual(events, ['hidden']);
+    lifecycle.setVisible(true);
+    lifecycle.setVisible(true);
+    const old = lifecycle.begin();
+    const staleResponse = Promise.resolve().then(() => lifecycle.isCurrent(old));
+    assert.equal(lifecycle.isCurrent(old), true);
+    lifecycle.setVisible(false);
+    lifecycle.setVisible(false);
+    assert.equal(lifecycle.isCurrent(old), false);
+    lifecycle.setVisible(true);
+    const current = lifecycle.begin();
+    assert.equal(await staleResponse, false);
+    assert.equal(lifecycle.isCurrent(current), true);
+    lifecycle.invalidate();
+    assert.equal(lifecycle.isCurrent(current), false);
+    assert.deepEqual(events, ['hidden', 'claim', 'hidden', 'claim']);
+  });
+
+  it('requires an affirmative server lease and distinguishes pairing, conflicts, and outages', () => {
+    assert.equal(getActiveInstanceId(), null);
+    assert.equal(leaseResponseStatus(200, true), 'active');
+    for (const grant of [false, null, undefined, 'true', 1]) {
+      assert.equal(leaseResponseStatus(200, grant), 'unavailable');
+    }
+    assert.equal(leaseResponseStatus(401, true), 'pairing');
+    assert.equal(leaseResponseStatus(409, true), 'blocked');
+    for (const status of [0, 204, 403, 429, 500, 503]) {
+      assert.equal(leaseResponseStatus(status, true), 'unavailable');
+    }
   });
 
   it('exposes clean getTabLockDebugState and resetTabLockForTests behavior', () => {

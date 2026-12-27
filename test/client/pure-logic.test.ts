@@ -29,13 +29,22 @@ import {
 } from '../../src/client/utils/queryCache.js';
 import {
   buildUploadDisplayModel,
+  classifySmallUploadError,
+  classifyUploadChunkError,
   computeBatchFit,
   computeFolderSummaries,
   computePoolTransferBudgets,
+  computeUploadRetryDelayMs,
   deriveUploadActivitySummary,
+  evaluateChunkAckOutcome,
+  MAX_CHUNK_RETRIES,
+  MAX_SMALL_UPLOAD_RETRIES,
   mergeDroppedUpload,
   normalizeStagedFiles,
+  shouldComputeFinalChunkMd5,
   subtractPendingAccountBytes,
+  UPLOAD_RETRY_BASE_DELAY_MS,
+  UPLOAD_RETRY_MAX_DELAY_MS,
   type NormalizedUploadItem,
 } from '../../src/client/utils/uploadQueueModel.js';
 import {
@@ -1070,5 +1079,71 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     assert.equal(summary.replacedBytes, 4);
     assert.equal(summary.actionableCount, 1);
     assert.equal(merged.firstAcceptedPath, '/Other/b.txt');
+  });
+
+  it('classifies retryable/ambiguous upload errors vs fatal errors, bounds backoff, and gates lazy final MD5', () => {
+    assert.equal(MAX_CHUNK_RETRIES, 4);
+    assert.equal(MAX_SMALL_UPLOAD_RETRIES, 2);
+
+    for (const status of [undefined, 408, 429, 500, 502, 503, 504]) {
+      assert.deepEqual(classifyUploadChunkError(status), { retryable: true, ambiguous: true });
+    }
+    for (const status of [400, 401, 403, 404, 409, 413, 507]) {
+      assert.deepEqual(classifyUploadChunkError(status), { retryable: false, ambiguous: false });
+    }
+    for (const code of ['CHECKSUM_MISMATCH', 'LOCAL_FILE_CHANGED', 'JOB_NOT_ACTIVE', 'INSTANCE_NOT_ACTIVE', 'PAIRING_REQUIRED']) {
+      assert.deepEqual(classifyUploadChunkError(502, code), { retryable: false, ambiguous: false });
+    }
+
+    assert.deepEqual(classifySmallUploadError(429), { retryable: true });
+    for (const status of [undefined, 400, 401, 409, 500, 502, 503, 504]) {
+      assert.deepEqual(classifySmallUploadError(status), { retryable: false });
+    }
+    assert.deepEqual(classifySmallUploadError(429, 'INSUFFICIENT_STORAGE'), { retryable: false });
+
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 524_288,
+        completed: false,
+        consecutiveRetries: 3,
+      }),
+      { madeProgress: true, nextRetries: 0, shouldBackoff: false, shouldFail: false }
+    );
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 262_144,
+        completed: false,
+        consecutiveRetries: 0,
+      }),
+      { madeProgress: false, nextRetries: 1, shouldBackoff: true, shouldFail: false }
+    );
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 262_144,
+        completed: false,
+        consecutiveRetries: MAX_CHUNK_RETRIES,
+      }),
+      { madeProgress: false, nextRetries: MAX_CHUNK_RETRIES, shouldBackoff: false, shouldFail: true }
+    );
+
+    const d0 = computeUploadRetryDelayMs(0, 0.5);
+    const d1 = computeUploadRetryDelayMs(1, 0.5);
+    const d2 = computeUploadRetryDelayMs(2, 0.5);
+    const d3 = computeUploadRetryDelayMs(3, 0.5);
+    const dHigh = computeUploadRetryDelayMs(10, 1);
+    assert.equal(d0, UPLOAD_RETRY_BASE_DELAY_MS);
+    assert.equal(d1, 2_000);
+    assert.equal(d2, 4_000);
+    assert.equal(d3, 8_000);
+    assert.equal(dHigh, UPLOAD_RETRY_MAX_DELAY_MS);
+    assert.ok(computeUploadRetryDelayMs(0, 0) >= UPLOAD_RETRY_BASE_DELAY_MS);
+    assert.ok(computeUploadRetryDelayMs(3, 1) <= UPLOAD_RETRY_MAX_DELAY_MS);
+
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: false, needsLocalMd5: true }), false);
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: false }), false);
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: true }), true);
   });
 });

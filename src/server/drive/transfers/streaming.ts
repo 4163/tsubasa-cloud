@@ -18,6 +18,7 @@ import { buildDriveMediaDownloadUrl, buildDriveUploadFilesUrl } from '../core/en
 import {
   ItemNotFoundError,
   normalizeMd5,
+  UploadAbortedError,
   UploadConflictError,
   UploadIntegrityError,
   UploadValidationError,
@@ -27,6 +28,10 @@ import { releaseInFlightUploadPath, tryClaimInFlightUploadPath } from '../core/l
 import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { readBoundedErrorBody } from './downloadErrorBody.js';
+import {
+  acquireChunkMemoryBudget,
+  registerActiveDirectUpload,
+} from './uploadBudget.js';
 import {
   buildDriveMultipartBody,
   commitUploadedFileToSqlite,
@@ -236,20 +241,56 @@ export async function initiateResumableUpload(
   };
 }
 
-async function readStreamToBuffer(stream: ReadableStream<Uint8Array> | null): Promise<Buffer> {
+async function readStreamToBuffer(
+  stream: ReadableStream<Uint8Array> | null,
+  signal?: AbortSignal
+): Promise<Buffer> {
   if (!stream) {
     return Buffer.alloc(0);
   }
+  if (signal?.aborted) {
+    await stream.cancel().catch(() => {});
+    throw new UploadAbortedError('Upload request aborted');
+  }
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
+  let abortRead: (() => void) | null = null;
+  const onAbort = () => {
+    abortRead?.();
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    while (true) {
+      if (signal?.aborted) {
+        throw new UploadAbortedError('Upload request aborted');
+      }
+      const { done, value } = signal
+        ? await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+            abortRead = () => reject(new UploadAbortedError('Upload request aborted'));
+            reader.read().then(
+              (result) => {
+                abortRead = null;
+                resolve(result);
+              },
+              (err) => {
+                abortRead = null;
+                reject(err);
+              }
+            );
+          })
+        : await reader.read();
+      if (done) {
+        break;
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+    return Buffer.concat(chunks);
+  } finally {
+    abortRead = null;
+    signal?.removeEventListener('abort', onAbort);
+    reader.releaseLock();
   }
-  return Buffer.concat(chunks);
 }
 
 export async function executeStreamingUpload(
@@ -257,9 +298,30 @@ export async function executeStreamingUpload(
   bodyStream: ReadableStream | null,
   signal?: AbortSignal
 ): Promise<FileRecord> {
-  const target = await prepareUploadTarget(options, true);
+  const ownerInstanceId = options.ownerInstanceId ?? null;
+  if (ownerInstanceId && options.isOwnerInstanceActive && !options.isOwnerInstanceActive(ownerInstanceId)) {
+    throw new UploadAbortedError('Upload owner instance is no longer active');
+  }
+
+  const directHandle = registerActiveDirectUpload(ownerInstanceId, signal);
+  const effectiveSignal = directHandle.signal;
+  let target: PreparedUploadTarget;
+  try {
+    target = await prepareUploadTarget(options, true);
+  } catch (err) {
+    directHandle.unregister();
+    throw err;
+  }
+
+  let releaseChunkBudget: (() => void) | undefined;
 
   try {
+    if (effectiveSignal.aborted) {
+      throw new UploadAbortedError('Upload request aborted');
+    }
+    if (ownerInstanceId && options.isOwnerInstanceActive && !options.isOwnerInstanceActive(ownerInstanceId)) {
+      throw new UploadAbortedError('Upload owner instance is no longer active');
+    }
     if (target.sizeBytes > 0 && !bodyStream) {
       throw new UploadValidationError(
         `Upload size mismatch for "${target.virtualPath}": expected ${target.sizeBytes} bytes, received 0`
@@ -294,7 +356,8 @@ export async function executeStreamingUpload(
 
     let uploadRes: Response;
     if (target.sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
-      const payloadBuffer = await readStreamToBuffer(countingStream);
+      releaseChunkBudget = await acquireChunkMemoryBudget(target.sizeBytes, effectiveSignal);
+      const payloadBuffer = await readStreamToBuffer(countingStream, effectiveSignal);
       if (payloadBuffer.byteLength !== target.sizeBytes) {
         throw new UploadValidationError(
           `Upload size mismatch for "${target.virtualPath}": expected ${target.sizeBytes} bytes, received ${payloadBuffer.byteLength}`
@@ -310,7 +373,7 @@ export async function executeStreamingUpload(
         buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'),
         {
           method: 'POST',
-          signal,
+          signal: effectiveSignal,
           headers: {
             Authorization: `Bearer ${target.accessToken}`,
             'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -320,10 +383,10 @@ export async function executeStreamingUpload(
         }
       );
     } else {
-      const uploadLocation = await createResumableSession(target, signal);
+      const uploadLocation = await createResumableSession(target, effectiveSignal);
       const requestInit: RequestInit & { duplex?: string } = {
         method: 'PUT',
-        signal,
+        signal: effectiveSignal,
         headers: {
           'Content-Length': String(target.sizeBytes),
           'Content-Type': target.mimeType,
@@ -451,7 +514,14 @@ export async function executeStreamingUpload(
       }
       throw commitErr;
     }
+  } catch (err) {
+    if (effectiveSignal.aborted) {
+      throw new UploadAbortedError('Upload request aborted');
+    }
+    throw err;
   } finally {
+    directHandle.unregister();
+    releaseChunkBudget?.();
     target.releaseCapacity();
     releaseInFlightUploadPath(target.poolId, target.virtualPath, target.uploadToken);
   }

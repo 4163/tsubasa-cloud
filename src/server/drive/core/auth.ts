@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { OAuth2Client, Credentials } from 'google-auth-library';
+import { createHash, randomBytes } from 'node:crypto';
+import { CodeChallengeMethod, type OAuth2Client, type Credentials } from 'google-auth-library';
 import dotenv from 'dotenv';
 import { renameAccountInDb } from '../../db/index.js';
 import { resolveOAuthsDir } from '../../paths.js';
@@ -84,7 +85,22 @@ const SCOPES = [
   'https://www.googleapis.com/auth/userinfo.email',
 ];
 
+export class InvalidOAuthStateError extends Error {
+  constructor() {
+    super('Invalid or expired OAuth state. Request a new authorization link.');
+  }
+}
+
+interface PendingAuthorization {
+  accountId: string;
+  record: AccountAuthRecord;
+  redirectUri: string;
+  codeVerifier: string;
+  expiresAt: number;
+}
+
 class AuthPool {
+  private readonly pendingAuth = new Map<string, PendingAuthorization>();
   private pool = new Map<string, AccountAuthRecord>();
   private preferredPools = new Map<string, number>();
   private fileCache = new Map<string, { signature: string; accountId: string }>();
@@ -273,6 +289,7 @@ class AuthPool {
   }
 
   public resetForTests(): void {
+    this.pendingAuth.clear();
     this.stopWatching();
     this.pool.clear();
     this.preferredPools.clear();
@@ -378,7 +395,7 @@ class AuthPool {
       }
 
       const existing = this.pool.get(parsed.accountId);
-      if (existing) {
+      if (existing && existing.config.clientId === parsed.clientId && existing.config.clientSecret === parsed.clientSecret) {
         existing.config.mtimeMs = stat.mtimeMs;
         existing.config.sourceFile = parsed.sourceFile;
         if (!parsed.tokens) {
@@ -657,41 +674,70 @@ class AuthPool {
     return Array.from(this.pool.values());
   }
 
-  public generateAuthUrl(accountId: string, redirectUri?: string): string {
+  public generateAuthUrl(accountId: string, redirectUri: string): { url: string; expiresAt: number } {
     const record = this.pool.get(accountId);
     if (!record) {
       throw new Error(`Account ${accountId} not registered`);
     }
 
-    const client = redirectUri
-      ? createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri)
-      : record.client;
-
-    return client.generateAuthUrl({
+    const redirect = new URL(redirectUri);
+    if (redirect.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname) ||
+      redirect.username || redirect.password || redirect.search || redirect.hash ||
+      !['/api/auth/callback', '/callback'].includes(redirect.pathname)) {
+      throw new Error('A loopback OAuth redirect is required');
+    }
+    const now = Date.now();
+    const forAccount: string[] = [];
+    for (const [key, pending] of this.pendingAuth) {
+      if (pending.expiresAt <= now || pending.record !== this.pool.get(pending.accountId)) {
+        this.pendingAuth.delete(key);
+      } else if (pending.accountId === accountId) {
+        forAccount.push(key);
+      }
+    }
+    if (forAccount.length >= 8) this.pendingAuth.delete(forAccount[0]);
+    const oldest = this.pendingAuth.keys().next().value;
+    if (this.pendingAuth.size >= 256 && oldest) this.pendingAuth.delete(oldest);
+    const state = randomBytes(32).toString('base64url');
+    const codeVerifier = randomBytes(32).toString('base64url');
+    const expiresAt = now + 10 * 60_000;
+    const client = createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri);
+    const url = client.generateAuthUrl({
       access_type: 'offline',
       prompt: 'select_account',
       scope: SCOPES,
-      state: accountId,
+      state,
+      code_challenge_method: CodeChallengeMethod.S256,
+      code_challenge: createHash('sha256').update(codeVerifier).digest('base64url'),
     });
+    this.pendingAuth.set(state, { accountId, record, redirectUri, codeVerifier, expiresAt });
+    return { url, expiresAt };
+  }
+
+  public getPendingAccountId(state: string): string | undefined {
+    return this.pendingAuth.get(state)?.accountId;
   }
 
   public async handleCallback(
     accountId: string,
     code: string,
-    redirectUri?: string
+    redirectUri: string,
+    state: string
   ): Promise<{ tokens: Credentials; accountId: string }> {
+    const pending = this.pendingAuth.get(state);
+    this.pendingAuth.delete(state);
     const record = this.pool.get(accountId);
-    if (!record) {
-      throw new Error(`Account ${accountId} not registered`);
+    if (!record || !pending || pending.record !== record || pending.accountId !== accountId ||
+      pending.expiresAt <= Date.now() || pending.redirectUri !== redirectUri) {
+      throw new InvalidOAuthStateError();
     }
 
-    const client = redirectUri
-      ? createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri)
-      : record.client;
+    const client = createOAuth2Client(record.config.clientId, record.config.clientSecret, redirectUri);
 
     this.handlingCallbackRecords.add(record);
     try {
-      const { tokens } = await client.getToken(code);
+      const { tokens } = await client.getToken({ code, codeVerifier: pending.codeVerifier });
+      if (record !== this.pool.get(accountId)) throw new InvalidOAuthStateError();
       const merged: Credentials = {
         ...(record.config.tokens || {}),
         ...tokens,

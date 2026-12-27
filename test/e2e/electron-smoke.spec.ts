@@ -405,7 +405,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
     await fakeDrive?.close();
   });
 
-  async function launchWithOAuth() {
+  async function launchWithOAuth(autostart = false) {
     if (!fakeDrive) {
       throw new Error('Fake Drive server not initialized');
     }
@@ -426,7 +426,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
     const electronApp = trackApp(
       await _electron.launch({
-        args: [DIST_ELECTRON_MAIN],
+        args: [DIST_ELECTRON_MAIN, ...(autostart ? ['--autostart'] : [])],
         cwd: REPO_ROOT,
         env: buildIsolatedElectronEnv({
           TSUBASA_HOME: homeDir,
@@ -442,6 +442,43 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
     return { electronApp, homeDir, userDataDir, port, serverUrl, seededOAuth };
   }
+
+  test('starts hidden without a lease and reclaims on tray show', async () => {
+    const { electronApp, serverUrl, homeDir } = await launchWithOAuth(true);
+    try {
+      const { mainPage, trayPage } = await waitForElectronPages(electronApp, serverUrl);
+      await expect.poll(() => mainPage.evaluate(() => window.tsubasaDesktop?.getUiVisible())).toBe(false);
+      const state = await fetch(`${serverUrl}/api/debug/state`);
+      expect(state.ok).toBe(true);
+      expect(((await state.json()) as DebugStateResponse).serverCore.activeInstanceLease).toBeNull();
+      const geometry = await electronApp.evaluate(({ BrowserWindow }) => {
+        const menu = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL().startsWith('data:text/html'));
+        if (!menu) throw new Error('Tray menu missing');
+        menu.show();
+        return menu.getBounds().height;
+      });
+      expect(geometry).toBe(99);
+      const toggle = trayPage.locator('[data-action="toggle-lan"]');
+      await expect(toggle).toHaveAttribute('aria-checked', 'false');
+      await toggle.click();
+      await expect.poll(async () => {
+        const response = await fetch(`${serverUrl}/api/lan/status`);
+        return (await response.json() as { enabled: boolean }).enabled;
+      }).toBe(true);
+      expect(JSON.parse(fs.readFileSync(path.join(homeDir, 'data', 'lan-access.json'), 'utf8'))).toEqual({ enabled: true });
+      await electronApp.evaluate(({ BrowserWindow }) => {
+        const menu = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL().startsWith('data:text/html'));
+        if (!menu) throw new Error('Tray menu missing');
+        menu.show();
+      });
+      await expect(toggle).toHaveAttribute('aria-checked', 'true');
+      await trayPage.locator('[data-action="show"]').click();
+      await waitForWorkspaceIdle(mainPage);
+      await expect.poll(() => mainPage.evaluate(() => window.tsubasaDesktop?.getUiVisible())).toBe(true);
+    } finally {
+      await electronApp.close();
+    }
+  });
 
   test('runs sandboxed preload, IPC roundtrips, lease preemption, tray actions, and clean before-quit teardown', async () => {
     const { electronApp, homeDir, userDataDir, port, serverUrl, seededOAuth } = await launchWithOAuth();
@@ -571,7 +608,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       });
 
       const cbRes = await fetch(
-        `${serverUrl}/api/auth/callback?code=electron-smoke-oauth-code&state=electron-oauth-acc`,
+        `${serverUrl}/api/auth/callback?code=electron-smoke-oauth-code&state=${await oauthState(serverUrl, 'electron-oauth-acc')}`,
         { redirect: 'manual' }
       );
       expect(cbRes.status).toBe(302);
@@ -609,12 +646,14 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       expect(initialLease).not.toBeNull();
       const initialElectronInstanceId = initialLease!.instanceId;
 
-      const releaseRes = await fetch(`${serverUrl}/api/instance/release`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ instanceId: initialElectronInstanceId }),
-      });
-      expect(releaseRes.status).toBe(200);
+      const releaseStatus = await mainPage.evaluate(async (instanceId) => {
+        const response = await fetch('/api/instance/release', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ instanceId }),
+        });
+        return response.status;
+      }, initialElectronInstanceId);
+      expect(releaseStatus).toBe(200);
 
       const browserClaimRes = await fetch(`${serverUrl}/api/instance/claim`, {
         method: 'POST',
@@ -659,12 +698,17 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         return baseWin.isVisible();
       });
       expect(hiddenResult).toBe(false);
+      await expect.poll(async () => (await fetchDebugState()).serverCore.activeInstanceLease).toBeNull();
+      await expect.poll(() => mainPage.evaluate(() => window.tsubasaDesktop?.getUiVisible())).toBe(false);
+      const lanButton = trayPage.locator('[data-action="toggle-lan"]');
+      await expect(lanButton).toContainText('Mobile browser access');
 
       await trayPage.locator('button[data-action="show"]').click();
       await expect
         .poll(async () => (await readMainBaseWindowState())?.visible)
         .toBe(true);
 
+      await expect.poll(async () => (await fetchDebugState()).serverCore.activeInstanceLease?.ownerKind).toBe('electron');
       mainGuard.assertNoErrors();
       trayGuard.assertNoErrors();
 
@@ -697,7 +741,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       });
     }, directory);
     const auth = await fetch(
-      `${serverUrl}/api/auth/callback?code=electron-smoke-oauth-code&state=electron-oauth-acc`,
+      `${serverUrl}/api/auth/callback?code=electron-smoke-oauth-code&state=${await oauthState(serverUrl, 'electron-oauth-acc')}`,
       { redirect: 'manual' }
     );
     expect(auth.status).toBe(302);
@@ -1033,3 +1077,12 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
     expect(portReachable).toBe(false);
   });
 });
+
+async function oauthState(serverUrl: string, accountId: string): Promise<string> {
+  const res = await fetch(`${serverUrl}/api/accounts/auth-url/${encodeURIComponent(accountId)}`);
+  if (!res.ok) throw new Error(`Cannot issue OAuth URL: ${res.status}`);
+  const data = await res.json() as { url: string };
+  const state = new URL(data.url).searchParams.get('state');
+  if (!state) throw new Error('Missing OAuth state');
+  return state;
+}

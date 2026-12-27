@@ -1,16 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
+import {
+  INSTANCE_LEASE_TTL_MS, TSUBASA_INSTANCE_HEADER,
+  type InstanceOwnerKind, type LeaseTier,
+} from '../../shared/lanAccess.js';
 import { dbFingerprint, journalMode } from '../db/index.js';
-
-const INSTANCE_LEASE_TTL_MS = 15_000;
-
-type InstanceOwnerKind = 'browser' | 'electron';
+import { pauseUploadJobsForInstance, type ManualUploadPauseReason } from '../drive/index.js';
+import { isRemoteRequest, lanAccess } from '../lan.js';
 
 interface ActiveInstanceLease {
   instanceId: string;
   ownerKind: InstanceOwnerKind;
+  tier: LeaseTier;
+  session?: string;
   expiresAt: number;
 }
 
@@ -47,7 +51,6 @@ export interface ActiveInstanceLeaseSnapshot {
 function getLiveInstanceLease(now = Date.now()): ActiveInstanceLease | null {
   if (!activeInstanceLease) return null;
   if (activeInstanceLease.expiresAt <= now) {
-    activeInstanceLease = null;
     return null;
   }
   return activeInstanceLease;
@@ -66,24 +69,128 @@ export function getActiveInstanceLeaseSnapshot(now = Date.now()): ActiveInstance
 }
 
 export function resetActiveInstanceLeaseForTests(): void {
-  activeInstanceLease = null;
+  clearLease();
   authGeneration = randomUUID();
   lastAuthCompleted = null;
   authCompletedSeq = 0;
 }
 
-function canSupersedeLease(live: ActiveInstanceLease, ownerKind: InstanceOwnerKind): boolean {
-  return ownerKind === 'electron' && live.ownerKind !== 'electron';
+const priority = { mobile: 0, 'desktop-web': 1, electron: 2 };
+let expiry: NodeJS.Timeout | undefined;
+let transitions = Promise.resolve();
+
+function serialize<T>(action: () => Promise<T>): Promise<T> {
+  const next = transitions.then(action);
+  transitions = next.then(() => {}, () => {});
+  return next;
 }
 
-function parseInstanceOwnerKind(raw: unknown): InstanceOwnerKind {
-  return raw === 'electron' ? 'electron' : 'browser';
+function clearLease(): void {
+  clearTimeout(expiry);
+  activeInstanceLease = null;
+}
+
+async function pauseLease(reason: ManualUploadPauseReason): Promise<void> {
+  const previous = activeInstanceLease;
+  clearLease();
+  if (previous) await pauseUploadJobsForInstance(previous.instanceId, reason);
+}
+
+export function releaseSessionLease(tier: LeaseTier, session?: string): Promise<void> {
+  return serialize(async () => {
+    const live = activeInstanceLease;
+    if (live?.tier === tier && (!session || session === live.session)) {
+      await pauseLease(tier === 'mobile' ? 'LAN_ACCESS_REVOKED' : 'INSTANCE_RELEASED');
+    }
+  });
+}
+
+export function isUploadInstanceActive(instanceId: string): boolean {
+  return getLiveInstanceLease()?.instanceId === instanceId;
+}
+
+export function hasWorkspaceLease(c: Context): boolean {
+  const live = getLiveInstanceLease();
+  if (!live) return false;
+  if (isRemoteRequest(c)) return live.tier === 'mobile' && live.session === lanAccess(c).session(c);
+  return live.tier !== 'mobile';
+}
+
+export function getUploadInstanceId(c: Context): string | undefined {
+  const verified = c.get('uploadInstanceId');
+  if (verified) return verified;
+  const id = c.req.header(TSUBASA_INSTANCE_HEADER);
+  if (id && isUploadInstanceActive(id) && hasWorkspaceLease(c)) {
+    c.set('uploadInstanceId', id);
+    return id;
+  }
+}
+
+function renewLease(lease: ActiveInstanceLease): void {
+  clearTimeout(expiry);
+  activeInstanceLease = lease;
+  expiry = setTimeout(() => {
+    void serialize(async () => {
+      if (activeInstanceLease === lease) await pauseLease('INSTANCE_RELEASED');
+    }).catch((err) => console.error('Upload pause on lease expiry failed', err));
+  }, INSTANCE_LEASE_TTL_MS);
+  expiry.unref();
 }
 
 function parseNonEmptyInstanceId(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   const trimmed = raw.trim();
   return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : undefined;
+}
+
+const leaseInput = validator('json', (value, c) => {
+  const body = value as Record<string, unknown>;
+  const instanceId = parseNonEmptyInstanceId(body?.instanceId);
+  if (!instanceId) return c.json({ error: 'instanceId (non-empty string) is required' }, 400);
+  const ownerKind: InstanceOwnerKind = body.ownerKind === 'electron' ? 'electron' : 'browser';
+  return { instanceId, ownerKind, replaceInstanceId: parseNonEmptyInstanceId(body.replaceInstanceId) };
+});
+
+function updateLease(
+  c: Context,
+  payload: { instanceId: string; ownerKind: InstanceOwnerKind; replaceInstanceId?: string },
+  action: 'claim' | 'heartbeat'
+) {
+  return serialize(async () => {
+    const lan = lanAccess(c);
+    const remote = isRemoteRequest(c);
+    const { instanceId, ownerKind } = payload;
+    const clientTier = ownerKind === 'electron' ? 'electron' : remote ? 'mobile' : 'desktop-web';
+    const session = ownerKind === 'electron' ? lan.desktop(c) : remote ? lan.session(c) : undefined;
+    if (ownerKind === 'electron' && !session) {
+      return c.json({ error: 'A visible desktop session is required', code: 'INVALID_ELECTRON_PROOF' }, 403);
+    }
+    if (remote && !session) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
+    if (activeInstanceLease && !getLiveInstanceLease()) await pauseLease('INSTANCE_RELEASED');
+    const live = activeInstanceLease;
+    const sameOwner = live && live.tier === clientTier && session === live.session;
+    if (live && !(sameOwner && live.instanceId === instanceId)) {
+      const replaces = action === 'claim' && sameOwner && payload.replaceInstanceId === live.instanceId;
+      if (!replaces && priority[clientTier] <= priority[live.tier]) {
+        return c.json({
+          ...(action === 'claim' ? { acquired: false } : { active: false }),
+          code: 'INSTANCE_CONFLICT', ownerKind: live.ownerKind, ownerTier: live.tier, clientTier,
+          leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+        }, 409);
+      }
+      await pauseLease('INSTANCE_PREEMPTED');
+    }
+    if (remote && lan.session(c) !== session) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
+    if (ownerKind === 'electron' && lan.desktop(c) !== session) {
+      return c.json({ error: 'Desktop session unavailable', code: 'INVALID_ELECTRON_PROOF' }, 403);
+    }
+    renewLease({ instanceId, ownerKind, tier: clientTier, session, expiresAt: Date.now() + INSTANCE_LEASE_TTL_MS });
+    return c.json({
+      ...(action === 'claim' ? { acquired: true } : { active: true }),
+      ownerKind, ownerTier: clientTier, clientTier, leaseTtlMs: INSTANCE_LEASE_TTL_MS,
+      authGeneration, lastAuthCompleted: getLastAuthCompletedSnapshot(),
+    }, 200);
+  });
 }
 
 const router = new Hono()
@@ -98,130 +205,8 @@ const router = new Hono()
       },
     });
   })
-  .post(
-    '/api/instance/claim',
-    validator(
-      'json',
-      (
-        value,
-        c
-      ):
-        | {
-            instanceId: string;
-            ownerKind: InstanceOwnerKind;
-            replaceInstanceId?: string;
-          }
-        | Response => {
-        const body = value as Record<string, unknown>;
-        const instanceId = parseNonEmptyInstanceId(body?.instanceId);
-        if (!instanceId) {
-          return c.json({ error: 'instanceId (non-empty string) is required' }, 400);
-        }
-        return {
-          instanceId,
-          ownerKind: parseInstanceOwnerKind(body?.ownerKind),
-          replaceInstanceId: parseNonEmptyInstanceId(body?.replaceInstanceId),
-        };
-      }
-    ),
-    (c) => {
-      const payload = c.req.valid('json');
-      const now = Date.now();
-      const live = getLiveInstanceLease(now);
-
-      const canReplace =
-        live !== null &&
-        (live.instanceId === payload.instanceId ||
-          (payload.replaceInstanceId !== undefined && live.instanceId === payload.replaceInstanceId) ||
-          canSupersedeLease(live, payload.ownerKind));
-
-      if (live && !canReplace) {
-        return c.json(
-          {
-            acquired: false,
-            ownerKind: live.ownerKind,
-            leaseTtlMs: INSTANCE_LEASE_TTL_MS,
-          },
-          409
-        );
-      }
-
-      activeInstanceLease = {
-        instanceId: payload.instanceId,
-        ownerKind: payload.ownerKind,
-        expiresAt: now + INSTANCE_LEASE_TTL_MS,
-      };
-
-      return c.json(
-        {
-          acquired: true,
-          ownerKind: activeInstanceLease.ownerKind,
-          leaseTtlMs: INSTANCE_LEASE_TTL_MS,
-          authGeneration,
-          lastAuthCompleted: getLastAuthCompletedSnapshot(),
-        },
-        200
-      );
-    }
-  )
-  .post(
-    '/api/instance/heartbeat',
-    validator(
-      'json',
-      (
-        value,
-        c
-      ):
-        | {
-            instanceId: string;
-            ownerKind: InstanceOwnerKind;
-          }
-        | Response => {
-        const body = value as Record<string, unknown>;
-        const instanceId = parseNonEmptyInstanceId(body?.instanceId);
-        if (!instanceId) {
-          return c.json({ error: 'instanceId (non-empty string) is required' }, 400);
-        }
-        return {
-          instanceId,
-          ownerKind: parseInstanceOwnerKind(body?.ownerKind),
-        };
-      }
-    ),
-    (c) => {
-      const payload = c.req.valid('json');
-      const now = Date.now();
-      const live = getLiveInstanceLease(now);
-
-      if (live && live.instanceId !== payload.instanceId && !canSupersedeLease(live, payload.ownerKind)) {
-        return c.json(
-          {
-            active: false,
-            ownerKind: live.ownerKind,
-            leaseTtlMs: INSTANCE_LEASE_TTL_MS,
-          },
-          409
-        );
-      }
-
-      activeInstanceLease = {
-        instanceId: payload.instanceId,
-        ownerKind: payload.ownerKind,
-        expiresAt: now + INSTANCE_LEASE_TTL_MS,
-      };
-
-      return c.json(
-        {
-          active: true,
-          ownerKind: activeInstanceLease.ownerKind,
-          leaseTtlMs: INSTANCE_LEASE_TTL_MS,
-          authGeneration,
-          lastAuthCompleted: getLastAuthCompletedSnapshot(),
-        },
-        200
-      );
-    }
-  )
+  .post('/api/instance/claim', leaseInput, (c) => updateLease(c, c.req.valid('json'), 'claim'))
+  .post('/api/instance/heartbeat', leaseInput, (c) => updateLease(c, c.req.valid('json'), 'heartbeat'))
   .post('/api/instance/release', async (c) => {
     let instanceId: string | undefined;
     try {
@@ -238,12 +223,14 @@ const router = new Hono()
       return c.json({ released: false }, 400);
     }
 
-    if (activeInstanceLease && activeInstanceLease.instanceId === instanceId) {
-      activeInstanceLease = null;
+    return serialize(async () => {
+      const live = activeInstanceLease;
+      const session = isRemoteRequest(c) ? lanAccess(c).session(c) : lanAccess(c).desktop(c, true);
+      if (live?.instanceId !== instanceId || live.session !== session ||
+        isRemoteRequest(c) !== (live.tier === 'mobile')) return c.json({ released: false });
+      await pauseLease('INSTANCE_RELEASED');
       return c.json({ released: true });
-    }
-
-    return c.json({ released: false });
+    });
   });
 
 export default router;

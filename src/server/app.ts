@@ -4,13 +4,16 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
+import { TSUBASA_INSTANCE_HEADER } from '../shared/lanAccess.js';
+import { acceptsOrigin, isRemoteRequest, LanAccess } from './lan.js';
+import lanRouter from './routes/lan.js';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
 import { createAccountsRouter } from './routes/accounts.js';
 import debugRouter from './routes/debug.js';
 import discrepanciesRouter from './routes/discrepancies.js';
 import filesRouter from './routes/files.js';
 import foldersRouter from './routes/folders.js';
-import instanceRouter from './routes/instance.js';
+import instanceRouter, { getUploadInstanceId, hasWorkspaceLease } from './routes/instance.js';
 import itemsRouter from './routes/items.js';
 import jobsRouter from './routes/jobs.js';
 import poolsRouter from './routes/pools.js';
@@ -24,6 +27,8 @@ import trashRouter from './routes/trash.js';
 export type { AuthCompletedEvent };
 
 export interface CreateAppOptions {
+  lan?: LanAccess;
+  lanStaticDir?: string;
   enableHttpLogger?: boolean;
   enableCompress?: boolean;
   staticDir?: string;
@@ -177,16 +182,64 @@ export function createApp(options: CreateAppOptions = {}) {
   if (enableHttpLogger) {
     const httpLogger = logger();
     app.use('*', async (c, next) => {
-      if (c.req.path === '/api/instance/heartbeat' || c.req.path === '/api/health') {
+      if (c.req.path === '/api/instance/heartbeat' || c.req.path === '/api/health' || c.req.path === '/api/auth/callback') {
         return next();
       }
       return httpLogger(c, next);
     });
   }
 
-  app.use('*', cors());
+  const lan = options.lan ?? new LanAccess();
+  app.use('*', async (c, next) => {
+    if (!acceptsOrigin(c)) return c.json({ error: 'Untrusted host or origin', code: 'ORIGIN_DENIED' }, 403);
+    c.set('lanAccess', lan);
+    return next();
+  });
+  app.use('/api/*', cors({
+    origin: (origin) => origin || null,
+    credentials: true,
+    allowHeaders: [
+      TSUBASA_INSTANCE_HEADER, 'Content-Type', 'Content-Range', 'Range', 'If-None-Match',
+      'X-Tsubasa-Local-Md5', 'X-File-Hash', 'X-Virtual-Path', 'X-File-Size',
+      'X-Account-Id', 'X-Conflict-Mode', 'X-Pool-Id',
+    ],
+  }));
+  app.use('*', async (c, next) => {
+    const path = c.req.path;
+    const remote = isRemoteRequest(c);
+    if (path.startsWith('/api/lan/') || path.startsWith('/api/accounts/auth-url/')) {
+      c.header('Cache-Control', 'no-store');
+    }
+    if (remote) {
+      const read = c.req.method === 'GET' || c.req.method === 'HEAD';
+      if (read && path === '/api/lan/status') return next();
+      if (!lan.enabled) return c.json({ error: 'LAN access disabled', code: 'LAN_ACCESS_DISABLED' }, 403);
+      if (!path.startsWith('/api/')) {
+        const frontend = /^\/(?:index\.html|assets\/[\w./-]+|favicon(?:-\d+x\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)?$/;
+        return read && frontend.test(path) && !path.includes('..') ? next() : c.notFound();
+      }
+      if (path === '/api/lan/pair' && c.req.method === 'POST') return next();
+      if (path.startsWith('/api/accounts/auth-url/') || path === '/api/auth/callback') {
+        return c.json({ error: 'Sign in on the desktop', code: 'OAUTH_DESKTOP_ONLY' }, 403);
+      }
+      if ((path.startsWith('/api/lan/') && path !== '/api/lan/logout') ||
+        path === '/api/health' || path.startsWith('/api/debug/') ||
+        path.startsWith('/api/transfers/import-drive') || path.startsWith('/api/transfers/source-tokens')) {
+        return c.json({ error: 'Desktop access required', code: 'LOOPBACK_ONLY' }, 403);
+      }
+      if (!lan.session(c)) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
+      if (path.startsWith('/api/instance/') || path === '/api/lan/logout') return next();
+      if (!hasWorkspaceLease(c)) return c.json({ error: 'Inactive session', code: 'INSTANCE_NOT_ACTIVE' }, 409);
+    }
+    const upload = /^\/api\/(?:files\/upload|transfers\/(?:upload|[^/]+\/(?:probe|chunk))|jobs\/[^/]+\/resume)$/;
+    if (upload.test(path) && (remote || c.req.header(TSUBASA_INSTANCE_HEADER)) && !getUploadInstanceId(c)) {
+      return c.json({ error: 'Inactive upload owner', code: 'INSTANCE_NOT_ACTIVE' }, 409);
+    }
+    return next();
+  });
 
   const routes = app
+    .route('/', lanRouter)
     .route('/', instanceRouter)
     .route('/', poolsRouter)
     .route('/', storageRouter)
@@ -206,8 +259,10 @@ export function createApp(options: CreateAppOptions = {}) {
     routes.route('/', debugRouter);
   }
 
-  if (staticDir) {
-    attachStaticFrontend(routes, staticDir);
+  const frontendDir = staticDir ?? options.lanStaticDir;
+  if (frontendDir) {
+    if (!staticDir) routes.use('*', async (c, next) => isRemoteRequest(c) ? next() : c.notFound());
+    attachStaticFrontend(routes, frontendDir);
   }
 
   return routes;

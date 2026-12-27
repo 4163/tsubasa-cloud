@@ -56,6 +56,9 @@ const MoveConflictModal = lazy(() =>
 const ShareModal = lazy(() =>
   import('../features/share/ShareModal.js').then((m) => ({ default: m.ShareModal }))
 );
+const LanAccessModal = lazy(() =>
+  import('./LanAccessModal.js').then((m) => ({ default: m.LanAccessModal }))
+);
 
 export interface WorkspaceOverlaysProps {
   bulkAccountDialog: BulkAccountDialog | null;
@@ -131,6 +134,9 @@ export interface WorkspaceOverlaysProps {
   onConfirmDriveAction: () => Promise<void>;
   driveFilesCount: number;
   driveTotalBytes: number;
+
+  isLanAccessOpen: boolean;
+  onCloseLanAccess: () => void;
 }
 
 export function WorkspaceOverlays({
@@ -191,6 +197,8 @@ export function WorkspaceOverlays({
   onConfirmDriveAction,
   driveFilesCount,
   driveTotalBytes,
+  isLanAccessOpen,
+  onCloseLanAccess,
 }: WorkspaceOverlaysProps) {
   return (
     <Suspense fallback={null}>
@@ -335,6 +343,10 @@ export function WorkspaceOverlays({
           isLoading={driveActionModal.isLoading}
           errorMessage={driveActionModal.errorMessage}
         />
+      )}
+
+      {!__DEMO_MODE__ && isLanAccessOpen && (
+        <LanAccessModal isOpen={isLanAccessOpen} onClose={onCloseLanAccess} />
       )}
     </Suspense>
   );

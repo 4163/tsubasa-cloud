@@ -68,6 +68,7 @@ export interface UseUploadSessionOptions {
   currentPath: string;
   accounts: AccountItem[];
   onUploadMutated: (result: UploadMutationResult) => Promise<void>;
+  suspendedForHidden?: boolean;
 }
 
 export interface UploadSessionController {
@@ -111,6 +112,7 @@ export function useUploadSession({
   currentPath,
   accounts,
   onUploadMutated,
+  suspendedForHidden = false,
 }: UseUploadSessionOptions): UploadSessionController {
   const [draft, setDraft] = useState<UploadSessionDraft | null>(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
@@ -157,6 +159,7 @@ export function useUploadSession({
   const runner = useUploadRunner({
     onUploadMutated,
     onQueueSettled: handleQueueSettled,
+    suspendedForHidden,
   });
   clearTerminalRef.current = runner.clearTerminal;
 

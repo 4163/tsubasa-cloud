@@ -3,7 +3,7 @@
 ## Sub-features
 
 - Browser multi-tab lease coordination (`src/client/hooks/useTabLock.ts`), `TabBlockedModal` (`src/client/shell/TabBlockedModal.tsx`), and non-interactive `GhostWorkspaceBackdrop` geometry parity (`src/client/shell/GhostWorkspaceBackdrop.tsx`).
-- Electron `BaseWindow` + `WebContentsView` shell (`src/electron/main.ts`, `src/electron/serverHost.ts`), sandboxed preloads (`dist/electron/preload.cjs`, `dist/electron/trayPreload.cjs`), `window.tsubasaDesktop` IPC (`getThemeChoice`, `setThemeChoice` writing `desktop-prefs.json`, `setTitle`, `isElevated`, `onAuthCompleted`), `electron` lease preemption (HTTP 409 on browser), and clean `before-quit` teardown.
+- Electron `BaseWindow` + `WebContentsView` shell (`src/electron/main.ts`, `src/electron/serverHost.ts`), sandboxed preloads (`dist/electron/preload.cjs`, `dist/electron/trayPreload.cjs`), `window.tsubasaDesktop` IPC (`getUiVisible`, `onUiVisibilityChanged`, `getThemeChoice`, `setThemeChoice` writing `desktop-prefs.json`, `setTitle`, `isElevated`, `onAuthCompleted`), `electron` lease preemption (HTTP 409 on browser), and clean `before-quit` teardown.
 - Demo build theme switching and reset (`src/client/shell/Header.tsx`), plus static site `DemoWindow` sync, `tsubasa:demo-ready` cover unmount, `tsubasa:site-theme-sync`, and `/data-policy` route (`site/src/components/DemoWindow.tsx`, `scripts/sync-demo.mjs`).
 
 ## How to get to it (user POV)
@@ -29,7 +29,8 @@
    - Run `node scripts/verify-env.mjs doctor --run <runDir> --cdp-port <cdpPort>`.
    - Connect Playwright (`chromium.connectOverCDP`) to inspect `BaseWindow`'s `WebContentsView`, confirm `window.tsubasaDesktop.isElectron === true`, toggle `Light mode` / `Dark mode` in `Header`, and assert `desktop-prefs.json` inside `TSUBASA_ELECTRON_USER_DATA` updates.
    - Download a file and a ZIP in Electron. In `Transfer activity`, pause and resume a download, cancel while paused, retry, show in folder and dismiss. Clear two finished downloads and check that active downloads remain. Confirm `startDownload`, `pauseDownload`, `resumeDownload`, `cancelDownload`, `revealDownload` and `dismissDownload` use attempt IDs and `onDownloadUpdated` never exposes a local path. Cancel Save As and retry the ZIP with a fresh ticket. Browser downloads use the browser's own controls.
-   - Confirm an active browser tab gets preempted with HTTP `409` when Electron claims `/api/instance/claim` with `ownerKind: "electron"`.
+   - Confirm an active browser tab gets preempted with HTTP `409` when the visible Electron renderer claims `/api/instance/claim` with its main-process proof. A browser-supplied `ownerKind` cannot grant Electron priority.
+   - Enable `Mobile browser access` in the tray. Confirm the checkbox follows server state and pairing links use the separate LAN port. Close the main window to the tray and confirm its lease releases after uploads pause. Show the window again and confirm it reclaims ownership. An autostart-hidden window must leave mobile access available.
    - Quit Electron cleanly and confirm zero orphaned Electron/server PIDs and zero leftover `data/tsubasa.writer.lock`.
 3. Site preview and demo sync (when `site/package.json` exists):
    - Run `npm run sync:demo` and confirm `node scripts/sync-demo.mjs --check` exits `0`.

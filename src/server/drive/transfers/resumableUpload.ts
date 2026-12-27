@@ -39,17 +39,27 @@ import { ensureRemoteFolderHierarchy } from '../core/mirror.js';
 import { getAccountRootFolderId } from '../core/remoteTree.js';
 import {
   abortActiveUploadChunk,
+  abortAllInstanceDirectUploads,
+  abortDirectUploadsForInstance,
   accountForLoggedUploadBytes,
   acquireChunkMemoryBudget,
   clearActiveUploadChunk,
   deleteActiveUploadHash,
   getActiveUploadHash,
+  getActiveUploadJobIdsForInstance,
+  getAllInstanceOwnedUploadJobIds,
+  getStaleUploadReservationJobIds,
+  hasActiveUploadChunk,
   hasActiveUploadReservation,
+  registerActiveDirectUpload,
   registerActiveUploadChunk,
   releaseUploadJobResources,
   serializeJobChunk,
   setActiveUploadHash,
   setActiveUploadReservation,
+  setUploadJobSweeperTimer,
+  stopUploadJobSweeper,
+  touchActiveUploadReservation,
 } from './uploadBudget.js';
 import {
   buildDriveMultipartBody,
@@ -62,6 +72,30 @@ import {
   type ResumableUploadConflictMode,
 } from './uploadCommit.js';
 
+export const DEFAULT_UPLOAD_IDLE_TIMEOUT_MS = 5 * 60_000;
+export const DEFAULT_UPLOAD_SWEEP_INTERVAL_MS = 60_000;
+
+export type UploadPauseReason =
+  | 'USER_PAUSED'
+  | 'INSTANCE_PREEMPTED'
+  | 'INSTANCE_RELEASED'
+  | 'LAN_ACCESS_REVOKED'
+  | 'UPLOAD_IDLE_TIMEOUT'
+  | 'SESSION_EXPIRED'
+  | 'SERVER_RESTART_RECOVERY';
+
+export type ManualUploadPauseReason =
+  | 'USER_PAUSED'
+  | 'INSTANCE_PREEMPTED'
+  | 'INSTANCE_RELEASED'
+  | 'LAN_ACCESS_REVOKED'
+  | 'UPLOAD_IDLE_TIMEOUT';
+
+export interface PauseInstanceUploadsResult {
+  pausedJobIds: string[];
+  abortedDirectUploads: number;
+}
+
 export interface VerifiedSmallUploadOptions {
   virtualPath: string;
   sizeBytes: number;
@@ -70,6 +104,8 @@ export interface VerifiedSmallUploadOptions {
   targetAccountId?: string;
   poolId?: number;
   conflictMode?: 'reject' | 'replace' | 'keep_both';
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
 }
 
 export interface InitChunkedUploadOptions {
@@ -84,6 +120,8 @@ export interface InitChunkedUploadOptions {
   conflictMode?: ResumableUploadConflictMode;
   expectedMd5?: string;
   signal?: AbortSignal;
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
 }
 
 export interface InitChunkedUploadResult {
@@ -115,6 +153,7 @@ export interface UploadChunkResult {
   completed: boolean;
   offsetBytes: number;
   totalBytes: number;
+  needsLocalMd5?: boolean;
   file?: FileRecord;
 }
 
@@ -133,6 +172,7 @@ export interface ProbeUploadResult {
   offsetBytes: number;
   totalBytes: number;
   sessionRestarted: boolean;
+  needsLocalMd5?: boolean;
   accountId: string;
   poolId: number;
   virtualPath: string;
@@ -172,6 +212,30 @@ function toUploadAbortError(signal: AbortSignal): UploadAbortedError {
 function isUploadAbortReason(err: unknown, signal?: AbortSignal): signal is AbortSignal {
   return signal?.aborted === true && signal.reason !== undefined &&
     (err === signal.reason || (err instanceof Error && err.cause === signal.reason));
+}
+
+function throwIfOwnerInstanceInactive(
+  ownerInstanceId: string | null | undefined,
+  isOwnerInstanceActive?: (instanceId: string) => boolean
+): void {
+  if (ownerInstanceId && isOwnerInstanceActive && !isOwnerInstanceActive(ownerInstanceId)) {
+    throw new UploadAbortedError('Upload owner instance is no longer active');
+  }
+}
+
+function pauseErrorMessageForReason(reason: ManualUploadPauseReason): string | null {
+  switch (reason) {
+    case 'USER_PAUSED':
+      return null;
+    case 'INSTANCE_PREEMPTED':
+      return 'Paused because another Tsubasa session took control.';
+    case 'INSTANCE_RELEASED':
+      return 'Paused because the uploading tab closed or released its session.';
+    case 'LAN_ACCESS_REVOKED':
+      return 'Paused because LAN access was disabled or revoked.';
+    case 'UPLOAD_IDLE_TIMEOUT':
+      return 'Paused after upload inactivity timeout.';
+  }
 }
 
 function throwIfUploadAborted(signal?: AbortSignal): void {
@@ -333,6 +397,8 @@ export async function executeVerifiedSmallUpload(
 
   const { virtualPath, existingActive } = resolved;
   const uploadToken = randomUUID();
+  const ownerInstanceId = options.ownerInstanceId ?? null;
+  throwIfOwnerInstanceInactive(ownerInstanceId, options.isOwnerInstanceActive);
   if (!tryClaimInFlightUploadPath(poolId, virtualPath, uploadToken)) {
     throw new UploadConflictError(
       `An upload for "${path.posix.basename(virtualPath)}" is already in progress at ${virtualPath}`
@@ -340,6 +406,9 @@ export async function executeVerifiedSmallUpload(
   }
 
   let releaseCapacity: () => void = () => {};
+  let releaseChunkBudget: (() => void) | undefined;
+  const directHandle = registerActiveDirectUpload(ownerInstanceId, signal);
+  const effectiveSignal = directHandle.signal;
 
   try {
     const reserved = selectOrValidateAndReserveUploadAccount({
@@ -353,6 +422,10 @@ export async function executeVerifiedSmallUpload(
     const accountId = reserved.accountId;
     releaseCapacity = reserved.releaseCapacity;
 
+    releaseChunkBudget = await acquireChunkMemoryBudget(sizeBytes, effectiveSignal);
+    throwIfUploadAborted(effectiveSignal);
+    throwIfOwnerInstanceInactive(ownerInstanceId, options.isOwnerInstanceActive);
+
     const md5Hasher = crypto.createHash('md5');
     const chunks: Uint8Array[] = [];
     let actualBytes = 0;
@@ -360,7 +433,7 @@ export async function executeVerifiedSmallUpload(
     if (bodyStream) {
       const reader = bodyStream.getReader();
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await awaitWithUploadAbort(reader.read(), effectiveSignal);
         if (done) break;
         actualBytes += value.byteLength;
         if (actualBytes > sizeBytes) {
@@ -387,10 +460,15 @@ export async function executeVerifiedSmallUpload(
     }
 
     const payloadBuffer = chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
-    const rootFolderId = await getAccountRootFolderId(accountId);
+    const rootFolderId = await awaitWithUploadAbort(getAccountRootFolderId(accountId), effectiveSignal);
     const drive = getDriveClient(accountId);
-    const remoteParentFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(virtualPath));
-    const accessToken = await getAccessToken(accountId);
+    const remoteParentFolderId = await awaitWithUploadAbort(
+      ensureRemoteFolderHierarchy(drive, rootFolderId, path.posix.dirname(virtualPath)),
+      effectiveSignal
+    );
+    const accessToken = await awaitWithUploadAbort(getAccessToken(accountId), effectiveSignal);
+    throwIfUploadAborted(effectiveSignal);
+    throwIfOwnerInstanceInactive(ownerInstanceId, options.isOwnerInstanceActive);
     const fileName = path.posix.basename(virtualPath);
     const fileId = randomUUID();
 
@@ -409,7 +487,7 @@ export async function executeVerifiedSmallUpload(
       buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'),
       {
         method: 'POST',
-        signal,
+        signal: effectiveSignal,
         headers: {
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': `multipart/related; boundary=${boundary}`,
@@ -476,7 +554,14 @@ export async function executeVerifiedSmallUpload(
       await deleteRemoteDriveFileWithFallback(accountId, poolId, fileId, driveData.id);
       throw commitErr;
     }
+  } catch (err) {
+    if (effectiveSignal.aborted) {
+      throw toUploadAbortError(effectiveSignal);
+    }
+    throw err;
   } finally {
+    directHandle.unregister();
+    releaseChunkBudget?.();
     releaseCapacity();
     releaseInFlightUploadPath(poolId, virtualPath, uploadToken);
   }
@@ -570,7 +655,9 @@ export async function initChunkedResumableUpload(
   const initialVirtualPath = validateUploadPath(options.virtualPath);
   const expectedMd5 = normalizeMd5(options.expectedMd5);
   const poolId = resolveUploadPoolIdSync(options.poolId, options.targetAccountId);
+  const ownerInstanceId = options.ownerInstanceId ?? null;
   throwIfUploadAborted(signal);
+  throwIfOwnerInstanceInactive(ownerInstanceId, options.isOwnerInstanceActive);
 
   const resolved = resolveUploadConflictAndPath({
     poolId,
@@ -631,9 +718,15 @@ export async function initChunkedResumableUpload(
       signal,
     });
 
-    if (signal?.aborted) {
+    if (
+      signal?.aborted ||
+      (ownerInstanceId && options.isOwnerInstanceActive && !options.isOwnerInstanceActive(ownerInstanceId))
+    ) {
       void deleteDriveUploadSessionBestEffort(accountId, driveSessionUri);
-      throw toUploadAbortError(signal);
+      if (signal?.aborted) {
+        throw toUploadAbortError(signal);
+      }
+      throw new UploadAbortedError('Upload owner instance is no longer active');
     }
 
     const itemId = randomUUID();
@@ -687,7 +780,15 @@ export async function initChunkedResumableUpload(
         );
     }).immediate();
 
-    setActiveUploadReservation(jobId, { releaseCapacity: reserved.releaseCapacity, poolId, virtualPath, inFlightKey, token: jobId });
+    setActiveUploadReservation(jobId, {
+      releaseCapacity: reserved.releaseCapacity,
+      poolId,
+      virtualPath,
+      inFlightKey,
+      token: jobId,
+      ownerInstanceId,
+      lastActivityAtMs: Date.now(),
+    });
     setActiveUploadHash(jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
 
     return {
@@ -876,7 +977,12 @@ function markUploadJobFailed(
   }).immediate();
 }
 
-function persistUploadProgress(loaded: LoadedUploadJob, offset: number, pauseReason: 'USER_PAUSED' | null = null): void {
+function persistUploadProgress(
+  loaded: LoadedUploadJob,
+  offset: number,
+  pauseReason: ManualUploadPauseReason | null = null,
+  lastError?: string | null
+): void {
   const status = pauseReason ? 'paused' : 'running';
   const logged = sqlite.transaction(() => {
     const { metadata, recordedTotal } = recordUnloggedUploadBytesInTx(
@@ -887,11 +993,19 @@ function persistUploadProgress(loaded: LoadedUploadJob, offset: number, pauseRea
         `UPDATE transfer_job_items SET transferred_bytes = ?, status = ?, updated_at = unixepoch() WHERE id = ?`
       )
       .run(offset, status, loaded.itemId);
-    sqlite
-      .prepare(
-        `UPDATE transfer_jobs SET transferred_bytes = ?, status = ?, pause_reason = ?, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
-      )
-      .run(offset, status, pauseReason, JSON.stringify(metadata), loaded.jobId);
+    if (lastError !== undefined) {
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs SET transferred_bytes = ?, status = ?, pause_reason = ?, last_error = ?, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
+        )
+        .run(offset, status, pauseReason, lastError, JSON.stringify(metadata), loaded.jobId);
+    } else {
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs SET transferred_bytes = ?, status = ?, pause_reason = ?, metadata_json = ?, updated_at = unixepoch() WHERE id = ?`
+        )
+        .run(offset, status, pauseReason, JSON.stringify(metadata), loaded.jobId);
+    }
     return recordedTotal;
   }).immediate();
   accountForLoggedUploadBytes(loaded.jobId, logged);
@@ -955,7 +1069,10 @@ async function uploadResumableChunkInternal(params: {
   localMd5Header?: string | null;
   bodyStream: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
 }): Promise<UploadChunkResult> {
+  throwIfOwnerInstanceInactive(params.ownerInstanceId, params.isOwnerInstanceActive);
   const loaded = loadUploadJob(params.jobId);
   if (loaded.status === 'cancelled') {
     throw new UploadJobStateError(`Upload job '${params.jobId}' has been cancelled`);
@@ -980,6 +1097,7 @@ async function uploadResumableChunkInternal(params: {
   if (loaded.status !== 'running' || !hasActiveUploadReservation(loaded.jobId)) {
     throw new UploadJobStateError(`Probe upload job '${loaded.jobId}' before sending more chunks`);
   }
+  touchActiveUploadReservation(loaded.jobId, params.ownerInstanceId);
 
   let start = 0;
   let end = -1;
@@ -1152,6 +1270,9 @@ async function uploadResumableChunkInternal(params: {
       }
 
       persistUploadProgress(loaded, confirmedOffset);
+      touchActiveUploadReservation(loaded.jobId, params.ownerInstanceId);
+      const needsLocalMd5 =
+        confirmedOffset > 0 && getActiveUploadHash(loaded.jobId)?.nextOffset !== confirmedOffset;
 
       return {
         jobId: loaded.jobId,
@@ -1159,6 +1280,7 @@ async function uploadResumableChunkInternal(params: {
         completed: false,
         offsetBytes: confirmedOffset,
         totalBytes: total,
+        needsLocalMd5,
       };
     }
 
@@ -1222,14 +1344,25 @@ export function uploadResumableChunk(params: {
   localMd5Header?: string | null;
   bodyStream: ReadableStream<Uint8Array> | null;
   signal?: AbortSignal;
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
 }): Promise<UploadChunkResult> {
   return serializeJobChunk(params.jobId, () => uploadResumableChunkInternal(params));
 }
 
 async function probeOrResumeUploadJobInternal(
   jobId: string,
-  verifyLocal?: { localPath?: string; sizeBytes?: number; mtimeMs?: number; localMd5?: string }
+  verifyLocal?: {
+    localPath?: string;
+    sizeBytes?: number;
+    mtimeMs?: number;
+    localMd5?: string;
+    ownerInstanceId?: string | null;
+    isOwnerInstanceActive?: (instanceId: string) => boolean;
+  }
 ): Promise<ProbeUploadResult> {
+  const ownerInstanceId = verifyLocal?.ownerInstanceId ?? null;
+  throwIfOwnerInstanceInactive(ownerInstanceId, verifyLocal?.isOwnerInstanceActive);
   const loaded = loadUploadJob(jobId);
 
   if (loaded.status === 'cancelled' || loaded.status === 'failed') {
@@ -1280,6 +1413,7 @@ async function probeOrResumeUploadJobInternal(
   });
 
   if (probeRes.status === 308) {
+    throwIfOwnerInstanceInactive(ownerInstanceId, verifyLocal?.isOwnerInstanceActive);
     const offsetBytes = Math.min(loaded.sizeBytes, parseDrive308Offset(probeRes.headers.get('Range'), 0));
     if (!hasActiveUploadReservation(loaded.jobId)) {
       if (offsetBytes > (loaded.metadata.recordedTransferBytes ?? 0)) {
@@ -1312,7 +1446,11 @@ async function probeOrResumeUploadJobInternal(
         virtualPath: loaded.metadata.virtualPath,
         inFlightKey,
         token: loaded.jobId,
+        ownerInstanceId,
+        lastActivityAtMs: Date.now(),
       });
+    } else {
+      touchActiveUploadReservation(loaded.jobId, ownerInstanceId);
     }
 
     const existingTracker = getActiveUploadHash(loaded.jobId);
@@ -1325,6 +1463,7 @@ async function probeOrResumeUploadJobInternal(
     }
 
     persistUploadProgress(loaded, offsetBytes);
+    const needsLocalMd5 = offsetBytes > 0 && getActiveUploadHash(loaded.jobId)?.nextOffset !== offsetBytes;
 
     return {
       jobId: loaded.jobId,
@@ -1332,6 +1471,7 @@ async function probeOrResumeUploadJobInternal(
       offsetBytes,
       totalBytes: loaded.sizeBytes,
       sessionRestarted: false,
+      needsLocalMd5,
       accountId: loaded.accountId,
       poolId: loaded.poolId,
       virtualPath: loaded.metadata.virtualPath,
@@ -1342,6 +1482,7 @@ async function probeOrResumeUploadJobInternal(
   if (probeRes.status === 404 || probeRes.status === 410) {
     recordUnloggedUploadBytes(loaded.jobId, loaded.accountId, loaded.poolId, loaded.transferredBytes);
     releaseUploadJobResources(loaded.jobId);
+    throwIfOwnerInstanceInactive(ownerInstanceId, verifyLocal?.isOwnerInstanceActive);
 
     const inFlightKey = `${loaded.poolId}:${loaded.metadata.virtualPath}`;
     if (!claimInFlightUploadPathForOwner(loaded.poolId, loaded.metadata.virtualPath, loaded.jobId)) {
@@ -1375,6 +1516,11 @@ async function probeOrResumeUploadJobInternal(
         expectedMd5: loaded.metadata.expectedMd5,
       });
 
+      if (ownerInstanceId && verifyLocal?.isOwnerInstanceActive && !verifyLocal.isOwnerInstanceActive(ownerInstanceId)) {
+        void deleteDriveUploadSessionBestEffort(loaded.accountId, newSessionUri);
+        throw new UploadAbortedError('Upload owner instance is no longer active');
+      }
+
       const updatedMeta: UploadJobMetadata = {
         ...loaded.metadata,
         remoteParentFolderId,
@@ -1406,6 +1552,8 @@ async function probeOrResumeUploadJobInternal(
         virtualPath: loaded.metadata.virtualPath,
         inFlightKey,
         token: loaded.jobId,
+        ownerInstanceId,
+        lastActivityAtMs: Date.now(),
       });
       setActiveUploadHash(loaded.jobId, { hash: crypto.createHash('md5'), nextOffset: 0 });
     } catch (err) {
@@ -1420,6 +1568,7 @@ async function probeOrResumeUploadJobInternal(
       offsetBytes: 0,
       totalBytes: loaded.sizeBytes,
       sessionRestarted: true,
+      needsLocalMd5: false,
       accountId: loaded.accountId,
       poolId: loaded.poolId,
       virtualPath: loaded.metadata.virtualPath,
@@ -1455,31 +1604,128 @@ async function probeOrResumeUploadJobInternal(
 
 export function probeOrResumeUploadJob(
   jobId: string,
-  verifyLocal?: { localPath?: string; sizeBytes?: number; mtimeMs?: number; localMd5?: string }
+  verifyLocal?: {
+    localPath?: string;
+    sizeBytes?: number;
+    mtimeMs?: number;
+    localMd5?: string;
+    ownerInstanceId?: string | null;
+    isOwnerInstanceActive?: (instanceId: string) => boolean;
+  }
 ): Promise<ProbeUploadResult> {
   return serializeJobChunk(jobId, () => probeOrResumeUploadJobInternal(jobId, verifyLocal));
 }
 
-export function pauseUploadJob(jobId: string): Promise<PauseUploadResult> {
+export function pauseUploadJob(
+  jobId: string,
+  reason: ManualUploadPauseReason = 'USER_PAUSED'
+): Promise<PauseUploadResult> {
   abortActiveUploadChunk(jobId);
   return serializeJobChunk<PauseUploadResult>(jobId, async () => {
     const loaded = loadUploadJob(jobId);
     const { sizeBytes: totalBytes, transferredBytes: offsetBytes, status } = loaded;
     if (status === 'completed') {
+      releaseUploadJobResources(jobId);
       return { jobId, status, offsetBytes: totalBytes, totalBytes, pauseReason: null };
     }
     if (status === 'paused') {
+      releaseUploadJobResources(jobId);
       return { jobId, status, offsetBytes, totalBytes, pauseReason: loaded.pauseReason };
     }
     if (status !== 'running') {
+      releaseUploadJobResources(jobId);
       throw new UploadJobStateError(`Upload job '${jobId}' is ${status} and cannot be paused`);
     }
 
-    const pauseReason = 'USER_PAUSED';
-    persistUploadProgress(loaded, offsetBytes, pauseReason);
+    const lastError = pauseErrorMessageForReason(reason);
+    persistUploadProgress(loaded, offsetBytes, reason, lastError ?? undefined);
     releaseUploadJobResources(jobId);
-    return { jobId, status: 'paused', offsetBytes, totalBytes, pauseReason };
+    return { jobId, status: 'paused', offsetBytes, totalBytes, pauseReason: reason };
   });
+}
+
+async function pauseOwnedUploadJobList(
+  jobIds: string[],
+  reason: ManualUploadPauseReason
+): Promise<string[]> {
+  const pausedJobIds: string[] = [];
+  await Promise.all(
+    jobIds.map(async (jobId) => {
+      try {
+        const result = await pauseUploadJob(jobId, reason);
+        if (result.status === 'paused' && result.pauseReason === reason) {
+          pausedJobIds.push(jobId);
+        }
+      } catch {
+        releaseUploadJobResources(jobId);
+      }
+    })
+  );
+  return pausedJobIds;
+}
+
+export async function pauseUploadJobsForInstance(
+  instanceId: string,
+  reason: ManualUploadPauseReason = 'INSTANCE_PREEMPTED'
+): Promise<PauseInstanceUploadsResult> {
+  const abortedDirectUploads = abortDirectUploadsForInstance(instanceId);
+  const jobIds = getActiveUploadJobIdsForInstance(instanceId);
+  const pausedJobIds = await pauseOwnedUploadJobList(jobIds, reason);
+  return { pausedJobIds, abortedDirectUploads };
+}
+
+export async function pauseAllInstanceUploadJobs(
+  reason: 'LAN_ACCESS_REVOKED' | 'INSTANCE_PREEMPTED'
+): Promise<PauseInstanceUploadsResult> {
+  const abortedDirectUploads = abortAllInstanceDirectUploads();
+  const jobIds = getAllInstanceOwnedUploadJobIds();
+  const pausedJobIds = await pauseOwnedUploadJobList(jobIds, reason);
+  return { pausedJobIds, abortedDirectUploads };
+}
+
+export async function sweepStaleRunningUploadJobs(options?: {
+  nowMs?: number;
+  idleTimeoutMs?: number;
+}): Promise<{ pausedJobIds: string[] }> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const idleTimeoutMs = Math.max(1, options?.idleTimeoutMs ?? DEFAULT_UPLOAD_IDLE_TIMEOUT_MS);
+  const candidateIds = new Set<string>(getStaleUploadReservationJobIds(nowMs, idleTimeoutMs));
+
+  const cutoffEpochSec = Math.floor((nowMs - idleTimeoutMs) / 1000);
+  const staleDbRows = sqlite
+    .prepare(
+      `SELECT id FROM transfer_jobs
+       WHERE kind = 'upload' AND status = 'running' AND updated_at <= ?`
+    )
+    .all(cutoffEpochSec) as Array<{ id: string }>;
+
+  for (const row of staleDbRows) {
+    if (!hasActiveUploadReservation(row.id) && !hasActiveUploadChunk(row.id)) {
+      candidateIds.add(row.id);
+    }
+  }
+
+  const pausedJobIds = await pauseOwnedUploadJobList(Array.from(candidateIds), 'UPLOAD_IDLE_TIMEOUT');
+  return { pausedJobIds };
+}
+
+export function startUploadJobSweeper(options?: {
+  intervalMs?: number;
+  idleTimeoutMs?: number;
+}): () => void {
+  const intervalMs = Math.max(1_000, options?.intervalMs ?? DEFAULT_UPLOAD_SWEEP_INTERVAL_MS);
+  const idleTimeoutMs = Math.max(1, options?.idleTimeoutMs ?? DEFAULT_UPLOAD_IDLE_TIMEOUT_MS);
+  const timer = setInterval(() => {
+    void sweepStaleRunningUploadJobs({ idleTimeoutMs }).catch((err) => {
+      console.warn(
+        'Stale upload job sweep failed:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }, intervalMs);
+  timer.unref();
+  setUploadJobSweeperTimer(timer);
+  return stopUploadJobSweeper;
 }
 
 async function cancelUploadJobInternal(jobId: string): Promise<{ jobId: string; status: 'cancelled' | 'completed' }> {

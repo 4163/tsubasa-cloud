@@ -40,6 +40,8 @@ export interface UploadOptions {
   targetAccountId?: string;
   poolId?: number;
   conflictMode?: UploadConflictMode;
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
 }
 
 export interface ResumableSessionInfo {

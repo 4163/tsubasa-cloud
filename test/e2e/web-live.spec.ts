@@ -33,6 +33,72 @@ const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const DESKTOP_VIEWPORT = { width: 1366, height: 768 } as const;
 const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
+function nativeJsonRequest(
+  baseUrl: string,
+  method: 'POST' | 'DELETE',
+  pathname: string,
+  headers: Record<string, string>,
+  body?: Record<string, unknown>
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const url = new URL(pathname, baseUrl);
+  const payload = body ? JSON.stringify(body) : '';
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: url.pathname + url.search,
+        method,
+        headers: {
+          ...headers,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(payload)) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let parsed: Record<string, unknown> = {};
+          if (text) {
+            try {
+              parsed = JSON.parse(text) as Record<string, unknown>;
+            } catch {
+              parsed = {};
+            }
+          }
+          resolve({ status: res.statusCode ?? 0, body: parsed });
+        });
+      }
+    );
+    req.on('error', reject);
+    if (payload) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+async function createDesktopSessionProof(baseUrl: string): Promise<string> {
+  const res = await nativeJsonRequest(
+    baseUrl,
+    'POST',
+    '/api/lan/desktop-session',
+    { 'Sec-Tsubasa-Electron': '1' },
+    { visible: true }
+  );
+  expect(res.status).toBe(200);
+  const proof = res.body.proof;
+  expect(typeof proof).toBe('string');
+  return proof as string;
+}
+
+async function deleteDesktopSessionProof(baseUrl: string, proof: string): Promise<void> {
+  await nativeJsonRequest(baseUrl, 'DELETE', '/api/lan/desktop-session', {
+    'x-tsubasa-electron-proof': proof,
+  });
+}
+
 interface SeededAccount {
   id: string;
   handle: FakeDriveAccountHandle;
@@ -524,33 +590,40 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       const beforeDebug = await fetchDebugState();
       expect(beforeDebug.serverCore.activeInstanceLease?.ownerKind).toBe('browser');
 
-      const preemptRes = await fetch(`${rt.server.url}/api/instance/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          instanceId: 'electron-preempt-e2e',
-          ownerKind: 'electron',
-        }),
-      });
-      expect(preemptRes.status).toBe(200);
+      const desktopProof = await createDesktopSessionProof(rt.server.url);
+      try {
+        const preemptRes = await nativeJsonRequest(
+          rt.server.url,
+          'POST',
+          '/api/instance/claim',
+          { 'x-tsubasa-electron-proof': desktopProof },
+          {
+            instanceId: 'electron-preempt-e2e',
+            ownerKind: 'electron',
+          }
+        );
+        expect(preemptRes.status).toBe(200);
 
-      const afterPreempt = await fetchDebugState();
-      expect(afterPreempt.serverCore.activeInstanceLease?.ownerKind).toBe('electron');
+        const afterPreempt = await fetchDebugState();
+        expect(afterPreempt.serverCore.activeInstanceLease?.ownerKind).toBe('electron');
 
-      const heartbeat409Promise = watchResponse(
-        page,
-        (res) => res.url().includes('/api/instance/heartbeat') && res.status() === 409
-      );
-      await page.evaluate(() => {
-        document.dispatchEvent(new Event('visibilitychange'));
-      });
-      const heartbeatRes = await guard.race(heartbeat409Promise);
-      expect(heartbeatRes.status()).toBe(409);
+        const heartbeat409Promise = watchResponse(
+          page,
+          (res) => res.url().includes('/api/instance/heartbeat') && res.status() === 409
+        );
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        const heartbeatRes = await guard.race(heartbeat409Promise);
+        expect(heartbeatRes.status()).toBe(409);
 
-      const blockedDialog = page.locator('dialog[open]');
-      await expect(blockedDialog).toBeVisible();
-      await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
-      await expect(blockedDialog).toContainText('The Tsubasa~ Cloud desktop app is already running.');
+        const blockedDialog = page.locator('dialog[open]');
+        await expect(blockedDialog).toBeVisible();
+        await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
+        await expect(blockedDialog).toContainText('The Tsubasa~ Cloud desktop app is already running.');
+      } finally {
+        await deleteDesktopSessionProof(rt.server.url, desktopProof);
+      }
 
       guard.assertNoErrors();
     } finally {
@@ -1680,8 +1753,17 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
 
     const electronContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    const electronDesktopProof = await createDesktopSessionProof(rt.server.url);
     let electronGuard: PageErrorGuard | undefined;
     try {
+      await electronContext.route('**/api/instance/*', async (route) => {
+        await route.continue({
+          headers: {
+            ...route.request().headers(),
+            'x-tsubasa-electron-proof': electronDesktopProof,
+          },
+        });
+      });
       await electronContext.addInitScript(() => {
         const recorder: MockDesktopRecorder = {
           titles: [],
@@ -1705,6 +1787,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           },
           getThemeChoice(): DesktopThemeChoice {
             return recorder.currentTheme;
+          },
+          getUiVisible(): boolean {
+            return true;
+          },
+          onUiVisibilityChanged() {
+            return () => {};
           },
           setThemeChoice(choice: DesktopThemeChoice) {
             recorder.currentTheme = choice;
@@ -1803,6 +1891,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     } finally {
       electronGuard?.dispose();
       await electronContext.close();
+      await deleteDesktopSessionProof(rt.server.url, electronDesktopProof);
     }
   });
 });

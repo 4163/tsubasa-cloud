@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createDesktopSession, requestDesktopApi } from '../../src/electron/desktopSession.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -627,6 +628,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
 
           try {
             assert.equal(handle.mode, 'spawned');
+            await verifyDesktopSession(handle.serverUrl);
             assert.equal(handle.port, freePort);
             assert.equal(handle.rendererUrl, 'http://127.0.0.1:28301/override');
 
@@ -635,7 +637,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
             assert.equal(lock.port, handle.port);
 
             const cbRes = await fetch(
-              `${handle.serverUrl}/api/auth/callback?code=serverhost-oauth-code&state=ipc-host-acc`,
+              `${handle.serverUrl}/api/auth/callback?code=serverhost-oauth-code&state=${await oauthState(handle.serverUrl, 'ipc-host-acc')}`,
               { redirect: 'manual' }
             );
             assert.equal(cbRes.status, 302);
@@ -810,12 +812,14 @@ describe('S5-2: src/electron/serverHost.ts', () => {
           );
 
           assert.equal(handle.mode, 'attached');
+          await verifyDesktopSession(handle.serverUrl);
           assert.equal(handle.port, ready.port);
           assert.equal(handle.rendererUrl, `${viteStub.url}/`);
 
+          const { proof } = await requestDesktopApi<{ proof: string }>(handle.serverUrl, '/api/lan/desktop-session', 'POST', { visible: true }, { 'Sec-Tsubasa-Electron': '1' });
           const claimRes = await fetch(`${handle.serverUrl}/api/instance/claim`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'x-tsubasa-electron-proof': proof },
             body: JSON.stringify({ instanceId: 'electron-attached-1', ownerKind: 'electron' }),
           });
           assert.equal(claimRes.status, 200);
@@ -824,7 +828,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
           assert.equal(claimBody.lastAuthCompleted, null);
 
           const cbRes = await fetch(
-            `${handle.serverUrl}/api/auth/callback?code=attached-oauth-code&state=attached-acc`,
+            `${handle.serverUrl}/api/auth/callback?code=attached-oauth-code&state=${await oauthState(handle.serverUrl, 'attached-acc')}`,
             { redirect: 'manual' }
           );
           assert.equal(cbRes.status, 302);
@@ -834,7 +838,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
 
           const hbRes = await fetch(`${handle.serverUrl}/api/instance/heartbeat`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: { 'Content-Type': 'application/json', 'x-tsubasa-electron-proof': proof },
             body: JSON.stringify({ instanceId: 'electron-attached-1', ownerKind: 'electron' }),
           });
           assert.equal(hbRes.status, 200);
@@ -853,6 +857,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
             conflicts: 0,
           });
 
+          await requestDesktopApi(handle.serverUrl, '/api/lan/desktop-session', 'DELETE', undefined, { 'x-tsubasa-electron-proof': proof });
           await closeHandle(handle);
 
           const stillAliveRes = await fetch(`${ready.url}/api/health`);
@@ -1025,6 +1030,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
       const freePort = await allocateUnusedLoopbackPort();
 
       const serverHostUrl = pathToFileURL(path.join(REPO_ROOT, 'src', 'electron', 'serverHost.ts')).href;
+      const desktopSessionUrl = pathToFileURL(path.join(REPO_ROOT, 'src', 'electron', 'desktopSession.ts')).href;
       const pathsUrl = pathToFileURL(path.join(REPO_ROOT, 'src', 'server', 'paths.ts')).href;
       const scriptPath = path.join(scriptDir, 'verify-packaged-db-path.mts');
 
@@ -1035,6 +1041,7 @@ describe('S5-2: src/electron/serverHost.ts', () => {
           'import fs from "node:fs";',
           'import path from "node:path";',
           `import { resolveHostDbPath, startServerHost } from ${JSON.stringify(serverHostUrl)};`,
+          `import { createDesktopSession, requestDesktopApi } from ${JSON.stringify(desktopSessionUrl)};`,
           `import { computeDbFingerprint, resolveOAuthsDir, resolveWriterLockPath, setTsubasaHomeOverride } from ${JSON.stringify(pathsUrl)};`,
           `const homeDir = ${JSON.stringify(homeDir)};`,
           `const staleHomeDir = ${JSON.stringify(staleHomeDir)};`,
@@ -1050,6 +1057,11 @@ describe('S5-2: src/electron/serverHost.ts', () => {
           '});',
           'try {',
           '  assert.equal(handle.mode, "embedded");',
+          '  const desktop = await createDesktopSession(handle.serverUrl);',
+          '  try {',
+          '    assert.equal((await desktop.status()).isLoopback, true);',
+          '    await Promise.all([desktop.setVisible(true), desktop.setVisible(false)]);',
+          '  } finally { await desktop.close(); }',
           '  assert.equal(fs.existsSync(customDbPath), true);',
           '  assert.equal(fs.existsSync(path.join(homeDir, "data", "tsubasa.db")), false);',
           '  assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), true);',
@@ -1111,3 +1123,26 @@ describe('S5-2: src/electron/serverHost.ts', () => {
     });
   });
 });
+
+async function oauthState(serverUrl: string, accountId: string): Promise<string> {
+  const res = await fetch(`${serverUrl}/api/accounts/auth-url/${encodeURIComponent(accountId)}`);
+  if (!res.ok) throw new Error(`Cannot issue OAuth URL: ${res.status}`);
+  const data = await res.json() as { url: string };
+  const state = new URL(data.url).searchParams.get('state');
+  if (!state) throw new Error('Missing OAuth state');
+  return state;
+}
+
+async function verifyDesktopSession(serverUrl: string): Promise<void> {
+  const session = await createDesktopSession(serverUrl);
+  try {
+    assert.equal((await session.status()).isLoopback, true);
+    const show = session.setVisible(true);
+    const hide = session.setVisible(false);
+    await Promise.all([show, hide]);
+    await session.setVisible(true);
+    await session.setVisible(false);
+  } finally {
+    await session.close();
+  }
+}

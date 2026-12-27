@@ -22,6 +22,13 @@ export interface ActiveUploadReservation {
   virtualPath: string;
   inFlightKey: string;
   token: string;
+  ownerInstanceId: string | null;
+  lastActivityAtMs: number;
+}
+
+interface ActiveDirectUploadEntry {
+  controller: AbortController;
+  ownerInstanceId: string | null;
 }
 
 export interface ResumableUploadDebugSnapshot {
@@ -35,7 +42,9 @@ export interface ResumableUploadDebugSnapshot {
 const activeUploadHashes = new Map<string, ActiveHashTracker>();
 const activeUploadReservations = new Map<string, ActiveUploadReservation>();
 const activeUploadChunkControllers = new Map<string, AbortController>();
+const activeDirectUploads = new Set<ActiveDirectUploadEntry>();
 const jobChunkChains = new Map<string, Promise<unknown>>();
+let uploadSweeperTimer: ReturnType<typeof setInterval> | null = null;
 
 let inFlightChunkBytesTotal = 0;
 const chunkBudgetWaiters: Array<{
@@ -67,6 +76,141 @@ export function accountForLoggedUploadBytes(jobId: string, loggedBytes: number):
 
 export function setActiveUploadReservation(jobId: string, reservation: ActiveUploadReservation): void {
   activeUploadReservations.set(jobId, reservation);
+}
+
+export function touchActiveUploadReservation(
+  jobId: string,
+  ownerInstanceId?: string | null,
+  nowMs: number = Date.now()
+): void {
+  const entry = activeUploadReservations.get(jobId);
+  if (!entry) {
+    return;
+  }
+  entry.lastActivityAtMs = nowMs;
+  if (ownerInstanceId && entry.ownerInstanceId === null) {
+    entry.ownerInstanceId = ownerInstanceId;
+  }
+}
+
+export function hasActiveUploadChunk(jobId: string): boolean {
+  return activeUploadChunkControllers.has(jobId);
+}
+
+export function getActiveUploadJobIdsForInstance(instanceId: string): string[] {
+  const matching: string[] = [];
+  for (const [jobId, entry] of activeUploadReservations) {
+    if (entry.ownerInstanceId === instanceId) {
+      matching.push(jobId);
+    }
+  }
+  return matching;
+}
+
+export function getAllInstanceOwnedUploadJobIds(): string[] {
+  const matching: string[] = [];
+  for (const [jobId, entry] of activeUploadReservations) {
+    if (entry.ownerInstanceId !== null) {
+      matching.push(jobId);
+    }
+  }
+  return matching;
+}
+
+export function getStaleUploadReservationJobIds(nowMs: number, idleTimeoutMs: number): string[] {
+  const stale: string[] = [];
+  for (const [jobId, entry] of activeUploadReservations) {
+    if (activeUploadChunkControllers.has(jobId)) {
+      continue;
+    }
+    if (nowMs - entry.lastActivityAtMs >= idleTimeoutMs) {
+      stale.push(jobId);
+    }
+  }
+  return stale;
+}
+
+export function registerActiveDirectUpload(
+  ownerInstanceId: string | null | undefined,
+  upstreamSignal?: AbortSignal
+): { controller: AbortController; signal: AbortSignal; unregister: () => void } {
+  const controller = new AbortController();
+  const entry: ActiveDirectUploadEntry = {
+    controller,
+    ownerInstanceId: ownerInstanceId ?? null,
+  };
+  activeDirectUploads.add(entry);
+  const signal = upstreamSignal
+    ? AbortSignal.any([upstreamSignal, controller.signal])
+    : controller.signal;
+  return {
+    controller,
+    signal,
+    unregister: () => {
+      activeDirectUploads.delete(entry);
+    },
+  };
+}
+
+export function abortDirectUploadsForInstance(instanceId: string): number {
+  let aborted = 0;
+  for (const entry of Array.from(activeDirectUploads)) {
+    if (entry.ownerInstanceId !== instanceId) {
+      continue;
+    }
+    activeDirectUploads.delete(entry);
+    aborted += 1;
+    try {
+      entry.controller.abort();
+    } catch {
+    }
+  }
+  return aborted;
+}
+
+export function abortAllInstanceDirectUploads(): number {
+  let aborted = 0;
+  for (const entry of Array.from(activeDirectUploads)) {
+    if (entry.ownerInstanceId === null) {
+      continue;
+    }
+    activeDirectUploads.delete(entry);
+    aborted += 1;
+    try {
+      entry.controller.abort();
+    } catch {
+    }
+  }
+  return aborted;
+}
+
+export function getActiveUploadCountForInstance(instanceId?: string): number {
+  let count = 0;
+  for (const entry of activeUploadReservations.values()) {
+    if (instanceId === undefined || entry.ownerInstanceId === instanceId) {
+      count += 1;
+    }
+  }
+  for (const entry of activeDirectUploads) {
+    if (instanceId === undefined || entry.ownerInstanceId === instanceId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function setUploadJobSweeperTimer(timer: ReturnType<typeof setInterval> | null): void {
+  if (uploadSweeperTimer !== null) {
+    clearInterval(uploadSweeperTimer);
+  }
+  uploadSweeperTimer = timer;
+}
+
+export function stopUploadJobSweeper(): void {
+  if (uploadSweeperTimer !== null) {
+    clearInterval(uploadSweeperTimer);
+    uploadSweeperTimer = null;
+  }
 }
 
 export function registerActiveUploadChunk(jobId: string): AbortController {
@@ -117,6 +261,14 @@ export function getResumableUploadDebugSnapshot(): ResumableUploadDebugSnapshot 
 }
 
 export function resetResumableUploadStateForTests(): void {
+  stopUploadJobSweeper();
+  for (const entry of Array.from(activeDirectUploads)) {
+    try {
+      entry.controller.abort();
+    } catch {
+    }
+  }
+  activeDirectUploads.clear();
   for (const controller of activeUploadChunkControllers.values()) {
     try {
       controller.abort();

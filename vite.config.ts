@@ -278,7 +278,7 @@ export default defineConfig(({ command, mode }) => {
       },
       proxy: {
         '/api': {
-          target: `http://localhost:${DEFAULT_SERVER_PORT}`,
+          target: `http://127.0.0.1:${DEFAULT_SERVER_PORT}`,
           changeOrigin: true,
         },
       },

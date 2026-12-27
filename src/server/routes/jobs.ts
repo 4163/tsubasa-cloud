@@ -20,6 +20,8 @@ import {
   getPersistedTransferJobDetails,
   listPersistedTransferJobs,
 } from '../storage/transferJobs.js';
+import { isRemoteRequest } from '../lan.js';
+import { getUploadInstanceId, isUploadInstanceActive } from './instance.js';
 import { mapTransferError } from './shared.js';
 
 function serializeBackgroundJob(bg: TrackedBackgroundJob) {
@@ -67,6 +69,7 @@ const router = new Hono()
       kind: kindFilter,
       status: statusFilter,
       limit,
+      redactLocalPaths: isRemoteRequest(c),
     });
 
     const liveColdSyncJobs = listBackgroundJobs()
@@ -108,6 +111,7 @@ const router = new Hono()
       itemStatus: itemStatusFilter,
       itemsLimit,
       itemsOffset,
+      redactLocalPaths: isRemoteRequest(c),
     });
 
     if (details) {
@@ -225,10 +229,13 @@ const router = new Hono()
 
     try {
       if (row.kind === 'upload') {
+        const ownerInstanceId = getUploadInstanceId(c);
         const result = await probeOrResumeUploadJob(jobId, {
           sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
           mtimeMs: typeof body.mtimeMs === 'number' ? body.mtimeMs : undefined,
           localMd5: typeof body.localMd5 === 'string' ? body.localMd5 : undefined,
+          ownerInstanceId,
+          isOwnerInstanceActive: isUploadInstanceActive,
         });
         return c.json(result, 200);
       }
@@ -241,6 +248,15 @@ const router = new Hono()
         return c.json(result, result.queued ? 202 : 200);
       }
       if (row.kind === 'import_drive') {
+        if (isRemoteRequest(c)) {
+          return c.json(
+            {
+              error: 'External Drive imports are available on desktop localhost only',
+              code: 'LOOPBACK_ONLY',
+            },
+            403
+          );
+        }
         const result = await resumeImportDriveJob(jobId, wait);
         return c.json(result, result.queued ? 202 : 200);
       }

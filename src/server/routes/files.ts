@@ -12,7 +12,6 @@ import {
   formatFolderId,
   isSharePoolId,
   executeVerifiedSmallUpload,
-  UploadIntegrityError,
   AccountAuthUnavailableError,
 } from '../drive/index.js';
 import {
@@ -23,6 +22,7 @@ import {
   statCatalogPath,
 } from '../storage/catalogQuery.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { getUploadInstanceId, isUploadInstanceActive } from './instance.js';
 import {
   INVALID_POOL_ID_ERROR,
   parsePoolIdWithDefault,
@@ -31,7 +31,7 @@ import {
   UPLOAD_CONFLICT_MODES,
   parseConflictMode,
   checkPoolEtag,
-  mapDomainErrorToResponse,
+  mapTransferError,
   buildContentDisposition,
   projectedFileColumns,
   projectedFolderColumns,
@@ -170,6 +170,7 @@ const router = new Hono()
     }
 
     try {
+      const ownerInstanceId = getUploadInstanceId(c);
       const uploadOpts = {
         virtualPath,
         sizeBytes,
@@ -178,6 +179,8 @@ const router = new Hono()
         targetAccountId: targetAccountId || undefined,
         poolId,
         conflictMode,
+        ownerInstanceId,
+        isOwnerInstanceActive: isUploadInstanceActive,
       };
       const record =
         sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES
@@ -185,10 +188,7 @@ const router = new Hono()
           : await executeStreamingUpload(uploadOpts, c.req.raw.body ?? null, c.req.raw.signal);
       return c.json(record);
     } catch (err) {
-      if (err instanceof UploadIntegrityError) {
-        return c.json({ error: err.message, code: err.code }, 502);
-      }
-      return mapDomainErrorToResponse(c, err);
+      return mapTransferError(c, err);
     }
   })
   .get('/api/files/:id/download', async (c) => {

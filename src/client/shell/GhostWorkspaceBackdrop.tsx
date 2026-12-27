@@ -17,6 +17,7 @@ import {
   IconFolderPlus,
   IconFunnel,
   IconGitHub,
+  IconLink,
   IconMenu,
   IconMonitor,
   IconMoon,
@@ -1269,6 +1270,12 @@ export function GhostWorkspaceBackdrop({
                 <span>Dark</span>
               </span>
             </div>
+            {!isDemoMode && (
+              <span {...stylex.props(styles.githubChip)}>
+                <IconLink size={13} />
+                <span {...stylex.props(styles.compactHideText)}>LAN access</span>
+              </span>
+            )}
             <span {...stylex.props(styles.githubChip)}>
               {showExternalDemoLink ? (
                 <>

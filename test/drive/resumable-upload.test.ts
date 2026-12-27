@@ -79,9 +79,17 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
   let uploadResumableChunk: typeof import('../../src/server/drive/transfers/resumableUpload.js').uploadResumableChunk;
   let probeOrResumeUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').probeOrResumeUploadJob;
   let pauseUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').pauseUploadJob;
+  let pauseUploadJobsForInstance: typeof import('../../src/server/drive/transfers/resumableUpload.js').pauseUploadJobsForInstance;
+  let pauseAllInstanceUploadJobs: typeof import('../../src/server/drive/transfers/resumableUpload.js').pauseAllInstanceUploadJobs;
+  let sweepStaleRunningUploadJobs: typeof import('../../src/server/drive/transfers/resumableUpload.js').sweepStaleRunningUploadJobs;
+  let startUploadJobSweeper: typeof import('../../src/server/drive/transfers/resumableUpload.js').startUploadJobSweeper;
   let cancelUploadJob: typeof import('../../src/server/drive/transfers/resumableUpload.js').cancelUploadJob;
+  let acquireChunkMemoryBudget: typeof import('../../src/server/drive/transfers/uploadBudget.js').acquireChunkMemoryBudget;
+  let getActiveUploadCountForInstance: typeof import('../../src/server/drive/transfers/uploadBudget.js').getActiveUploadCountForInstance;
   let getResumableUploadDebugSnapshot: typeof import('../../src/server/drive/transfers/uploadBudget.js').getResumableUploadDebugSnapshot;
   let resetResumableUploadStateForTests: typeof import('../../src/server/drive/transfers/uploadBudget.js').resetResumableUploadStateForTests;
+  let stopUploadJobSweeper: typeof import('../../src/server/drive/transfers/uploadBudget.js').stopUploadJobSweeper;
+  let UploadAbortedError: typeof import('../../src/server/drive/core/errors.js').UploadAbortedError;
   let UploadIntegrityError: typeof import('../../src/server/drive/core/errors.js').UploadIntegrityError;
   let UploadSessionExpiredError: typeof import('../../src/server/drive/core/errors.js').UploadSessionExpiredError;
   let UploadJobStateError: typeof import('../../src/server/drive/core/errors.js').UploadJobStateError;
@@ -120,9 +128,17 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     uploadResumableChunk = resumableMod.uploadResumableChunk;
     probeOrResumeUploadJob = resumableMod.probeOrResumeUploadJob;
     pauseUploadJob = resumableMod.pauseUploadJob;
+    pauseUploadJobsForInstance = resumableMod.pauseUploadJobsForInstance;
+    pauseAllInstanceUploadJobs = resumableMod.pauseAllInstanceUploadJobs;
+    sweepStaleRunningUploadJobs = resumableMod.sweepStaleRunningUploadJobs;
+    startUploadJobSweeper = resumableMod.startUploadJobSweeper;
     cancelUploadJob = resumableMod.cancelUploadJob;
+    acquireChunkMemoryBudget = budgetMod.acquireChunkMemoryBudget;
+    getActiveUploadCountForInstance = budgetMod.getActiveUploadCountForInstance;
     getResumableUploadDebugSnapshot = budgetMod.getResumableUploadDebugSnapshot;
     resetResumableUploadStateForTests = budgetMod.resetResumableUploadStateForTests;
+    stopUploadJobSweeper = budgetMod.stopUploadJobSweeper;
+    UploadAbortedError = errorsMod.UploadAbortedError;
     UploadIntegrityError = errorsMod.UploadIntegrityError;
     UploadSessionExpiredError = errorsMod.UploadSessionExpiredError;
     UploadJobStateError = errorsMod.UploadJobStateError;
@@ -1980,5 +1996,340 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     );
     clearTimeout(abortTimer);
     assert.ok(Date.now() - startMs < 1000, 'aborted download retry must settle immediately');
+  });
+
+  it('pauses owned chunked and direct uploads for an instance without touching CLI or sibling instances', async () => {
+    registerAccount('inst-acc', 'inst-acc@example.com');
+    const chunkData = makePatternBuffer(KIB_256, 3);
+    const total = 2 * KIB_256;
+
+    const mobileInit = await initChunkedResumableUpload({
+      virtualPath: '/mobile-preempt.bin',
+      sizeBytes: total,
+      ownerInstanceId: 'mobile-1',
+    });
+    assert.equal(mobileInit.skipped, false);
+    const cliInit = await initChunkedResumableUpload({
+      virtualPath: '/cli-unowned.bin',
+      sizeBytes: total,
+    });
+    assert.equal(cliInit.skipped, false);
+    const otherInit = await initChunkedResumableUpload({
+      virtualPath: '/other-inst.bin',
+      sizeBytes: total,
+      ownerInstanceId: 'desktop-2',
+    });
+    assert.equal(otherInit.skipped, false);
+
+    assert.equal(getActiveUploadCountForInstance('mobile-1'), 1);
+    assert.equal(getActiveUploadCountForInstance(), 3);
+
+    const chunkBarrier = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+    });
+    const smallBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/upload/drive/v3/files',
+    });
+
+    const inFlightChunk = uploadResumableChunk({
+      jobId: mobileInit.jobId,
+      contentRangeHeader: `bytes 0-${KIB_256 - 1}/${total}`,
+      bodyStream: bufferToStream(chunkData),
+      ownerInstanceId: 'mobile-1',
+    });
+    const inFlightSmall = executeVerifiedSmallUpload(
+      {
+        virtualPath: '/mobile-small.bin',
+        sizeBytes: 64,
+        ownerInstanceId: 'mobile-1',
+      },
+      bufferToStream(makePatternBuffer(64, 9))
+    );
+
+    try {
+      await fakeDrive.waitForBarrierHit(chunkBarrier, 5000);
+      await fakeDrive.waitForBarrierHit(smallBarrier, 5000);
+      assert.equal(getActiveUploadCountForInstance('mobile-1'), 2);
+
+      const pausePromise = pauseUploadJobsForInstance('mobile-1', 'INSTANCE_PREEMPTED');
+      fakeDrive.releaseBarrier(chunkBarrier);
+      fakeDrive.releaseBarrier(smallBarrier);
+
+      await assert.rejects(inFlightChunk, UploadAbortedError);
+      await assert.rejects(inFlightSmall, UploadAbortedError);
+
+      const paused = await pausePromise;
+      assert.deepEqual(paused, {
+        pausedJobIds: [mobileInit.jobId],
+        abortedDirectUploads: 1,
+      });
+
+      const mobileRow = env.sqlite
+        .prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?')
+        .get(mobileInit.jobId) as { status: string; pause_reason: string | null };
+      assert.deepEqual(mobileRow, { status: 'paused', pause_reason: 'INSTANCE_PREEMPTED' });
+
+      const keepalivePause = await pauseUploadJob(mobileInit.jobId);
+      assert.equal(keepalivePause.status, 'paused');
+      assert.equal(keepalivePause.pauseReason, 'INSTANCE_PREEMPTED');
+
+      const cliRow = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(cliInit.jobId) as { status: string };
+      const otherRow = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(otherInit.jobId) as { status: string };
+      assert.equal(cliRow.status, 'running');
+      assert.equal(otherRow.status, 'running');
+
+      const snap = getResumableUploadDebugSnapshot();
+      assert.equal(snap.inFlightUploadPaths.includes('1:/mobile-preempt.bin'), false);
+      assert.equal(snap.inFlightUploadPaths.includes('1:/mobile-small.bin'), false);
+      assert.equal(snap.inFlightChunkBytesTotal, 0);
+
+      const revokedAll = await pauseAllInstanceUploadJobs('LAN_ACCESS_REVOKED');
+      assert.deepEqual(revokedAll, { pausedJobIds: [otherInit.jobId], abortedDirectUploads: 0 });
+      const revokedOther = env.sqlite
+        .prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?')
+        .get(otherInit.jobId) as { status: string; pause_reason: string | null };
+      assert.deepEqual(revokedOther, { status: 'paused', pause_reason: 'LAN_ACCESS_REVOKED' });
+      const cliStillRunning = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(cliInit.jobId) as { status: string };
+      assert.equal(cliStillRunning.status, 'running');
+    } finally {
+      fakeDrive.releaseBarrier(chunkBarrier);
+      fakeDrive.releaseBarrier(smallBarrier);
+      await cancelUploadJob(cliInit.jobId).catch(() => {});
+      await cancelUploadJob(otherInit.jobId).catch(() => {});
+      await cancelUploadJob(mobileInit.jobId).catch(() => {});
+    }
+  });
+
+  it('rechecks owner instance liveness after async Drive init and cleans up if preempted', async () => {
+    registerAccount('recheck-acc', 'recheck-acc@example.com');
+    let active = true;
+    const initBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/upload/drive/v3/files',
+    });
+
+    const initPromise = initChunkedResumableUpload({
+      virtualPath: '/raced-init.bin',
+      sizeBytes: 2 * KIB_256,
+      ownerInstanceId: 'mobile-raced',
+      isOwnerInstanceActive: () => active,
+    });
+
+    try {
+      await fakeDrive.waitForBarrierHit(initBarrier, 5000);
+      active = false;
+      fakeDrive.releaseBarrier(initBarrier);
+      await assert.rejects(initPromise, UploadAbortedError);
+    } finally {
+      fakeDrive.releaseBarrier(initBarrier);
+    }
+
+    const rowCount = env.sqlite
+      .prepare('SELECT COUNT(*) as cnt FROM transfer_jobs')
+      .get() as { cnt: number };
+    assert.equal(rowCount.cnt, 0);
+    assert.deepEqual(getTransferInFlightUploadPathsSnapshot(), []);
+  });
+
+  it('sweeps idle running upload jobs without pausing actively streaming chunks', async () => {
+    registerAccount('sweep-acc', 'sweep-acc@example.com');
+    const total = 2 * KIB_256;
+    const idleInit = await initChunkedResumableUpload({
+      virtualPath: '/idle-job.bin',
+      sizeBytes: total,
+      ownerInstanceId: 'mobile-idle',
+    });
+    assert.equal(idleInit.skipped, false);
+
+    const activeInit = await initChunkedResumableUpload({
+      virtualPath: '/active-job.bin',
+      sizeBytes: total,
+      ownerInstanceId: 'mobile-active',
+    });
+    assert.equal(activeInit.skipped, false);
+
+    const barrier = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+    });
+    const inFlightChunk = uploadResumableChunk({
+      jobId: activeInit.jobId,
+      contentRangeHeader: `bytes 0-${KIB_256 - 1}/${total}`,
+      bodyStream: bufferToStream(makePatternBuffer(KIB_256, 11)),
+      ownerInstanceId: 'mobile-active',
+    });
+
+    const stop = startUploadJobSweeper({ intervalMs: 60_000, idleTimeoutMs: 5 * 60_000 });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5000);
+      const futureNow = Date.now() + 10 * 60_000;
+      const swept = await sweepStaleRunningUploadJobs({ nowMs: futureNow, idleTimeoutMs: 5 * 60_000 });
+      assert.deepEqual(swept.pausedJobIds, [idleInit.jobId]);
+
+      const idleRow = env.sqlite
+        .prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?')
+        .get(idleInit.jobId) as { status: string; pause_reason: string | null };
+      assert.deepEqual(idleRow, { status: 'paused', pause_reason: 'UPLOAD_IDLE_TIMEOUT' });
+
+      const activeRow = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(activeInit.jobId) as { status: string };
+      assert.equal(activeRow.status, 'running');
+
+      fakeDrive.releaseBarrier(barrier);
+      const chunkRes = await inFlightChunk;
+      assert.equal(chunkRes.offsetBytes, KIB_256);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      stop();
+      stopUploadJobSweeper();
+      await cancelUploadJob(idleInit.jobId).catch(() => {});
+      await cancelUploadJob(activeInit.jobId).catch(() => {});
+    }
+  });
+
+  it('enforces the 32 MiB chunk memory budget on verified small uploads and releases on abort', async () => {
+    registerAccount('budget-small', 'budget-small@example.com');
+    const releaseBig = await acquireChunkMemoryBudget(30 * MIB);
+    const ac = new AbortController();
+    const uploadPromise = executeVerifiedSmallUpload(
+      {
+        virtualPath: '/budget-small.bin',
+        sizeBytes: 4 * MIB,
+        ownerInstanceId: 'mobile-budget',
+      },
+      bufferToStream(makePatternBuffer(4 * MIB, 5)),
+      ac.signal
+    );
+
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 1);
+      ac.abort(new Error('cancelled while waiting for budget'));
+      await assert.rejects(uploadPromise, UploadAbortedError);
+      assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 0);
+      assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 30 * MIB);
+    } finally {
+      releaseBig();
+    }
+    assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+    assert.deepEqual(getTransferInFlightUploadPathsSnapshot(), []);
+  });
+
+  it('reports needsLocalMd5 accurately across in-memory, paused, and restarted probes', async () => {
+    registerAccount('md5-probe', 'md5-probe@example.com');
+    const total = 2 * KIB_256;
+    const chunk0 = makePatternBuffer(KIB_256, 21);
+    const init = await initChunkedResumableUpload({
+      virtualPath: '/lazy-md5.bin',
+      sizeBytes: total,
+    });
+    assert.equal(init.skipped, false);
+
+    try {
+      const freshProbe = await probeOrResumeUploadJob(init.jobId);
+      assert.equal(freshProbe.status, 'running');
+      assert.equal(freshProbe.needsLocalMd5, false);
+
+      await uploadResumableChunk({
+        jobId: init.jobId,
+        contentRangeHeader: `bytes 0-${KIB_256 - 1}/${total}`,
+        bodyStream: bufferToStream(chunk0),
+      });
+
+      const liveProbe = await probeOrResumeUploadJob(init.jobId);
+      assert.equal(liveProbe.offsetBytes, KIB_256);
+      assert.equal(liveProbe.needsLocalMd5, false);
+
+      await pauseUploadJob(init.jobId);
+      const pausedProbe = await probeOrResumeUploadJob(init.jobId);
+      assert.equal(pausedProbe.offsetBytes, KIB_256);
+      assert.equal(pausedProbe.needsLocalMd5, true);
+
+      const sessionUri = env.sqlite
+        .prepare('SELECT drive_session_uri FROM transfer_job_items WHERE job_id = ?')
+        .get(init.jobId) as { drive_session_uri: string };
+      const sessionId = new URL(sessionUri.drive_session_uri).searchParams.get('upload_id');
+      assert.ok(sessionId);
+      fakeDrive.expireUploadSession(sessionId);
+
+      const restartedProbe = await probeOrResumeUploadJob(init.jobId);
+      assert.equal(restartedProbe.sessionRestarted, true);
+      assert.equal(restartedProbe.offsetBytes, 0);
+      assert.equal(restartedProbe.needsLocalMd5, false);
+    } finally {
+      await cancelUploadJob(init.jobId).catch(() => {});
+    }
+  });
+
+  it('reports needsLocalMd5 on partial 308 chunk acks when server hash state is discarded', async () => {
+    registerAccount('partial-308', 'partial-308@example.com');
+    const total = 3 * KIB_256;
+    const chunk0 = makePatternBuffer(KIB_256, 31);
+    const chunk2 = makePatternBuffer(KIB_256, 33);
+    const init = await initChunkedResumableUpload({
+      virtualPath: '/partial-308.bin',
+      sizeBytes: total,
+    });
+    assert.equal(init.skipped, false);
+
+    try {
+      const first = await uploadResumableChunk({
+        jobId: init.jobId,
+        contentRangeHeader: `bytes 0-${KIB_256 - 1}/${total}`,
+        bodyStream: bufferToStream(chunk0),
+      });
+      assert.equal(first.completed, false);
+      assert.equal(first.offsetBytes, KIB_256);
+      assert.equal(first.needsLocalMd5, false);
+
+      const nonSequential = await uploadResumableChunk({
+        jobId: init.jobId,
+        contentRangeHeader: `bytes ${2 * KIB_256}-${total - 1}/${total}`,
+        bodyStream: bufferToStream(chunk2),
+      });
+      assert.equal(nonSequential.completed, false);
+      assert.equal(nonSequential.offsetBytes, KIB_256);
+      assert.equal(nonSequential.needsLocalMd5, true);
+    } finally {
+      await cancelUploadJob(init.jobId).catch(() => {});
+    }
+  });
+
+  it('aborts a stalled small executeStreamingUpload stream promptly and frees chunk budget', async () => {
+    registerAccount('stalled-stream', 'stalled-stream@example.com');
+    const ac = new AbortController();
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(64));
+      },
+      pull() {
+        return new Promise<void>(() => {});
+      },
+    });
+
+    const uploadPromise = executeStreamingUpload(
+      {
+        virtualPath: '/stalled-small.bin',
+        sizeBytes: 128,
+        ownerInstanceId: 'mobile-stalled',
+      },
+      stalledStream,
+      ac.signal
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    ac.abort(new Error('stalled upload aborted'));
+    await assert.rejects(uploadPromise, UploadAbortedError);
+    assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);
+    assert.deepEqual(getTransferInFlightUploadPathsSnapshot(), []);
   });
 });

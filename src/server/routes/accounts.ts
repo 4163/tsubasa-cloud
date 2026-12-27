@@ -1,5 +1,7 @@
 import { Hono, type Context, type Env, type MiddlewareHandler } from 'hono';
 import { validator } from 'hono/validator';
+import { bodyLimit } from 'hono/body-limit';
+import { MAX_OAUTH_IMPORT_BYTES } from '../../shared/lanAccess.js';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import {
   parseCredentialOnlyPoolIdQuery,
@@ -11,6 +13,7 @@ import {
 } from '../../shared/evacuationParams.js';
 import {
   authPool,
+  InvalidOAuthStateError,
   CredentialOnlyPreconditionError,
   formatDriveErrorMessage,
   getDriveErrorStatus,
@@ -37,6 +40,7 @@ import {
   invalidatePooledStorageOverview,
 } from '../storage/index.js';
 import { accountExists, getAccountQuotaRow } from '../storage/catalogQuery.js';
+import { isRemoteRequest } from '../lan.js';
 import { DEFAULT_SERVER_PORT, getDefaultWebDevUrl } from '../ports.js';
 import {
   INVALID_POOL_ID_ERROR,
@@ -178,6 +182,9 @@ async function handleListAccounts(c: Context) {
     return c.json({ error: INVALID_POOL_ID_ERROR }, 400);
   }
   const list = await getAccountsList(parsedPool.poolId);
+  if (isRemoteRequest(c)) {
+    for (const account of list) account.sourceFile = '';
+  }
   return c.json({ accounts: list });
 }
 
@@ -187,6 +194,10 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
   .get('/api/accounts/pool', handleListAccounts)
   .post(
     '/api/accounts/oauth/import',
+    bodyLimit({
+      maxSize: MAX_OAUTH_IMPORT_BYTES,
+      onError: (c) => c.json({ error: 'OAuth import exceeds 64 KiB', code: 'PAYLOAD_TOO_LARGE' }, 413),
+    }),
     validator('json', (value, c): { filename: string; content: string; poolId?: number } | Response => {
       const body = value as Record<string, unknown>;
       if (typeof body?.filename !== 'string' || typeof body?.content !== 'string') {
@@ -248,8 +259,7 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
           ? trimmedRedirectUri
           : `${new URL(c.req.url).origin}/api/auth/callback`;
       try {
-        const url = authPool.generateAuthUrl(accountId, effectiveRedirectUri);
-        return c.json({ url });
+        return c.json(authPool.generateAuthUrl(accountId, effectiveRedirectUri));
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
       }
@@ -487,16 +497,17 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
   })
   .get('/api/auth/callback', async (c) => {
     const code = c.req.query('code');
-    const accountId = c.req.query('state');
+    const state = c.req.query('state');
+    const accountId = state && authPool.getPendingAccountId(state);
 
-    if (!code || !accountId) {
-      return c.text('Missing required OAuth parameters: code or state', 400);
+    if (!code || !accountId || !state) {
+      return c.json({ error: 'Invalid authorization code or state', code: 'INVALID_OAUTH_STATE' }, 400);
     }
 
     try {
       const url = new URL(c.req.url);
       const redirectUri = `${url.origin}/api/auth/callback`;
-      const { accountId: targetAccountId } = await authPool.handleCallback(accountId, code, redirectUri);
+      const { accountId: targetAccountId } = await authPool.handleCallback(accountId, code, redirectUri, state);
 
       const hydRes = await hydrateAccount(targetAccountId);
       const conflictsCount = 0;
@@ -533,7 +544,8 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         `${clientOrigin}/?auth=success&account=${encodeURIComponent(hydRes.accountId)}&poolId=${hydRes.poolId}&conflicts=${conflictsCount}&authGeneration=${authEvent.authGeneration}&authSeq=${authEvent.seq}`
       );
     } catch (err) {
-      return c.text(`Authentication failed: ${err instanceof Error ? err.message : String(err)}`, 500);
+      if (err instanceof InvalidOAuthStateError) return c.json({ error: err.message, code: 'INVALID_OAUTH_STATE' }, 400);
+      return c.text('Authentication failed', 500);
     }
   });
 }

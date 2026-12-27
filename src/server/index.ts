@@ -5,6 +5,7 @@ import { serve, type ServerType } from '@hono/node-server';
 import { acquireWriterLock, WriterLockError, type WriterLockHandle } from './lock.js';
 import { getPackageRootDir, setTsubasaHomeOverride } from './paths.js';
 import { getDefaultServerPort } from './ports.js';
+import { LanAccess } from './lan.js';
 import type { AuthCompletedEvent } from './routes/accounts.js';
 
 export interface StartTsubasaServerOptions {
@@ -48,6 +49,7 @@ function bindHttpServer(
     const server = serve({
       fetch,
       port,
+      serverOptions: { requestTimeout: 3_600_000, headersTimeout: 60_000 },
       ...(hostname ? { hostname } : {}),
     });
 
@@ -124,10 +126,26 @@ export async function startTsubasaServer(
     { sqlite },
     { initializeDatabase },
     { createApp },
-    { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup },
+    { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup,
+      startUploadJobSweeper, stopUploadJobSweeper },
   ] = loadedModules;
 
+  const frontend = options.staticDir ?? path.join(getPackageRootDir(), 'dist');
+  const lanStaticDir = fs.existsSync(path.join(frontend, 'index.html')) ? frontend : undefined;
+  const lan: LanAccess = new LanAccess(lanStaticDir ? async () => {
+    const bound = await bindHttpServer(app.fetch, 0, '0.0.0.0');
+    return {
+      port: bound.port,
+      close: () => {
+        bound.server.close();
+        if ('closeAllConnections' in bound.server) bound.server.closeAllConnections();
+      },
+    };
+  } : undefined);
+
   const cleanupResources = () => {
+    lan.stop();
+    stopUploadJobSweeper();
     try {
       authPool.stopWatching();
     } catch {
@@ -171,6 +189,8 @@ export async function startTsubasaServer(
   }
 
   const app = createApp({
+    lan,
+    lanStaticDir,
     enableHttpLogger: options.enableHttpLogger,
     enableCompress: options.enableCompress,
     staticDir: options.staticDir,
@@ -178,7 +198,7 @@ export async function startTsubasaServer(
   });
 
   const preferredPort = options.port ?? getDefaultServerPort(true);
-  const hostname = options.hostname?.trim() || undefined;
+  const hostname = '127.0.0.1';
   const fallbackToEphemeralPort = options.fallbackToEphemeralPort ?? false;
 
   let bound: BoundServer;
@@ -204,6 +224,7 @@ export async function startTsubasaServer(
   const { server, port: boundPort, hostname: boundHostname } = bound;
   writerLock.updateMetadata({ port: boundPort, hostname: boundHostname });
   const url = formatServerUrl(boundHostname, boundPort);
+  await lan.restore().catch((err) => console.warn('LAN listener unavailable:', err));
 
   console.log(`Tsubasa server listening on ${url}`);
 
@@ -221,6 +242,8 @@ export async function startTsubasaServer(
     }
 
     closePromise = new Promise<void>((resolve) => {
+      lan.stop();
+      stopUploadJobSweeper();
       for (const { signal, handler } of signalHandlers) {
         process.off(signal, handler);
       }
@@ -289,6 +312,7 @@ export async function startTsubasaServer(
   }
 
   if (!options.skipBackgroundStartup) {
+    startUploadJobSweeper();
     void hydratePool1Startup().catch((err) => {
       console.warn(
         'Startup Pool 1 hydration failed:',

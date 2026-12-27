@@ -234,10 +234,11 @@ export async function handleImportOAuth(input: {
   });
 }
 
-export function handleGetAuthUrl(accountId: string): { url: string } {
+export function handleGetAuthUrl(accountId: string): { url: string; expiresAt: number } {
   const encodedState = encodeURIComponent(accountId);
   return {
     url: `https://accounts.google.com/o/oauth2/v2/auth?client_id=tsubasa-demo.apps.googleusercontent.com&redirect_uri=http%3A%2F%2Flocalhost%2Fapi%2Fauth%2Fcallback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive&access_type=offline&state=${encodedState}`,
+    expiresAt: Date.now() + 10 * 60_000,
   };
 }
 

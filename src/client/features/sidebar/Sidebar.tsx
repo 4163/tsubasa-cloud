@@ -18,6 +18,7 @@ import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.j
 import { sortPools } from '../../utils/format.js';
 import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../../utils/virtualPath.js';
+import type { LeaseTier } from '../../../shared/lanAccess.js';
 import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
 import brandLogo from '../../assets/svg-r44.svg';
@@ -68,6 +69,8 @@ export interface SidebarProps {
   onToggleAccountFilter?: (accountId: string) => void;
   authUrls?: Record<string, string>;
   authUrlErrors?: Record<string, boolean>;
+  desktopOnlyAuthIds?: Record<string, boolean>;
+  clientTier?: LeaseTier;
   copiedAuthUrlId?: string | null;
   onCopyAuthUrl?: (accountId: string) => void;
   authorizingAccountId?: string | null;
@@ -712,6 +715,8 @@ export function Sidebar({
   onToggleAccountFilter,
   authUrls,
   authUrlErrors,
+  desktopOnlyAuthIds,
+  clientTier = 'desktop-web',
   copiedAuthUrlId,
   onCopyAuthUrl,
   authorizingAccountId,
@@ -1233,6 +1238,8 @@ export function Sidebar({
                 )}
                 authUrl={authUrls?.[acc.id]}
                 hasAuthUrlError={authUrlErrors?.[acc.id]}
+                authUrlDesktopOnly={Boolean(desktopOnlyAuthIds?.[acc.id])}
+                clientTier={clientTier}
                 isAuthUrlCopied={copiedAuthUrlId === acc.id}
                 onCopyAuthUrl={onCopyAuthUrl}
                 isAuthorizing={authorizingAccountId === acc.id}

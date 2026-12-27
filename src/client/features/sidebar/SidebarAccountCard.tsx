@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import type { LeaseTier } from '../../../shared/lanAccess.js';
 import { colors, motion, radius, spacing, typography } from '../../tokens.stylex.js';
 import type { AccountItem } from '../../types.js';
 import { AccountAvatar } from '../../primitives/AccountAvatar.js';
@@ -31,6 +32,8 @@ export interface SidebarAccountCardProps {
   isResumingEvacuation?: boolean;
   authUrl?: string;
   hasAuthUrlError?: boolean;
+  authUrlDesktopOnly?: boolean;
+  clientTier?: LeaseTier;
   isAuthUrlCopied: boolean;
   onCopyAuthUrl?: (accountId: string) => void;
   isAuthorizing?: boolean;
@@ -390,6 +393,21 @@ const styles = stylex.create({
     minWidth: 0,
     flex: 1,
   },
+  authLinkDesktopOnlyNotice: {
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    backgroundColor: colors.surface,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    borderRadius: radius.compact,
+    fontSize: typography.fontSizeBadge,
+    lineHeight: typography.lineHeightBadge,
+    color: colors.secondaryText,
+    margin: 0,
+  },
   authLinkCopyTag: {
     fontFamily: typography.fontFamilyBody,
     fontSize: '10px',
@@ -669,6 +687,8 @@ export function SidebarAccountCard({
   isResumingEvacuation = false,
   authUrl,
   hasAuthUrlError,
+  authUrlDesktopOnly = false,
+  clientTier = 'desktop-web',
   isAuthUrlCopied,
   onCopyAuthUrl,
   isAuthorizing = false,
@@ -859,9 +879,12 @@ export function SidebarAccountCard({
           <div {...stylex.props(styles.authLinkContainer)}>
             <div {...stylex.props(styles.authLinkLabelRow)}>
               <span {...stylex.props(styles.authLinkLabel)}>Authorize link</span>
-              <span {...stylex.props(styles.authLinkHelp)}>
-                {__DEMO_MODE__ ? 'Click to authorize' : 'Click to copy'}
-              </span>
+              {!__DEMO_MODE__ && clientTier !== 'mobile' && !authUrlDesktopOnly && (
+                <span {...stylex.props(styles.authLinkHelp)}>Click to copy</span>
+              )}
+              {__DEMO_MODE__ && (
+                <span {...stylex.props(styles.authLinkHelp)}>Click to authorize</span>
+              )}
             </div>
             {__DEMO_MODE__ ? (
               <button
@@ -881,6 +904,10 @@ export function SidebarAccountCard({
                   {isAuthorizing ? 'Authorizing...' : 'Authorize'}
                 </span>
               </button>
+            ) : clientTier === 'mobile' || authUrlDesktopOnly ? (
+              <p {...stylex.props(styles.authLinkDesktopOnlyNotice)}>
+                Complete Google sign-in on desktop, or import an authorized credential JSON.
+              </p>
             ) : (
               <button
                 type="button"
