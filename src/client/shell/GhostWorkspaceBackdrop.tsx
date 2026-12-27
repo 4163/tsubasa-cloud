@@ -285,7 +285,23 @@ const styles = stylex.create({
     minHeight: 0,
     display: 'flex',
     flexDirection: 'column',
+    paddingTop: spacing.space4,
     overflow: 'hidden',
+  },
+  sectionHeadingRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space2,
+    paddingTop: spacing.space4,
+    paddingBottom: spacing.space4,
+    paddingLeft: spacing.space4,
+    paddingRight: spacing.space4,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.borderSubtle,
+    backgroundColor: colors.surface,
+    flexShrink: 0,
   },
   sectionHeading: {
     fontSize: typography.fontSizeBadge,
@@ -293,10 +309,53 @@ const styles = stylex.create({
     color: colors.dimText,
     textTransform: 'uppercase',
     letterSpacing: '0.06em',
+  },
+  selectChipMock: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    boxSizing: 'border-box',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    borderRadius: radius.compact,
+    paddingTop: '1px',
+    paddingBottom: '1px',
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBadge,
+    fontWeight: typography.fontWeightBadge,
+    lineHeight: typography.lineHeightBadge,
+    color: colors.secondaryText,
+    whiteSpace: 'nowrap',
+    flexShrink: 0,
+    '@media (pointer: coarse)': {
+      minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
+    },
+  },
+  accountSearchMock: {
+    display: 'flex',
+    alignItems: 'center',
+    width: '100%',
+    height: '32px',
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
-    marginTop: spacing.space4,
-    marginBottom: spacing.space2,
+    backgroundColor: colors.surface,
+    borderTopWidth: '1px',
+    borderTopStyle: 'solid',
+    borderTopColor: colors.borderSubtle,
+    color: colors.dimText,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBody,
+    lineHeight: typography.lineHeightBody,
+    boxSizing: 'border-box',
+    flexShrink: 0,
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+      fontSize: '16px',
+    },
   },
   addAccountWrapper: {
     paddingLeft: spacing.space4,
@@ -1082,8 +1141,12 @@ export function GhostWorkspaceBackdrop({
           </div>
         </nav>
 
-        <div {...stylex.props(styles.accountsSection)}>
+        <div {...stylex.props(styles.sectionHeadingRow)}>
           <div {...stylex.props(styles.sectionHeading)}>Connected accounts (3)</div>
+          <span {...stylex.props(styles.selectChipMock)}>Select</span>
+        </div>
+
+        <div {...stylex.props(styles.accountsSection)}>
           <div {...stylex.props(styles.addAccountWrapper)}>
             <div {...stylex.props(styles.addAccountBox)}>
               <div {...stylex.props(styles.addAccountIconCircle)}>
@@ -1153,6 +1216,8 @@ export function GhostWorkspaceBackdrop({
             ))}
           </div>
         </div>
+
+        <div {...stylex.props(styles.accountSearchMock)}>Find...</div>
 
         <div {...stylex.props(styles.sidebarQuotaFooter)}>
           <div {...stylex.props(styles.footerTitle)}>Pooled storage</div>

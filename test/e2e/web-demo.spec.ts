@@ -1125,6 +1125,314 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
+  test('UploadDrawer accepts drops with count-aware ghost tray, preserves overrides, and reports duplicates', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async () => {
+      const tableDropTarget = page.locator('[data-upload-drop-zone="true"]').first();
+      const initialTransfer = await page.evaluateHandle(() => {
+        const dt = new DataTransfer();
+        dt.items.add(
+          new File(['alpha-bytes'], 'alpha-drawer.txt', {
+            type: 'text/plain',
+            lastModified: 1_700_000_000_000,
+          })
+        );
+        return dt;
+      });
+      const eightTransfer = await page.evaluateHandle(() => {
+        const dt = new DataTransfer();
+        for (let i = 1; i <= 8; i += 1) {
+          dt.items.add(new File([`item-${i}`], `ghost-${i}.txt`, { type: 'text/plain' }));
+        }
+        return dt;
+      });
+      const appendTransfer = await page.evaluateHandle(() => {
+        const dt = new DataTransfer();
+        dt.items.add(new File(['beta-bytes'], 'beta-drawer.txt', { type: 'text/plain' }));
+        dt.items.add(new File(['gamma-bytes'], 'gamma-drawer.txt', { type: 'text/plain' }));
+        return dt;
+      });
+      const duplicateTransfer = await page.evaluateHandle(() => {
+        const dt = new DataTransfer();
+        dt.items.add(
+          new File(['alpha-bytes'], 'alpha-drawer.txt', {
+            type: 'text/plain',
+            lastModified: 1_700_000_000_000,
+          })
+        );
+        return dt;
+      });
+
+      try {
+        await tableDropTarget.dispatchEvent('drop', { dataTransfer: initialTransfer });
+        const drawer = page.locator('dialog[aria-label="Upload files"][open]');
+        await expect(drawer).toBeVisible();
+        await expect(drawer).toContainText('alpha-drawer.txt');
+
+        const alphaSelect = drawer.locator('select[aria-label="Select target drive for /alpha-drawer.txt"]');
+        await expect(alphaSelect).toBeVisible();
+        await expect.poll(() => alphaSelect.inputValue()).not.toBe('');
+        const initialAccount = await alphaSelect.inputValue();
+        const alternateAccount = await alphaSelect.evaluate((el, current) => {
+          const select = el as HTMLSelectElement;
+          const match = Array.from(select.options).find(
+            (opt) => opt.value && opt.value !== current && !opt.disabled
+          );
+          if (!match) throw new Error('Expected at least two eligible accounts in UploadDrawer');
+          return match.value;
+        }, initialAccount);
+        await alphaSelect.selectOption(alternateAccount);
+        await expect(alphaSelect).toHaveValue(alternateAccount);
+
+        await drawer.dispatchEvent('dragenter', { dataTransfer: eightTransfer });
+        await drawer.dispatchEvent('dragover', { dataTransfer: eightTransfer });
+        const ghostTray = drawer.locator('[data-upload-ghost-tray="true"]');
+        await expect(ghostTray).toBeVisible();
+        await expect(ghostTray.locator('[data-upload-ghost-card="true"]')).toHaveCount(8);
+
+        const stagedRow = drawer.locator('[data-upload-row="true"]', { hasText: 'alpha-drawer.txt' });
+        const stagedRowBox = await stagedRow.boundingBox();
+        const ghostTrayBox = await ghostTray.boundingBox();
+        if (!stagedRowBox || !ghostTrayBox) {
+          throw new Error('Missing staged row or ghost tray bounding box');
+        }
+        expect(ghostTrayBox.y).toBeGreaterThanOrEqual(stagedRowBox.y + stagedRowBox.height - 1);
+
+        await drawer.evaluate((el) => {
+          for (const type of ['dragenter', 'dragover']) {
+            const evt = new Event(type, { bubbles: true, cancelable: true });
+            Object.defineProperty(evt, 'dataTransfer', {
+              value: {
+                types: ['Files'],
+                items: [],
+                files: [],
+                dropEffect: 'none',
+                effectAllowed: 'all',
+              },
+            });
+            el.dispatchEvent(evt);
+          }
+        });
+        await expect(ghostTray.locator('[data-upload-ghost-card="true"]')).toHaveCount(1);
+
+        await drawer.dispatchEvent('drop', { dataTransfer: appendTransfer });
+        await expect(ghostTray).toBeHidden();
+        await expect(drawer).toContainText('alpha-drawer.txt');
+        await expect(drawer).toContainText('beta-drawer.txt');
+        await expect(drawer).toContainText('gamma-drawer.txt');
+        await expect(alphaSelect).toHaveValue(alternateAccount);
+
+        await drawer.dispatchEvent('drop', { dataTransfer: duplicateTransfer });
+        await expect(drawer.getByRole('status')).toContainText('1 already staged, skipped');
+
+        await drawer.getByRole('button', { name: 'Cancel', exact: true }).click();
+        await expect(drawer).toBeHidden();
+      } finally {
+        await initialTransfer.dispose();
+        await eightTransfer.dispose();
+        await appendTransfer.dispose();
+        await duplicateTransfer.dispose();
+      }
+    });
+  });
+
+  test('Sidebar Find... filters accounts without affecting file table or pool metrics, keeps avatar color, clears on Escape, and resets on pool switch', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      const sidebar = page.locator('aside');
+      const findInput = sidebar.getByRole('textbox', { name: 'Find accounts' });
+      await expect(findInput).toBeVisible();
+      await expect(findInput).toHaveAttribute('placeholder', 'Find...');
+
+      const footerTitle = sidebar.getByText('Pooled storage', { exact: true });
+      const searchBox = await findInput.boundingBox();
+      const footerBox = await footerTitle.boundingBox();
+      if (!searchBox || !footerBox) throw new Error('Missing sidebar search or footer bounds');
+      expect(searchBox.y + searchBox.height).toBeLessThanOrEqual(footerBox.y + 2);
+
+      const pooledStatsLocator = footerTitle.locator('..');
+      const baselineFooterText = (await pooledStatsLocator.textContent()) ?? '';
+      const fileRows = page.locator('[data-file-table-viewport="true"] [role="row"]');
+      const baselineRowCount = await fileRows.count();
+
+      const mayoiAvatar = sidebar.locator('[aria-label="Mayoi Hachikuji"]');
+      const baselineAvatarBg = await mayoiAvatar.evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      );
+
+      await findInput.fill('  mayoi  ');
+      await expect(sidebar.getByText('Mayoi Hachikuji', { exact: true })).toBeVisible();
+      await expect(sidebar.getByText('Hitagi Senjougahara', { exact: true })).toHaveCount(0);
+
+      const filteredAvatarBg = await mayoiAvatar.evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      );
+      expect(filteredAvatarBg).toBe(baselineAvatarBg);
+      expect(await fileRows.count()).toBe(baselineRowCount);
+      expect((await pooledStatsLocator.textContent()) ?? '').toBe(baselineFooterText);
+
+      await findInput.fill('tsubasa.hanekawa');
+      await expect(sidebar.getByText('Tsubasa Hanekawa', { exact: true })).toBeVisible();
+      await expect(sidebar.getByText('Mayoi Hachikuji', { exact: true })).toHaveCount(0);
+
+      await findInput.fill('zzzz-no-match');
+      await expect(sidebar.getByText('No matching accounts', { exact: true })).toBeVisible();
+      await expect(findInput).toBeVisible();
+
+      await switchDemoPool(page, '2', guard);
+      await expect(findInput).toHaveValue('');
+      await expect(sidebar.getByText('Kiss-Shot', { exact: true })).toBeVisible();
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+      const mobileDialog = page.locator('#mobile-sidebar-dialog[open]');
+      await expect(mobileDialog).toBeVisible();
+      const mobileFind = mobileDialog.getByRole('textbox', { name: 'Find accounts' });
+      await mobileFind.fill('kiss');
+      await expect(mobileDialog.getByText('Kiss-Shot', { exact: true })).toBeVisible();
+      await mobileFind.press('Escape');
+      await expect(mobileFind).toHaveValue('');
+      await expect(mobileDialog).toBeVisible();
+      await mobileFind.press('Escape');
+      await expect(mobileDialog).toBeHidden();
+    });
+  });
+
+  test('Sidebar bulk account mode keeps avatars visible, uses plain Enable/Disable, blocks populated Move pool, moves empty account, and removes account', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1366, height: 768 });
+    await withGuardedDemoPage(page, async (guard) => {
+      const sidebar = page.locator('aside');
+      const sidebarLiveRegion = sidebar.locator('[role="status"][aria-live="polite"][aria-atomic="true"]');
+      await expect(sidebarLiveRegion).toHaveCount(1);
+      await expect(sidebarLiveRegion).toHaveText('');
+      await expect(sidebar.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(0);
+      const selectBtn = sidebar.getByRole('button', { name: 'Select', exact: true });
+      await selectBtn.click();
+      await expect(sidebar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(1);
+
+      const bulkBar = sidebar.getByRole('region', { name: 'Bulk account actions' });
+      const findInput = sidebar.getByRole('textbox', { name: 'Find accounts' });
+      await expect(bulkBar).toBeVisible();
+      await expect(bulkBar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(0);
+      const barBox = await bulkBar.boundingBox();
+      const searchBox = await findInput.boundingBox();
+      if (!barBox || !searchBox) throw new Error('Missing bulk bar or search bounds');
+      expect(barBox.y + barBox.height).toBeLessThanOrEqual(searchBox.y + 2);
+
+      await expect(sidebar.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
+      await expect(sidebar.locator('[aria-label="Hitagi Senjougahara"]')).toBeVisible();
+
+      const checkboxes = sidebar.locator('[role="checkbox"]');
+      await expect(checkboxes).toHaveCount(5);
+      const selectedFileRows = page.locator(
+        '[data-file-table-viewport="true"] [role="row"][aria-selected="true"]'
+      );
+      const baselineSelectedFiles = await selectedFileRows.count();
+      await checkboxes.nth(0).focus();
+      await expect(checkboxes.nth(0)).toBeFocused();
+      await checkboxes.nth(0).press('Control+a');
+      await checkboxes.nth(0).press('ArrowDown');
+      await expect(selectedFileRows).toHaveCount(baselineSelectedFiles);
+      expect(await page.evaluate(() => window.getSelection()?.toString() ?? '')).toBe('');
+
+      await checkboxes.nth(0).click();
+      await checkboxes.nth(2).click({ modifiers: ['Shift'] });
+      await expect(bulkBar).toContainText('3 selected');
+
+      await findInput.fill('hitagi');
+      await expect(bulkBar).toContainText('3 selected (2 hidden)');
+      await findInput.fill('');
+
+      await bulkBar.getByRole('button', { name: 'Disable', exact: true }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(bulkBar).toContainText('3 selected');
+      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(3);
+      await expect(bulkBar).not.toContainText('Disabled 3');
+
+      await bulkBar.getByRole('button', { name: 'Enable', exact: true }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(0);
+      await expect(bulkBar).not.toContainText('Enabled 3');
+
+      await bulkBar.getByRole('button', { name: 'Select all', exact: true }).click();
+      await expect(bulkBar).toContainText('5 selected');
+
+      await bulkBar.getByRole('button', { name: 'Disable', exact: true }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(5);
+
+      await bulkBar.getByRole('button', { name: 'Enable', exact: true }).click();
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(0);
+
+      await bulkBar.getByRole('button', { name: 'Remove', exact: true }).click();
+      const blockedRemoveModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(blockedRemoveModal).toBeVisible();
+      await expect(blockedRemoveModal).toContainText('Remove accounts');
+      await expect(blockedRemoveModal).not.toContainText('Checking...');
+      await expect(blockedRemoveModal).toContainText(/No other active|Cannot evacuate/i);
+      await expect(blockedRemoveModal.getByRole('button', { name: 'Remove 0 accounts', exact: true })).toBeDisabled();
+      await blockedRemoveModal.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(blockedRemoveModal).toBeHidden();
+
+      await bulkBar.getByRole('button', { name: 'Deselect all', exact: true }).click();
+      await sidebar.getByRole('checkbox', { name: 'Select Hitagi Senjougahara' }).click();
+      await sidebar.getByRole('checkbox', { name: 'Select Mayoi Hachikuji' }).click();
+      const movePoolBtn = bulkBar.getByRole('button', { name: 'Move pool', exact: true });
+      await expect(movePoolBtn).toBeDisabled();
+      await expect(movePoolBtn).toHaveAttribute('title', 'Only empty accounts can move pools');
+
+      await switchDemoPool(page, '2', guard);
+      const accountCardByName = (name: string) =>
+        sidebar
+          .locator('div')
+          .filter({ has: page.getByText(name, { exact: true }) })
+          .filter({ has: page.getByRole('button', { name: 'Remove', exact: true }) })
+          .last();
+      const emptyPool2Card = accountCardByName('Yotsugi Ononoki');
+      const populatedPool2Card = accountCardByName('Kiss-Shot');
+      await expect(emptyPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
+      await expect(populatedPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
+      await expect(emptyPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(1);
+      await expect(populatedPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(0);
+      await sidebar.getByRole('button', { name: 'Select', exact: true }).click();
+      await sidebar.getByRole('checkbox', { name: 'Select Yotsugi Ononoki' }).click();
+      const pool2BulkBar = sidebar.getByRole('region', { name: 'Bulk account actions' });
+      await pool2BulkBar.getByRole('button', { name: 'Move pool', exact: true }).click();
+      const moveModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(moveModal).toBeVisible();
+      await expect(moveModal).toContainText('Move accounts to pool');
+      await expect(moveModal).not.toContainText('Checking...');
+      const submitMove = moveModal.getByRole('button', { name: 'Move 1 account', exact: true });
+      await expect(submitMove).toBeEnabled({ timeout: 10_000 });
+      await submitMove.click();
+      await expect(moveModal).toBeHidden({ timeout: 15_000 });
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toHaveCount(0);
+
+      await switchDemoPool(page, '1', guard);
+      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toBeVisible();
+
+      await sidebar.getByRole('button', { name: 'Select', exact: true }).click();
+      await sidebar.getByRole('checkbox', { name: 'Select Yotsugi Ononoki' }).click();
+      await sidebar.getByRole('region', { name: 'Bulk account actions' }).getByRole('button', { name: 'Remove', exact: true }).click();
+      const removeModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      await expect(removeModal).toBeVisible();
+      const confirmRemove = removeModal.getByRole('button', { name: 'Remove 1 account', exact: true });
+      await expect(confirmRemove).toBeEnabled({ timeout: 10_000 });
+      await confirmRemove.click();
+      await expect(removeModal).toBeHidden({ timeout: 15_000 });
+      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toHaveCount(0);
+    });
+  });
+
   test('GhostWorkspaceBackdrop matches live shell computed geometry within 1px on desktop and mobile in light and dark modes', async ({
     browser,
   }) => {

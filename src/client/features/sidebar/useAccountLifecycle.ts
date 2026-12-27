@@ -5,6 +5,37 @@ import type { AccountItem, ClientFileRecord, DiscoveredAccount } from '../../typ
 import { copyTextToClipboard } from '../../utils/format.js';
 import { invalidateShareInspectCache } from '../../utils/queryCache.js';
 import { extractErrorMessage, readResponseError, reportDevError } from '../../utils/workspaceHelpers.js';
+import type { useAccountOperationJobs } from '../../hooks/useAccountOperationJobs.js';
+
+export async function requestAccountEnabled(id: string, enabled: boolean) {
+  const res = enabled
+    ? await client.api.accounts[':id'].enable.$post({ param: { id } })
+    : await client.api.accounts[':id'].disable.$post({ param: { id } });
+  if (!res.ok) {
+    throw new Error(await readResponseError(res, enabled ? 'Failed to enable drive' : 'Failed to disable drive'));
+  }
+}
+
+export function parseAccountRemovalResult(result: {
+  queued: boolean;
+  jobId?: string | null;
+  removed: boolean;
+  lastError?: string | null;
+}) {
+  if (result.queued === true && typeof result.jobId === 'string' && result.jobId.trim()) return result.jobId;
+  if (result.queued === false && result.removed === true) return null;
+  throw new Error(result.lastError || 'Account removal was not confirmed');
+}
+
+export async function requestAccountRemoval(id: string, excludeAccountIds?: string[]) {
+  const res = excludeAccountIds
+    ? await client.api.accounts[':id'].evacuate.$post({
+        param: { id }, json: { removeAfter: true, excludeAccountIds },
+      })
+    : await client.api.accounts[':id'].$delete({ param: { id } });
+  if (!res.ok) throw new Error(await readResponseError(res, 'Failed to remove drive'));
+  return parseAccountRemovalResult(await res.json());
+}
 
 export interface DriveActionModalState {
   isOpen: boolean;
@@ -20,9 +51,9 @@ export interface UseAccountLifecycleOptions {
   trashedFiles: ClientFileRecord[];
   loadedTrashPoolIdRef: React.RefObject<number | null>;
   trashStaleRef: React.MutableRefObject<boolean>;
-  currentPathRef: React.RefObject<string>;
+  trackEvacuation: ReturnType<typeof useAccountOperationJobs>['trackEvacuation'];
+  refreshAccountData: (poolId: number) => Promise<void>;
   loadClusterData: (targetPoolId?: number) => Promise<DiscoveredAccount[] | undefined>;
-  loadFiles: (path: string, targetPoolId?: number) => Promise<void>;
   loadTrashFiles: (targetPoolId?: number) => Promise<void>;
   presentAuthorizedAccount: (opts: {
     accountFilterId?: string;
@@ -38,9 +69,9 @@ export function useAccountLifecycle({
   trashedFiles,
   loadedTrashPoolIdRef,
   trashStaleRef,
-  currentPathRef,
+  trackEvacuation,
+  refreshAccountData,
   loadClusterData,
-  loadFiles,
   loadTrashFiles,
   presentAuthorizedAccount,
 }: UseAccountLifecycleOptions) {
@@ -53,6 +84,12 @@ export function useAccountLifecycle({
     errorMessage: null,
   });
   const executingDriveActionRef = useRef(false);
+  const mountedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const [authUrls, setAuthUrls] = useState<Record<string, string>>({});
   const authUrlsRef = useRef(authUrls);
@@ -304,18 +341,9 @@ export function useAccountLifecycle({
       setSidebarError(null);
       const poolId = activePoolIdRef.current;
       try {
-        const res = enabled
-          ? await client.api.accounts[':id'].enable.$post({ param: { id: accountId } })
-          : await client.api.accounts[':id'].disable.$post({ param: { id: accountId } });
-        if (res.ok) {
-          invalidateShareInspectCache();
-          await loadClusterData(poolId);
-        } else {
-          const msg = await readResponseError(res, fallback);
-          if (activePoolIdRef.current === poolId) {
-            surfaceSidebarError(context, msg, fallback, formatError);
-          }
-        }
+        await requestAccountEnabled(accountId, enabled);
+        invalidateShareInspectCache();
+        await loadClusterData(poolId);
       } catch (err) {
         if (activePoolIdRef.current === poolId) {
           surfaceSidebarError(context, err, fallback, formatError);
@@ -367,36 +395,33 @@ export function useAccountLifecycle({
 
   const handleConfirmDriveAction = useCallback(async () => {
     const { account } = driveActionModal;
-    if (!account || executingDriveActionRef.current) return;
+    if (!mountedRef.current || !account || executingDriveActionRef.current) return;
     executingDriveActionRef.current = true;
     const poolId = activePoolIdRef.current;
 
     setDriveActionModal((prev) => ({ ...prev, isLoading: true, errorMessage: null }));
 
     try {
-      const res = await client.api.accounts[':id'].$delete({
-        param: { id: account.id },
-      });
-      const data = await res.json().catch(() => ({}));
-      const isStillActive = activePoolIdRef.current === poolId;
-      if (res.ok) {
-        invalidateShareInspectCache();
-        setDriveActionModal((prev) => ({ ...prev, isOpen: false, isLoading: false }));
-        if (isStillActive) {
-          await Promise.all([loadClusterData(poolId), loadFiles(currentPathRef.current, poolId)]);
-        } else {
-          await Promise.all([loadClusterData(poolId), loadFiles('/', poolId)]);
-        }
-      } else if (isStillActive) {
-        setDriveActionModal((prev) => ({
-          ...prev,
-          isLoading: false,
-          errorMessage: ('error' in data ? (data.error as string) : null) || 'Failed to remove drive',
-        }));
-      } else {
-        setDriveActionModal((prev) => ({ ...prev, isLoading: false }));
+      const jobId = await requestAccountRemoval(account.id);
+      if (!mountedRef.current) return;
+      setDriveActionModal((prev) => ({ ...prev, isOpen: false, isLoading: false }));
+      if (jobId) {
+        void trackEvacuation(account.id, jobId).then((job) => {
+          if (mountedRef.current && activePoolIdRef.current === poolId && job.status !== 'completed') {
+            setSidebarError(job.pauseReason || job.lastError || `Evacuation ${job.status}`);
+          }
+        }).catch((error) => {
+          if (mountedRef.current && activePoolIdRef.current === poolId) {
+            setSidebarError(extractErrorMessage(error, 'Could not check removal'));
+          }
+        }).finally(() => {
+          if (mountedRef.current) return refreshAccountData(poolId);
+        });
+        return;
       }
+      await refreshAccountData(poolId);
     } catch (err) {
+      if (!mountedRef.current) return;
       if (activePoolIdRef.current === poolId) {
         setDriveActionModal((prev) => ({
           ...prev,
@@ -409,7 +434,7 @@ export function useAccountLifecycle({
     } finally {
       executingDriveActionRef.current = false;
     }
-  }, [driveActionModal, activePoolIdRef, currentPathRef, loadClusterData, loadFiles]);
+  }, [driveActionModal, activePoolIdRef, trackEvacuation, refreshAccountData]);
 
   const driveFiles = useMemo(() => {
     const targetAccountId = driveActionModal.account?.id;

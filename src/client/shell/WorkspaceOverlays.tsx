@@ -10,6 +10,7 @@ import type {
   ShareTargetItem,
 } from '../types.js';
 import type { DriveActionModalState } from '../features/sidebar/useAccountLifecycle.js';
+import type { BulkAccountDialog } from '../features/sidebar/useBulkAccountActions.js';
 import type { ExternalChangesAccountOption } from '../features/discrepancies/useExternalChanges.js';
 import type { PendingMoveConflict } from '../features/items/useItemMoveCopy.js';
 import type { UploadSessionController } from '../features/upload/useUploadSession.js';
@@ -40,6 +41,12 @@ const RenameModal = lazy(() =>
 const MovePoolModal = lazy(() =>
   import('../features/items/MovePoolModal.js').then((m) => ({ default: m.MovePoolModal }))
 );
+const BulkMovePoolModal = lazy(() =>
+  import('../features/sidebar/BulkMovePoolModal.js').then((m) => ({ default: m.BulkMovePoolModal }))
+);
+const BulkRemoveAccountsModal = lazy(() =>
+  import('../features/sidebar/BulkRemoveAccountsModal.js').then((m) => ({ default: m.BulkRemoveAccountsModal }))
+);
 const MoveFilesModal = lazy(() =>
   import('../features/items/MoveFilesModal.js').then((m) => ({ default: m.MoveFilesModal }))
 );
@@ -51,6 +58,7 @@ const ShareModal = lazy(() =>
 );
 
 export interface WorkspaceOverlaysProps {
+  bulkAccountDialog: BulkAccountDialog | null;
   currentPath: string;
   currentNav: 'files' | 'trash';
   activePoolId: number;
@@ -126,6 +134,7 @@ export interface WorkspaceOverlaysProps {
 }
 
 export function WorkspaceOverlays({
+  bulkAccountDialog,
   currentPath,
   currentNav,
   activePoolId,
@@ -222,6 +231,9 @@ export function WorkspaceOverlays({
           onRename={onRename}
         />
       )}
+
+      {bulkAccountDialog?.action === 'move' && <BulkMovePoolModal dialog={bulkAccountDialog} />}
+      {bulkAccountDialog?.action === 'remove' && <BulkRemoveAccountsModal dialog={bulkAccountDialog} />}
 
       {movePoolTargetAccount !== null && (
         <MovePoolModal

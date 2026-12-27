@@ -11,6 +11,7 @@ import type {
 } from '../types.js';
 import { SHARE_POOL_RESERVE_ID } from '../utils/format.js';
 import {
+  clearPoolCache,
   dedupeInFlight,
   getPoolCache,
   markPoolTrashStale,
@@ -88,6 +89,8 @@ export function useWorkspaceData({
   const filesRequestSeqRef = useRef(0);
   const trashRequestSeqRef = useRef(0);
   const clusterRequestSeqRef = useRef(0);
+  const clusterVersions = useRef(new Map<number, number>());
+  const contentVersions = useRef(new Map<number, number>());
   const discrepancyRequestSeqRef = useRef(0);
   const filesAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
   const trashAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
@@ -230,11 +233,19 @@ export function useWorkspaceData({
     [isPoolSharePool]
   );
 
+  const invalidateAccountPool = useCallback((poolId: number) => {
+    clearPoolCache(poolId);
+    clusterVersions.current.set(poolId, (clusterVersions.current.get(poolId) ?? 0) + 1);
+    contentVersions.current.set(poolId, (contentVersions.current.get(poolId) ?? 0) + 1);
+  }, []);
+
   const loadClusterData = useCallback(
-    async (targetPoolId?: number): Promise<DiscoveredAccount[] | undefined> => {
+    async (targetPoolId?: number, fresh = false): Promise<DiscoveredAccount[] | undefined> => {
       const effectivePoolId = targetPoolId ?? activePoolIdRef.current;
-      const reqSeq = ++clusterRequestSeqRef.current;
+      const version = (clusterVersions.current.get(effectivePoolId) ?? 0) + Number(fresh);
+      if (fresh) clusterVersions.current.set(effectivePoolId, version);
       const isActivePool = activePoolIdRef.current === effectivePoolId;
+      const reqSeq = isActivePool ? ++clusterRequestSeqRef.current : clusterRequestSeqRef.current;
 
       if (isActivePool && clusterAbortRef.current && clusterAbortRef.current.poolId !== effectivePoolId) {
         clusterAbortRef.current.controller.abort();
@@ -251,7 +262,7 @@ export function useWorkspaceData({
 
       try {
         const result = await dedupeInFlight(
-          `cluster:${effectivePoolId}`,
+          `cluster:${effectivePoolId}:${version}`,
           async (signal) => {
             const [poolsRes, storageRes, poolRes] = await Promise.all([
               client.api.pools.$get(undefined, { init: { signal } }),
@@ -279,8 +290,11 @@ export function useWorkspaceData({
         );
 
         const isStillActive = activePoolIdRef.current === effectivePoolId;
-        if (isStillActive && clusterRequestSeqRef.current !== reqSeq) return undefined;
         const { poolsData, storageData, poolData, error } = result;
+        if ((clusterVersions.current.get(effectivePoolId) ?? 0) !== version ||
+            (isStillActive && clusterRequestSeqRef.current !== reqSeq)) {
+          return fresh ? poolData?.accounts : undefined;
+        }
 
         if (poolsData && isStillActive) {
           setPools(poolsData.pools);
@@ -311,7 +325,8 @@ export function useWorkspaceData({
         }
       } catch (err) {
         if (isAbortError(err)) return undefined;
-        if (activePoolIdRef.current !== effectivePoolId || clusterRequestSeqRef.current !== reqSeq) {
+        if (activePoolIdRef.current !== effectivePoolId || clusterRequestSeqRef.current !== reqSeq ||
+            (clusterVersions.current.get(effectivePoolId) ?? 0) !== version) {
           return undefined;
         }
         surfaceWorkspaceError('loadClusterData', err, 'Failed to load workspace status');
@@ -328,10 +343,11 @@ export function useWorkspaceData({
   const loadFiles = useCallback(
     async (path: string, targetPoolId?: number) => {
       const reqPoolId = targetPoolId ?? activePoolIdRef.current;
-      const reqSeq = ++filesRequestSeqRef.current;
+      const version = contentVersions.current.get(reqPoolId) ?? 0;
       const reqIsSharePool =
         poolsRef.current.some((p) => p.id === reqPoolId && p.isSharePool) || reqPoolId >= SHARE_POOL_RESERVE_ID;
       const isActivePool = activePoolIdRef.current === reqPoolId;
+      const reqSeq = isActivePool ? ++filesRequestSeqRef.current : filesRequestSeqRef.current;
 
       if (isActivePool && filesAbortRef.current && filesAbortRef.current.poolId !== reqPoolId) {
         filesAbortRef.current.controller.abort();
@@ -348,7 +364,7 @@ export function useWorkspaceData({
 
       try {
         const result = await dedupeInFlight(
-          `files:${reqPoolId}`,
+          `files:${reqPoolId}:${version}`,
           async (signal) => {
             let linksError: string | null = null;
             const [res, linksRes] = await Promise.all([
@@ -387,6 +403,7 @@ export function useWorkspaceData({
         );
 
         const isStillActive = activePoolIdRef.current === reqPoolId;
+        if ((contentVersions.current.get(reqPoolId) ?? 0) !== version) return;
         if (isStillActive && filesRequestSeqRef.current !== reqSeq) return;
         if (result.ok) {
           if (failedFilesLoadPoolRef.current === reqPoolId) {
@@ -456,6 +473,7 @@ export function useWorkspaceData({
         }
       } catch (err) {
         if (isAbortError(err)) return;
+        if ((contentVersions.current.get(reqPoolId) ?? 0) !== version) return;
         if (activePoolIdRef.current !== reqPoolId || filesRequestSeqRef.current !== reqSeq) return;
         failedFilesLoadPoolRef.current = reqPoolId;
         surfaceWorkspaceError('loadFiles', err, 'Failed to load files');
@@ -472,8 +490,9 @@ export function useWorkspaceData({
   const loadTrashFiles = useCallback(
     async (targetPoolId?: number) => {
       const reqPoolId = targetPoolId ?? activePoolIdRef.current;
-      const reqSeq = ++trashRequestSeqRef.current;
+      const version = contentVersions.current.get(reqPoolId) ?? 0;
       const isActivePool = activePoolIdRef.current === reqPoolId;
+      const reqSeq = isActivePool ? ++trashRequestSeqRef.current : trashRequestSeqRef.current;
 
       if (isActivePool && trashAbortRef.current && trashAbortRef.current.poolId !== reqPoolId) {
         trashAbortRef.current.controller.abort();
@@ -490,7 +509,7 @@ export function useWorkspaceData({
 
       try {
         const result = await dedupeInFlight(
-          `trash:${reqPoolId}`,
+          `trash:${reqPoolId}:${version}`,
           async (signal) => {
             const res = await client.api.trash.$get(
               { query: { poolId: String(reqPoolId) } },
@@ -506,6 +525,7 @@ export function useWorkspaceData({
         );
 
         const isStillActive = activePoolIdRef.current === reqPoolId;
+        if ((contentVersions.current.get(reqPoolId) ?? 0) !== version) return;
         if (isStillActive && trashRequestSeqRef.current !== reqSeq) return;
         if (result.ok) {
           const nextTrashed = (result.data.files as ClientFileRecord[]) || [];
@@ -525,6 +545,7 @@ export function useWorkspaceData({
         }
       } catch (err) {
         if (isAbortError(err)) return;
+        if ((contentVersions.current.get(reqPoolId) ?? 0) !== version) return;
         if (activePoolIdRef.current !== reqPoolId || trashRequestSeqRef.current !== reqSeq) return;
         surfaceWorkspaceError('loadTrashFiles', err, 'Failed to load trash');
         setLoadedTrashPoolId(reqPoolId);
@@ -778,6 +799,7 @@ export function useWorkspaceData({
     failedFilesLoadPoolRef,
     skipNextPoolEffectRef,
     markTrashStale,
+    invalidateAccountPool,
     checkAccountDiscrepancies,
     loadClusterData,
     loadFiles,

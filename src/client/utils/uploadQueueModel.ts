@@ -87,6 +87,94 @@ export function normalizeStagedFiles(
   });
 }
 
+function normalizeUploadPath(path: string): string {
+  return `/${path}`.replace(/\/+/g, '/').replace(/\/$/, '') || '/';
+}
+
+function getUploadAncestorPaths(path: string): string[] {
+  const ancestors: string[] = [];
+  let end = path.lastIndexOf('/');
+  while (end > 0) {
+    ancestors.push(path.slice(0, end));
+    end = path.lastIndexOf('/', end - 1);
+  }
+  return ancestors;
+}
+
+export function mergeDroppedUpload(
+  stagedFiles: Array<File | StagedItem>,
+  stagedEmptyFolders: string[],
+  dropped: { files: StagedItem[]; emptyFolders: string[] },
+  targetPath: string
+) {
+  const files = [...stagedFiles];
+  const existing = new Map(
+    normalizeStagedFiles(stagedFiles, targetPath).map((item) => [normalizeUploadPath(item.virtualPath), item.file])
+  );
+  const oldEmptyFolders = new Set(stagedEmptyFolders.map(normalizeUploadPath).filter((path) => path !== '/'));
+  const occupiedFolders = new Set<string>(['/', ...oldEmptyFolders]);
+  for (const path of [...existing.keys(), ...oldEmptyFolders]) {
+    for (const ancestor of getUploadAncestorPaths(path)) occupiedFolders.add(ancestor);
+  }
+  const populatedFolders = new Set<string>();
+  let duplicateFileCount = 0;
+  let firstAcceptedPath: string | null = null;
+  const conflictingPaths: string[] = [];
+  for (const item of dropped.files) {
+    const virtualPath = normalizeUploadPath(item.virtualPath);
+    const previous = existing.get(virtualPath);
+    if (previous) {
+      if (previous.size === item.file.size && previous.lastModified === item.file.lastModified) {
+        duplicateFileCount += 1;
+      } else {
+        conflictingPaths.push(virtualPath);
+      }
+      continue;
+    }
+    const ancestors = getUploadAncestorPaths(virtualPath);
+    if (occupiedFolders.has(virtualPath) || ancestors.some((path) => existing.has(path))) {
+      conflictingPaths.push(virtualPath);
+      continue;
+    }
+    files.push({ file: item.file, virtualPath });
+    existing.set(virtualPath, item.file);
+    firstAcceptedPath ??= virtualPath;
+    for (const ancestor of ancestors) {
+      occupiedFolders.add(ancestor);
+      populatedFolders.add(ancestor);
+    }
+  }
+  const acceptedEmptyFolders = new Set(oldEmptyFolders);
+  for (const rawPath of dropped.emptyFolders) {
+    const path = normalizeUploadPath(rawPath);
+    if (path === '/') continue;
+    const ancestors = getUploadAncestorPaths(path);
+    if (existing.has(path) || ancestors.some((ancestor) => existing.has(ancestor))) {
+      conflictingPaths.push(path);
+      continue;
+    }
+    if (occupiedFolders.has(path)) continue;
+    acceptedEmptyFolders.add(path);
+    occupiedFolders.add(path);
+    for (const ancestor of ancestors) {
+      occupiedFolders.add(ancestor);
+      populatedFolders.add(ancestor);
+    }
+  }
+  const emptyFolders = [...acceptedEmptyFolders].filter((path) => !populatedFolders.has(path));
+  const addedEmptyFolders = emptyFolders.filter((path) => !oldEmptyFolders.has(path));
+  firstAcceptedPath ??= addedEmptyFolders[0] ?? null;
+  return {
+    files,
+    emptyFolders,
+    addedFileCount: files.length - stagedFiles.length,
+    addedEmptyFolderCount: addedEmptyFolders.length,
+    duplicateFileCount,
+    conflictingPaths,
+    firstAcceptedPath,
+  };
+}
+
 export function subtractPendingAccountBytes(
   accounts: AccountItem[],
   pendingBytesByAccount: ReadonlyMap<string, number>

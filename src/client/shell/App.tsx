@@ -33,6 +33,7 @@ import {
 import { maskEmail } from '../utils/format.js';
 import { useThemeChoice } from '../hooks/useResolvedTheme.js';
 import { useBeforeUnload } from '../hooks/useBeforeUnload.js';
+import { useAccountOperationJobs } from '../hooks/useAccountOperationJobs.js';
 import { useResizeAnimationStopper } from '../hooks/useResizeAnimationStopper.js';
 import { useWorkspaceData } from './useWorkspaceData.js';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.js';
@@ -47,6 +48,7 @@ import { useTrashMutations } from '../features/items/useTrashMutations.js';
 import { useExternalDropUpload } from '../features/upload/useExternalDropUpload.js';
 import { useUploadSession, type UploadMutationResult } from '../features/upload/useUploadSession.js';
 import { useAccountLifecycle } from '../features/sidebar/useAccountLifecycle.js';
+import { useBulkAccountActions } from '../features/sidebar/useBulkAccountActions.js';
 import { usePoolManagement } from '../features/sidebar/usePoolManagement.js';
 import { useShareActions } from '../features/share/useShareActions.js';
 import { clearPoolCache, invalidateShareInspectCache } from '../utils/queryCache.js';
@@ -335,6 +337,7 @@ export function App() {
     failedFilesLoadPoolRef,
     skipNextPoolEffectRef,
     markTrashStale,
+    invalidateAccountPool,
     checkAccountDiscrepancies,
     loadClusterData,
     loadFiles,
@@ -600,6 +603,29 @@ export function App() {
   const loadedTrashPoolIdRef = useRef(loadedTrashPoolId);
   loadedTrashPoolIdRef.current = loadedTrashPoolId;
 
+  const refreshAccountData = useCallback(async (poolId: number) => {
+    invalidateShareInspectCache();
+    invalidateAccountPool(poolId);
+    if (activePoolIdRef.current !== poolId) {
+      await loadClusterData(activePoolIdRef.current, true);
+      return;
+    }
+    const [accounts] = await Promise.all([
+      loadClusterData(poolId),
+      loadFiles(currentPathRef.current, poolId),
+      loadTrashFiles(poolId),
+    ]);
+    if (accounts && activePoolIdRef.current === poolId) {
+      setFilteredAccountIds((prev) => {
+        if (!prev.size) return prev;
+        const next = new Set(accounts.map((a) => a.accountId).filter((id) => prev.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
+    }
+  }, [activePoolIdRef, currentPathRef, invalidateAccountPool, loadClusterData, loadFiles, loadTrashFiles, setFilteredAccountIds]);
+
+  const jobs = useAccountOperationJobs(refreshAccountData, storage?.accounts);
+
   const {
     isSyncing,
     syncingAccountIds,
@@ -619,6 +645,7 @@ export function App() {
     handleDismissMoveJob,
     handleRetryFailedMoveJob,
   } = useSyncAndRebalance({
+    evacuationAccountIds: jobs.busyAccountIds,
     activePoolId,
     activePoolIdRef,
     isSharePoolActive,
@@ -690,8 +717,8 @@ export function App() {
 
   const {
     isImporting,
-    sidebarError,
-    clearSidebarError,
+    sidebarError: lifecycleError,
+    clearSidebarError: clearLifecycleError,
     driveActionModal,
     setDriveActionModal,
     handleImportOAuth,
@@ -714,11 +741,37 @@ export function App() {
     trashedFiles,
     loadedTrashPoolIdRef,
     trashStaleRef,
-    currentPathRef,
+    trackEvacuation: jobs.trackEvacuation,
+    refreshAccountData,
     loadClusterData,
-    loadFiles,
     loadTrashFiles,
     presentAuthorizedAccount,
+  });
+
+  const [sidebarError, setSidebarError] = useState<string | null>(null);
+  const clearSidebarError = useCallback(() => {
+    setSidebarError(null);
+    clearLifecycleError();
+  }, [clearLifecycleError]);
+
+  const {
+    bulkActions,
+    dialog: bulkAccountDialog,
+    close: closeBulkAccountDialog,
+    showRemovals,
+  } = useBulkAccountActions({
+    pools,
+    activePoolIdRef,
+    busyTransferAccountIds,
+    jobs,
+    refreshClusterData: (poolId) => loadClusterData(poolId, true),
+    invalidateAccountPool,
+    setSidebarError: (message) => {
+      clearLifecycleError();
+      setSidebarError(message);
+    },
+    refreshAccountData,
+    runPendingOp,
   });
 
   const {
@@ -876,6 +929,7 @@ export function App() {
       setClipboard(null);
     },
     onPoolSwitched: () => {
+      closeBulkAccountDialog();
       resetNavigationForPoolSwitch();
       setWorkspaceError(null);
       clearSidebarError();
@@ -886,6 +940,7 @@ export function App() {
     },
     onAuthConflictsDetected: handleOpenAuthConflicts,
     onPopStateCloseModals: () => {
+      closeBulkAccountDialog();
       closeModalsForPopState(dismissOpenDoneMoveJob, closeUploadDrawer);
       if (pendingMoveConflict) setPendingMoveConflict(null);
       if (driveActionModal.isOpen && !driveActionModal.isLoading) {
@@ -1200,9 +1255,10 @@ export function App() {
   }, [handleCopyBatchLinks]);
 
   const handleResetDemoModals = useCallback(() => {
+    closeBulkAccountDialog();
     resetForDemoReset();
     resetUploadSession();
-  }, [resetForDemoReset, resetUploadSession]);
+  }, [closeBulkAccountDialog, resetForDemoReset, resetUploadSession]);
 
   const { isResettingDemo, hasDemoHydrated, handleResetDemo } = useDemoCrossTabSync({
     storage,
@@ -1264,6 +1320,7 @@ export function App() {
 
       <Sidebar
         accounts={accountItems}
+        bulkActions={bulkActions}
         filteredAccountIds={filteredAccountIds}
         onToggleAccountFilter={handleToggleAccountFilter}
         tsubasaUsedBytes={storage?.totalTsubasaUsedBytes ?? storage?.systemStorage?.systemBytesTotal ?? 0}
@@ -1286,7 +1343,10 @@ export function App() {
         onOpenExternalChanges={isSharePoolActive ? undefined : handleOpenExternalChanges}
         onImportOAuth={handleImportOAuth}
         onDisableAccount={handleDisableAccountItem}
-        onEnableAccount={handleEnableAccount}
+        onEnableAccount={(id) => {
+          if (!busyTransferAccountIds.has(id)) void handleEnableAccount(id);
+          else setWorkspaceError('This account is busy moving files.');
+        }}
         onRemoveAccount={handleRemoveAccountItem}
         authUrls={authUrls}
         authUrlErrors={authUrlErrors}
@@ -1295,7 +1355,7 @@ export function App() {
         authorizingAccountId={authorizingAccountId}
         onAuthorizeDemoAccount={__DEMO_MODE__ ? handleAuthorizeDemoAccount : undefined}
         isImporting={isImporting}
-        sidebarError={sidebarError}
+        sidebarError={lifecycleError ?? sidebarError}
         onDismissSidebarError={clearSidebarError}
         isMobileOpen={isMobileOpen}
         isDimmed={isExternalChangesOpen && !isExternalChangesClosing}
@@ -1366,8 +1426,22 @@ export function App() {
             onCopyShareBatchLinks={handleCopyBatchLinks}
           />
 
-          {(showElevatedWarning || workspaceError) && (
+          {(showElevatedWarning || workspaceError || showRemovals) && (
             <div {...stylex.props(styles.workspaceErrorRegion)}>
+              {showRemovals && (
+                <div role="status" {...stylex.props(styles.workspaceErrorBanner, styles.workspaceWarningBanner)}>
+                  <span {...stylex.props(styles.workspaceErrorText)}>
+                    {bulkActions.isBulkActionPending ? 'Removing accounts...' : 'Some accounts remain.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={showRemovals}
+                    {...stylex.props(styles.workspaceErrorDismissBtn, styles.workspaceWarningDismissBtn)}
+                  >
+                    Show removals
+                  </button>
+                </div>
+              )}
               {showElevatedWarning && (
                 <div
                   {...stylex.props(styles.workspaceErrorBanner, styles.workspaceWarningBanner)}
@@ -1531,6 +1605,7 @@ export function App() {
       </div>
 
       <WorkspaceOverlays
+        bulkAccountDialog={bulkAccountDialog}
         currentPath={currentPath}
         currentNav={currentNav}
         activePoolId={activePoolId}

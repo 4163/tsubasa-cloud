@@ -4,6 +4,13 @@ import type { DiscoveredAccount, PoolSummary, StorageOverview } from '../../type
 import { invalidateShareInspectCache, setPoolCache } from '../../utils/queryCache.js';
 import { extractErrorMessage, readResponseError } from '../../utils/workspaceHelpers.js';
 
+export function requestAccountPoolMove(id: string, poolId: number) {
+  return client.api.accounts[':id'].pool.$post({
+    param: { id },
+    json: { poolId },
+  });
+}
+
 export interface UsePoolManagementOptions {
   poolsRef: React.RefObject<PoolSummary[]>;
   setPools: React.Dispatch<React.SetStateAction<PoolSummary[]>>;
@@ -155,10 +162,7 @@ export function usePoolManagement({
 
       await runPendingOp(async () => {
         try {
-          const res = await client.api.accounts[':id'].pool.$post({
-            param: { id: accountId },
-            json: { poolId: targetPoolId },
-          });
+          const res = await requestAccountPoolMove(accountId, targetPoolId);
           if (res.ok) {
             invalidateShareInspectCache();
             if (currentNavRef.current === 'trash') {

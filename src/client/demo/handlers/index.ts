@@ -25,12 +25,18 @@ export {
 } from './storage.js';
 export {
   authorizeDemoAccount,
+  handleEvacuateAccount,
   handleGetAccounts,
   handleGetAuthUrl,
   handleImportOAuth,
+  handlePlanAccountEvacuation,
   handleRemoveAccount,
   handleSetAccountDisabled,
   handleSwitchAccountPool,
+  type DemoEvacuateExecuteOptions,
+  type DemoEvacuatePlanOptions,
+  type DemoEvacuateResult,
+  type DemoEvacuateTargetSummary,
 } from './accounts.js';
 export {
   handleCreateFolder,

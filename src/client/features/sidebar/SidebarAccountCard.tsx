@@ -1,13 +1,21 @@
+import { useId } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, motion, radius, spacing, typography } from '../../tokens.stylex.js';
 import type { AccountItem } from '../../types.js';
 import { AccountAvatar } from '../../primitives/AccountAvatar.js';
 import { AccountTransferGauge } from './AccountTransferGauge.js';
-import { IconFolder, IconFunnel, IconFunnelX, IconRefreshCw } from '../../primitives/Icons.js';
+import {
+  IconCheck,
+  IconFolder,
+  IconFunnel,
+  IconFunnelX,
+  IconRefreshCw,
+} from '../../primitives/Icons.js';
 import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
 import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
+import type { AccountEvacuationBadge } from './bulkAccountTypes.js';
 
 export interface SidebarAccountCardProps {
   account: AccountItem;
@@ -15,6 +23,12 @@ export interface SidebarAccountCardProps {
   isFiltered: boolean;
   canMovePool: boolean;
   isSharePool: boolean;
+  isSelectionMode?: boolean;
+  isSelected?: boolean;
+  onToggleSelect?: (accountId: string, shiftKey: boolean) => void;
+  evacuationBadge?: AccountEvacuationBadge;
+  onResumeEvacuationJob?: (jobId: string, accountId: string) => void;
+  isResumingEvacuation?: boolean;
   authUrl?: string;
   hasAuthUrlError?: boolean;
   isAuthUrlCopied: boolean;
@@ -38,9 +52,18 @@ const styles = stylex.create({
   accountCard: {
     padding: spacing.space3,
     borderRadius: radius.card,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
+    borderTopWidth: '1px',
+    borderRightWidth: '1px',
+    borderBottomWidth: '1px',
+    borderLeftWidth: '1px',
+    borderTopStyle: 'solid',
+    borderRightStyle: 'solid',
+    borderBottomStyle: 'solid',
+    borderLeftStyle: 'solid',
+    borderTopColor: colors.borderSubtle,
+    borderRightColor: colors.borderSubtle,
+    borderBottomColor: colors.borderSubtle,
+    borderLeftColor: colors.borderSubtle,
     backgroundColor: colors.surfaceAlt,
     display: 'flex',
     flexDirection: 'column',
@@ -53,18 +76,153 @@ const styles = stylex.create({
     },
   },
   accountCardFiltered: {
+    borderTopColor: colors.accentGold,
+    borderRightColor: colors.accentGold,
+    borderBottomColor: colors.accentGold,
+    borderLeftColor: colors.accentGold,
+  },
+  accountCardSelectable: {
+    width: '100%',
+    textAlign: 'left',
+    fontFamily: typography.fontFamilyBody,
+    color: 'inherit',
+    boxSizing: 'border-box',
+    appearance: 'none',
+    cursor: 'pointer',
+    outline: 'none',
+    transition: motion.transitionFast,
+    ':hover': {
+      backgroundColor: colors.rowHover,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '-2px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+    },
+  },
+  accountCardSelected: {
+    borderLeftWidth: '3px',
+    borderLeftStyle: 'solid',
+    borderLeftColor: colors.accentGold,
+    backgroundColor: colors.selectionBg,
+    ':hover': {
+      borderLeftWidth: '3px',
+      borderLeftColor: colors.accentGold,
+      backgroundColor: colors.selectionBg,
+    },
+    ':focus-visible': {
+      borderLeftWidth: '3px',
+      borderLeftColor: colors.accentGold,
+      backgroundColor: colors.selectionBg,
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '-2px',
+    },
+  },
+  checkboxSlot: {
+    width: '16px',
+    height: '16px',
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  checkbox: {
+    width: '16px',
+    height: '16px',
+    borderRadius: radius.compact,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+    color: colors.accentGoldText,
+    boxSizing: 'border-box',
+    transition: motion.transitionFast,
+  },
+  checkboxChecked: {
+    backgroundColor: colors.accentGold,
     borderColor: colors.accentGold,
+    color: colors.accentGoldText,
+    ':hover': {
+      backgroundColor: colors.accentGold,
+      borderColor: colors.accentGold,
+      color: colors.accentGoldText,
+    },
+  },
+  evacuationBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: spacing.space1,
+  },
+  evacuationRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space2,
+    flexWrap: 'wrap',
+  },
+  evacuationPauseReason: {
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeMeta,
+    lineHeight: typography.lineHeightMeta,
+    color: colors.secondaryText,
+    overflowWrap: 'anywhere',
+  },
+  evacuationPill: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBadge,
+    fontWeight: typography.fontWeightBadge,
+    lineHeight: typography.lineHeightBadge,
+    paddingTop: '2px',
+    paddingBottom: '2px',
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    borderRadius: radius.compact,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    fontVariantNumeric: 'tabular-nums',
+  },
+  evacuationPillRunning: {
+    backgroundColor: colors.brandAccentSurface,
+    borderColor: colors.borderSubtle,
+    color: colors.brandAccent,
+  },
+  evacuationPillPaused: {
+    backgroundColor: colors.warningSurface,
+    borderColor: colors.warningBorder,
+    color: colors.warning,
+  },
+  emailDescWrap: {
+    display: 'flex',
+    minWidth: 0,
+  },
+  selectableEmail: {
+    cursor: 'pointer',
   },
   accountTop: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: spacing.space2,
   },
   accountNameGroup: {
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space2,
     minWidth: 0,
+    flex: 1,
   },
   accountTextGroup: {
     display: 'flex',
@@ -138,6 +296,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space2,
+    flexShrink: 0,
   },
   disabledPill: {
     fontSize: typography.fontSizeBadge,
@@ -427,7 +586,7 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
+    ':hover:not(:disabled)': {
       backgroundColor: colors.successSurface,
       borderColor: colors.success,
     },
@@ -436,6 +595,13 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '1px',
+    },
+    ':disabled': {
+      opacity: 0.5,
+      cursor: 'not-allowed',
+      backgroundColor: 'transparent',
+      borderColor: colors.borderSubtle,
+      color: colors.secondaryText,
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
@@ -495,6 +661,12 @@ export function SidebarAccountCard({
   isFiltered,
   canMovePool,
   isSharePool,
+  isSelectionMode = false,
+  isSelected = false,
+  onToggleSelect,
+  evacuationBadge,
+  onResumeEvacuationJob,
+  isResumingEvacuation = false,
   authUrl,
   hasAuthUrlError,
   isAuthUrlCopied,
@@ -513,6 +685,9 @@ export function SidebarAccountCard({
   onDisableAccount,
   onRemoveAccount,
 }: SidebarAccountCardProps) {
+  const emailDescId = useId();
+  const statusDescId = useId();
+  const evacuationDescId = useId();
   const tsubasaUsedBytes = acc.tsubasaUsedBytes ?? 0;
   const accountCapacityBytes = tsubasaUsedBytes + acc.headroomBytes;
   const storageRatioDisplay = formatStorageRatio(tsubasaUsedBytes, accountCapacityBytes);
@@ -531,11 +706,35 @@ export function SidebarAccountCard({
       ? Math.min(100, Math.max(0, Math.round((tsubasaUsedBytes / accountCapacityBytes) * 100)))
       : 0;
   const hasFiles = (acc.fileCount ?? 0) > 0 || (acc.tsubasaUsedBytes ?? 0) > 0;
+  const hasStatusPill = acc.isDisabled || isBreached || acc.authorized;
+  const evacuationLabel = evacuationBadge
+    ? evacuationBadge.status === 'paused'
+      ? 'Evacuation paused'
+      : evacuationBadge.progressPercent !== null
+        ? `Moving files ${Math.round(evacuationBadge.progressPercent)}%`
+        : 'Evacuating...'
+    : null;
+  const describedByIds = [
+    emailDescId,
+    hasStatusPill ? statusDescId : null,
+    evacuationBadge && evacuationLabel ? evacuationDescId : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
 
-  return (
-    <div {...stylex.props(styles.accountCard, isFiltered && styles.accountCardFiltered)}>
+  const cardContent = (
+    <>
       <div {...stylex.props(styles.accountTop)}>
         <div {...stylex.props(styles.accountNameGroup)}>
+          {isSelectionMode && (
+            <span {...stylex.props(styles.checkboxSlot)} aria-hidden="true">
+              <span
+                {...stylex.props(styles.checkbox, isSelected && styles.checkboxChecked)}
+              >
+                {isSelected && <IconCheck size={12} />}
+              </span>
+            </span>
+          )}
           <AccountAvatar
             avatarUrl={acc.avatarUrl}
             displayName={acc.displayName}
@@ -550,7 +749,7 @@ export function SidebarAccountCard({
               >
                 {acc.displayName || acc.id}
               </span>
-              {acc.authorized && !isSharePool && onSyncAccount && (
+              {!isSelectionMode && acc.authorized && !isSharePool && onSyncAccount && (
                 <button
                   type="button"
                   {...stylex.props(styles.accountIconBtn)}
@@ -576,7 +775,7 @@ export function SidebarAccountCard({
                   <IconRefreshCw size={11} />
                 </button>
               )}
-              {hasFiles && (
+              {!isSelectionMode && hasFiles && (
                 <button
                   type="button"
                   {...stylex.props(
@@ -599,26 +798,63 @@ export function SidebarAccountCard({
                 </button>
               )}
             </div>
-            <RedactedEmail email={acc.email || acc.id} />
+            <span id={emailDescId} {...stylex.props(styles.emailDescWrap)}>
+              <RedactedEmail
+                email={acc.email || acc.id}
+                style={isSelectionMode ? styles.selectableEmail : undefined}
+              />
+            </span>
           </div>
         </div>
 
         <div {...stylex.props(styles.accountStatusGroup)}>
           {acc.isDisabled ? (
-            <span {...stylex.props(styles.disabledPill)} title="Excluded from storage pool">
+            <span id={statusDescId} {...stylex.props(styles.disabledPill)} title="Excluded from storage pool">
               Disabled
             </span>
           ) : isBreached ? (
-            <span {...stylex.props(styles.fullPill)} title={`${SAFETY_BUFFER_LABEL} buffer breached`}>
+            <span id={statusDescId} {...stylex.props(styles.fullPill)} title={`${SAFETY_BUFFER_LABEL} buffer breached`}>
               Full
             </span>
           ) : acc.authorized ? (
-            <span {...stylex.props(styles.authPill)}>Active</span>
+            <span id={statusDescId} {...stylex.props(styles.authPill)}>Active</span>
           ) : null}
         </div>
       </div>
 
-      {!acc.authorized && (
+      {evacuationBadge && evacuationLabel && (
+        <div id={evacuationDescId} {...stylex.props(styles.evacuationBlock)}>
+          <div {...stylex.props(styles.evacuationRow)}>
+            <span
+              {...stylex.props(
+                styles.evacuationPill,
+                evacuationBadge.status === 'paused'
+                  ? styles.evacuationPillPaused
+                  : styles.evacuationPillRunning
+              )}
+            >
+              {evacuationLabel}
+            </span>
+            {evacuationBadge.status === 'paused' && !isSelectionMode && onResumeEvacuationJob && (
+              <button
+                type="button"
+                disabled={isResumingEvacuation}
+                {...stylex.props(styles.miniEnableBtn)}
+                onClick={() => onResumeEvacuationJob(evacuationBadge.jobId, acc.id)}
+              >
+                {isResumingEvacuation ? 'Resuming...' : 'Resume'}
+              </button>
+            )}
+          </div>
+          {evacuationBadge.status === 'paused' && evacuationBadge.pauseReason && (
+            <div {...stylex.props(styles.evacuationPauseReason)}>
+              {evacuationBadge.pauseReason}
+            </div>
+          )}
+        </div>
+      )}
+
+      {!acc.authorized && !isSelectionMode && (
         <>
           <div {...stylex.props(styles.authLinkContainer)}>
             <div {...stylex.props(styles.authLinkLabelRow)}>
@@ -735,6 +971,7 @@ export function SidebarAccountCard({
 
           <AccountTransferGauge stats={acc.transferStats} onTimerExpired={onRefreshStorage} />
 
+          {!isSelectionMode && (
           <div {...stylex.props(styles.accountActionsRow)}>
             <div {...stylex.props(styles.accountActionsLeft)}>
               {!isSharePool && hasActionableChanges && onOpenExternalChanges && (
@@ -765,8 +1002,9 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.miniEnableBtn)}
+                  disabled={isTransferBusy}
                   onClick={() => onEnableAccount(acc.id)}
-                  title="Include in storage pool"
+                  title={isTransferBusy ? 'Account is busy moving files' : 'Include in storage pool'}
                 >
                   Enable
                 </button>
@@ -797,6 +1035,7 @@ export function SidebarAccountCard({
               )}
             </div>
           </div>
+          )}
 
           {isBreached && hasPoolFiles && (
             <div {...stylex.props(styles.breachNotice)}>
@@ -805,6 +1044,64 @@ export function SidebarAccountCard({
           )}
         </>
       )}
+    </>
+  );
+
+  if (isSelectionMode) {
+    return (
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={isSelected}
+        aria-label={`Select ${acc.displayName || acc.id}`}
+        aria-describedby={describedByIds}
+        onMouseDown={(e) => {
+          if (e.shiftKey) {
+            e.preventDefault();
+          }
+        }}
+        onClick={(e) => {
+          const selection = window.getSelection();
+          if (
+            selection &&
+            !selection.isCollapsed &&
+            selection.anchorNode &&
+            e.currentTarget.contains(selection.anchorNode)
+          ) {
+            return;
+          }
+          onToggleSelect?.(acc.id, e.shiftKey);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' || e.key === 'Tab') {
+            return;
+          }
+          if (e.key === ' ' || e.key === 'Enter') {
+            e.preventDefault();
+            e.stopPropagation();
+            onToggleSelect?.(acc.id, e.shiftKey);
+            return;
+          }
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+            e.preventDefault();
+          }
+          e.stopPropagation();
+        }}
+        {...stylex.props(
+          styles.accountCard,
+          styles.accountCardSelectable,
+          isFiltered && styles.accountCardFiltered,
+          isSelected && styles.accountCardSelected
+        )}
+      >
+        {cardContent}
+      </button>
+    );
+  }
+
+  return (
+    <div {...stylex.props(styles.accountCard, isFiltered && styles.accountCardFiltered)}>
+      {cardContent}
     </div>
   );
 }

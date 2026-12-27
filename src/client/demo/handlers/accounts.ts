@@ -1,3 +1,8 @@
+import type {
+  AccountEvacuationPlan,
+  AccountEvacuationPlanTargetSummary,
+} from '../../../shared/domainTypes.js';
+import { normalizeExcludeAccountIds } from '../../../shared/evacuationParams.js';
 import {
   SHARE_POOL_FOLDER_NAME,
   SHARE_POOL_RESERVE_ID,
@@ -6,6 +11,7 @@ import {
 } from '../../../shared/poolSlug.js';
 import type {
   DemoAccountRecord,
+  DemoDatabaseState,
   DemoFileRecord,
   DemoPoolRecord,
   DemoTransferLogRecord,
@@ -19,6 +25,7 @@ import {
 } from '../db.js';
 import {
   buildDemoFolderAffinityMap,
+  DemoFileExceedsCeilingError,
   DemoInsufficientStorageError,
   getEligibleDemoCandidates,
   simulateDemoBatchPlacement,
@@ -30,6 +37,111 @@ import {
   assertNotSharePool,
   type DemoAuthorizeResult,
 } from './shared.js';
+
+export interface DemoEvacuatePlanOptions {
+  removeAfter?: boolean;
+  removeAfterEvacuate?: boolean;
+  targetAccountId?: string;
+  keepEnabled?: boolean;
+  excludeAccountIds?: readonly string[];
+}
+
+export interface DemoEvacuateExecuteOptions extends DemoEvacuatePlanOptions {
+  wait?: boolean;
+  credentialOnlyPoolId?: number;
+}
+
+export interface DemoEvacuateTargetSummary {
+  accountId: string | null;
+  totalItems: number;
+  completedItems: number;
+  failedItems: number;
+  skippedItems: number;
+  pendingItems: number;
+  totalBytes: number;
+  transferredBytes: number;
+}
+
+export interface DemoEvacuateResult {
+  jobId: string | null;
+  status: 'completed';
+  sourceAccountId: string;
+  poolId: number;
+  totalItems: number;
+  filesMoved: number;
+  failedItems: number;
+  totalBytes: number;
+  bytesMoved: number;
+  removed: boolean;
+  queued: false;
+  lastError: string | null;
+  targetAccountSummary: DemoEvacuateTargetSummary[];
+  failedItemDetails: never[];
+  failedItemsTotal: number;
+}
+
+function resolveDemoEvacuationCandidates(
+  state: DemoDatabaseState,
+  sourceAccountId: string,
+  poolId: number,
+  targetAccountId: string | undefined,
+  excludeAccountIds: readonly string[],
+  nowMs: number
+) {
+  const excludedSet = new Set<string>(excludeAccountIds);
+
+  if (targetAccountId) {
+    if (targetAccountId === sourceAccountId) {
+      throw new DemoHttpError(400, 'Target account must be different from source account', 'VALIDATION_ERROR');
+    }
+    if (excludedSet.has(targetAccountId)) {
+      throw new DemoHttpError(
+        400,
+        `Target account '${targetAccountId}' cannot be included in excludeAccountIds`,
+        'VALIDATION_ERROR'
+      );
+    }
+
+    const targetRow = state.accounts.find((a) => a.id === targetAccountId);
+    if (!targetRow) {
+      throw new DemoHttpError(400, `Target account '${targetAccountId}' not found`, 'VALIDATION_ERROR');
+    }
+    if (targetRow.poolId !== poolId) {
+      throw new DemoHttpError(
+        400,
+        `Target account '${targetAccountId}' belongs to pool ${targetRow.poolId}, not pool ${poolId}`,
+        'VALIDATION_ERROR'
+      );
+    }
+    if (targetRow.isDisabled) {
+      throw new DemoHttpError(400, `Target account '${targetAccountId}' is disabled`, 'VALIDATION_ERROR');
+    }
+    if (!targetRow.authorized) {
+      throw new DemoHttpError(400, `Target account '${targetAccountId}' is not authorized`, 'VALIDATION_ERROR');
+    }
+
+    const eligible = getEligibleDemoCandidates(poolId, state.accounts, state.transferLogs, nowMs).filter(
+      (c) => c.id === targetAccountId
+    );
+    if (eligible.length === 0) {
+      throw new DemoInsufficientStorageError(
+        `Target account '${targetAccountId}' has no available storage headroom or daily transfer budget`
+      );
+    }
+    return eligible;
+  }
+
+  excludedSet.add(sourceAccountId);
+  const otherEligible = getEligibleDemoCandidates(poolId, state.accounts, state.transferLogs, nowMs).filter(
+    (c) => !excludedSet.has(c.id)
+  );
+  if (otherEligible.length === 0) {
+    throw new DemoInsufficientStorageError(
+      'No other active account available in this pool to evacuate files to'
+    );
+  }
+  return otherEligible;
+}
 
 export async function handleGetAccounts(poolId?: number) {
   const state = await loadDemoState();
@@ -301,70 +413,292 @@ export async function handleSwitchAccountPool(accountId: string, targetPoolId: n
   });
 }
 
-export async function handleRemoveAccount(accountId: string) {
+export async function handlePlanAccountEvacuation(
+  accountId: string,
+  options: DemoEvacuatePlanOptions = {}
+): Promise<AccountEvacuationPlan> {
+  const removeAfterEvacuate = Boolean(options.removeAfter || options.removeAfterEvacuate);
+  const keepEnabled = Boolean(options.keepEnabled);
+  const targetAccountId = options.targetAccountId;
+  const normalizedExcludes = normalizeExcludeAccountIds(options.excludeAccountIds);
+
+  if (keepEnabled && removeAfterEvacuate) {
+    throw new DemoHttpError(400, 'Cannot combine keepEnabled with account removal', 'VALIDATION_ERROR');
+  }
+  if (targetAccountId && normalizedExcludes.includes(targetAccountId)) {
+    throw new DemoHttpError(
+      400,
+      `Target account '${targetAccountId}' cannot be included in excludeAccountIds`,
+      'VALIDATION_ERROR'
+    );
+  }
+
+  const state = await loadDemoState();
+  const account = state.accounts.find((a) => a.id === accountId);
+  if (!account) {
+    throw new DemoHttpError(404, `Account '${accountId}' not found`, 'NOT_FOUND');
+  }
+
+  const accountFiles = state.files
+    .filter((f) => f.accountId === accountId)
+    .sort((a, b) => b.sizeBytes - a.sizeBytes || a.virtualPath.localeCompare(b.virtualPath));
+
+  const totalItems = accountFiles.length;
+  const totalBytes = accountFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+  const willDisableSource = !removeAfterEvacuate && !keepEnabled && !account.isDisabled;
+  const nowMs = Date.now();
+
+  if (totalItems === 0) {
+    if (targetAccountId) {
+      resolveDemoEvacuationCandidates(
+        state,
+        accountId,
+        account.poolId,
+        targetAccountId,
+        normalizedExcludes,
+        nowMs
+      );
+    }
+    return {
+      canProceed: true,
+      blockedReason: null,
+      sourceAccountId: accountId,
+      poolId: account.poolId,
+      totalItems: 0,
+      totalBytes: 0,
+      willDisableSource,
+      targetAccountSummary: [],
+      availableDailyBudgetBytes: 0,
+      dailyCapPauseExpected: false,
+      pathLimitViolations: [],
+    };
+  }
+
+  let candidates: ReturnType<typeof resolveDemoEvacuationCandidates> = [];
+  let blockedReason: string | null = null;
+  try {
+    candidates = resolveDemoEvacuationCandidates(
+      state,
+      accountId,
+      account.poolId,
+      targetAccountId,
+      normalizedExcludes,
+      nowMs
+    );
+  } catch (err) {
+    if (err instanceof DemoInsufficientStorageError) {
+      blockedReason = err.message;
+    } else {
+      throw err;
+    }
+  }
+
+  const availableDailyBudgetBytes = candidates.reduce(
+    (sum, c) => sum + c.transferStats.remainingUploadBytes24h,
+    0
+  );
+  const dailyCapPauseExpected = totalBytes > availableDailyBudgetBytes;
+  const targetAccountSummary: AccountEvacuationPlanTargetSummary[] = [];
+
+  if (candidates.length > 0) {
+    try {
+      const affinityMap =
+        candidates.length > 1
+          ? buildDemoFolderAffinityMap(account.poolId, state.files)
+          : undefined;
+      const plan = simulateDemoBatchPlacement(
+        accountFiles.map((f) => ({ virtualPath: f.virtualPath, sizeBytes: f.sizeBytes })),
+        candidates,
+        affinityMap
+      );
+      const candidateById = new Map(candidates.map((c) => [c.id, c]));
+      const allocMap = new Map<string, { filesCount: number; bytesAllocated: number }>();
+
+      for (const decision of plan.decisions) {
+        const cur = allocMap.get(decision.accountId) ?? { filesCount: 0, bytesAllocated: 0 };
+        cur.filesCount += 1;
+        cur.bytesAllocated += decision.sizeBytes;
+        allocMap.set(decision.accountId, cur);
+      }
+
+      for (const [accId, alloc] of allocMap.entries()) {
+        const cand = candidateById.get(accId);
+        const headroomBeforeBytes = cand?.headroomBytes ?? 0;
+        targetAccountSummary.push({
+          accountId: accId,
+          filesCount: alloc.filesCount,
+          bytesAllocated: alloc.bytesAllocated,
+          headroomBeforeBytes,
+          headroomAfterBytes: Math.max(0, headroomBeforeBytes - alloc.bytesAllocated),
+        });
+      }
+      targetAccountSummary.sort(
+        (a, b) => b.bytesAllocated - a.bytesAllocated || a.accountId.localeCompare(b.accountId)
+      );
+    } catch (err) {
+      if (err instanceof DemoInsufficientStorageError || err instanceof DemoFileExceedsCeilingError) {
+        blockedReason = blockedReason ?? err.message;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    canProceed: blockedReason === null,
+    blockedReason,
+    sourceAccountId: accountId,
+    poolId: account.poolId,
+    totalItems,
+    totalBytes,
+    willDisableSource,
+    targetAccountSummary,
+    availableDailyBudgetBytes,
+    dailyCapPauseExpected,
+    pathLimitViolations: [],
+  };
+}
+
+export async function handleEvacuateAccount(
+  accountId: string,
+  options: DemoEvacuateExecuteOptions = {}
+): Promise<DemoEvacuateResult> {
+  const removeAfterEvacuate = Boolean(options.removeAfter || options.removeAfterEvacuate);
+  const keepEnabled = Boolean(options.keepEnabled);
+  const targetAccountId = options.targetAccountId;
+  const credentialOnlyPoolId = options.credentialOnlyPoolId;
+  const normalizedExcludes = normalizeExcludeAccountIds(options.excludeAccountIds);
+
+  if (keepEnabled && removeAfterEvacuate) {
+    throw new DemoHttpError(400, 'Cannot combine keepEnabled with account removal', 'VALIDATION_ERROR');
+  }
+  if (targetAccountId && normalizedExcludes.includes(targetAccountId)) {
+    throw new DemoHttpError(
+      400,
+      `Target account '${targetAccountId}' cannot be included in excludeAccountIds`,
+      'VALIDATION_ERROR'
+    );
+  }
+
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
     const account = state.accounts.find((a) => a.id === accountId);
-    if (!account) {
-      throw new DemoHttpError(404, `Account ${accountId} not found`, 'NOT_FOUND');
+
+    if (credentialOnlyPoolId !== undefined) {
+      const hasIndexedFiles = state.files.some((f) => f.accountId === accountId);
+      if (!account || account.authorized || account.poolId !== credentialOnlyPoolId || hasIndexedFiles) {
+        throw new DemoHttpError(
+          409,
+          'This account changed. Reopen the dialog to review it.',
+          'CREDENTIAL_ONLY_PRECONDITION_FAILED'
+        );
+      }
     }
 
-    const accountFiles = state.files.filter((f) => f.accountId === accountId);
+    if (!account) {
+      if (removeAfterEvacuate) {
+        return {
+          jobId: null,
+          status: 'completed',
+          sourceAccountId: accountId,
+          poolId: 1,
+          totalItems: 0,
+          filesMoved: 0,
+          failedItems: 0,
+          totalBytes: 0,
+          bytesMoved: 0,
+          removed: true,
+          queued: false,
+          lastError: null,
+          targetAccountSummary: [],
+          failedItemDetails: [],
+          failedItemsTotal: 0,
+        };
+      }
+      throw new DemoHttpError(404, `Account '${accountId}' not found`, 'NOT_FOUND');
+    }
+
+    const accountFiles = state.files
+      .filter((f) => f.accountId === accountId)
+      .sort((a, b) => b.sizeBytes - a.sizeBytes || a.virtualPath.localeCompare(b.virtualPath));
     const shareLinkIdsToDelete = state.shareLinks
       .filter((l) => l.accountId === accountId)
       .map((l) => l.id);
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
 
     if (accountFiles.length === 0) {
-      await runStoreMutation(['accounts', 'discrepancies', 'shareLinks'], (tx) => {
-        tx.objectStore('accounts').delete(accountId);
-        tx.objectStore('discrepancies').delete(accountId);
-        const linksStore = tx.objectStore('shareLinks');
-        for (const id of shareLinkIdsToDelete) linksStore.delete(id);
-      });
+      if (targetAccountId) {
+        resolveDemoEvacuationCandidates(
+          state,
+          accountId,
+          account.poolId,
+          targetAccountId,
+          normalizedExcludes,
+          nowMs
+        );
+      }
+
+      if (removeAfterEvacuate) {
+        await runStoreMutation(['accounts', 'discrepancies', 'shareLinks'], (tx) => {
+          tx.objectStore('accounts').delete(accountId);
+          tx.objectStore('discrepancies').delete(accountId);
+          const linksStore = tx.objectStore('shareLinks');
+          for (const id of shareLinkIdsToDelete) linksStore.delete(id);
+        });
+      } else if (!keepEnabled && !account.isDisabled) {
+        await runStoreMutation(['accounts'], (tx) => {
+          tx.objectStore('accounts').put({
+            ...account,
+            isDisabled: true,
+            updatedAt: nowIso,
+          });
+        });
+      }
 
       return {
-        sourceAccountId: accountId,
-        filesMoved: 0,
-        bytesMoved: 0,
-        transfers: [],
-        removed: true,
-        queued: false,
         jobId: null,
+        status: 'completed',
+        sourceAccountId: accountId,
+        poolId: account.poolId,
+        totalItems: 0,
+        filesMoved: 0,
+        failedItems: 0,
+        totalBytes: 0,
+        bytesMoved: 0,
+        removed: removeAfterEvacuate,
+        queued: false,
+        lastError: null,
+        targetAccountSummary: [],
+        failedItemDetails: [],
+        failedItemsTotal: 0,
       };
     }
 
-    const otherCandidates = getEligibleDemoCandidates(
+    const candidates = resolveDemoEvacuationCandidates(
+      state,
+      accountId,
       account.poolId,
-      state.accounts.filter((a) => a.id !== accountId),
-      state.transferLogs,
-      Date.now()
+      targetAccountId,
+      normalizedExcludes,
+      nowMs
     );
 
-    if (otherCandidates.length === 0) {
-      throw new DemoInsufficientStorageError(
-        'No other active drives are available in this pool to evacuate files before removal.'
-      );
-    }
-
     const affinityMap =
-      otherCandidates.length > 1
-        ? buildDemoFolderAffinityMap(
-            account.poolId,
-            state.files.filter((f) => f.accountId !== accountId)
-          )
+      candidates.length > 1
+        ? buildDemoFolderAffinityMap(account.poolId, state.files)
         : undefined;
 
     const placementPlan = simulateDemoBatchPlacement(
       accountFiles.map((f) => ({ virtualPath: f.virtualPath, sizeBytes: f.sizeBytes })),
-      otherCandidates,
+      candidates,
       affinityMap
     );
 
-    const nowMs = Date.now();
-    const nowIso = new Date(nowMs).toISOString();
     const updatedAccounts = new Map<string, DemoAccountRecord>();
     const updatedFiles: DemoFileRecord[] = [];
     const newLogs: DemoTransferLogRecord[] = [];
+    const targetSummaryMap = new Map<string, DemoEvacuateTargetSummary>();
     let bytesMoved = 0;
 
     for (let i = 0; i < accountFiles.length; i++) {
@@ -405,39 +739,107 @@ export async function handleRemoveAccount(accountId: string) {
           timestamp: nowMs,
         });
       }
+
+      const summary = targetSummaryMap.get(targetId) ?? {
+        accountId: targetId,
+        totalItems: 0,
+        completedItems: 0,
+        failedItems: 0,
+        skippedItems: 0,
+        pendingItems: 0,
+        totalBytes: 0,
+        transferredBytes: 0,
+      };
+      summary.totalItems += 1;
+      summary.completedItems += 1;
+      summary.totalBytes += file.sizeBytes;
+      summary.transferredBytes += file.sizeBytes;
+      targetSummaryMap.set(targetId, summary);
+
       bytesMoved += file.sizeBytes;
     }
 
-    await runStoreMutation(['accounts', 'files', 'transferLogs', 'discrepancies', 'shareLinks'], (tx) => {
-      const accountsStore = tx.objectStore('accounts');
-      const filesStore = tx.objectStore('files');
-      const logsStore = tx.objectStore('transferLogs');
-      const linksStore = tx.objectStore('shareLinks');
+    const updatedSourceAccount: DemoAccountRecord = {
+      ...account,
+      quotaUsedBytes: Math.max(0, account.quotaUsedBytes - bytesMoved),
+      isDisabled: keepEnabled ? account.isDisabled : true,
+      updatedAt: nowIso,
+    };
 
-      for (const acc of updatedAccounts.values()) {
-        accountsStore.put(acc);
+    await runStoreMutation(
+      ['accounts', 'files', 'transferLogs', 'discrepancies', 'shareLinks'],
+      (tx) => {
+        const accountsStore = tx.objectStore('accounts');
+        const filesStore = tx.objectStore('files');
+        const logsStore = tx.objectStore('transferLogs');
+        const linksStore = tx.objectStore('shareLinks');
+
+        for (const acc of updatedAccounts.values()) {
+          accountsStore.put(acc);
+        }
+        for (const file of updatedFiles) {
+          filesStore.put(file);
+        }
+        for (const log of newLogs) {
+          logsStore.put(log);
+        }
+
+        if (removeAfterEvacuate) {
+          accountsStore.delete(accountId);
+          tx.objectStore('discrepancies').delete(accountId);
+          for (const linkId of shareLinkIdsToDelete) {
+            linksStore.delete(linkId);
+          }
+        } else {
+          accountsStore.put(updatedSourceAccount);
+        }
       }
-      for (const file of updatedFiles) {
-        filesStore.put(file);
-      }
-      for (const log of newLogs) {
-        logsStore.put(log);
-      }
-      accountsStore.delete(accountId);
-      tx.objectStore('discrepancies').delete(accountId);
-      for (const linkId of shareLinkIdsToDelete) {
-        linksStore.delete(linkId);
-      }
-    });
+    );
+
+    const targetAccountSummary = Array.from(targetSummaryMap.values()).sort(
+      (a, b) => b.totalBytes - a.totalBytes || (a.accountId ?? '').localeCompare(b.accountId ?? '')
+    );
 
     return {
-      sourceAccountId: accountId,
-      filesMoved: updatedFiles.length,
-      bytesMoved,
-      transfers: [],
-      removed: true,
-      queued: false,
       jobId: null,
+      status: 'completed',
+      sourceAccountId: accountId,
+      poolId: account.poolId,
+      totalItems: accountFiles.length,
+      filesMoved: updatedFiles.length,
+      failedItems: 0,
+      totalBytes: bytesMoved,
+      bytesMoved,
+      removed: removeAfterEvacuate,
+      queued: false,
+      lastError: null,
+      targetAccountSummary,
+      failedItemDetails: [],
+      failedItemsTotal: 0,
     };
   });
+}
+
+export async function handleRemoveAccount(
+  accountId: string,
+  excludeAccountIds?: readonly string[],
+  credentialOnlyPoolId?: number
+) {
+  const result = await handleEvacuateAccount(accountId, {
+    removeAfter: true,
+    ...(excludeAccountIds && excludeAccountIds.length > 0 ? { excludeAccountIds } : {}),
+    ...(credentialOnlyPoolId !== undefined ? { credentialOnlyPoolId } : {}),
+  });
+  return {
+    sourceAccountId: result.sourceAccountId,
+    status: result.status,
+    filesMoved: result.filesMoved,
+    failedItems: result.failedItems,
+    bytesMoved: result.bytesMoved,
+    transfers: [],
+    removed: result.removed,
+    queued: false,
+    jobId: result.jobId,
+    lastError: result.lastError,
+  };
 }

@@ -486,6 +486,33 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverBody: { poolId: 1 },
     },
     {
+      route: 'POST /api/accounts/:id/evacuate/plan',
+      serverPath: '/api/accounts/acc-1/evacuate/plan',
+      demoPath: ({ accountId }) => `/api/accounts/${accountId}/evacuate/plan`,
+      serverBody: { removeAfter: true },
+    },
+    {
+      route: 'POST /api/accounts/:id/evacuate',
+      serverPath: '/api/accounts/acc-2/evacuate',
+      demoPath: ({ emptyAccountId }) => `/api/accounts/${emptyAccountId}/evacuate`,
+      serverBody: { removeAfter: false, keepEnabled: true, wait: true },
+    },
+    {
+      route: 'GET /api/jobs',
+      serverPath: '/api/jobs',
+    },
+    {
+      route: 'GET /api/jobs/:id',
+      serverPath: '/api/jobs/missing-job',
+      status: 404,
+    },
+    {
+      route: 'POST /api/jobs/:id/resume',
+      serverPath: '/api/jobs/missing-job/resume',
+      serverBody: {},
+      status: 404,
+    },
+    {
       route: 'POST /api/accounts/hydrate/:id',
       serverPath: '/api/accounts/hydrate/acc-1',
       demoPath: ({ accountId }) => `/api/accounts/hydrate/${accountId}`,
@@ -514,10 +541,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       route: 'DELETE /api/accounts/:id',
       serverPath: '/api/accounts/acc-2?wait=true',
       demoPath: ({ emptyAccountId }) => `/api/accounts/${emptyAccountId}`,
-      exception: {
-        reason: 'Demo removes an empty account synchronously without transfer job bookkeeping',
-        keys: ['sourceAccountId', 'filesMoved', 'bytesMoved', 'transfers', 'removed', 'queued', 'jobId']
-      },
     },
     {
       route: 'POST /api/items/copy',
@@ -1798,6 +1821,115 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const movedTrashed = stateAfterRemove.files.find((f) => f.id === 'dup-evac-trashed');
     assert.ok(movedActive && movedActive.accountId !== 'demo-acc-5');
     assert.ok(movedTrashed && movedTrashed.accountId !== 'demo-acc-5');
+
+    await resetDemoState();
+    const exclState = await loadDemoState();
+    const pool1Accounts = exclState.accounts
+      .filter((a) => a.poolId === 1 && a.authorized && !a.isDisabled)
+      .sort((a, b) => a.quotaUsedBytes - b.quotaUsedBytes);
+    assert.ok(pool1Accounts.length >= 3);
+    const receiverAcc = pool1Accounts[0];
+    const excludedAcc = pool1Accounts[1];
+    const sourceAcc = pool1Accounts.find(
+      (a) => a.id !== receiverAcc.id && a.id !== excludedAcc.id && exclState.files.some((f) => f.accountId === a.id)
+    );
+    assert.ok(sourceAcc);
+
+    const conflictPlanRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetAccountId: excludedAcc.id, excludeAccountIds: [excludedAcc.id] }),
+    });
+    assert.equal(conflictPlanRes.status, 400);
+
+    const excludeAllOthers = pool1Accounts.filter((a) => a.id !== sourceAcc.id).map((a) => a.id);
+    const blockedPlanRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ removeAfter: true, excludeAccountIds: excludeAllOthers }),
+    });
+    assert.equal(blockedPlanRes.status, 200);
+    const blockedPlan = (await blockedPlanRes.json()) as { canProceed: boolean; blockedReason: string | null };
+    assert.equal(blockedPlan.canProceed, false);
+    assert.ok(blockedPlan.blockedReason);
+
+    const excludeExceptReceiver = pool1Accounts
+      .filter((a) => a.id !== sourceAcc.id && a.id !== receiverAcc.id)
+      .map((a) => a.id);
+    const execEvacRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ removeAfter: true, excludeAccountIds: excludeExceptReceiver }),
+    });
+    assert.equal(execEvacRes.status, 200);
+    const execEvacBody = (await execEvacRes.json()) as {
+      status: string;
+      removed: boolean;
+      queued: boolean;
+      targetAccountSummary: Array<{ accountId: string | null }>;
+    };
+    assert.equal(execEvacBody.status, 'completed');
+    assert.equal(execEvacBody.removed, true);
+    assert.equal(execEvacBody.queued, false);
+    assert.ok(execEvacBody.targetAccountSummary.length > 0);
+    assert.ok(execEvacBody.targetAccountSummary.every((entry) => entry.accountId === receiverAcc.id));
+
+    await seedServerParityFixture();
+    await authorizeServerFixture();
+    await resetDemoState();
+    const invalidBodyState = await loadDemoState();
+    const demoCheckAcc = invalidBodyState.accounts.find((a) => a.poolId === 1 && a.authorized);
+    assert.ok(demoCheckAcc);
+
+    for (const rawPayload of ['null', '123', '[]']) {
+      for (const suffix of ['evacuate/plan', 'evacuate']) {
+        const [srvInvalidRes, demoInvalidRes]: [Response, Response] = await Promise.all([
+          serverApp.request(`/api/accounts/acc-1/${suffix}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: rawPayload,
+          }),
+          demoFetch(`/api/accounts/${encodeURIComponent(demoCheckAcc.id)}/${suffix}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: rawPayload,
+          }),
+        ]);
+        assert.equal(srvInvalidRes.status, 400, `server /${suffix} should reject ${rawPayload}`);
+        assert.equal(demoInvalidRes.status, 400, `demo /${suffix} should reject ${rawPayload}`);
+        const srvErr = (await srvInvalidRes.json()) as { code?: string };
+        const demoErr = (await demoInvalidRes.json()) as { code?: string };
+        assert.equal(srvErr.code, 'VALIDATION_ERROR');
+        assert.equal(demoErr.code, 'VALIDATION_ERROR');
+      }
+    }
+
+    const delExclPool1 = invalidBodyState.accounts
+      .filter((a) => a.poolId === 1 && a.authorized && !a.isDisabled)
+      .sort((a, b) => a.quotaUsedBytes - b.quotaUsedBytes);
+    const delReceiver = delExclPool1[0];
+    const delSource = delExclPool1.find(
+      (a) => a.id !== delReceiver.id && invalidBodyState.files.some((f) => f.accountId === a.id)
+    );
+    assert.ok(delSource);
+    const delSourceFileIds = invalidBodyState.files
+      .filter((f) => f.accountId === delSource.id)
+      .map((f) => f.id);
+    const delExcludeIds = delExclPool1
+      .filter((a) => a.id !== delSource.id && a.id !== delReceiver.id)
+      .map((a) => a.id);
+    const demoDeleteExclRes = await demoFetch(
+      `/api/accounts/${encodeURIComponent(delSource.id)}?excludeAccountIds=${encodeURIComponent(delExcludeIds.join(','))}`,
+      { method: 'DELETE' }
+    );
+    assert.equal(demoDeleteExclRes.status, 200);
+    const afterDemoDeleteExcl = await loadDemoState();
+    for (const fileId of delSourceFileIds) {
+      assert.equal(
+        afterDemoDeleteExcl.files.find((f) => f.id === fileId)?.accountId,
+        delReceiver.id
+      );
+    }
   });
 
   it('enforces V7 copy counter numbering, upload validation, folder collision, keep_both numbering, and replace size credit', async () => {
@@ -2006,5 +2138,328 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       BigInt(share2.batchFolderName) > BigInt(maxOccupied),
       `Expected BigInt-incremented batchFolderName (${share2.batchFolderName}) > ${maxOccupied}`
     );
+  });
+
+  it('evacuates trashed files from deleted folders in demo without resurrecting deleted folders', async () => {
+    await resetDemoState();
+    const initial = await loadDemoState();
+    const activeAccounts = initial.accounts.filter((a) => a.poolId === 1 && a.authorized && !a.isDisabled);
+    assert.ok(activeAccounts.length >= 2);
+    const sourceAcc = activeAccounts[0];
+    const targetAcc = activeAccounts[1];
+    const nowIso = new Date().toISOString();
+
+    await runStoreMutation(['files'], (tx) => {
+      tx.objectStore('files').put({
+        id: 'trashed-orphan-folder-file',
+        poolId: 1,
+        virtualPath: '/DeletedParent/NestedGone/stale.txt',
+        name: 'stale.txt',
+        sizeBytes: 512,
+        mimeType: 'text/plain',
+        hash: null,
+        accountId: sourceAcc.id,
+        driveFileId: 'drv-trashed-orphan',
+        folderId: null,
+        isTrashed: true,
+        trashedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    const beforeEvac = await loadDemoState();
+    assert.equal(
+      beforeEvac.folders.some(
+        (f) => f.virtualPath === '/DeletedParent' || f.virtualPath === '/DeletedParent/NestedGone'
+      ),
+      false
+    );
+
+    const evacRes = await demoFetch(`/api/accounts/${encodeURIComponent(sourceAcc.id)}/evacuate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ targetAccountId: targetAcc.id, keepEnabled: true }),
+    });
+    assert.equal(evacRes.status, 200);
+
+    const afterEvac = await loadDemoState();
+    const moved = afterEvac.files.find((f) => f.id === 'trashed-orphan-folder-file');
+    assert.ok(moved);
+    assert.equal(moved.accountId, targetAcc.id);
+    assert.equal(moved.isTrashed, true);
+    assert.equal(moved.folderId, null);
+    assert.equal(
+      afterEvac.folders.some(
+        (f) => f.virtualPath === '/DeletedParent' || f.virtualPath === '/DeletedParent/NestedGone'
+      ),
+      false
+    );
+  });
+
+  it('matches server and demo parsing for evacuation bodies, credentialOnlyPoolId preconditions, and jobs/:id pagination', async () => {
+    await seedServerParityFixture();
+    await authorizeServerFixture();
+    await resetDemoState();
+
+    const demoState = await loadDemoState();
+    const demoEmptyId = 'demo-empty-parity';
+    const baseDemoAcc = demoState.accounts.find((a) => a.poolId === 1 && a.authorized);
+    assert.ok(baseDemoAcc);
+    await runStoreMutation(['accounts'], (tx) => {
+      tx.objectStore('accounts').put({
+        ...baseDemoAcc,
+        id: demoEmptyId,
+        email: 'demo-empty-parity@example.com',
+        quotaUsedBytes: 0,
+        isDisabled: false,
+        authorized: true,
+      });
+    });
+
+    for (const suffix of ['evacuate/plan', 'evacuate'] as const) {
+      const [srvEmptyRes, demoEmptyRes] = await Promise.all([
+        serverApp.request(`/api/accounts/acc-2/${suffix}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '',
+        }),
+        demoFetch(`/api/accounts/${demoEmptyId}/${suffix}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '',
+        }),
+      ]);
+      assert.equal(srvEmptyRes.status, 200, `server /${suffix} empty JSON body`);
+      assert.equal(demoEmptyRes.status, 200, `demo /${suffix} empty JSON body`);
+
+      const [srvBadRes, demoBadRes] = await Promise.all([
+        serverApp.request(`/api/accounts/acc-2/${suffix}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{not-valid-json',
+        }),
+        demoFetch(`/api/accounts/${demoEmptyId}/${suffix}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{not-valid-json',
+        }),
+      ]);
+      assert.equal(srvBadRes.status, 400, `server /${suffix} malformed JSON`);
+      assert.equal(demoBadRes.status, 400, `demo /${suffix} malformed JSON`);
+      assert.equal(((await srvBadRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
+      assert.equal(((await demoBadRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
+    }
+
+    const noCtPlanPayload = JSON.stringify({
+      removeAfter: true,
+      excludeAccountIds: ['acc-2'],
+    });
+    const noCtDemoPlanPayload = JSON.stringify({
+      removeAfter: true,
+      excludeAccountIds: demoState.accounts
+        .filter((a) => a.poolId === 1 && a.id !== baseDemoAcc.id)
+        .map((a) => a.id)
+        .concat(demoEmptyId),
+    });
+    const [srvNoCtPlanRes, demoNoCtPlanRes] = await Promise.all([
+      serverApp.request('/api/accounts/acc-1/evacuate/plan', {
+        method: 'POST',
+        body: noCtPlanPayload,
+      }),
+      demoFetch(`/api/accounts/${encodeURIComponent(baseDemoAcc.id)}/evacuate/plan`, {
+        method: 'POST',
+        body: noCtDemoPlanPayload,
+      }),
+    ]);
+    assert.equal(srvNoCtPlanRes.status, 200);
+    assert.equal(demoNoCtPlanRes.status, 200);
+    const srvNoCtPlan = (await srvNoCtPlanRes.json()) as { canProceed: boolean; willDisableSource: boolean };
+    const demoNoCtPlan = (await demoNoCtPlanRes.json()) as { canProceed: boolean; willDisableSource: boolean };
+    assert.equal(srvNoCtPlan.canProceed, false);
+    assert.equal(srvNoCtPlan.willDisableSource, false);
+    assert.equal(demoNoCtPlan.canProceed, false);
+    assert.equal(demoNoCtPlan.willDisableSource, false);
+
+    const [srvNoCtExecRes, demoNoCtExecRes] = await Promise.all([
+      serverApp.request('/api/accounts/acc-2/evacuate', {
+        method: 'POST',
+        body: JSON.stringify({ keepEnabled: true, removeAfter: false, wait: true }),
+      }),
+      demoFetch(`/api/accounts/${demoEmptyId}/evacuate`, {
+        method: 'POST',
+        body: JSON.stringify({ keepEnabled: true, removeAfter: false, wait: true }),
+      }),
+    ]);
+    assert.equal(srvNoCtExecRes.status, 200);
+    assert.equal(demoNoCtExecRes.status, 200);
+    const srvNoCtExec = (await srvNoCtExecRes.json()) as { removed: boolean };
+    const demoNoCtExec = (await demoNoCtExecRes.json()) as { removed: boolean };
+    assert.equal(srvNoCtExec.removed, false);
+    assert.equal(demoNoCtExec.removed, false);
+
+    for (const invalidQuery of [
+      '?itemsLimit=0',
+      '?itemsLimit=501',
+      '?itemsLimit=abc',
+      '?itemsLimit=1.5',
+      '?itemsOffset=-1',
+      '?itemsOffset=abc',
+      '?itemsOffset=1.5',
+    ]) {
+      const [srvJobRes, demoJobRes] = await Promise.all([
+        serverApp.request(`/api/jobs/missing-job${invalidQuery}`),
+        demoFetch(`/api/jobs/missing-job${invalidQuery}`),
+      ]);
+      assert.equal(srvJobRes.status, 400, `server /api/jobs/missing-job${invalidQuery}`);
+      assert.equal(demoJobRes.status, 400, `demo /api/jobs/missing-job${invalidQuery}`);
+      assert.equal(((await srvJobRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
+      assert.equal(((await demoJobRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
+    }
+
+    for (const invalidCredQuery of [
+      '?credentialOnlyPoolId=',
+      '?credentialOnlyPoolId=0',
+      '?credentialOnlyPoolId=-1',
+      '?credentialOnlyPoolId=1.5',
+      '?credentialOnlyPoolId=abc',
+      '?credentialOnlyPoolId=9007199254740992',
+      '?credentialOnlyPoolId=1&credentialOnlyPoolId=1',
+    ]) {
+      const [srvBadCredRes, demoBadCredRes] = await Promise.all([
+        serverApp.request(`/api/accounts/acc-2${invalidCredQuery}`, { method: 'DELETE' }),
+        demoFetch(`/api/accounts/${demoEmptyId}${invalidCredQuery}`, { method: 'DELETE' }),
+      ]);
+      assert.equal(srvBadCredRes.status, 400, `server DELETE ${invalidCredQuery}`);
+      assert.equal(demoBadCredRes.status, 400, `demo DELETE ${invalidCredQuery}`);
+      const srvErr = (await srvBadCredRes.json()) as { error?: string; code?: string };
+      const demoErr = (await demoBadCredRes.json()) as { error?: string; code?: string };
+      assert.equal(srvErr.code, 'VALIDATION_ERROR');
+      assert.equal(demoErr.code, 'VALIDATION_ERROR');
+      assert.equal(srvErr.error, 'credentialOnlyPoolId must be a positive integer');
+      assert.equal(demoErr.error, 'credentialOnlyPoolId must be a positive integer');
+    }
+
+    const { authPool } = await import('../../src/server/drive/core/auth.js');
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    const writeUnauthServerCred = (id: string, poolId: number) => {
+      fs.writeFileSync(
+        path.join(oauthDir, `${id}.json`),
+        JSON.stringify({
+          installed: {
+            client_id: `${id}-client`,
+            client_secret: `${id}-secret`,
+            redirect_uris: ['http://localhost/api/auth/callback'],
+          },
+        }),
+        'utf8'
+      );
+      authPool.scan();
+      authPool.setPreferredPool(id, poolId);
+    };
+
+    writeUnauthServerCred('srv-unauth-pool1', 1);
+    writeUnauthServerCred('srv-unauth-trashed', 1);
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, sync_state)
+         VALUES ('srv-unauth-trashed', 'unauth-trashed@example.com', 'Unauth Trashed', 1, 15000000000, 100, 'idle')`
+      )
+      .run();
+    env.sqlite
+      .prepare(
+        `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, mime_type, account_id, drive_file_id, is_trashed)
+         VALUES ('srv-unauth-trash-file', 1, '/trash.txt', 'trash.txt', 100, 'text/plain', 'srv-unauth-trashed', 'drv-ut', 1)`
+      )
+      .run();
+
+    const nowIso = new Date().toISOString();
+    await runStoreMutation(['accounts', 'files'], (tx) => {
+      tx.objectStore('accounts').put({
+        ...baseDemoAcc,
+        id: 'demo-unauth-pool1',
+        email: 'demo-unauth-pool1',
+        authorized: false,
+        poolId: 1,
+        quotaLimitBytes: 0,
+        quotaUsedBytes: 0,
+        rootFolderId: null,
+      });
+      tx.objectStore('accounts').put({
+        ...baseDemoAcc,
+        id: 'demo-unauth-trashed',
+        email: 'demo-unauth-trashed',
+        authorized: false,
+        poolId: 1,
+        quotaLimitBytes: 0,
+        quotaUsedBytes: 100,
+        rootFolderId: null,
+      });
+      tx.objectStore('files').put({
+        id: 'demo-unauth-trash-file',
+        poolId: 1,
+        virtualPath: '/trash.txt',
+        name: 'trash.txt',
+        sizeBytes: 100,
+        mimeType: 'text/plain',
+        hash: null,
+        accountId: 'demo-unauth-trashed',
+        driveFileId: 'drv-demo-ut',
+        folderId: null,
+        isTrashed: true,
+        trashedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    });
+
+    const mismatchPairs: Array<[string, string, string]> = [
+      ['authorized', '/api/accounts/acc-2?credentialOnlyPoolId=1', `/api/accounts/${demoEmptyId}?credentialOnlyPoolId=1`],
+      ['wrong-pool', '/api/accounts/srv-unauth-pool1?credentialOnlyPoolId=2', '/api/accounts/demo-unauth-pool1?credentialOnlyPoolId=2'],
+      ['trashed-file', '/api/accounts/srv-unauth-trashed?credentialOnlyPoolId=1', '/api/accounts/demo-unauth-trashed?credentialOnlyPoolId=1'],
+      ['missing', '/api/accounts/does-not-exist?credentialOnlyPoolId=1', '/api/accounts/does-not-exist?credentialOnlyPoolId=1'],
+    ];
+
+    for (const [label, srvPath, demoPath] of mismatchPairs) {
+      const [srvRes, demoRes] = await Promise.all([
+        serverApp.request(srvPath, { method: 'DELETE' }),
+        demoFetch(demoPath, { method: 'DELETE' }),
+      ]);
+      assert.equal(srvRes.status, 409, `server 409 mismatch (${label})`);
+      assert.equal(demoRes.status, 409, `demo 409 mismatch (${label})`);
+      const srvBody = (await srvRes.json()) as { error?: string; code?: string };
+      const demoBody = (await demoRes.json()) as { error?: string; code?: string };
+      assert.equal(srvBody.code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+      assert.equal(demoBody.code, 'CREDENTIAL_ONLY_PRECONDITION_FAILED');
+      assert.equal(srvBody.error, 'This account changed. Reopen the dialog to review it.');
+      assert.equal(demoBody.error, 'This account changed. Reopen the dialog to review it.');
+    }
+
+    const [srvOkCredRes, demoOkCredRes] = await Promise.all([
+      serverApp.request('/api/accounts/srv-unauth-pool1?credentialOnlyPoolId=1', { method: 'DELETE' }),
+      demoFetch('/api/accounts/demo-unauth-pool1?credentialOnlyPoolId=1', { method: 'DELETE' }),
+    ]);
+    assert.equal(srvOkCredRes.status, 200);
+    assert.equal(demoOkCredRes.status, 200);
+    const srvOkCredBody = (await srvOkCredRes.json()) as { removed: boolean; filesMoved: number };
+    const demoOkCredBody = (await demoOkCredRes.json()) as { removed: boolean; filesMoved: number };
+    assert.equal(srvOkCredBody.removed, true);
+    assert.equal(demoOkCredBody.removed, true);
+    assert.equal(srvOkCredBody.filesMoved, 0);
+    assert.equal(demoOkCredBody.filesMoved, 0);
+    assert.equal(authPool.getRecord('srv-unauth-pool1'), undefined);
+    assert.equal(
+      (await loadDemoState()).accounts.some((a) => a.id === 'demo-unauth-pool1'),
+      false
+    );
+
+    const [srvOmittedRes, demoOmittedRes] = await Promise.all([
+      serverApp.request('/api/accounts/missing-no-precondition', { method: 'DELETE' }),
+      demoFetch('/api/accounts/missing-no-precondition', { method: 'DELETE' }),
+    ]);
+    assert.equal(srvOmittedRes.status, 200);
+    assert.equal(demoOmittedRes.status, 200);
+    assert.equal(((await srvOmittedRes.json()) as { removed: boolean }).removed, true);
+    assert.equal(((await demoOmittedRes.json()) as { removed: boolean }).removed, true);
   });
 });

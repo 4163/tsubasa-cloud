@@ -1,4 +1,9 @@
 import { isExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
+import {
+  parseCredentialOnlyPoolIdQuery,
+  parseEvacuationRequestBody,
+  parseExcludeAccountIdsQuery,
+} from '../../shared/evacuationParams.js';
 import type { AccountMoveProgressEvent } from '../types.js';
 import {
   DemoHttpError,
@@ -14,6 +19,7 @@ import {
   handleDeletePool,
   handleEjectAllExternalFiles,
   handleEmptyTrash,
+  handleEvacuateAccount,
   handleGetAccounts,
   handleGetAuthUrl,
   handleGetExternalChanges,
@@ -28,6 +34,7 @@ import {
   handleMoveToRoot,
   handlePlacementBatch,
   handlePlacementFile,
+  handlePlanAccountEvacuation,
   handlePurgeFile,
   handleRebalanceBatch,
   handleRebalanceFile,
@@ -94,7 +101,7 @@ function parseOptionalPoolId(raw: unknown): number | undefined {
   return parsed;
 }
 
-async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<Record<string, unknown>> {
+async function readRawJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<unknown> {
   let rawText = '';
   if (init?.body !== undefined && init.body !== null) {
     if (typeof init.body === 'string') {
@@ -112,11 +119,17 @@ async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promi
 
   if (!rawText.trim()) return {};
   try {
-    const parsed = JSON.parse(rawText);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    return JSON.parse(rawText);
   } catch {
-    throw new DemoHttpError(400, 'Invalid JSON payload');
+    throw new DemoHttpError(400, 'Invalid JSON payload', 'VALIDATION_ERROR');
   }
+}
+
+async function readJsonBody(input: RequestInfo | URL, init?: RequestInit): Promise<Record<string, unknown>> {
+  const parsed = await readRawJsonBody(input, init);
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 function resolveRequestMeta(input: RequestInfo | URL, init?: RequestInit): {
@@ -261,6 +274,30 @@ async function dispatchDemoRequest(
   if (method === 'GET' && authUrlMatch) {
     return jsonResponse(handleGetAuthUrl(decodeURIComponent(authUrlMatch[1])));
   }
+  const hydrateMatch = /^\/api\/accounts\/hydrate\/([^/]+)$/.exec(pathname);
+  if (method === 'POST' && hydrateMatch) {
+    return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
+  }
+  const accountEvacuatePlanMatch = /^\/api\/accounts\/([^/]+)\/evacuate\/plan$/.exec(pathname);
+  if (method === 'POST' && accountEvacuatePlanMatch) {
+    const accountId = decodeURIComponent(accountEvacuatePlanMatch[1]);
+    const rawBody = await readRawJsonBody(input, init);
+    const parsed = parseEvacuationRequestBody(rawBody, false);
+    if (!parsed.ok) {
+      throw new DemoHttpError(400, parsed.error, 'VALIDATION_ERROR');
+    }
+    return jsonResponse(await handlePlanAccountEvacuation(accountId, parsed.value));
+  }
+  const accountEvacuateMatch = /^\/api\/accounts\/([^/]+)\/evacuate$/.exec(pathname);
+  if (method === 'POST' && accountEvacuateMatch) {
+    const accountId = decodeURIComponent(accountEvacuateMatch[1]);
+    const rawBody = await readRawJsonBody(input, init);
+    const parsed = parseEvacuationRequestBody(rawBody, true);
+    if (!parsed.ok) {
+      throw new DemoHttpError(400, parsed.error, 'VALIDATION_ERROR');
+    }
+    return jsonResponse(await handleEvacuateAccount(accountId, parsed.value));
+  }
   const accountActionMatch = /^\/api\/accounts\/([^/]+)\/(disable|enable|pool)$/.exec(pathname);
   if (method === 'POST' && accountActionMatch) {
     const accountId = decodeURIComponent(accountActionMatch[1]);
@@ -280,11 +317,54 @@ async function dispatchDemoRequest(
   }
   const deleteAccountMatch = /^\/api\/accounts\/([^/]+)$/.exec(pathname);
   if (method === 'DELETE' && deleteAccountMatch) {
-    return jsonResponse(await handleRemoveAccount(decodeURIComponent(deleteAccountMatch[1])));
+    const excludeAccountIds = parseExcludeAccountIdsQuery(query.getAll('excludeAccountIds'));
+    const credentialOnlyPoolId = parseCredentialOnlyPoolIdQuery(query.getAll('credentialOnlyPoolId'));
+    if (!credentialOnlyPoolId.ok) {
+      throw new DemoHttpError(400, credentialOnlyPoolId.error, 'VALIDATION_ERROR');
+    }
+    return jsonResponse(
+      await handleRemoveAccount(
+        decodeURIComponent(deleteAccountMatch[1]),
+        excludeAccountIds,
+        credentialOnlyPoolId.value
+      )
+    );
   }
-  const hydrateMatch = /^\/api\/accounts\/hydrate\/([^/]+)$/.exec(pathname);
-  if (method === 'POST' && hydrateMatch) {
-    return jsonResponse(await handleHydrateAccount(decodeURIComponent(hydrateMatch[1])));
+
+  if (method === 'GET' && pathname === '/api/jobs') {
+    const rawLimit = query.get('limit');
+    if (rawLimit !== null && rawLimit !== '') {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new DemoHttpError(400, 'limit must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      }
+    }
+    return jsonResponse({ jobs: [] });
+  }
+  const jobResumeMatch = /^\/api\/jobs\/([^/]+)\/resume$/.exec(pathname);
+  if (method === 'POST' && jobResumeMatch) {
+    await readJsonBody(input, init);
+    const jobId = decodeURIComponent(jobResumeMatch[1]);
+    return jsonResponse({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+  }
+  const jobByIdMatch = /^\/api\/jobs\/([^/]+)$/.exec(pathname);
+  if (method === 'GET' && jobByIdMatch) {
+    const rawItemsLimit = query.get('itemsLimit');
+    if (rawItemsLimit !== null && rawItemsLimit !== '') {
+      const parsed = Number(rawItemsLimit);
+      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
+        throw new DemoHttpError(400, 'itemsLimit must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      }
+    }
+    const rawItemsOffset = query.get('itemsOffset');
+    if (rawItemsOffset !== null && rawItemsOffset !== '') {
+      const parsed = Number(rawItemsOffset);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new DemoHttpError(400, 'itemsOffset must be a non-negative integer', 'VALIDATION_ERROR');
+      }
+    }
+    const jobId = decodeURIComponent(jobByIdMatch[1]);
+    return jsonResponse({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
   }
 
   if (method === 'GET' && pathname === '/api/files') {

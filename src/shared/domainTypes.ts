@@ -38,6 +38,35 @@ export interface BatchAccountPoolMovePlan extends AccountPoolMovePlan {
   accounts: AccountPoolMovePlanItem[];
 }
 
+export interface VirtualPathLimitViolation {
+  virtualPath: string;
+  byteLength: number;
+  maxBytes: number;
+  excessBytes: number;
+}
+
+export interface AccountEvacuationPlanTargetSummary {
+  accountId: string;
+  filesCount: number;
+  bytesAllocated: number;
+  headroomBeforeBytes: number;
+  headroomAfterBytes: number;
+}
+
+export interface AccountEvacuationPlan {
+  canProceed: boolean;
+  blockedReason: string | null;
+  sourceAccountId: string;
+  poolId: number;
+  totalItems: number;
+  totalBytes: number;
+  willDisableSource: boolean;
+  targetAccountSummary: AccountEvacuationPlanTargetSummary[];
+  availableDailyBudgetBytes: number;
+  dailyCapPauseExpected: boolean;
+  pathLimitViolations: VirtualPathLimitViolation[];
+}
+
 export interface AccountStorageSummary {
   id: string;
   email: string;
