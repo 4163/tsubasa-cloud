@@ -16,7 +16,11 @@
 4. Live ARIA handles verified against the refactored client:
    - Navigation sidebar: `nav[aria-label="Main Navigation"]` and mobile close `button[aria-label="Close navigation drawer"]` (`src/client/features/sidebar/Sidebar.tsx`), mobile toggle `button[aria-label="Toggle navigation drawer"]` (`src/client/shell/Header.tsx`).
    - Breadcrumbs: `nav[aria-label="Breadcrumb"]` with `data-drop-path` targets outside Trash and Share Pool (`src/client/shell/ActionPortal.tsx`).
-   - Mobile contextual banners and touch drop strip (`<= 768px`, `src/client/shell/ActionPortal.tsx`): `[data-action-portal-banner="selection-summary" | "selection-actions" | "clipboard"]` stacked under `[data-action-portal-bar="true"]`, plus centered `[data-touch-drop-strip="true"]` overlaying under the primary bar outside Trash (`Trash`, plus `All files` outside Share Pool).
+   - Split contextual banners activate at `<= 768px` or with `pointer: coarse` (`src/client/shell/ActionPortal.tsx`). `[data-action-portal-banner="selection-summary" | "selection-actions" | "clipboard"]` stack below `[data-action-portal-bar="true"]`. Above `768px`, coarse pointers retain the sidebar; fine pointers keep the single `48px` portal row with no split banners.
+   - Primary labels depend only on the primary bar's inner width. Long breadcrumbs wrap the centered command group without forcing labels to collapse. `selection-actions` measures its own width independently. Both set `title` only for hidden labels and require `8px` of spare width to expand again.
+   - Selection pills wrap and center beside a vertically centered `Clear`. Below `600px`, the summary uses flex layout. At `>= 600px`, its symmetric `64px minmax(0, 1fr) 64px` grid centers pills on the actions banner's axis. Clipboard status and full-label `Paste (N)` center together.
+   - The centered `[data-touch-drop-strip="true"]` remains limited to `<= 768px`. It overlays below the primary bar during touch drags outside Trash, with `Trash` and, outside Share Pool, `All files` targets.
+   - Account pills and selects are `136x22px` for fine pointers and `136x36px` at `>= 1080px` coarse. At `769-1079px` coarse, selects, static pills, and move progress chips are `36px` squares. Static pills have one icon, a masked label, and no chevron. Native selects remain operable above their icon and chevron.
    - Search bar: `input[aria-label="Search pooled files and directories"]` and `button[aria-label="Clear search"]` (`src/client/shell/Header.tsx`).
    - Table grids: `[role="grid"][aria-label="Files"]` and `[role="grid"][aria-label="Trash files"]` (`src/client/features/table/FileTable.tsx`).
    - Table header controls (`src/client/features/table/FileTableHeader.tsx`, visible on desktop and mobile): `[aria-label="Select all files in current folder"]` and `button[aria-label^="Sort by "]`.
@@ -37,7 +41,18 @@
    - `GET /api/items/stat` reflects each create, rename, move, restore, and purge.
    - `GET /api/debug/state` shows `serverCore.poolRevisions["1"]` incremented, `drive.outbox.drainActive === false`, and `drive.pendingDriveSync` counts (`total`, `pending`, `failed`, `exhausted`) all `0` (and `GET /api/sync/outbox` shows zero stuck rows).
    - `GET <urls.fakeDrive>/_control/state` shows matching file names, parents, and trashed/deleted state.
-8. Save desktop (`1366x768`) and mobile (`390x844`) screenshots plus `/api/debug/state` JSON to `.agents/verification-evidence/<run-id>-01-crud/`.
+8. Check responsive portal geometry with the matrix below. Use the demo folders `Media`, `Photos`, and `Projects` for the selection checks.
+9. Save desktop (`1366x768`) and mobile (`390x844`) screenshots plus `/api/debug/state` JSON to `.agents/verification-evidence/<run-id>-01-crud/`.
+
+| Viewport and pointer | Check |
+| --- | --- |
+| `768px` or `720px` coarse, then `390px` | Root primary labels stay visible at the wider sizes and collapse with titles at `390px`. A long folder path wraps the command group onto a centered line without changing that label choice. |
+| `640px` coarse, two folders selected | Summary pills and full-label actions share the workspace center axis. |
+| `466px` and `390px` coarse, three folders selected | Summary pills wrap onto centered lines and `Clear` stays vertically centered. Actions keep labels at `466px` when they fit and collapse with titles at `390px`. Clipboard status and full-label `Paste (N)` center together. |
+| `1198x900`, `1024x768`, `769x900` coarse | Sidebar stays visible. Selection and clipboard split banners center within the workspace with no horizontal overflow. |
+| `769px`, `899px`, `900px`, `1079px`, `1080px`, `1198px` coarse | Table viewport and document have no horizontal overflow in Files, Search, Trash, or Share Pool. Rows stay `44px`. Below `900px`, four row tracks hide Size and Modified while the five-track sort bar keeps both sorts available, including Date trashed. At `>= 900px`, header and rows have six tracks. |
+| `390x844` and `768x900` coarse | Share and Move files stay centered bordered cards, at most `100vw - 24px` by `100dvh - 24px`, with reachable footers. Only navigation, upload, and external-change drawers fill the viewport. |
+| `1198x900`, `900x768`, `1366x768` fine | Portal stays one `48px` row with no split banners. |
 
 ## Gotchas
 
