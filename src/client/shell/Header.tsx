@@ -56,6 +56,7 @@ export const headerLayout = stylex.create({
     minWidth: 0,
     '@media (max-width: 768px)': {
       flexWrap: 'wrap',
+      justifyContent: 'center',
       gap: spacing.space2,
     },
   },
@@ -91,6 +92,7 @@ export const headerLayout = stylex.create({
     maxWidth: layout.searchMaxWidth,
     boxSizing: 'border-box',
     '@media (max-width: 768px)': {
+      marginRight: 'auto',
       paddingLeft: spacing.space3,
       paddingRight: spacing.space2,
     },
@@ -110,8 +112,7 @@ export const headerLayout = stylex.create({
     '@media (max-width: 768px)': {
       flexWrap: 'wrap',
       maxWidth: '100%',
-      marginLeft: 'auto',
-      justifyContent: 'flex-end',
+      justifyContent: 'center',
       gap: spacing.space2,
     },
   },
