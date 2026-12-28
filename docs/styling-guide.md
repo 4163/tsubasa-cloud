@@ -8,28 +8,35 @@ Google Drive styling (bulky row padding, rounded pastel chips, low-density searc
 
 ## 2. Layout and breakpoints
 
-- **Viewport width queries (`max-width: 768px`)** control layout reflow, drawer collapse, and column visibility. Pointer type never decides layout.
-- **Pointer queries (`@media (pointer: coarse)`)** control touch tap physics, touch target heights, and action-column width.
+| Query | Controls |
+| --- | --- |
+| `max-width: 768px` | Page layout reflow, sidebar collapse to a left `<dialog>`, top-sheet drawers, and table column visibility |
+| `@media (pointer: coarse)` | Touch tap physics, touch target heights, desktop action-column width, and mobile-only fullscreen expansion of drawers and flagged modals at `<= 768px` |
 
 ### Desktop (`> 768px`)
 
-Fixed `100vw` by `100vh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/shell/App.tsx` with isolated internal scroll containers:
+Fixed `100vw` by `100dvh` flex shell (`display: flex`, `overflow: hidden`) in `src/client/shell/App.tsx` with isolated internal scroll containers:
 
-- **Tracks:** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas, conditional bottom transfer bar when active or failed transfers exist).
-- **Sidebar (`src/client/features/sidebar/Sidebar.tsx`):**
+- **Tracks.** `280px` sidebar beside a `1fr` flex-column workspace (`56px` header, `48px` action portal, `1fr` content canvas, conditional bottom transfer bar when active or failed transfers exist).
+- **Sidebar (`src/client/features/sidebar/Sidebar.tsx`).**
   - Brand wordmark and version badge, pools section (`SidebarPoolSection`, including Share Pool), and `<nav>` with All files and Trash.
   - Connected-accounts header with `Select`/`Done` toggle, above scrollable account cards with status and evacuation pills.
   - Conditional `BulkAccountBar` during selection mode, above bottom-pinned `SidebarAccountSearch` (`32px` desktop and `44px` coarse input height, inside a wrapper with a `1px` top border) when accounts exist.
   - Bottom-anchored pool quota and 24-hour transfer gauges.
-- **Header (`src/client/shell/Header.tsx`):** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link on the right.
-- **Action portal (`src/client/shell/ActionPortal.tsx`):** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account/share badges truncate down to `3.5ch` before horizontal scrolling kicks in.
-- **Content canvas:** Flex column hosting the virtualized TanStack `FileTable`.
+- **Header (`src/client/shell/Header.tsx`).** Search input (`max-width: 520px`, `height: 36px`) on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link (or external demo link and `Reset demo` in demo builds) on the right.
+- **Action portal (`src/client/shell/ActionPortal.tsx`).** Interactive breadcrumbs with drop targets on the left; workspace actions and selection-scoped commands on the right. When space tightens, toolbar buttons collapse to icon-only (`32px`, `44px` coarse) and account or share badges truncate down to `3.5ch` before horizontal scrolling starts.
+- **Content canvas.** Flex column hosting the virtualized TanStack `FileTable`.
 
 ### Mobile (`<= 768px`)
 
-- **Top header:** `56px` height with mobile menu button and search input on the left, theme selector and GitHub link on the right (GitHub text hides at `<= 600px`).
-- **List rows:** `64px` height (`36px minmax(0, 1fr) auto`: checkbox, icon + name with account/size/date columns hidden, inline row actions).
-- **Drawers:** Slide-in navigation drawer (`300px`, `max-width: 85vw`) from the left; upload and external-changes drawers slide from the top (`inset: 0 0 auto 0`, `max-height: 92dvh`) with `44px` coarse-pointer controls (`layout.mobileTouchTarget` `56px` is used only in `ShareModal`).
+| Surface | Mobile behavior (`<= 768px`) |
+| --- | --- |
+| **Header** (`Header.tsx`) | `56px` height with compact padding and gaps, mobile menu button (`44px` coarse), search input (`16px` font on coarse pointers), a single Light/Dark toggle (targets the opposite of the resolved theme without overwriting a stored `auto` preference on resize), and icon-only GitHub (or external demo) and reset controls (`28px` fine, `36px` coarse). |
+| **Action portal** (`ActionPortal.tsx`) | Primary bar (`height: auto`, `min-height: 48px`, `overflow-x: clip`) holds breadcrumbs (`data-drop-path` outside Trash and Share Pool) and icon-only view actions with cluster dividers hidden. Contextual banners stack underneath: `selection-summary` (`surfaceAlt`, account move pills or summary with pinned `Clear`), `selection-actions` (`surface`, icon-only commands), and `clipboard` (`brandAccentSurface`, cut/copy status with full-label `Paste (N)`). During touch drags (`:root[data-touch-dragging="true"]`) outside Trash, a centered touch drop strip (`data-touch-drop-strip="true"`, `min-height: 56px`, `1px` bottom border) overlays below the primary bar with `Trash` and (outside Share Pool) `All files` targets without shifting `FileTable`. |
+| **Table header and rows** (`FileTableHeader.tsx`, `FileTable.tsx`, `FolderRow.tsx`) | `FileTableHeader` stays visible for select-all and sorting (`44px` 5-track grid at `380-768px`; `84px` wrapped 3-track grid at `<= 379px`). Rows stay `64px` tall (`36px minmax(0, 1fr) auto`) with account, size, and date columns hidden and inline row actions (`FolderRow` omits an `Open folder` chevron; `MemoParentRow` keeps `Open parent folder`). |
+| **Navigation drawer** (`Sidebar.tsx`) | Left `<dialog>` with a pinned brand header (`min-height: 48px`, subtitle hidden) and Close button (`32px` fine, `44px` coarse). One scroll body holds `SidebarPoolSection`, a 2-column `All files` / `Trash` nav row (`44px` coarse, `3px` bottom active bar), sticky `Connected accounts` heading, and account cards above pinned `BulkAccountBar`, `SidebarAccountSearch`, and a compact `Pooled storage` footer. |
+| **Transfer activity bar** (`TransferActivityBar.tsx`) | Single-row horizontal snap strip (`scroll-snap-type: x proximity`) with pill max-width `min(280px, calc(100vw - 24px))`, shrinkable metadata, and `36px` coarse icon actions. |
+| **Drawers and modals** (`DrawerPrimitives.tsx`, `ModalDialog.tsx`) | Fine-pointer narrow windows use top sheets for drawers (`max-height: 92dvh`) and desktop modal bounds. Coarse mobile (`<= 768px` + `pointer: coarse`) expands drawers and flagged modals (`data-mobile-fullscreen="true"`) to `100vw` by `100dvh` with safe-area padding; see Section 6 for exact dialog bounds and Section 7 for coarse touch heights. |
 
 ## 3. Color tokens
 
@@ -97,7 +104,18 @@ Never render gold (`#deb76c` / `#d4a13c`) as text on light surfaces (under 2:1 c
 
 ### Overlays (`src/client/primitives/ModalDialog.tsx`, `DrawerPrimitives.tsx`, `ModalChrome.tsx`)
 
-All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` entrance/exit transitions (`160ms` modal opacity/scale, `250ms` drawer slide) with `overscroll-behavior: contain`. Modals share `ModalDialog` (`radius.card` `8px` shell, `1px` `border`), `ModalHeader` (`48px` height), and `modalChromeStyles`. `BulkMovePoolModal` and `BulkRemoveAccountsModal` reuse `layout.shareModalWidth` (`540px`) and mark search-hidden selections with `accentGold` / `accentGoldText` pills.
+All modals and drawers render as native Top-Layer `<dialog>` elements (`data-tsubasa-dialog="modal" | "drawer-left" | "drawer-sheet"`) instead of custom `z-index` backdrop divs. `global.css` drives `@starting-style` and `allow-discrete` transitions (`160ms` modal opacity, `250ms` drawer and coarse fullscreen modal durations) with `overscroll-behavior: contain`; `scale(0.97)` and slide transforms run under `@media (prefers-reduced-motion: no-preference)`.
+
+| Dialog kind | Components | Desktop (`> 768px`) | Narrow fine (`<= 768px`, `pointer: fine`) | Mobile coarse (`<= 768px`, `pointer: coarse`) |
+| --- | --- | --- | --- | --- |
+| `drawer-left` | Mobile `Sidebar` | Docked `280px` `<aside>` | `300px` (`max-width: 85vw`) left sheet, `1px` right border | `100vw` by `100dvh`, `border: 0` |
+| `drawer-sheet` | `UploadDrawer`, `ExternalChangesDrawer` | `460px` right sheet (`100dvh`, `1px` left border) | `100vw` top sheet (`height: auto`, `max-height: 92dvh`, `1px` bottom border) | `100vw` by `100dvh`, `border: 0`, safe-area padding |
+| Fullscreen `modal` (`data-mobile-fullscreen="true"`) | `ShareModal`, `MoveFilesModal`, `MoveConflictModal`, `BulkMovePoolModal`, `BulkRemoveAccountsModal`, `LanAccessModal` | Centered (`max 100vw - 32px` by `100dvh - 32px`), `8px` radius, `1px` border | Same as desktop | `100vw` by `100dvh`, `border: 0`, `border-radius: 0`, safe-area padding |
+| Compact `modal` | `NewFolderModal`, `RenameModal`, `ConfirmPurgeModal`, `ConfirmDriveActionModal`, `MovePoolModal`, `PairingGateModal`, `TabBlockedModal`, `ConnectionUnavailableModal` | Centered (`max 100vw - 32px` by `100dvh - 32px`), `8px` radius, `1px` border | Same as desktop | Centered (`max 100vw - 24px` by `100dvh - 24px`), `8px` radius, `1px` border |
+
+- **Shared modal chrome.** Modals share `ModalDialog` (`radius.card` `8px`, `1px` border), `ModalHeader` (`min-height: 48px`), scrollable `modalChromeStyles.body` (`flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain`) above pinned footers, and `modalChromeStyles.form` for form-backed modals.
+- **Width and badges.** `ShareModal`, `BulkMovePoolModal`, and `BulkRemoveAccountsModal` share `layout.shareModalWidth` (`540px`) on desktop. Bulk account modals mark search-hidden selections with `accentGold` / `accentGoldText` pills.
+- **Viewport crossings.** `UploadDrawer` and `ExternalChangesDrawer` stay open across `768px` viewport crossings; only the mobile navigation drawer closes when returning to desktop width.
 
 During external drags onto `UploadDrawer`:
 
@@ -123,7 +141,7 @@ The `224x99` tray popup includes a `Mobile browser access` menu item that opens 
 - **Selection mode:** `SidebarAccountCard` renders as a `<button role="checkbox">` with a `16px` checkbox, hides per-card action buttons, sync/filter icons, and authorize controls, and switches to `selectionBg` with a `3px` `accentGold` left border when checked.
 - **Bulk bar:** `BulkAccountBar` sits above `SidebarAccountSearch` with a 2-column action grid whose buttons match the sidebar mini button height on desktop (`18px`) and use a `36px` minimum height on coarse pointers.
 - **Evacuation pills:** Active account evacuations show a `brandAccentSurface` pill (`Evacuating...` or `Moving files <N>%`), and paused evacuations show a `warningSurface` pill (`Evacuation paused`) with the pause reason and an inline `Resume` button outside selection mode.
-- **Email masking:** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) via `RedactedEmail` to prevent layout shift on hover while keeping text selectable. Modals and drawers show full emails.
+- **Email masking:** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) via `RedactedEmail` to prevent layout shift on hover while keeping text selectable. Hover unmasking is gated on `pointerType === 'mouse'` so touch taps never stick unmasked. Modals and drawers show full emails.
 
 ### Interaction boundaries
 
@@ -146,10 +164,29 @@ Native `title` tooltips appear only on desktop pointer hover (never touch or key
 
 ## 7. Touch physics (`@media (pointer: coarse)`)
 
-- Disable default browser tap highlights (`-webkit-tap-highlight-color: transparent`) and overscroll bounce (`overscroll-behavior: none`).
-- Omit unlayered `:hover` resets in `global.css` so `@layer` StyleX button backgrounds stay intact.
-- Apply `100ms` `:active` tap transitions (`background-color`, `transform`, `filter: brightness(85%)` on images, `underline` on links).
-- Enforce `min-height: 44px` on primary/secondary buttons, inputs, and drawer/modal controls (`36px` on compact header, sidebar mini, and table row controls).
+- **Browser defaults.** Disable default tap highlights (`-webkit-tap-highlight-color: transparent`) and overscroll bounce (`overscroll-behavior: none`).
+- **Hover gating.** Gate decorative `:hover` styles behind `@media (hover: hover) and (pointer: fine)` and omit unlayered `:hover` resets in `global.css` so `@layer` StyleX button backgrounds stay intact and never stick after touch taps.
+- **Tap feedback (`100ms` coarse CSS default).** On coarse pointers, `button:active:not([data-releasing])`, `[role="button"]:active:not([data-releasing])`, and non-row `[data-pressed="true"]` apply `filter: brightness(90%)`; `img:active` applies `filter: brightness(85%)`; `a:active` underlines links. Table row press styling (`rowHover` background on the row wrapper) follows actual touch/pen input independently of primary pointer media.
+- **Two-phase tap activation.** Eligible touch/pen buttons (`useTapActivation` in `src/client/hooks/useTapActivation.ts`) and unselected Files-view row taps plus `..` (`useTableTouchGestures` in `src/client/features/table/useTableTouchGestures.ts`) hold `data-pressed="true"` through press-in, release back to rest (`data-releasing="true"` on buttons), and run the action after the transition settles. Selection toggles stay immediate. Mouse clicks, keyboard activation, `immediate: true` controls, `DrawerButton` submits, `prefers-reduced-motion: reduce`, and `.resize-animation-stopper` bypass the delay; file pickers, clipboard writes, downloads, and links keep direct activation (via `immediate: true`, direct handlers, or native anchors).
+
+### `FileTable` touch gestures
+
+| Gesture and state | Behavior |
+| --- | --- |
+| Short tap on folder (Files view, no selection) or `..` (any selection state) | Navigates after press-and-release animation |
+| Short tap on file row (Files view, no selection) | Plays press feedback only; no download or selection |
+| Short tap on any selectable row (selection active, or Trash view) | Toggles row selection immediately |
+| `400ms` hold on selectable row | Arms selection; releasing before drag starts toggles that row (deselects if already selected) |
+| `800ms` hold or `8px` movement after arming (Files view, eligible item) | Starts touch drag with floating chip following pointer; `[data-touch-drop-strip="true"]` appears at `<= 768px` |
+
+### Coarse target sizing
+
+| Size | Controls |
+| --- | --- |
+| `56px` (`layout.mobileTouchTarget`) | Share modal footer buttons (`ShareModal`, `ShareResultView`) and drive rows (`ShareDrivePicker`) |
+| `44px` min-height | Primary and secondary buttons, text inputs, full-width `<select>` fields (`SelectField`, `SidebarPoolSection`, `ExternalChangesDrawer`), sidebar nav items, auth link copy boxes (`SidebarAccountCard`, `LanAccessModal`), Share auto-select/copy/URL controls (`ShareDrivePicker`, `ShareResultView`), modal and drawer close buttons, `ErrorBoundary` buttons |
+| `36px` min-height | Compact header actions, transfer pill icon actions, sidebar mini and bulk buttons, table row controls, inline account `<select>` controls (`FileTable` rows, `UploadDrawerCards`) |
+| `16px` font size | All coarse-pointer text inputs and full-width or drawer `<select>` fields (inline `FileTable` row account `<select>` controls stay `10px` from `typography.fontSizeBadge` with `36px` min-height and hide at `<= 768px`) |
 
 ## 8. StyleX and theme hydration
 

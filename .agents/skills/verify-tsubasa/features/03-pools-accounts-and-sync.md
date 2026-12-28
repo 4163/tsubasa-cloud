@@ -17,7 +17,7 @@
 4. Live ARIA handles verified against the refactored client:
    - Pool switcher section: `section[aria-label="Storage Pool Switcher"]` (`src/client/features/sidebar/SidebarPoolSection.tsx`).
    - Pool controls: `button[aria-label="Create new storage pool"]`, `[aria-label="Select active storage pool"]`, `button[aria-label="Rename storage pool"]`, `button[aria-label="Delete storage pool"]` (`src/client/features/sidebar/SidebarPoolSection.tsx`).
-   - Account import trigger: `Add account` button and its sibling `input[type="file"]` inside `Sidebar`, plus `Select`/`Done` toggle in the `Connected accounts` heading row and sidebar inline `[role="alert"]` with `button[aria-label="Dismiss sidebar error"]` (`src/client/features/sidebar/Sidebar.tsx`).
+   - Sidebar drawer and account controls (`src/client/features/sidebar/Sidebar.tsx`): `Add account` button and its sibling `input[type="file"]`, mobile `button[aria-label="Close navigation drawer"]`, `Select`/`Done` toggle in the `Connected accounts` heading row, and inline `[role="alert"]` with `button[aria-label="Dismiss sidebar error"]`.
    - Account search: `input[aria-label="Find accounts"]` (placeholder `"Find accounts..."`) and `button[aria-label="Clear account search"]` (`src/client/features/sidebar/SidebarAccountSearch.tsx`).
    - Account card controls and badges (`src/client/features/sidebar/SidebarAccountCard.tsx`):
      - **Buttons:** `button[aria-label="Authorize account"]` (demo), `button[aria-label="Copy authorize link"]` (live), `button[aria-label="Fetch Drive changes for <displayName-or-id>"]` (switches to `Fetching Drive changes for <displayName-or-id>`), `button[aria-label="Filter files on <displayName-or-id>"]`, and `button[aria-label="Remove filter for <displayName-or-id>"]`.
