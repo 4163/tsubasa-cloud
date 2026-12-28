@@ -110,8 +110,10 @@ dialog:modal::after {
   border-radius: 9999px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background-color: var(--scrollbar-thumb-hover);
+@media (hover: hover) and (pointer: fine) {
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
 }
 
 /* Keep the file table horizontal scrollbar clear of the overlaid 6px desktop dither divider */
@@ -172,13 +174,12 @@ dialog:modal::after {
   }
 
   /* Tactile active transitions (100ms) */
-  button:active,
-  [role="button"]:active {
-    transition: background-color 0.1s ease, transform 0.1s ease;
-  }
-
-  [role="row"]:active {
-    transition: background-color 0.1s ease;
+  button:active:not([data-releasing]),
+  [role="button"]:active:not([data-releasing]),
+  [data-pressed="true"]:not([data-row="true"]) {
+    filter: brightness(90%);
+    transition-duration: 0.1s;
+    transition-property: background-color, border-color, color, opacity, transform, filter;
   }
 
   img:active {
@@ -190,6 +191,25 @@ dialog:modal::after {
     text-decoration: underline;
     transition: text-decoration 0.1s ease;
   }
+}
+
+[data-touch-drop-strip="true"] {
+  display: none !important;
+}
+
+@media (max-width: 768px) {
+  :root[data-touch-dragging="true"] [data-touch-drop-strip="true"] {
+    display: flex !important;
+  }
+}
+
+[data-drop-active="true"] {
+  outline: 2px solid currentColor !important;
+  outline-offset: -2px !important;
+}
+
+[data-file-table-viewport="true"] [data-row="true"] {
+  -webkit-touch-callout: none;
 }
 
 /* Native Top Layer dialog scroll-lock & @starting-style entrance/exit transitions */
@@ -262,8 +282,35 @@ dialog[open]:where(:not([data-closing]))::backdrop {
 }
 
 @media (max-width: 768px) {
-  [data-tsubasa-dialog="drawer-sheet"] {
+  dialog[data-tsubasa-dialog="drawer-sheet"] {
     inset: 0 0 auto 0;
+  }
+}
+
+@media (max-width: 768px) and (pointer: coarse) {
+  dialog[data-tsubasa-dialog="drawer-left"],
+  dialog[data-tsubasa-dialog="drawer-sheet"],
+  dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"] {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    padding: 0;
+    width: 100vw;
+    min-width: 100vw;
+    max-width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    min-height: 100dvh;
+    max-height: 100dvh;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 0;
+    overflow: hidden;
+    opacity: 1;
+    transition-property: display, overlay;
+    transition-duration: 250ms;
+    transition-timing-function: ease-out;
+    transition-behavior: allow-discrete;
   }
 }
 
@@ -324,17 +371,50 @@ dialog[open]:where(:not([data-closing]))::backdrop {
   }
 
   @media (max-width: 768px) {
-    [data-tsubasa-dialog="drawer-sheet"]:is(:not([open]), [data-closing]) {
+    dialog[data-tsubasa-dialog="drawer-sheet"]:is(:not([open]), [data-closing]) {
       transform: translateY(-100%);
     }
 
-    [data-tsubasa-dialog="drawer-sheet"][open]:where(:not([data-closing])) {
+    dialog[data-tsubasa-dialog="drawer-sheet"][open]:where(:not([data-closing])) {
       transform: translateY(0);
     }
 
     @starting-style {
-      [data-tsubasa-dialog="drawer-sheet"][open]:where(:not([data-closing])) {
+      dialog[data-tsubasa-dialog="drawer-sheet"][open]:where(:not([data-closing])) {
         transform: translateY(-100%);
+      }
+    }
+  }
+
+  @media (max-width: 768px) and (pointer: coarse) {
+    dialog[data-tsubasa-dialog="drawer-left"] {
+      --mobile-dialog-start: translateX(-100%);
+      --mobile-dialog-end: translateX(0);
+    }
+
+    dialog[data-tsubasa-dialog="drawer-sheet"] {
+      --mobile-dialog-start: translateY(-100%);
+      --mobile-dialog-end: translateY(0);
+    }
+
+    dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"] {
+      --mobile-dialog-start: translateY(100%);
+      --mobile-dialog-end: translateY(0);
+    }
+
+    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"]) {
+      transition-property: transform, display, overlay;
+      transform: var(--mobile-dialog-start);
+    }
+
+    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"])[open]:where(:not([data-closing])) {
+      transform: var(--mobile-dialog-end);
+    }
+
+    @starting-style {
+      dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"])[open]:where(:not([data-closing])) {
+        transform: var(--mobile-dialog-start);
+        opacity: 1;
       }
     }
   }
