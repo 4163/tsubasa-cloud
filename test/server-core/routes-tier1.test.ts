@@ -870,6 +870,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal((await app.request(claim, post(desktop, proofHeader))).status, 200);
       const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
       const desktopUpload = registerActiveDirectUpload('desktop');
+      desktopUpload.signal.addEventListener('abort', () => desktopUpload.unregister(), { once: true });
       try {
         assert.equal((await app.request('/api/lan/revoke', post())).status, 200);
         assert.equal(desktopUpload.signal.aborted, false);
@@ -903,6 +904,9 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const firstUpload = registerActiveDirectUpload('phone-c');
       const secondUpload = registerActiveDirectUpload('phone-b');
       const cliUpload = registerActiveDirectUpload(null);
+      for (const upload of [firstUpload, secondUpload, cliUpload]) {
+        upload.signal.addEventListener('abort', () => upload.unregister(), { once: true });
+      }
       try {
         const logout = await remote('/api/lan/logout', post({}, first));
         assert.equal(logout.status, 200);
@@ -929,6 +933,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const { app } = pairedApp();
       const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
       const upload = registerActiveDirectUpload('expiry');
+      upload.signal.addEventListener('abort', () => upload.unregister(), { once: true });
       const payload = post({ instanceId: 'expiry' });
       t.mock.timers.enable({ apis: ['setTimeout'] });
       try {
@@ -985,9 +990,65 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const preflight = await app.request('/api/files/upload', { method: 'OPTIONS', headers: { Origin: origin } });
       assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
       assert.match(preflight.headers.get('access-control-allow-headers') ?? '', /x-tsubasa-instance-id/i);
-      const env = { incoming: { socket: { remoteAddress: '::ffff:127.0.0.1', localPort: 28300 } } };
-      assert.equal((await app.request('http://localhost:28300/api/health', {}, env)).status, 200);
-      assert.equal((await app.request('http://untrusted.example:28300/api/health', {}, env)).status, 403);
+      const devAllowed = await app.request('/api/health', { headers: { Origin: origin } });
+      assert.equal(devAllowed.status, 200);
+      const socketEnv = { incoming: { socket: { remoteAddress: '::ffff:127.0.0.1', localPort: 28300 } } };
+      assert.equal((await app.request('http://localhost:28300/api/health', {}, socketEnv)).status, 200);
+      assert.equal((await app.request('http://untrusted.example:28300/api/health', {}, socketEnv)).status, 403);
+
+      const staticDir = path.join(env.homeDir, 'origin-static');
+      fs.mkdirSync(staticDir, { recursive: true });
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const staticApp = env.createApp({ enableHttpLogger: false, staticDir });
+      for (const devOrigin of ['http://localhost:28301', 'http://127.0.0.1:28301']) {
+        const blocked = await staticApp.request('/api/health', { headers: { Origin: devOrigin } });
+        assert.equal(blocked.status, 403);
+        assert.equal((await blocked.json() as { code: string }).code, 'ORIGIN_DENIED');
+        const blockedPreflight = await staticApp.request('/api/files/upload', {
+          method: 'OPTIONS',
+          headers: { Origin: devOrigin },
+        });
+        assert.equal(blockedPreflight.status, 403);
+      }
+      const sameOrigin = await staticApp.request('http://localhost:28300/api/health', {
+        headers: { Origin: 'http://localhost:28300' },
+      });
+      assert.equal(sameOrigin.status, 200);
+    });
+
+    it('rejects loopback browser upload requests without an active instance lease while allowing CLI fetch', async () => {
+      const { app } = pairedApp();
+      const browserHeadersList: Record<string, string>[] = [
+        { Origin: 'http://localhost' },
+        { 'Sec-Fetch-Site': 'same-origin' },
+        { 'Sec-Fetch-Dest': 'empty' },
+      ];
+      for (const headers of browserHeadersList) {
+        for (const route of ['/api/files/upload', '/api/transfers/upload', '/api/transfers/job-1/probe', '/api/transfers/job-1/chunk']) {
+          const res = await app.request(route, post({}, headers));
+          assert.equal(res.status, 409, `Expected 409 for ${route} with ${JSON.stringify(headers)}`);
+          assert.equal((await res.json() as { code: string }).code, 'INSTANCE_NOT_ACTIVE');
+        }
+      }
+
+      assert.equal((await app.request('/api/instance/claim', post({ instanceId: 'browser-owner' }))).status, 200);
+      const activeBrowserUpload = await app.request('/api/transfers/upload', post({}, {
+        Origin: 'http://localhost',
+        'x-tsubasa-instance-id': 'browser-owner',
+      }));
+      assert.equal(activeBrowserUpload.status, 400);
+
+      const server = await env.startServer();
+      try {
+        const cliRes = await fetch(`${server.url}/api/transfers/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(cliRes.status, 400);
+      } finally {
+        await server.close();
+      }
     });
 
     it('limits raw OAuth JSON bytes and verifies a single-use PKCE exchange with concurrent links', async () => {

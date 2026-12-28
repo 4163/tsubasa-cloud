@@ -40,6 +40,7 @@ import {
   MAX_CHUNK_RETRIES,
   MAX_SMALL_UPLOAD_RETRIES,
   mergeDroppedUpload,
+  nextUploadConfirmationAttempt,
   normalizeStagedFiles,
   shouldComputeFinalChunkMd5,
   subtractPendingAccountBytes,
@@ -526,6 +527,49 @@ describe('uploadQueueModel pure logic', () => {
     assert.equal(partial?.failedCount, 1);
     assert.equal(partial?.canRetryFailed, true);
     assert.equal(partial?.canRetryCancelled, false);
+
+    const pendingFolders = {
+      ...base,
+      items: [],
+      emptyFoldersTotalCount: 3,
+      emptyFoldersPendingCount: 2,
+    };
+    const foldersPaused = deriveUploadActivitySummary(pendingFolders);
+    assert.equal(foldersPaused?.status, 'paused');
+    assert.equal(foldersPaused?.pausedCount, 2);
+    assert.equal(foldersPaused?.completedCount, 1);
+    assert.equal(foldersPaused?.activeCount, 0);
+    const foldersResumed = deriveUploadActivitySummary({ ...pendingFolders, isCreatingEmptyFolders: true });
+    assert.equal(foldersResumed?.status, 'uploading');
+    assert.equal(foldersResumed?.activeCount, 2);
+    assert.equal(foldersResumed?.pausedCount, 0);
+
+    const mixedQueue = {
+      ...pendingFolders,
+      items,
+      fileProgress: {
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 1500, total: 3000, status: 'paused' },
+      },
+    } as const;
+    const mixedPaused = deriveUploadActivitySummary(mixedQueue);
+    assert.equal(mixedPaused?.status, 'paused');
+    assert.equal(mixedPaused?.pausedCount, 3);
+    const mixedResumed = deriveUploadActivitySummary({ ...mixedQueue, isCreatingEmptyFolders: true });
+    assert.equal(mixedResumed?.status, 'uploading');
+    assert.equal(mixedResumed?.pausedCount, 1);
+    const filesResumed = deriveUploadActivitySummary({ ...pendingFolders, items });
+    assert.equal(filesResumed?.status, 'uploading');
+    assert.equal(filesResumed?.pausedCount, 2);
+    const filesFinished = deriveUploadActivitySummary({
+      ...mixedQueue,
+      fileProgress: {
+        ...mixedQueue.fileProgress,
+        'tx::2': { loaded: 3000, total: 3000, status: 'complete' },
+      },
+    });
+    assert.equal(filesFinished?.status, 'paused');
+    assert.equal(filesFinished?.pausedCount, 2);
 
     const emptyFolderClean = deriveUploadActivitySummary({
       ...base,
@@ -1084,6 +1128,19 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     assert.equal(summary.replacedBytes, 4);
     assert.equal(summary.actionableCount, 1);
     assert.equal(merged.firstAcceptedPath, '/Other/b.txt');
+  });
+
+  it('limits confirmation probes when full chunk acknowledgements alternate with rewinds', () => {
+    const totalBytes = 524_288;
+    const rewindOffset = 262_144;
+    let attempts = 0;
+    for (let expected = 1; expected <= 3; expected++) {
+      attempts = nextUploadConfirmationAttempt(totalBytes, totalBytes, attempts);
+      assert.equal(attempts, expected);
+      attempts = nextUploadConfirmationAttempt(rewindOffset, totalBytes, attempts);
+      assert.equal(attempts, expected);
+    }
+    assert.throws(() => nextUploadConfirmationAttempt(totalBytes, totalBytes, attempts), /did not confirm/);
   });
 
   it('classifies retryable/ambiguous upload errors vs fatal errors, bounds backoff, and gates lazy final MD5', () => {
