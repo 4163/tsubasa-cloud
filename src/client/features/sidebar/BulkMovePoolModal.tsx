@@ -129,7 +129,6 @@ export function BulkAccountModal({
       isBusy={locked}
       ariaLabelledBy={titleId}
       initialFocusRef={initialFocusRef}
-      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader

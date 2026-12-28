@@ -184,13 +184,7 @@ const styles = stylex.create({
     color: colors.success,
   },
   resultListContainer: {
-    maxHeight: {
-      default: layout.shareResultListMaxHeight,
-      '@media (max-width: 768px)': {
-        default: layout.shareResultListMaxHeight,
-        '@media (pointer: coarse)': '52dvh',
-      },
-    },
+    maxHeight: layout.shareResultListMaxHeight,
     overflowY: 'auto',
     scrollPaddingTop: spacing.space2,
     scrollPaddingBottom: spacing.space2,

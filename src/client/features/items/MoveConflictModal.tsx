@@ -121,13 +121,7 @@ const styles = stylex.create({
     overflowWrap: 'anywhere',
   },
   conflictList: {
-    maxHeight: {
-      default: '160px',
-      '@media (max-width: 768px)': {
-        default: '160px',
-        '@media (pointer: coarse)': '45dvh',
-      },
-    },
+    maxHeight: '160px',
     overflowY: 'auto',
     backgroundColor: colors.surfaceAlt,
     borderWidth: '1px',
@@ -341,7 +335,6 @@ export function MoveConflictModal({
       isBusy={isSubmitting}
       ariaLabelledBy={titleId}
       initialFocusRef={keepBothBtnRef}
-      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader

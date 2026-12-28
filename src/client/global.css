@@ -289,8 +289,7 @@ dialog[open]:where(:not([data-closing]))::backdrop {
 
 @media (max-width: 768px) and (pointer: coarse) {
   dialog[data-tsubasa-dialog="drawer-left"],
-  dialog[data-tsubasa-dialog="drawer-sheet"],
-  dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"] {
+  dialog[data-tsubasa-dialog="drawer-sheet"] {
     position: fixed;
     inset: 0;
     margin: 0;
@@ -397,22 +396,17 @@ dialog[open]:where(:not([data-closing]))::backdrop {
       --mobile-dialog-end: translateY(0);
     }
 
-    dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"] {
-      --mobile-dialog-start: translateY(100%);
-      --mobile-dialog-end: translateY(0);
-    }
-
-    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"]) {
+    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"]) {
       transition-property: transform, display, overlay;
       transform: var(--mobile-dialog-start);
     }
 
-    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"])[open]:where(:not([data-closing])) {
+    dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"])[open]:where(:not([data-closing])) {
       transform: var(--mobile-dialog-end);
     }
 
     @starting-style {
-      dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"], [data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"])[open]:where(:not([data-closing])) {
+      dialog:is([data-tsubasa-dialog="drawer-left"], [data-tsubasa-dialog="drawer-sheet"])[open]:where(:not([data-closing])) {
         transform: var(--mobile-dialog-start);
         opacity: 1;
       }

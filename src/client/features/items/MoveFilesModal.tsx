@@ -245,20 +245,8 @@ const styles = stylex.create({
     fontVariantNumeric: 'tabular-nums',
   },
   fileListContainer: {
-    height: {
-      default: '140px',
-      '@media (max-width: 768px)': {
-        default: '140px',
-        '@media (pointer: coarse)': 'min(42dvh, 360px)',
-      },
-    },
-    maxHeight: {
-      default: '140px',
-      '@media (max-width: 768px)': {
-        default: '140px',
-        '@media (pointer: coarse)': 'none',
-      },
-    },
+    height: '140px',
+    maxHeight: '140px',
     overflowY: 'auto',
     backgroundColor: colors.surfaceAlt,
     borderWidth: '1px',
@@ -277,20 +265,8 @@ const styles = stylex.create({
     },
   },
   fileListContainerProgress: {
-    height: {
-      default: '182px',
-      '@media (max-width: 768px)': {
-        default: '182px',
-        '@media (pointer: coarse)': 'min(46dvh, 420px)',
-      },
-    },
-    maxHeight: {
-      default: '182px',
-      '@media (max-width: 768px)': {
-        default: '182px',
-        '@media (pointer: coarse)': 'none',
-      },
-    },
+    height: '182px',
+    maxHeight: '182px',
   },
   virtualTrack: {
     width: '100%',
@@ -783,7 +759,6 @@ export function MoveFilesModal({
       isBusy={isJobView ? false : isLoading}
       ariaLabelledBy={titleId}
       initialFocusRef={isJobView ? undefined : selectRef}
-      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader

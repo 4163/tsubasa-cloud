@@ -455,7 +455,6 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       isBusy={isDismissible ? isMutating : true}
       preventUnloadWhileBusy={isDismissible}
       ariaLabelledBy={titleId}
-      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader

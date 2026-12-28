@@ -7,27 +7,9 @@ import { IconClose } from './Icons.js';
 export const modalChromeStyles = stylex.create({
   header: {
     minHeight: layout.drawerHeaderHeight,
-    paddingTop: {
-      default: '0px',
-      '@media (max-width: 768px)': {
-        default: '0px',
-        '@media (pointer: coarse)': 'env(safe-area-inset-top, 0px)',
-      },
-    },
-    paddingLeft: {
-      default: spacing.space5,
-      '@media (max-width: 768px)': {
-        default: spacing.space5,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space5,
-      '@media (max-width: 768px)': {
-        default: spacing.space5,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
+    paddingTop: '0px',
+    paddingLeft: spacing.space5,
+    paddingRight: spacing.space5,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -100,13 +82,7 @@ export const modalChromeStyles = stylex.create({
     overflow: 'hidden',
   },
   body: {
-    padding: {
-      default: spacing.space5,
-      '@media (max-width: 768px)': {
-        default: spacing.space5,
-        '@media (pointer: coarse)': '12px max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
+    padding: spacing.space5,
     display: 'flex',
     flexDirection: 'column',
     gap: spacing.space3,
@@ -120,28 +96,10 @@ export const modalChromeStyles = stylex.create({
     gap: spacing.space4,
   },
   footer: {
-    paddingLeft: {
-      default: spacing.space5,
-      '@media (max-width: 768px)': {
-        default: spacing.space5,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space5,
-      '@media (max-width: 768px)': {
-        default: spacing.space5,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
+    paddingLeft: spacing.space5,
+    paddingRight: spacing.space5,
     paddingTop: spacing.space3,
-    paddingBottom: {
-      default: spacing.space3,
-      '@media (max-width: 768px)': {
-        default: spacing.space3,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-bottom, 0px))',
-      },
-    },
+    paddingBottom: spacing.space3,
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.borderSubtle,

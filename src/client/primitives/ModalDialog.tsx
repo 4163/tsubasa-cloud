@@ -13,7 +13,6 @@ export interface ModalDialogProps {
   ariaLabel?: string;
   initialFocusRef?: React.RefObject<HTMLElement | null>;
   onAfterOpen?: () => void;
-  mobileFullscreen?: boolean;
   surfaceStyle?: stylex.StyleXStyles;
   children: React.ReactNode;
 }
@@ -50,15 +49,6 @@ const styles = stylex.create({
   surface: {
     width: '100%',
     maxWidth: '100%',
-    backgroundColor: colors.surface,
-    borderStyle: 'solid',
-    borderColor: colors.border,
-    display: 'flex',
-    flexDirection: 'column',
-    overflow: 'hidden',
-    boxSizing: 'border-box',
-  },
-  surfaceCompact: {
     maxHeight: {
       default: 'calc(100dvh - 32px)',
       '@media (max-width: 768px)': {
@@ -66,43 +56,15 @@ const styles = stylex.create({
         '@media (pointer: coarse)': 'calc(100dvh - 24px)',
       },
     },
+    backgroundColor: colors.surface,
     borderRadius: radius.card,
     borderWidth: '1px',
-  },
-  surfaceMobileFullscreen: {
-    height: {
-      default: null,
-      '@media (max-width: 768px)': {
-        default: null,
-        '@media (pointer: coarse)': '100%',
-      },
-    },
-    maxHeight: {
-      default: 'calc(100dvh - 32px)',
-      '@media (max-width: 768px)': {
-        default: 'calc(100dvh - 32px)',
-        '@media (pointer: coarse)': '100dvh',
-      },
-    },
-    borderRadius: {
-      default: radius.card,
-      '@media (max-width: 768px)': {
-        default: radius.card,
-        '@media (pointer: coarse)': '0px',
-      },
-    },
-    borderWidth: {
-      default: '1px',
-      '@media (max-width: 768px)': {
-        default: '1px',
-        '@media (pointer: coarse)': '0px',
-      },
-    },
-    '@media (max-width: 768px)': {
-      '@media (pointer: coarse)': {
-        width: '100%',
-      },
-    },
+    borderStyle: 'solid',
+    borderColor: colors.border,
+    display: 'flex',
+    flexDirection: 'column',
+    overflow: 'hidden',
+    boxSizing: 'border-box',
   },
 });
 
@@ -115,7 +77,6 @@ export function ModalDialog({
   ariaLabel,
   initialFocusRef,
   onAfterOpen,
-  mobileFullscreen = false,
   surfaceStyle,
   children,
 }: ModalDialogProps) {
@@ -143,7 +104,6 @@ export function ModalDialog({
     <dialog
       ref={dialogRef}
       data-tsubasa-dialog="modal"
-      data-mobile-fullscreen={mobileFullscreen ? 'true' : undefined}
       aria-labelledby={ariaLabelledBy}
       aria-label={ariaLabel}
       onCancel={handleCancel}
@@ -155,7 +115,6 @@ export function ModalDialog({
       <div
         {...stylex.props(
           styles.surface,
-          mobileFullscreen ? styles.surfaceMobileFullscreen : styles.surfaceCompact,
           surfaceStyle
         )}
       >

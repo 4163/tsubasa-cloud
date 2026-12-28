@@ -129,10 +129,6 @@ const styles = stylex.create({
     height: {
       default: layout.shareDriveListMaxHeight,
       '@media (pointer: coarse)': layout.shareDriveListMaxHeightCoarse,
-      '@media (max-width: 768px)': {
-        default: layout.shareDriveListMaxHeight,
-        '@media (pointer: coarse)': 'min(48dvh, 420px)',
-      },
     },
     display: 'flex',
     flexDirection: 'column',

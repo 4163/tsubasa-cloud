@@ -253,7 +253,6 @@ export function ShareModal({
       onClose={onClose}
       isBusy={isSubmitting}
       ariaLabelledBy={titleId}
-      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader
