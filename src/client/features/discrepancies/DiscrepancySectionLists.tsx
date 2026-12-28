@@ -43,8 +43,20 @@ const styles = stylex.create({
   sectionSubBar: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -57,8 +69,20 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -68,8 +92,10 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   cardOverCeiling: {
@@ -178,9 +204,13 @@ const styles = stylex.create({
   },
   conflictCompareRow: {
     display: 'grid',
-    gridTemplateColumns: '64px minmax(0, 1fr) auto',
+    gridTemplateColumns: {
+      default: '64px minmax(0, 1fr) auto',
+      '@media (max-width: 768px)': 'minmax(0, 1fr) auto',
+    },
     alignItems: 'center',
     gap: spacing.space2,
+    rowGap: spacing.space1,
     fontVariantNumeric: 'tabular-nums',
   },
   conflictOriginTag: {
@@ -189,6 +219,9 @@ const styles = stylex.create({
     textTransform: 'uppercase',
     color: colors.secondaryText,
     letterSpacing: '0.02em',
+    '@media (max-width: 768px)': {
+      gridColumn: '1 / -1',
+    },
   },
   conflictAccountEmail: {
     fontFamily: typography.fontFamilyMono,
@@ -281,8 +314,20 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',

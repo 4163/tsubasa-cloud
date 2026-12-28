@@ -31,8 +31,20 @@ const styles = stylex.create({
   accountSelectorBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -42,6 +54,9 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: spacing.space3,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   selectWrapper: {
     position: 'relative',
@@ -78,8 +93,10 @@ const styles = stylex.create({
     transitionProperty: 'background-color, border-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+      },
     },
     ':focus-visible': {
       borderColor: colors.focusRing,
@@ -91,6 +108,10 @@ const styles = stylex.create({
     ':disabled': {
       opacity: 0.6,
       cursor: 'not-allowed',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+      fontSize: '16px',
     },
   },
   selectChevron: {
@@ -105,7 +126,10 @@ const styles = stylex.create({
     justifyContent: 'center',
   },
   rescanBtn: {
-    height: layout.tableRowHeightCompact,
+    height: {
+      default: layout.tableRowHeightCompact,
+      '@media (pointer: coarse)': 'auto',
+    },
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
     borderRadius: radius.compact,

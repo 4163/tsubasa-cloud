@@ -2,8 +2,9 @@ import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import { IconMenu, IconSearch, IconClose, IconMonitor, IconSun, IconMoon, IconGitHub, IconExternalLink, IconRefreshCw } from '../primitives/Icons.js';
-import type { ThemeChoice } from '../utils/theme.js';
+import type { EffectiveTheme, ThemeChoice } from '../utils/theme.js';
 import { useMediaQuery } from '../hooks/useBeforeUnload.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { DEMO_EXTERNAL_LABEL, GITHUB_REPO_URL, getDemoExternalUrl, isEmbeddedDemo } from '../utils/demoLink.js';
 
 interface HeaderProps {
@@ -12,6 +13,7 @@ interface HeaderProps {
   onSearchCommit?: () => void;
   onSearchClear?: () => void;
   theme: ThemeChoice;
+  effectiveTheme?: EffectiveTheme;
   onThemeChange: (theme: ThemeChoice) => void;
   onToggleMobileMenu?: () => void;
   isMobileMenuOpen?: boolean;
@@ -36,6 +38,11 @@ const styles = stylex.create({
     gap: spacing.space4,
     zIndex: 10,
     contain: 'layout style paint',
+    '@media (max-width: 768px)': {
+      paddingLeft: spacing.space4,
+      paddingRight: spacing.space4,
+      gap: spacing.space2,
+    },
   },
   leftGroup: {
     display: 'flex',
@@ -44,6 +51,9 @@ const styles = stylex.create({
     flex: 1,
     minWidth: 0,
     maxWidth: layout.searchMaxWidth,
+    '@media (max-width: 768px)': {
+      gap: spacing.space2,
+    },
   },
   mobileMenuBtn: {
     display: 'none',
@@ -56,8 +66,15 @@ const styles = stylex.create({
     color: colors.primaryText,
     borderRadius: radius.compact,
     outline: 'none',
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    transition: motion.transitionFast,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
+    },
+    ':active': {
+      backgroundColor: colors.selectionBg,
+      transition: motion.transitionTap,
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -69,8 +86,8 @@ const styles = stylex.create({
       display: 'inline-flex',
     },
     '@media (pointer: coarse)': {
-      minWidth: '40px',
-      minHeight: '40px',
+      minWidth: '44px',
+      minHeight: '44px',
     },
   },
   searchContainer: {
@@ -94,6 +111,10 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
+    },
+    '@media (max-width: 768px)': {
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space2,
     },
   },
   searchIcon: {
@@ -119,6 +140,9 @@ const styles = stylex.create({
     '::placeholder': {
       color: colors.dimText,
     },
+    '@media (pointer: coarse)': {
+      fontSize: '16px',
+    },
   },
   clearBtn: {
     display: 'inline-flex',
@@ -133,8 +157,10 @@ const styles = stylex.create({
     fontSize: '12px',
     lineHeight: '1',
     outline: 'none',
-    ':hover': {
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -152,6 +178,9 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space4,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      gap: spacing.space2,
+    },
   },
   themeSelector: {
     display: 'inline-flex',
@@ -167,6 +196,9 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     '@media (pointer: coarse)': {
       height: 'auto',
+    },
+    '@media (max-width: 768px)': {
+      display: 'none',
     },
   },
   themeBtn: {
@@ -187,9 +219,11 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      color: colors.primaryText,
-      backgroundColor: colors.surface,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+        backgroundColor: colors.surface,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -209,9 +243,53 @@ const styles = stylex.create({
     backgroundColor: colors.surfaceElevated,
     color: colors.primaryText,
     cursor: 'pointer',
-    ':hover': {
-      backgroundColor: colors.surfaceElevated,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surfaceElevated,
+        color: colors.primaryText,
+      },
+    },
+  },
+  narrowThemeBtn: {
+    display: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '28px',
+    height: '28px',
+    padding: '0px',
+    borderRadius: radius.button,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.secondaryText,
+    cursor: 'pointer',
+    boxSizing: 'border-box',
+    outline: 'none',
+    transition: motion.transitionFast,
+    '@media (max-width: 768px)': {
+      display: 'inline-flex',
+    },
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        color: colors.primaryText,
+        borderColor: colors.border,
+      },
+    },
+    ':active': {
+      backgroundColor: colors.selectionBg,
+      transition: motion.transitionTap,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '2px',
+    },
+    '@media (pointer: coarse)': {
+      minWidth: '36px',
+      minHeight: '36px',
     },
   },
   iconSvg: {
@@ -221,6 +299,7 @@ const styles = stylex.create({
   githubLink: {
     display: 'inline-flex',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: '6px',
     height: '28px',
     paddingLeft: spacing.space3,
@@ -239,10 +318,12 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.surface,
-      color: colors.primaryText,
-      borderColor: colors.border,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        color: colors.primaryText,
+        borderColor: colors.border,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -254,18 +335,25 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '2px',
     },
+    '@media (max-width: 768px)': {
+      width: '28px',
+      paddingLeft: '0px',
+      paddingRight: '0px',
+    },
     '@media (pointer: coarse)': {
+      minWidth: '36px',
       minHeight: '36px',
     },
   },
   githubText: {
-    '@media (max-width: 600px)': {
+    '@media (max-width: 768px)': {
       display: 'none',
     },
   },
   resetDemoBtn: {
     display: 'inline-flex',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: '6px',
     height: '28px',
     paddingLeft: spacing.space3,
@@ -284,10 +372,12 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.surface,
-      color: colors.primaryText,
-      borderColor: colors.border,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        color: colors.primaryText,
+        borderColor: colors.border,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -303,7 +393,13 @@ const styles = stylex.create({
       opacity: 0.6,
       cursor: 'not-allowed',
     },
+    '@media (max-width: 768px)': {
+      width: '28px',
+      paddingLeft: '0px',
+      paddingRight: '0px',
+    },
     '@media (pointer: coarse)': {
+      minWidth: '36px',
       minHeight: '36px',
     },
   },
@@ -315,6 +411,7 @@ export function Header({
   onSearchCommit,
   onSearchClear,
   theme,
+  effectiveTheme,
   onThemeChange,
   onToggleMobileMenu,
   isMobileMenuOpen = false,
@@ -322,8 +419,12 @@ export function Header({
   onResetDemo,
   isResettingDemo = false,
 }: HeaderProps) {
-  const isGitHubIconOnly = useMediaQuery('(max-width: 600px)');
+  const isGitHubIconOnly = useMediaQuery('(max-width: 768px)');
   const showExternalDemoLink = isEmbeddedDemo();
+  const bindTap = useTapActivation();
+  const resolvedTheme: EffectiveTheme = effectiveTheme ?? (theme === 'auto' ? 'dark' : theme);
+  const nextTheme: EffectiveTheme = resolvedTheme === 'dark' ? 'light' : 'dark';
+  const narrowThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
 
   return (
     <header {...stylex.props(styles.header)}>
@@ -332,7 +433,7 @@ export function Header({
           <button
             type="button"
             {...stylex.props(styles.mobileMenuBtn)}
-            onClick={onToggleMobileMenu}
+            {...bindTap(onToggleMobileMenu)}
             aria-label="Toggle navigation drawer"
             aria-expanded={isMobileMenuOpen}
             aria-controls={mobileMenuControlsId}
@@ -384,7 +485,7 @@ export function Header({
           <button
             type="button"
             {...stylex.props(styles.themeBtn, theme === 'auto' && styles.themeBtnActive)}
-            onClick={() => onThemeChange('auto')}
+            {...bindTap(() => onThemeChange('auto'))}
             aria-label="Auto mode"
             aria-pressed={theme === 'auto'}
           >
@@ -395,7 +496,7 @@ export function Header({
           <button
             type="button"
             {...stylex.props(styles.themeBtn, theme === 'light' && styles.themeBtnActive)}
-            onClick={() => onThemeChange('light')}
+            {...bindTap(() => onThemeChange('light'))}
             aria-label="Light mode"
             aria-pressed={theme === 'light'}
           >
@@ -406,7 +507,7 @@ export function Header({
           <button
             type="button"
             {...stylex.props(styles.themeBtn, theme === 'dark' && styles.themeBtnActive)}
-            onClick={() => onThemeChange('dark')}
+            {...bindTap(() => onThemeChange('dark'))}
             aria-label="Dark mode"
             aria-pressed={theme === 'dark'}
           >
@@ -414,6 +515,20 @@ export function Header({
             Dark
           </button>
         </div>
+
+        <button
+          type="button"
+          {...stylex.props(styles.narrowThemeBtn)}
+          {...bindTap(() => onThemeChange(nextTheme))}
+          aria-label={narrowThemeLabel}
+          title={narrowThemeLabel}
+        >
+          {resolvedTheme === 'dark' ? (
+            <IconSun {...stylex.props(styles.iconSvg)} />
+          ) : (
+            <IconMoon {...stylex.props(styles.iconSvg)} />
+          )}
+        </button>
 
         {showExternalDemoLink ? (
           <a
@@ -445,7 +560,7 @@ export function Header({
           <button
             type="button"
             {...stylex.props(styles.resetDemoBtn)}
-            onClick={onResetDemo}
+            {...bindTap(onResetDemo)}
             disabled={isResettingDemo}
             aria-label={isResettingDemo ? 'Resetting demo' : 'Reset demo'}
             title={isGitHubIconOnly ? (isResettingDemo ? 'Resetting...' : 'Reset demo') : undefined}

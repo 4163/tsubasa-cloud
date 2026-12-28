@@ -7,6 +7,7 @@ import { IconCheck, IconCopy, IconLink } from '../primitives/Icons.js';
 import { ModalDialog } from '../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
 import { useCopiedFeedback } from '../hooks/useCopiedFeedback.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { copyTextToClipboard } from '../utils/format.js';
 import { readResponseError } from '../utils/workspaceHelpers.js';
 
@@ -32,6 +33,9 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.space3,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   statusTextCol: {
     display: 'flex',
@@ -90,9 +94,11 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.border,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.border,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -178,9 +184,11 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -199,12 +207,18 @@ const styles = stylex.create({
   footerSplit: {
     justifyContent: 'space-between',
     gap: spacing.space3,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   footerActions: {
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space2,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   footerNote: {
     fontSize: typography.fontSizeMeta,
@@ -234,6 +248,7 @@ function formatExpiry(timestampMs: number): string {
 
 export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
   const titleId = useId();
+  const tap = useTapActivation(isOpen ? 'open' : null);
   const [status, setStatus] = useState<LanStatus | null>(null);
   const [pairing, setPairing] = useState<LanPairingCode | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -440,6 +455,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       isBusy={isDismissible ? isMutating : true}
       preventUnloadWhileBusy={isDismissible}
       ariaLabelledBy={titleId}
+      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader
@@ -478,7 +494,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={() => void loadStatus(false)}
+                  {...tap(() => void loadStatus(false))}
                   {...stylex.props(modalChromeStyles.primaryBtn, styles.toggleBtn)}
                 >
                   Retry
@@ -487,7 +503,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                 <button
                   type="button"
                   disabled={isLoading || isMutating || !status || !canControl || (!status.enabled && !status.lanAvailable)}
-                  onClick={() => void handleToggleEnabled()}
+                  {...tap(() => void handleToggleEnabled())}
                   {...stylex.props(
                     status?.enabled ? modalChromeStyles.cancelBtn : modalChromeStyles.primaryBtn,
                     styles.toggleBtn
@@ -506,7 +522,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                     <button
                       type="button"
                       disabled={isMutating || !canControl}
-                      onClick={() => void handleCreatePairingCode()}
+                      {...tap(() => void handleCreatePairingCode())}
                       {...stylex.props(modalChromeStyles.primaryBtn)}
                     >
                       {pairing ? 'New code' : 'Generate code'}
@@ -637,7 +653,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={() => void handleRevokeSessions()}
+                  {...tap(() => void handleRevokeSessions())}
                   {...stylex.props(styles.dangerOutlineBtn)}
                 >
                   Revoke devices
@@ -647,7 +663,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                 <button
                   type="button"
                   disabled={isMutating}
-                  onClick={onClose}
+                  {...tap(onClose!)}
                   {...stylex.props(modalChromeStyles.cancelBtn)}
                 >
                   Close

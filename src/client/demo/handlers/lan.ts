@@ -38,7 +38,7 @@ export function handleIssueDemoPairingCode(): LanPairingCode {
   if (!demoLanEnabled) {
     throw new DemoHttpError(403, 'LAN access disabled', 'LAN_ACCESS_DISABLED');
   }
-  const code = 'DEMO-1234';
+  const code = '12345678';
   return {
     code,
     expiresAt: Date.now() + PAIRING_CODE_TTL_MS,
@@ -47,7 +47,7 @@ export function handleIssueDemoPairingCode(): LanPairingCode {
 }
 
 export function handlePairDemo(code: string): LanPairResult {
-  if (!code.trim()) {
+  if (!/^\d{8}$/.test(code.trim())) {
     throw new DemoHttpError(401, 'Invalid or expired pairing code', 'INVALID_PAIRING_CODE');
   }
   demoSessionCount += 1;

@@ -7,6 +7,7 @@ import { sortPools } from '../../utils/format.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { SelectField } from '../../primitives/SelectField.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 
 export interface MovePoolModalProps {
   isOpen: boolean;
@@ -42,6 +43,7 @@ const styles = stylex.create({
     fontSize: typography.fontSizeMeta,
     fontFamily: typography.fontFamilyMono,
     color: colors.secondaryText,
+    overflowWrap: 'anywhere',
   },
 });
 
@@ -65,6 +67,7 @@ export function MovePoolModal({
   const [isLoading, setIsLoading] = useState(false);
   const submittingRef = useRef(false);
   const selectRef = useRef<HTMLSelectElement | null>(null);
+  const tap = useTapActivation(isOpen ? account?.id ?? 'open' : null);
   const titleId = useId();
   const selectId = useId();
   const effectiveOpen = isOpen && Boolean(account);
@@ -118,7 +121,7 @@ export function MovePoolModal({
             closeAriaLabel="Close"
           />
 
-          <form onSubmit={handleSubmit}>
+          <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
             <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced)}>
               <div {...stylex.props(styles.accountCard)}>
                 <span {...stylex.props(styles.accountName)}>
@@ -162,7 +165,7 @@ export function MovePoolModal({
               <button
                 type="button"
                 {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface)}
-                onClick={onClose}
+                {...tap(onClose)}
                 disabled={isLoading}
               >
                 Cancel

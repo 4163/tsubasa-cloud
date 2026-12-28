@@ -34,6 +34,7 @@ import {
 import { maskEmail } from '../utils/format.js';
 import { useThemeChoice } from '../hooks/useResolvedTheme.js';
 import { useBeforeUnload } from '../hooks/useBeforeUnload.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { useAccountOperationJobs } from '../hooks/useAccountOperationJobs.js';
 import { useResizeAnimationStopper } from '../hooks/useResizeAnimationStopper.js';
 import { useWorkspaceData } from './useWorkspaceData.js';
@@ -60,7 +61,7 @@ import { updateDebugWorkspaceState } from '../utils/debugHook.js';
 const styles = stylex.create({
   shell: {
     width: '100vw',
-    height: '100vh',
+    height: '100dvh',
     display: 'flex',
     backgroundColor: colors.canvas,
     overflow: 'hidden',
@@ -159,9 +160,11 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -225,6 +228,7 @@ export function App({
   suspendedForHidden = false,
 }: AppProps = {}) {
   const { themeChoice, effectiveTheme, handleThemeChange } = useThemeChoice();
+  const bindTap = useTapActivation();
 
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showElevatedWarning, setShowElevatedWarning] = useState(false);
@@ -1389,6 +1393,7 @@ export function App({
             onSearchCommit={handleSearchCommit}
             onSearchClear={handleClearSearch}
             theme={themeChoice}
+            effectiveTheme={effectiveTheme}
             onThemeChange={handleThemeChange}
             onToggleMobileMenu={handleToggleMobileMenu}
             isMobileMenuOpen={isMobileOpen}
@@ -1449,7 +1454,7 @@ export function App({
                   </span>
                   <button
                     type="button"
-                    onClick={showRemovals}
+                    {...bindTap(showRemovals)}
                     {...stylex.props(styles.workspaceErrorDismissBtn, styles.workspaceWarningDismissBtn)}
                   >
                     Show removals
@@ -1470,7 +1475,7 @@ export function App({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowElevatedWarning(false)}
+                    {...bindTap(() => setShowElevatedWarning(false))}
                     aria-label="Dismiss warning"
                     {...stylex.props(
                       styles.workspaceErrorDismissBtn,
@@ -1491,7 +1496,7 @@ export function App({
                   </div>
                   <button
                     type="button"
-                    onClick={() => setWorkspaceError(null)}
+                    {...bindTap(() => setWorkspaceError(null))}
                     aria-label="Dismiss error"
                     {...stylex.props(styles.workspaceErrorDismissBtn)}
                   >
@@ -1536,6 +1541,7 @@ export function App({
                 onDropFiles={isSharePoolActive ? undefined : uploadSession.stageDroppedFiles}
                 onStageDroppedUpload={isSharePoolActive ? undefined : uploadSession.stageDroppedUpload}
                 onMoveItems={isSharePoolActive ? undefined : handleMoveItems}
+                onDropItemsToTrash={handleTrashItems}
                 onCopyItems={isSharePoolActive ? undefined : handleCopyItems}
                 scrollRequest={scrollRequest}
                 clipboard={isSharePoolActive ? null : clipboard}
@@ -1567,6 +1573,7 @@ export function App({
             >
               <FileTable
                 files={displayedTrashedFiles}
+                uploadContextKey={currentNav === 'trash' ? activePoolId : null}
                 folders={[]}
                 isLoading={isTableLoading && currentNav === 'trash'}
                 currentPath={currentPath}

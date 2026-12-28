@@ -14,6 +14,7 @@ import {
   IconUpload,
 } from '../primitives/Icons.js';
 import { useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { formatBytes, maskEmail } from '../utils/format.js';
 import type { UploadActivityActions, UploadActivitySummary } from '../utils/uploadQueueModel.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
@@ -62,8 +63,12 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     '@media (max-width: 768px)': {
       marginLeft: '0px',
-      paddingLeft: spacing.space4,
-      paddingRight: spacing.space4,
+      paddingTop: spacing.space1,
+      paddingBottom: spacing.space1,
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
+      gap: spacing.space2,
+      scrollSnapType: 'x proximity',
     },
     '@media (pointer: coarse)': {
       minHeight: '52px',
@@ -74,7 +79,7 @@ const styles = stylex.create({
     minHeight: '32px',
     maxWidth: {
       default: '380px',
-      '@media (max-width: 768px)': '280px',
+      '@media (max-width: 768px)': 'min(280px, calc(100vw - 24px))',
     },
     borderRadius: radius.button,
     borderWidth: '1px',
@@ -91,6 +96,9 @@ const styles = stylex.create({
     fontFamily: typography.fontFamilyBody,
     fontSize: typography.fontSizeMeta,
     fontVariantNumeric: 'tabular-nums',
+    '@media (max-width: 768px)': {
+      scrollSnapAlign: 'start',
+    },
     '@media (pointer: coarse)': {
       minHeight: '44px',
     },
@@ -107,8 +115,10 @@ const styles = stylex.create({
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
     outline: 'none',
-    ':hover': {
-      backgroundColor: colors.accentGoldHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.accentGoldHover,
+      },
     },
     ':active': {
       transform: 'scale(0.98)',
@@ -129,8 +139,10 @@ const styles = stylex.create({
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
     outline: 'none',
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
     ':active': {
       transform: 'scale(0.98)',
@@ -190,8 +202,10 @@ const styles = stylex.create({
     transitionProperty: 'background-color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -242,8 +256,15 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
-    maxWidth: '180px',
-    flexShrink: 0,
+    minWidth: 0,
+    maxWidth: {
+      default: '180px',
+      '@media (max-width: 768px)': '110px',
+    },
+    flexShrink: {
+      default: 0,
+      '@media (max-width: 768px)': 1,
+    },
     fontWeight: typography.fontWeightBody,
     color: 'inherit',
   },
@@ -273,9 +294,11 @@ const styles = stylex.create({
     transitionProperty: 'background-color, border-color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.surface,
-      borderColor: colors.border,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        borderColor: colors.border,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -286,8 +309,8 @@ const styles = stylex.create({
     '@media (pointer: coarse)': {
       width: '36px',
       height: '36px',
-      minWidth: '44px',
-      minHeight: '44px',
+      minWidth: '36px',
+      minHeight: '36px',
     },
   },
   clearFinishedBtn: {
@@ -311,10 +334,12 @@ const styles = stylex.create({
     transitionProperty: 'background-color, border-color, color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.primaryText,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.primaryText,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -490,6 +515,7 @@ function TransferActivityViewport({
 }: TransferActivityViewportProps) {
   const barRef = useRef<HTMLElement | null>(null);
   useHorizontalWheelScroll({ viewportRef: barRef });
+  const bindTap = useTapActivation(activePoolId);
 
   return (
     <section
@@ -532,7 +558,7 @@ function TransferActivityViewport({
             data-transfer-id={job.jobId}
             aria-label={ariaLabel}
             title={ariaLabel}
-            onClick={() => onOpenMoveJob(job.jobId)}
+            {...bindTap(() => onOpenMoveJob(job.jobId))}
             {...stylex.props(
               styles.pillBase,
               job.status === 'running'
@@ -592,7 +618,7 @@ function TransferActivityViewport({
             <button
               type="button"
               data-transfer-open="upload"
-              onClick={uploadActions.onOpen}
+              {...bindTap(uploadActions.onOpen)}
               title={openTitle}
               {...stylex.props(styles.pillOpenBtn)}
             >
@@ -616,7 +642,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label="Pause upload"
                     title="Pause upload"
-                    onClick={uploadActions.onPauseAll}
+                    {...bindTap(uploadActions.onPauseAll)}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconPause {...stylex.props(styles.pillIcon)} />
@@ -625,7 +651,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label="Cancel upload"
                     title="Cancel upload"
-                    onClick={uploadActions.onCancelAll}
+                    {...bindTap(uploadActions.onCancelAll)}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -637,7 +663,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label="Resume upload"
                     title="Resume upload"
-                    onClick={uploadActions.onResumeAll}
+                    {...bindTap(uploadActions.onResumeAll)}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconPlay {...stylex.props(styles.pillIcon)} />
@@ -646,7 +672,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label="Cancel upload"
                     title="Cancel upload"
-                    onClick={uploadActions.onCancelAll}
+                    {...bindTap(uploadActions.onCancelAll)}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -659,7 +685,7 @@ function TransferActivityViewport({
                       type="button"
                       aria-label="Retry cancelled uploads"
                       title="Retry cancelled uploads"
-                      onClick={uploadActions.onRetryCancelled}
+                      {...bindTap(uploadActions.onRetryCancelled)}
                       {...stylex.props(styles.iconActionBtn)}
                     >
                       <IconRotateCcw {...stylex.props(styles.pillIcon)} />
@@ -671,7 +697,7 @@ function TransferActivityViewport({
                         type="button"
                         aria-label="Retry failed uploads"
                         title="Retry failed uploads"
-                        onClick={uploadActions.onRetryFailed}
+                        {...bindTap(uploadActions.onRetryFailed)}
                         {...stylex.props(styles.iconActionBtn)}
                       >
                         <IconRotateCcw {...stylex.props(styles.pillIcon)} />
@@ -681,7 +707,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label="Dismiss upload"
                     title="Dismiss upload"
-                    onClick={uploadActions.onDismiss}
+                    {...bindTap(uploadActions.onDismiss)}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -769,7 +795,7 @@ function TransferActivityViewport({
                   type="button"
                   aria-label={`Cancel download ${item.filename}`}
                   title={`Cancel download ${item.filename}`}
-                  onClick={() => onCancelDownload(item.id)}
+                  {...bindTap(() => onCancelDownload(item.id))}
                   {...stylex.props(styles.iconActionBtn)}
                 >
                   <IconClose {...stylex.props(styles.pillIcon)} />
@@ -782,7 +808,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Pause download ${item.filename}`}
                     title={`Pause download ${item.filename}`}
-                    onClick={() => onPauseDownload(item.id)}
+                    {...bindTap(() => onPauseDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconPause {...stylex.props(styles.pillIcon)} />
@@ -791,7 +817,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Cancel download ${item.filename}`}
                     title={`Cancel download ${item.filename}`}
-                    onClick={() => onCancelDownload(item.id)}
+                    {...bindTap(() => onCancelDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -805,7 +831,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Resume download ${item.filename}`}
                     title={`Resume download ${item.filename}`}
-                    onClick={() => onResumeDownload(item.id)}
+                    {...bindTap(() => onResumeDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconPlay {...stylex.props(styles.pillIcon)} />
@@ -814,7 +840,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Cancel download ${item.filename}`}
                     title={`Cancel download ${item.filename}`}
-                    onClick={() => onCancelDownload(item.id)}
+                    {...bindTap(() => onCancelDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -828,7 +854,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Retry download ${item.filename}`}
                     title={`Retry download ${item.filename}`}
-                    onClick={() => onRetryDownload(item.id)}
+                    {...bindTap(() => onRetryDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconRotateCcw {...stylex.props(styles.pillIcon)} />
@@ -837,7 +863,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Dismiss download ${item.filename}`}
                     title={`Dismiss download ${item.filename}`}
-                    onClick={() => onDismissDownload(item.id)}
+                    {...bindTap(() => onDismissDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -851,7 +877,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Show ${item.filename} in folder`}
                     title={`Show ${item.filename} in folder`}
-                    onClick={() => onRevealDownload(item.id)}
+                    {...bindTap(() => onRevealDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconFolderOpen {...stylex.props(styles.pillIcon)} />
@@ -860,7 +886,7 @@ function TransferActivityViewport({
                     type="button"
                     aria-label={`Dismiss download ${item.filename}`}
                     title={`Dismiss download ${item.filename}`}
-                    onClick={() => onDismissDownload(item.id)}
+                    {...bindTap(() => onDismissDownload(item.id))}
                     {...stylex.props(styles.iconActionBtn)}
                   >
                     <IconClose {...stylex.props(styles.pillIcon)} />
@@ -890,7 +916,7 @@ function TransferActivityViewport({
           type="button"
           data-transfer-action="clear-finished-downloads"
           aria-label="Clear finished downloads"
-          onClick={onClearFinishedDownloads}
+          {...bindTap(onClearFinishedDownloads)}
           {...stylex.props(styles.clearFinishedBtn)}
         >
           Clear finished

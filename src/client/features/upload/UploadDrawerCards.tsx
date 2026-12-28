@@ -47,8 +47,20 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -59,8 +71,10 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   fileCardRejected: {
@@ -152,9 +166,11 @@ const styles = stylex.create({
     transitionProperty: 'background-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':focus': {
       borderColor: colors.focusRing,
@@ -176,6 +192,7 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      fontSize: '16px',
     },
   },
   selectChevron: {

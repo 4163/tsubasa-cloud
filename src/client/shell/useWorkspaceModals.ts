@@ -44,9 +44,6 @@ export function useWorkspaceModals({ isSharePoolActive }: UseWorkspaceModalsOpti
       if (!isMobileViewport) {
         setIsMobileOpen(false);
       }
-      setIsExternalChangesOpen(false);
-      setIsExternalChangesClosing(false);
-      setExternalChangesAccountId(undefined);
     }
   }, [isMobileViewport]);
 

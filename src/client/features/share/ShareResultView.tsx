@@ -7,6 +7,7 @@ import { formatBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { ShareExecuteResult } from '../../types.js';
 import { getShareAccountLabel } from './ShareDrivePicker.js';
 
@@ -135,6 +136,10 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
     },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+      fontSize: '16px',
+    },
   },
   copyBtn: {
     height: '32px',
@@ -156,9 +161,11 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+      },
     },
     ':focus-visible': {
       borderColor: colors.focusRing,
@@ -177,7 +184,13 @@ const styles = stylex.create({
     color: colors.success,
   },
   resultListContainer: {
-    maxHeight: layout.shareResultListMaxHeight,
+    maxHeight: {
+      default: layout.shareResultListMaxHeight,
+      '@media (max-width: 768px)': {
+        default: layout.shareResultListMaxHeight,
+        '@media (pointer: coarse)': '52dvh',
+      },
+    },
     overflowY: 'auto',
     scrollPaddingTop: spacing.space2,
     scrollPaddingBottom: spacing.space2,
@@ -223,6 +236,7 @@ export function ShareResultView({
   errorBanner,
 }: ShareResultViewProps) {
   const linksListRef = useRef<HTMLDivElement | null>(null);
+  const tap = useTapActivation(effectiveOpen ? executeResult.batchFolderName : null);
   const linksVirtualizer = useVirtualizer({
     count: executeResult.links.length,
     getScrollElement: () => linksListRef.current,
@@ -361,7 +375,7 @@ export function ShareResultView({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.primaryBtn, styles.coarseMobileBtn)}
-          onClick={onDismiss}
+          {...tap(onDismiss)}
         >
           Done
         </button>

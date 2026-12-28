@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { IconEdit } from '../../primitives/Icons.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { validatePoolName } from '../../../shared/poolSlug.js';
 import { getItemNameError } from '../../utils/virtualPath.js';
 import type { RenameTarget } from '../../types.js';
@@ -33,6 +34,7 @@ export function RenameModal({
   const [trackedItem, setTrackedItem] = useState<RenameTarget | null>(null);
   const submittingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const tap = useTapActivation(isOpen ? item?.id ?? 'open' : null);
   const titleId = useId();
   const inputId = useId();
 
@@ -123,7 +125,7 @@ export function RenameModal({
             closeAriaLabel="Close"
           />
 
-          <form onSubmit={handleSubmit}>
+          <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
             <div {...stylex.props(modalChromeStyles.body)}>
               <div {...stylex.props(modalChromeStyles.fieldGroup)}>
                 <label htmlFor={inputId} {...stylex.props(modalChromeStyles.label)}>New name</label>
@@ -152,7 +154,7 @@ export function RenameModal({
               <button
                 type="button"
                 {...stylex.props(modalChromeStyles.cancelBtn)}
-                onClick={onClose}
+                {...tap(onClose)}
                 disabled={isSubmitting}
               >
                 Cancel

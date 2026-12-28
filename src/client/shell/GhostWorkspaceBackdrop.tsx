@@ -5,7 +5,6 @@ import { DEMO_EXTERNAL_LABEL, isEmbeddedDemo } from '../utils/demoLink.js';
 import { SAFETY_BUFFER_LABEL } from '../../shared/storageLimits.js';
 import {
   IconChevronDown,
-  IconChevronRight,
   IconChevronUp,
   IconClock,
   IconDownload,
@@ -650,6 +649,11 @@ const styles = stylex.create({
     gap: spacing.space4,
     boxSizing: 'border-box',
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      paddingLeft: spacing.space4,
+      paddingRight: spacing.space4,
+      gap: spacing.space2,
+    },
   },
   headerLeftGroup: {
     display: 'flex',
@@ -658,6 +662,9 @@ const styles = stylex.create({
     flex: 1,
     maxWidth: layout.searchMaxWidth,
     minWidth: 0,
+    '@media (max-width: 768px)': {
+      gap: spacing.space2,
+    },
   },
   mobileMenuMock: {
     display: 'none',
@@ -668,6 +675,10 @@ const styles = stylex.create({
     flexShrink: 0,
     '@media (max-width: 768px)': {
       display: 'inline-flex',
+    },
+    '@media (pointer: coarse)': {
+      minWidth: '44px',
+      minHeight: '44px',
     },
   },
   searchBar: {
@@ -684,6 +695,10 @@ const styles = stylex.create({
     flex: 1,
     minWidth: 0,
     boxSizing: 'border-box',
+    '@media (max-width: 768px)': {
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space2,
+    },
   },
   searchPlaceholder: {
     flex: 1,
@@ -707,9 +722,12 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space4,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      gap: spacing.space2,
+    },
   },
   compactHideText: {
-    '@media (max-width: 600px)': {
+    '@media (max-width: 768px)': {
       display: 'none',
     },
   },
@@ -725,6 +743,30 @@ const styles = stylex.create({
     padding: spacing.space1,
     gap: spacing.space1,
     boxSizing: 'border-box',
+    '@media (max-width: 768px)': {
+      display: 'none',
+    },
+  },
+  narrowThemeChip: {
+    display: 'none',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '28px',
+    height: '28px',
+    borderRadius: radius.button,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.secondaryText,
+    boxSizing: 'border-box',
+    '@media (max-width: 768px)': {
+      display: 'inline-flex',
+    },
+    '@media (pointer: coarse)': {
+      minWidth: '36px',
+      minHeight: '36px',
+    },
   },
   themeBtn: {
     borderRadius: radius.compact,
@@ -746,6 +788,7 @@ const styles = stylex.create({
   githubChip: {
     display: 'inline-flex',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: spacing.space3,
     height: '28px',
     paddingLeft: spacing.space3,
@@ -760,21 +803,81 @@ const styles = stylex.create({
     fontWeight: '500',
     whiteSpace: 'nowrap',
     boxSizing: 'border-box',
+    '@media (max-width: 768px)': {
+      width: '28px',
+      paddingLeft: '0px',
+      paddingRight: '0px',
+    },
+    '@media (pointer: coarse)': {
+      minWidth: '36px',
+      minHeight: '36px',
+    },
   },
   placeholderPortal: {
-    height: layout.actionsPortalHeight,
+    height: {
+      default: layout.actionsPortalHeight,
+      '@media (min-width: 769px)': {
+        default: layout.actionsPortalHeight,
+        '@media (pointer: coarse)': 'auto',
+      },
+      '@media (max-width: 768px)': 'auto',
+    },
+    minHeight: {
+      default: null,
+      '@media (min-width: 769px)': {
+        default: null,
+        '@media (pointer: coarse)': layout.actionsPortalHeight,
+      },
+      '@media (max-width: 768px)': layout.actionsPortalHeight,
+    },
+    paddingTop: {
+      default: null,
+      '@media (min-width: 769px)': {
+        default: null,
+        '@media (pointer: coarse)': spacing.space1,
+      },
+      '@media (max-width: 768px)': spacing.space2,
+    },
+    paddingBottom: {
+      default: null,
+      '@media (min-width: 769px)': {
+        default: null,
+        '@media (pointer: coarse)': spacing.space1,
+      },
+      '@media (max-width: 768px)': spacing.space2,
+    },
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
     display: 'flex',
     alignItems: 'center',
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
-    gap: spacing.space3,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': spacing.space4,
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': spacing.space4,
+    },
+    rowGap: {
+      default: spacing.space3,
+      '@media (max-width: 768px)': spacing.space2,
+    },
+    columnGap: {
+      default: spacing.space3,
+      '@media (max-width: 768px)': spacing.space2,
+    },
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 768px)': 'wrap',
+    },
+    overflowX: {
+      default: 'hidden',
+      '@media (max-width: 768px)': 'clip',
+    },
     boxSizing: 'border-box',
     flexShrink: 0,
-    overflow: 'hidden',
   },
   breadcrumbsWrap: {
     display: 'flex',
@@ -784,6 +887,9 @@ const styles = stylex.create({
     paddingRight: spacing.space2,
     whiteSpace: 'nowrap',
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      paddingRight: spacing.space0,
+    },
   },
   breadcrumbActive: {
     fontSize: typography.fontSizeBody,
@@ -808,6 +914,11 @@ const styles = stylex.create({
     gap: spacing.space2,
     whiteSpace: 'nowrap',
     flexShrink: 0,
+    boxSizing: 'border-box',
+    '@media (pointer: coarse)': {
+      height: 'auto',
+      minHeight: '44px',
+    },
   },
   secondaryBtnMock: {
     height: '32px',
@@ -825,6 +936,11 @@ const styles = stylex.create({
     gap: spacing.space2,
     whiteSpace: 'nowrap',
     flexShrink: 0,
+    boxSizing: 'border-box',
+    '@media (pointer: coarse)': {
+      height: 'auto',
+      minHeight: '44px',
+    },
   },
   portalCompactIconBtn: {
     '@media (max-width: 960px)': {
@@ -832,6 +948,11 @@ const styles = stylex.create({
       paddingLeft: spacing.space0,
       paddingRight: spacing.space0,
       justifyContent: 'center',
+      '@media (pointer: coarse)': {
+        width: '44px',
+        minWidth: '44px',
+        minHeight: '44px',
+      },
     },
   },
   portalCompactLabel: {
@@ -847,28 +968,61 @@ const styles = stylex.create({
     overflow: 'hidden',
   },
   tableHeaderRow: {
-    height: '36px',
+    height: {
+      default: '36px',
+      '@media (max-width: 768px)': {
+        default: layout.mobileTableHeaderHeight,
+        '@media (max-width: 379px)': layout.mobileTableHeaderWrappedHeight,
+      },
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
-    borderLeftWidth: '3px',
+    borderLeftWidth: {
+      default: '3px',
+      '@media (max-width: 768px)': 0,
+    },
     borderLeftStyle: 'solid',
     borderLeftColor: 'transparent',
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
-    gridTemplateColumns: layout.tableGridColumns,
+    gridTemplateColumns: {
+      default: layout.tableGridColumns,
+      '@media (min-width: 769px)': {
+        default: layout.tableGridColumns,
+        '@media (pointer: coarse)': layout.tableGridColumnsCoarse,
+      },
+      '@media (max-width: 768px)': {
+        default: layout.mobileTableHeaderColumns,
+        '@media (max-width: 379px)': layout.mobileTableHeaderWrappedColumns,
+      },
+    },
     alignItems: 'stretch',
+    paddingLeft: {
+      default: '0px',
+      '@media (max-width: 768px)': spacing.space4,
+    },
     paddingRight: spacing.space4,
     fontSize: typography.fontSizeTableHeader,
     fontWeight: typography.fontWeightTableHeader,
     color: colors.secondaryText,
     boxSizing: 'border-box',
     flexShrink: 0,
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: layout.tableGridColumnsCoarse,
+    '@media (max-width: 768px)': {
+      columnGap: spacing.space1,
+      rowGap: spacing.space2,
+      alignContent: 'center',
+      gridAutoRows: layout.tableRowActionSizeCoarse,
     },
+  },
+  tableHeaderDesktopOnly: {
     '@media (max-width: 768px)': {
       display: 'none',
+    },
+  },
+  tableHeaderSelectAllCell: {
+    '@media (max-width: 379px)': {
+      gridRow: 'span 2',
     },
   },
   tableHeaderCell: {
@@ -884,7 +1038,15 @@ const styles = stylex.create({
     gap: spacing.space1,
     paddingLeft: spacing.space1,
     paddingRight: spacing.space2,
-    marginLeft: '-4px',
+    '@media (min-width: 769px)': {
+      marginLeft: '-4px',
+    },
+    '@media (max-width: 768px)': {
+      width: '100%',
+      paddingLeft: 0,
+      paddingRight: 0,
+      justifyContent: 'center',
+    },
   },
   tableHeaderInnerActive: {
     color: colors.primaryText,
@@ -908,7 +1070,14 @@ const styles = stylex.create({
   },
   rowWrapper: {
     width: '100%',
-    height: layout.tableRowHeight,
+    height: {
+      default: layout.tableRowHeight,
+      '@media (min-width: 769px)': {
+        default: layout.tableRowHeight,
+        '@media (pointer: coarse)': layout.tableRowHeightCoarse,
+      },
+      '@media (max-width: 768px)': layout.mobileRowHeight,
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -920,12 +1089,6 @@ const styles = stylex.create({
     alignItems: 'stretch',
     boxSizing: 'border-box',
     flexShrink: 0,
-    '@media (pointer: coarse)': {
-      height: layout.tableRowHeightCoarse,
-    },
-    '@media (max-width: 768px)': {
-      height: layout.mobileRowHeight,
-    },
   },
   gutterCell: {
     width: '16px',
@@ -940,18 +1103,24 @@ const styles = stylex.create({
     minWidth: 0,
     height: '100%',
     display: 'grid',
-    gridTemplateColumns: layout.tableRowGridColumns,
+    gridTemplateColumns: {
+      default: layout.tableRowGridColumns,
+      '@media (min-width: 769px)': {
+        default: layout.tableRowGridColumns,
+        '@media (pointer: coarse)': layout.tableRowGridColumnsCoarse,
+      },
+      '@media (max-width: 768px)': '36px minmax(0, 1fr) auto',
+    },
     alignItems: 'center',
-    paddingRight: spacing.space4,
+    paddingLeft: {
+      default: '0px',
+      '@media (max-width: 768px)': spacing.space2,
+    },
+    paddingRight: {
+      default: spacing.space4,
+      '@media (max-width: 768px)': spacing.space3,
+    },
     boxSizing: 'border-box',
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: layout.tableRowGridColumnsCoarse,
-    },
-    '@media (max-width: 768px)': {
-      gridTemplateColumns: '36px minmax(0, 1fr) auto',
-      paddingLeft: spacing.space2,
-      paddingRight: spacing.space3,
-    },
   },
   rowNameGroup: {
     display: 'flex',
@@ -1269,6 +1438,9 @@ export function GhostWorkspaceBackdrop({
                 <span>Dark</span>
               </span>
             </div>
+            <span {...stylex.props(styles.narrowThemeChip)}>
+              {effectiveTheme === 'dark' ? <IconSun size={13} /> : <IconMoon size={13} />}
+            </span>
             <span {...stylex.props(styles.githubChip)}>
               {showExternalDemoLink ? (
                 <>
@@ -1307,16 +1479,16 @@ export function GhostWorkspaceBackdrop({
             <IconFolder size={14} />
             <span {...stylex.props(styles.portalCompactLabel)}>New folder</span>
           </span>
-          <span {...stylex.props(styles.secondaryBtnMock)}>
+          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
             <IconRefreshCw size={14} />
-            <span>Fetch Drive changes</span>
+            <span {...stylex.props(styles.portalCompactLabel)}>Fetch Drive changes</span>
           </span>
         </div>
 
         <div {...stylex.props(styles.placeholderTable)}>
           <div {...stylex.props(styles.tableHeaderRow)}>
-            <div />
-            <div {...stylex.props(styles.tableCellCenter)}>
+            <div {...stylex.props(styles.tableHeaderDesktopOnly)} />
+            <div {...stylex.props(styles.tableCellCenter, styles.tableHeaderSelectAllCell)}>
               <div {...stylex.props(styles.checkboxMock)} />
             </div>
             <div {...stylex.props(styles.tableHeaderCell)}>
@@ -1334,7 +1506,7 @@ export function GhostWorkspaceBackdrop({
             <div {...stylex.props(styles.tableHeaderCell)}>
               <span {...stylex.props(styles.tableHeaderInnerLeft)}>Modified</span>
             </div>
-            <div {...stylex.props(styles.tableHeaderCell)}>Actions</div>
+            <div {...stylex.props(styles.tableHeaderCell, styles.tableHeaderDesktopOnly)}>Actions</div>
           </div>
 
           {PLACEHOLDER_ROWS.map((row, idx) => (
@@ -1374,28 +1546,12 @@ export function GhostWorkspaceBackdrop({
                   <span {...stylex.props(styles.rowBtnMock)}>
                     <IconShare size={14} />
                   </span>
-                  {row.isFolder ? (
-                    <>
-                      <span {...stylex.props(styles.rowBtnMock)}>
-                        <IconDownload size={14} />
-                      </span>
-                      <span {...stylex.props(styles.rowBtnMock)}>
-                        <IconTrash size={14} />
-                      </span>
-                      <span {...stylex.props(styles.rowBtnMock)}>
-                        <IconChevronRight size={14} />
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <span {...stylex.props(styles.rowBtnMock)}>
-                        <IconDownload size={14} />
-                      </span>
-                      <span {...stylex.props(styles.rowBtnMock)}>
-                        <IconTrash size={14} />
-                      </span>
-                    </>
-                  )}
+                  <span {...stylex.props(styles.rowBtnMock)}>
+                    <IconDownload size={14} />
+                  </span>
+                  <span {...stylex.props(styles.rowBtnMock)}>
+                    <IconTrash size={14} />
+                  </span>
                 </div>
               </div>
             </div>

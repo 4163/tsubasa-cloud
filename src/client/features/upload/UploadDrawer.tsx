@@ -17,6 +17,7 @@ import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { DrawerSectionHeader, DrawerButton, DrawerSheet } from '../../primitives/DrawerPrimitives.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { UploadDisplayRow } from '../../utils/uploadQueueModel.js';
 import { useUploadDrawerDrop } from './useUploadDrawerDrop.js';
 import { UploadDropTray } from './UploadDropTray.js';
@@ -55,8 +56,20 @@ const styles = stylex.create({
   summaryBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -71,6 +84,10 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.space3,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+      rowGap: spacing.space1,
+    },
   },
   destinationGroup: {
     display: 'flex',
@@ -92,7 +109,10 @@ const styles = stylex.create({
     fontFamily: typography.fontFamilyMono,
     fontSize: typography.fontSizeMeta,
     color: colors.primaryText,
-    maxWidth: '220px',
+    maxWidth: {
+      default: '220px',
+      '@media (max-width: 768px)': '100%',
+    },
     minWidth: 0,
   },
   destinationIcon: {
@@ -188,8 +208,10 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   fileCardHeader: {
@@ -252,9 +274,27 @@ const styles = stylex.create({
   },
   footer: {
     paddingTop: spacing.space3,
-    paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingBottom: {
+      default: spacing.space3,
+      '@media (max-width: 768px)': {
+        default: spacing.space3,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-bottom, 0px))',
+      },
+    },
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.borderSubtle,
@@ -285,10 +325,12 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
-      borderColor: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+        borderColor: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -321,8 +363,10 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -467,10 +511,12 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.danger,
-      color: colors.dangerText,
-      borderColor: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.danger,
+        color: colors.dangerText,
+        borderColor: colors.danger,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -494,6 +540,7 @@ export function UploadDrawer({
   const lastScrolledDrop = useRef(0);
   const requestCloseRef = useRef<((afterClose?: () => void) => void) | null>(null);
   const fileListRef = useRef<HTMLDivElement | null>(null);
+  const tap = useTapActivation(activePoolId);
 
   const {
     draft,
@@ -1120,7 +1167,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleDiscardDraft}
+              {...tap(handleDiscardDraft)}
             >
               {hasCommittedQueue ? 'Discard' : 'Cancel'}
             </button>
@@ -1128,11 +1175,11 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={() => {
+              {...tap(() => {
                 if (drop.isBusy()) return;
                 drop.cancelPending();
                 commitDraft();
-              }}
+              })}
               disabled={startUploadDisabled || isPlanning || drop.isExtracting}
               title={drop.isExtracting ? undefined : startUploadTitle}
             >
@@ -1145,14 +1192,14 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleHideDrawer}
+              {...tap(handleHideDrawer)}
             >
               Close
             </button>
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={pauseAll}
+              {...tap(pauseAll)}
             >
               <IconPause size={14} />
               Pause all
@@ -1160,7 +1207,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.dangerBtn)}
-              onClick={cancelAll}
+              {...tap(cancelAll)}
             >
               <IconClose size={14} />
               {cancelBulkLabel}
@@ -1171,14 +1218,14 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleHideDrawer}
+              {...tap(handleHideDrawer)}
             >
               Close
             </button>
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={resumeAll}
+              {...tap(resumeAll)}
             >
               <IconPlay size={14} />
               {resumeBulkLabel}
@@ -1186,7 +1233,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.dangerBtn)}
-              onClick={cancelAll}
+              {...tap(cancelAll)}
             >
               <IconClose size={14} />
               {cancelBulkLabel}
@@ -1197,7 +1244,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleDismissAndClose}
+              {...tap(handleDismissAndClose)}
             >
               {transferStats.isAllComplete ? 'Close' : 'Dismiss'}
             </button>
@@ -1206,7 +1253,7 @@ export function UploadDrawer({
               <button
                 type="button"
                 {...stylex.props(styles.primaryBtn)}
-                onClick={retryFailed}
+                {...tap(retryFailed)}
               >
                 <IconRotateCcw size={14} />
                 {`Retry failed (${totalFailedRetryable})`}
@@ -1217,7 +1264,7 @@ export function UploadDrawer({
               <button
                 type="button"
                 {...stylex.props(styles.primaryBtn)}
-                onClick={retryCancelled}
+                {...tap(retryCancelled)}
               >
                 <IconRotateCcw size={14} />
                 {`Retry cancelled (${totalCancelledRetryable})`}

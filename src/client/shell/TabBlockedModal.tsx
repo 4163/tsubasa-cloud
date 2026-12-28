@@ -10,6 +10,7 @@ import { applyWindowTitle, BASE_WINDOW_TITLE } from '../utils/windowTitle.js';
 import { GhostWorkspaceBackdrop } from './GhostWorkspaceBackdrop.js';
 import { ModalDialog } from '../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 
 const styles = stylex.create({
   root: {
@@ -97,6 +98,7 @@ export function TabBlockedModal({
   const isMobileOwner = effectiveOwnerTier === 'mobile';
   const isRemoteViewer = clientTier === 'mobile';
   const isAuthSuccess = authCompleted != null;
+  const tap = useTapActivation(ownerKind);
   const titleId = useId();
 
   useEffect(() => {
@@ -176,7 +178,7 @@ export function TabBlockedModal({
 
         {onRetry && !isAuthSuccess && (
           <div {...stylex.props(modalChromeStyles.footer)}>
-            <button type="button" onClick={onRetry} {...stylex.props(modalChromeStyles.primaryBtn)}>
+            <button type="button" {...tap(onRetry)} {...stylex.props(modalChromeStyles.primaryBtn)}>
               Retry
             </button>
           </div>

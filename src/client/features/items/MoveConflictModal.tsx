@@ -7,6 +7,7 @@ import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type {
   MoveConflictItem,
   MoveConflictResolutionMode,
@@ -98,6 +99,10 @@ const styles = stylex.create({
     gap: spacing.space3,
     fontSize: typography.fontSizeMeta,
     lineHeight: typography.lineHeightMeta,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+      rowGap: spacing.space1,
+    },
   },
   detailLabel: {
     fontFamily: typography.fontFamilyBody,
@@ -109,10 +114,20 @@ const styles = stylex.create({
     fontFamily: typography.fontFamilyMono,
     color: colors.primaryText,
     fontVariantNumeric: 'tabular-nums',
-    textAlign: 'right',
+    textAlign: {
+      default: 'right',
+      '@media (max-width: 768px)': 'left',
+    },
+    overflowWrap: 'anywhere',
   },
   conflictList: {
-    maxHeight: '160px',
+    maxHeight: {
+      default: '160px',
+      '@media (max-width: 768px)': {
+        default: '160px',
+        '@media (pointer: coarse)': '45dvh',
+      },
+    },
     overflowY: 'auto',
     backgroundColor: colors.surfaceAlt,
     borderWidth: '1px',
@@ -134,9 +149,13 @@ const styles = stylex.create({
   },
   conflictRow: {
     display: 'grid',
-    gridTemplateColumns: 'minmax(0, 1fr) auto 64px',
+    gridTemplateColumns: {
+      default: 'minmax(0, 1fr) auto 64px',
+      '@media (max-width: 768px)': 'minmax(0, 1fr) auto',
+    },
     alignItems: 'center',
     gap: spacing.space2,
+    rowGap: spacing.space1,
     paddingTop: spacing.space1,
     paddingBottom: spacing.space1,
     paddingLeft: spacing.space2,
@@ -151,6 +170,11 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     minWidth: 0,
+    '@media (max-width: 768px)': {
+      gridColumn: '1 / -1',
+      whiteSpace: 'normal',
+      overflowWrap: 'anywhere',
+    },
   },
   conflictSizes: {
     fontFamily: typography.fontFamilyMono,
@@ -158,7 +182,10 @@ const styles = stylex.create({
     color: colors.secondaryText,
     fontVariantNumeric: 'tabular-nums',
     whiteSpace: 'nowrap',
-    textAlign: 'right',
+    textAlign: {
+      default: 'right',
+      '@media (max-width: 768px)': 'left',
+    },
   },
   matchBadge: {
     height: '18px',
@@ -228,8 +255,10 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.danger,
     justifyContent: 'center',
-    ':hover': {
-      borderColor: colors.dangerHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.dangerHover,
+      },
     },
     ':disabled': {
       opacity: 0.45,
@@ -259,6 +288,7 @@ export function MoveConflictModal({
   const submittingRef = useRef(false);
   const keepBothBtnRef = useRef<HTMLButtonElement | null>(null);
   const conflictListRef = useRef<HTMLDivElement | null>(null);
+  const tap = useTapActivation(isOpen ? `${targetFolderPath}:${conflicts.length}` : null);
   const titleId = useId();
 
   useEffect(() => {
@@ -311,6 +341,7 @@ export function MoveConflictModal({
       isBusy={isSubmitting}
       ariaLabelledBy={titleId}
       initialFocusRef={keepBothBtnRef}
+      mobileFullscreen
       surfaceStyle={styles.surface}
     >
       <ModalHeader
@@ -476,7 +507,7 @@ export function MoveConflictModal({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface, styles.skipBtn)}
-          onClick={() => handleChoose('skip')}
+          {...tap(() => handleChoose('skip'))}
           disabled={isSubmitting}
         >
           {isSubmitting && activeMode === 'skip' ? 'Skipping...' : 'Skip'}
@@ -484,7 +515,7 @@ export function MoveConflictModal({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.dangerBtn, styles.overwriteBtn)}
-          onClick={() => handleChoose('overwrite')}
+          {...tap(() => handleChoose('overwrite'))}
           disabled={isSubmitting || !hasOverwriteTarget}
         >
           {isSubmitting && activeMode === 'overwrite' ? 'Overwriting...' : 'Overwrite'}
@@ -494,7 +525,7 @@ export function MoveConflictModal({
           type="button"
           autoFocus
           {...stylex.props(modalChromeStyles.primaryBtn, styles.keepBothBtn)}
-          onClick={() => handleChoose('keep_both')}
+          {...tap(() => handleChoose('keep_both'))}
           disabled={isSubmitting}
         >
           {isSubmitting && activeMode === 'keep_both' ? 'Keeping both...' : 'Keep both'}

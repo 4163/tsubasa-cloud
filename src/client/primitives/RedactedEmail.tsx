@@ -54,8 +54,10 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     letterSpacing: '0.02em',
-    ':hover': {
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+      },
     },
   },
   redactedEmailRevealed: {
@@ -100,17 +102,22 @@ export function RedactedEmail({
     <span
       ref={spanRef}
       {...stylex.props(styles.redactedEmail, style, isRevealed && styles.redactedEmailRevealed)}
-      onMouseEnter={() => {
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'mouse') return;
         setIsHovered(true);
         if (spanRef.current) {
           setIsSelected(isNodeSelected(spanRef.current));
         }
       }}
-      onMouseLeave={() => {
+      onPointerLeave={(e) => {
+        if (e.pointerType !== 'mouse') return;
         setIsHovered(false);
         if (spanRef.current) {
           setIsSelected(isNodeSelected(spanRef.current));
         }
+      }}
+      onPointerCancel={() => {
+        setIsHovered(false);
       }}
       onClick={
         stopClickPropagation

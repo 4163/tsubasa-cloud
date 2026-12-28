@@ -39,8 +39,11 @@ const styles = stylex.create({
   codeInput: {
     fontFamily: typography.fontFamilyMono,
     fontSize: typography.fontSizeSection,
+    fontVariantNumeric: 'tabular-nums',
     letterSpacing: '0.08em',
-    textTransform: 'uppercase',
+    '@media (pointer: coarse)': {
+      fontSize: '16px',
+    },
   },
   errorBanner: {
     paddingTop: spacing.space2,
@@ -56,11 +59,13 @@ const styles = stylex.create({
     fontSize: typography.fontSizeMeta,
     lineHeight: typography.lineHeightMeta,
   },
-  form: {
-    display: 'flex',
-    flexDirection: 'column',
-  },
 });
+
+const PAIRING_CODE_LENGTH = 8;
+
+function normalizePairingCode(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, PAIRING_CODE_LENGTH);
+}
 
 export interface PairingGateModalProps {
   initialCode?: string | null;
@@ -73,7 +78,7 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const autoSubmittedRef = useRef(false);
-  const [code, setCode] = useState(initialCode ?? '');
+  const [code, setCode] = useState(() => normalizePairingCode(initialCode ?? ''));
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -83,15 +88,15 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
 
   const submitCode = useCallback(
     async (rawCode: string) => {
-      const trimmed = rawCode.trim();
-      if (!trimmed) {
+      const normalized = normalizePairingCode(rawCode);
+      if (!normalized) {
         setError('Enter the pairing code shown on desktop.');
         return;
       }
       setIsSubmitting(true);
       setError(null);
       try {
-        const res = await client.api.lan.pair.$post({ json: { code: trimmed } });
+        const res = await client.api.lan.pair.$post({ json: { code: normalized } });
         if (!res.ok) {
           setError(await readResponseError(res, 'Pairing failed. Check the code and try again.'));
           return;
@@ -109,8 +114,9 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
   useEffect(() => {
     if (autoSubmittedRef.current || !initialCode) return;
     autoSubmittedRef.current = true;
-    setCode(initialCode);
-    void submitCode(initialCode);
+    const normalized = normalizePairingCode(initialCode);
+    setCode(normalized);
+    void submitCode(normalized);
   }, [initialCode, submitCode]);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
@@ -145,7 +151,7 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
           }
         />
 
-        <form onSubmit={handleSubmit} {...stylex.props(styles.form)}>
+        <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
           <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced)}>
             <p {...stylex.props(styles.description)}>
               Enter the one-time pairing code from the desktop host to access Tsubasa~ Cloud over your local network.
@@ -159,12 +165,15 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
                 ref={inputRef}
                 id={inputId}
                 type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={PAIRING_CODE_LENGTH}
                 autoComplete="one-time-code"
                 spellCheck={false}
-                placeholder="ABCD-1234"
+                placeholder="12345678"
                 value={code}
                 disabled={isSubmitting}
-                onChange={(e) => setCode(e.target.value)}
+                onChange={(e) => setCode(normalizePairingCode(e.target.value))}
                 {...stylex.props(modalChromeStyles.input, styles.codeInput)}
               />
             </div>

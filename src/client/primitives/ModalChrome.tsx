@@ -1,21 +1,43 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, layout, spacing, radius, typography, motion } from '../tokens.stylex.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { IconClose } from './Icons.js';
 
 export const modalChromeStyles = stylex.create({
   header: {
-    height: layout.drawerHeaderHeight,
-    paddingLeft: spacing.space5,
-    paddingRight: spacing.space5,
+    minHeight: layout.drawerHeaderHeight,
+    paddingTop: {
+      default: '0px',
+      '@media (max-width: 768px)': {
+        default: '0px',
+        '@media (pointer: coarse)': 'env(safe-area-inset-top, 0px)',
+      },
+    },
+    paddingLeft: {
+      default: spacing.space5,
+      '@media (max-width: 768px)': {
+        default: spacing.space5,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space5,
+      '@media (max-width: 768px)': {
+        default: spacing.space5,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: spacing.space3,
     backgroundColor: colors.surface,
     flexShrink: 0,
+    boxSizing: 'border-box',
   },
   titleGroup: {
     display: 'flex',
@@ -47,9 +69,11 @@ export const modalChromeStyles = stylex.create({
     justifyContent: 'center',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -68,21 +92,56 @@ export const modalChromeStyles = stylex.create({
       minHeight: '44px',
     },
   },
+  form: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: 1,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
   body: {
-    padding: spacing.space5,
+    padding: {
+      default: spacing.space5,
+      '@media (max-width: 768px)': {
+        default: spacing.space5,
+        '@media (pointer: coarse)': '12px max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
     display: 'flex',
     flexDirection: 'column',
     gap: spacing.space3,
     backgroundColor: colors.surface,
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   bodySpaced: {
     gap: spacing.space4,
   },
   footer: {
-    paddingLeft: spacing.space5,
-    paddingRight: spacing.space5,
+    paddingLeft: {
+      default: spacing.space5,
+      '@media (max-width: 768px)': {
+        default: spacing.space5,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space5,
+      '@media (max-width: 768px)': {
+        default: spacing.space5,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
     paddingTop: spacing.space3,
-    paddingBottom: spacing.space3,
+    paddingBottom: {
+      default: spacing.space3,
+      '@media (max-width: 768px)': {
+        default: spacing.space3,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-bottom, 0px))',
+      },
+    },
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.borderSubtle,
@@ -92,6 +151,9 @@ export const modalChromeStyles = stylex.create({
     justifyContent: 'flex-end',
     gap: spacing.space2,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   footerWrap: {
     flexWrap: 'wrap',
@@ -140,6 +202,7 @@ export const modalChromeStyles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '44px',
+      fontSize: '16px',
     },
   },
   errorMessage: {
@@ -163,10 +226,12 @@ export const modalChromeStyles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
-      borderColor: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+        borderColor: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -208,8 +273,10 @@ export const modalChromeStyles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -242,8 +309,10 @@ export const modalChromeStyles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.dangerHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -289,6 +358,7 @@ export function ModalHeader({
   titleEllipsis = false,
   headerStyle,
 }: ModalHeaderProps) {
+  const tap = useTapActivation(titleId);
   return (
     <div {...stylex.props(modalChromeStyles.header, headerStyle)}>
       <div {...stylex.props(modalChromeStyles.titleGroup)}>
@@ -307,7 +377,7 @@ export function ModalHeader({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.closeBtn)}
-          onClick={onClose}
+          {...tap(onClose)}
           disabled={isBusy}
           aria-label={closeAriaLabel}
           title="Close"

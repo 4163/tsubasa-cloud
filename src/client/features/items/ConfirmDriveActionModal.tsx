@@ -5,6 +5,7 @@ import { IconAlertTriangle, IconTrash } from '../../primitives/Icons.js';
 import { formatBytes } from '../../utils/format.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { AccountItem } from '../../types.js';
 
 interface ConfirmDriveActionModalProps {
@@ -43,6 +44,7 @@ const styles = stylex.create({
     fontSize: typography.fontSizeMeta,
     fontFamily: typography.fontFamilyMono,
     color: colors.secondaryText,
+    overflowWrap: 'anywhere',
   },
   explanationText: {
     fontSize: typography.fontSizeBody,
@@ -108,6 +110,7 @@ export function ConfirmDriveActionModal({
   errorMessage,
 }: ConfirmDriveActionModalProps) {
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
+  const tap = useTapActivation(isOpen ? account?.id ?? 'open' : null);
   const titleId = useId();
   const effectiveOpen = isOpen && Boolean(account);
 
@@ -168,7 +171,7 @@ export function ConfirmDriveActionModal({
             <button
               type="button"
               {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface)}
-              onClick={onClose}
+              {...tap(onClose)}
               disabled={isLoading}
             >
               Cancel
@@ -178,7 +181,7 @@ export function ConfirmDriveActionModal({
               type="button"
               autoFocus
               {...stylex.props(modalChromeStyles.dangerBtn)}
-              onClick={() => onConfirm()}
+              {...tap(() => onConfirm())}
               disabled={isLoading}
             >
               {actionLabel}

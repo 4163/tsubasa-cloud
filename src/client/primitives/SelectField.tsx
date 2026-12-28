@@ -37,8 +37,10 @@ const styles = stylex.create({
     transitionProperty: 'border-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+      },
     },
     ':focus': {
       borderColor: colors.accentGold,
@@ -53,6 +55,7 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '44px',
+      fontSize: '16px',
     },
   },
   selectChevron: {
