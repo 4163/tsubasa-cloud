@@ -1319,6 +1319,7 @@ export function App({
         effectiveTheme === 'dark' && darkColors
       )}
       data-theme={effectiveTheme}
+      inert={suspendedForHidden}
     >
       {__DEMO_MODE__ && (!hasDemoHydrated || isResettingDemo) && (
         <div

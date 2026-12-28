@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import type { AuthCompletedEvent, DesktopAuthCompletedPayload } from '../../shared/desktop.js';
 import {
   INSTANCE_HEARTBEAT_MS as LEASE_HEARTBEAT_MS,
   INSTANCE_LEASE_TTL_MS as LEASE_TTL_MS,
+  isLoopbackHostname,
   type InstanceOwnerKind, type LeaseTier,
 } from '../../shared/lanAccess.js';
 import { client } from '../api.js';
@@ -258,7 +260,7 @@ function notifyAuthCompletedIfNeeded(): AuthCompletedPayload | null {
 
 function initialState(): TabLockState {
   const ownerKind = getCurrentOwnerKind();
-  const local = typeof window === 'undefined' || ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+  const local = typeof window === 'undefined' || isLoopbackHostname(window.location.hostname);
   return {
     status: 'checking', ownerKind, authCompleted: null, ownerTier: null,
     clientTier: ownerKind === 'electron' ? 'electron' : local ? 'desktop-web' : 'mobile',
@@ -365,20 +367,32 @@ function parseTier(value: unknown, fallback: LeaseTier): LeaseTier {
   return value === 'mobile' || value === 'desktop-web' || value === 'electron' ? value : fallback;
 }
 
-export function createLeaseLifecycle(acquire: () => void, hide: () => void) {
+export function createLeaseLifecycle(acquire: () => void, hide: (status: 'hidden') => void) {
   let visible: boolean | undefined;
+  let unloading = false;
   let generation = 0;
+  const setVisible = (next: boolean) => {
+    if (visible === next || unloading) return;
+    visible = next;
+    generation++;
+    if (next) acquire();
+    else hide('hidden');
+  };
   return {
     get hidden() { return visible === false; },
+    get unloading() { return unloading; },
     begin: () => ++generation,
     invalidate: () => { generation++; },
     isCurrent: (attempt: number) => visible === true && attempt === generation,
-    setVisible(next: boolean) {
-      if (visible === next) return;
-      visible = next;
-      generation++;
-      if (next) acquire();
-      else hide();
+    setVisible,
+    pageHide() {
+      setVisible(false);
+      unloading = true;
+    },
+    pageShow(persisted: boolean, uiVisible = true) {
+      if (!persisted || !unloading) return;
+      unloading = false;
+      setVisible(uiVisible);
     },
   };
 }
@@ -399,7 +413,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   let probeTimer: number | null = null;
   let serverClaimAttempted = false;
   let heartbeatInFlight = false;
-  let isUnloading = false;
 
   const authCoordinator = createAuthCompletedCoordinator((payload) => {
     for (const listener of singleton.authListeners) {
@@ -456,7 +469,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   const leave = (status: TabLockStatus, ownerKind = selfOwnerKind, ownerTier: LeaseTier | null = null) => {
     lifecycle.invalidate();
     clearTimers();
-    releaseSameBrowserLock();
     singleton.instanceId = null;
     heartbeatInFlight = false;
     const authCompleted = status === 'blocked' ? notifyAuthCompletedIfNeeded() ?? singleton.state.authCompleted : null;
@@ -465,6 +477,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       pairingRequired: status === 'pairing',
       clientTier: status === 'pairing' ? 'mobile' : singleton.state.clientTier,
     });
+    releaseSameBrowserLock();
   };
 
   const transitionToBlocked = (ownerKind: TabOwnerKind) =>
@@ -497,7 +510,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
 
   const contactServer = async (action: 'claim' | 'heartbeat') => {
     const request = attempt;
-    if (isUnloading || !lifecycle.isCurrent(request)) return;
+    if (!lifecycle.isCurrent(request)) return;
     const id = instanceId;
     const claiming = action === 'claim';
     if (!claiming && (heartbeatInFlight || singleton.state.status !== 'active')) return;
@@ -551,7 +564,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   };
 
   const acquireLockAndLease = () => {
-    if (lifecycle.hidden || isUnloading) return;
+    if (lifecycle.hidden) return;
     attempt = lifecycle.begin();
     const lockAttempt = attempt;
     instanceId = createInstanceId();
@@ -565,9 +578,6 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
           if (!lifecycle.isCurrent(lockAttempt)) return;
           if (!lock) {
             transitionToBlocked('browser');
-            return;
-          }
-          if (isUnloading) {
             return;
           }
           const lockPromise = new Promise<void>((resolve) => {
@@ -590,7 +600,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       Date.now() - existingLease.updatedAt < LEASE_TTL_MS;
 
     const activateFallback = () => {
-      if (isUnloading || !lifecycle.isCurrent(lockAttempt)) return;
+      if (!lifecycle.isCurrent(lockAttempt)) return;
       writeStoredLease(instanceId);
       heartbeatTimer = window.setInterval(() => {
         writeStoredLease(instanceId);
@@ -637,23 +647,15 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   };
 
   const handlePageHide = () => {
-    isUnloading = true;
-    lifecycle.invalidate();
-    singleton.instanceId = null;
-    clearTimers();
+    flushSync(() => lifecycle.pageHide());
     teardownDesktopAuth();
-    releaseSameBrowserLock();
-    if (serverClaimAttempted) {
-      serverClaimAttempted = false;
-      sendServerRelease(instanceId);
-    }
   };
 
   const handleVisibilityChange = () => {
     authCoordinator.handleVisibilityChange(
       {
         visibilityState: document.visibilityState,
-        isUnloading,
+        isUnloading: lifecycle.unloading,
         status: singleton.state.status,
       },
       () => {
@@ -664,33 +666,28 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
 
   const handlePageShow = (event: PageTransitionEvent) => {
     if (!event.persisted) return;
-    isUnloading = false;
-    heartbeatInFlight = false;
     subscribeDesktopAuth();
-    acquireLockAndLease();
+    lifecycle.pageShow(event.persisted, desktop?.getUiVisible() ?? true);
   };
 
   singleton.retry = () => {
-    if (lifecycle.hidden || isUnloading || singleton.state.status === 'active' || singleton.state.status === 'checking') return;
+    if (lifecycle.hidden || singleton.state.status === 'hidden' || singleton.state.status === 'active' || singleton.state.status === 'checking') return;
     publishState(singleton, { ...singleton.state, status: 'checking', pairingRequired: false });
     acquireLockAndLease();
   };
 
-  const lifecycle = createLeaseLifecycle(acquireLockAndLease, () => {
-    leave('hidden');
+  const lifecycle = createLeaseLifecycle(acquireLockAndLease, (status) => {
+    leave(status);
     if (serverClaimAttempted) sendServerRelease(instanceId);
     serverClaimAttempted = false;
   });
-  const unsubscribeVisibility = desktop?.onUiVisibilityChanged((visible) => {
-    if (!isUnloading) lifecycle.setVisible(visible);
-  });
+  const unsubscribeVisibility = desktop?.onUiVisibilityChanged(lifecycle.setVisible);
 
   window.addEventListener('pagehide', handlePageHide);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('pageshow', handlePageShow);
 
   singleton.teardown = () => {
-    isUnloading = true;
     lifecycle.invalidate();
     unsubscribeVisibility?.();
     singleton.retry = null;

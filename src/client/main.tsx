@@ -11,7 +11,7 @@ import { IconAlertTriangle } from './primitives/Icons.js';
 import { installTsubasaDebugHook } from './utils/debugHook.js';
 import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
 import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './hooks/useTabLock.js';
-import { isLanControlPath } from '../shared/lanAccess.js';
+import { isLanControlPath, isLoopbackHostname } from '../shared/lanAccess.js';
 import {
   applyDocumentTheme,
   readThemeChoice,
@@ -43,15 +43,6 @@ const LanAccessModal = __DEMO_MODE__
     );
 
 const LAN_VIEW_WINDOW_TITLE = 'Mobile browser access · Tsubasa~ Cloud';
-
-function isLoopbackHostname(hostname: string): boolean {
-  return (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '[::1]' ||
-    hostname === '::1'
-  );
-}
 
 function shouldRenderStandaloneLanView(): boolean {
   return (
@@ -182,8 +173,8 @@ function TabLockGate() {
     }
   }, []);
 
-  if (status === 'active') {
-    hasMountedAppRef.current = true;
+  if (status !== 'hidden') {
+    hasMountedAppRef.current = status === 'active';
   }
 
   if (status === 'checking') {
@@ -217,7 +208,20 @@ function TabLockGate() {
           onRetry={retry}
         />
       ) : (
-        <App clientTier={clientTier} suspendedForHidden={status === 'hidden'} />
+        <>
+          <App clientTier={clientTier} suspendedForHidden={status === 'hidden'} />
+          {status === 'hidden' && (
+            <ModalDialog
+              isOpen
+              isBusy
+              preventUnloadWhileBusy={false}
+              onClose={() => {}}
+              ariaLabel="Restoring workspace access"
+            >
+              <div {...stylex.props(modalChromeStyles.body)}>Restoring workspace access…</div>
+            </ModalDialog>
+          )}
+        </>
       )}
     </React.Suspense>
   );
