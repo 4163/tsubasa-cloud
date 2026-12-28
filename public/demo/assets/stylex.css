@@ -22,7 +22,6 @@
 .x1ghz6dp{margin:0}
 .x1bpp3o7{margin:auto}
 .x1717udv{padding:0}
-.x1i3ajwb{padding:2px}
 .x2r2nr3{padding:var(--x13yin8i)}
 .x1oowyjz{padding:var(--x1chw220)}
 .x1yn5qvt{padding:var(--x1f44i6l)}
@@ -63,6 +62,7 @@
 .xdh2fpr{border-width:2px}
 .xog5mgl{contain-intrinsic-size:auto 140px}
 .xkz0k9k{flex:0 1 auto}
+.xp9q2z7{flex:1 1 72px}
 .x98rzlu{flex:1}
 .xxhr3t{gap:0}
 .x12mrbbr{gap:1px}
@@ -577,6 +577,7 @@
 .xlrd64x{min-width:26px}
 .x1264ykn{min-width:28px}
 .xdb3xwm{min-width:3.5ch}
+.x187xtus{min-width:72px}
 .x153ywxl{min-width:863px}
 .x1tc6eq8{min-width:893px}
 .xw2csxc{overflow-x:auto}
@@ -691,6 +692,7 @@
 @media (pointer: coarse){.x19yzxyb.x19yzxyb{height:var(--x6baksl)}}
 @media (max-width: 379px){.xp9rpfa.xp9rpfa{height:var(--x7lnev7)}}
 @media (max-width: 768px){.x1hxsuue.x1hxsuue{margin-left:0}}
+@media (max-width: 768px){.x1mnxxmg.x1mnxxmg{margin-left:auto}}
 @media (max-width: 768px){.x10i8ndb.x10i8ndb{max-height:92dvh}}
 @media (max-width: 768px){.x12gcxvy.x12gcxvy{max-height:calc(100dvh - 32px)}}
 @media (max-width: 768px){.x38zf4h.x38zf4h{max-height:inherit}}
@@ -708,6 +710,7 @@
 @media (pointer: coarse){.xsb6840.xsb6840{min-height:52px}}
 @media (pointer: coarse){.x1aeyac0.x1aeyac0{min-height:var(--x1dub96q)}}
 @media (pointer: coarse){.xvi6r82.xvi6r82{min-height:var(--x1n6707o)}}
+@media (max-width: 768px){.xx3xggd.xx3xggd{min-height:var(--xcgvfr)}}
 @media (max-width: 768px){.x1fclael.x1fclael{min-width:0}}
 @media (pointer: coarse){.x143aeil.x143aeil{min-width:36px}}
 @media (pointer: coarse){.x1xrq5m.x1xrq5m{min-width:44px}}
