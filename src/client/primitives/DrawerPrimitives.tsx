@@ -383,12 +383,14 @@ export interface DrawerButtonProps
   extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'style'> {
   variant: 'primary' | 'secondary' | 'danger';
   immediate?: boolean;
+  pressInOnly?: boolean;
   style?: stylex.StyleXStyles;
 }
 
 export function DrawerButton({
   variant,
   immediate = false,
+  pressInOnly,
   style,
   type = 'button',
   onClick,
@@ -405,7 +407,7 @@ export function DrawerButton({
       pendingEventRef.current = null;
       if (event) onClick?.(event);
     },
-    { immediate: immediate || type === 'submit' }
+    { immediate: immediate || type === 'submit', pressInOnly }
   );
 
   return (

@@ -549,10 +549,13 @@ export function ShareDrivePicker({
                     role="option"
                     aria-selected={isSelected}
                     aria-disabled={!selectable || isSubmitting}
-                    {...tap<HTMLDivElement>(() => {
-                      setActiveDriveIndex(virtualRow.index);
-                      onToggleAccount(acc);
-                    })}
+                    {...tap<HTMLDivElement>(
+                      () => {
+                        setActiveDriveIndex(virtualRow.index);
+                        onToggleAccount(acc);
+                      },
+                      { pressInOnly: true }
+                    )}
                     {...stylex.props(
                       styles.driveRow,
                       isSelected && styles.driveRowSelected,

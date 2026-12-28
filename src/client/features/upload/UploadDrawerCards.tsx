@@ -525,6 +525,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
                 <DrawerButton
                   key={opt.value}
                   variant={active ? 'primary' : 'secondary'}
+                  pressInOnly
                   aria-pressed={active}
                   disabled={conflictControlsDisabled || lacksCapacity}
                   title={disabledReason}
@@ -784,6 +785,7 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
               <DrawerButton
                 key={opt.value}
                 variant={active ? 'primary' : 'secondary'}
+                pressInOnly
                 aria-pressed={active}
                 disabled={isUploading || lacksCapacity}
                 title={

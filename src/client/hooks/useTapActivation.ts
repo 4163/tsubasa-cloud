@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, type MouseEventHandler, type PointerEventHandl
 
 export interface TapActivationOptions {
   immediate?: boolean;
+  pressInOnly?: boolean;
   stopPropagation?: boolean;
 }
 
@@ -23,6 +24,7 @@ interface PressRelease {
   transitionElement: HTMLElement;
   downAt: number;
   effectiveMs: number;
+  pressInOnly?: boolean;
   signal: AbortSignal;
 }
 
@@ -64,7 +66,7 @@ export function getRemainingPressMs(downAt: number, effectiveMs: number): number
 }
 
 export function schedulePressRelease(
-  { element, transitionElement, downAt, effectiveMs, signal }: PressRelease,
+  { element, transitionElement, downAt, effectiveMs, pressInOnly, signal }: PressRelease,
   activate: () => void
 ): void {
   let timer: number | undefined;
@@ -89,6 +91,11 @@ export function schedulePressRelease(
   };
 
   const release = () => {
+    if (pressInOnly) {
+      delete element.dataset.pressed;
+      activate();
+      return;
+    }
     const pressedFilter = control ? getComputedStyle(element).filter : 'none';
     delete element.dataset.pressed;
     if (control) element.dataset.releasing = 'true';
@@ -179,6 +186,7 @@ export function useTapActivation(
         transitionElement: element,
         downAt: start?.downAt ?? performance.now(),
         effectiveMs: getPressTransitionMs(element),
+        pressInOnly: options?.pressInOnly,
         signal,
       }, () => {
         cancel();

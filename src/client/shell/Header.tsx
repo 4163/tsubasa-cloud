@@ -507,7 +507,7 @@ export function Header({
             <button
               type="button"
               {...stylex.props(styles.themeBtn, theme === 'auto' && styles.themeBtnActive)}
-              {...bindTap(() => onThemeChange('auto'))}
+              {...bindTap(() => onThemeChange('auto'), { pressInOnly: true })}
               aria-label="Auto mode"
               aria-pressed={theme === 'auto'}
             >
@@ -518,7 +518,7 @@ export function Header({
             <button
               type="button"
               {...stylex.props(styles.themeBtn, theme === 'light' && styles.themeBtnActive)}
-              {...bindTap(() => onThemeChange('light'))}
+              {...bindTap(() => onThemeChange('light'), { pressInOnly: true })}
               aria-label="Light mode"
               aria-pressed={theme === 'light'}
             >
@@ -529,7 +529,7 @@ export function Header({
             <button
               type="button"
               {...stylex.props(styles.themeBtn, theme === 'dark' && styles.themeBtnActive)}
-              {...bindTap(() => onThemeChange('dark'))}
+              {...bindTap(() => onThemeChange('dark'), { pressInOnly: true })}
               aria-label="Dark mode"
               aria-pressed={theme === 'dark'}
             >

@@ -1067,6 +1067,7 @@ export function UploadDrawer({
                 <DrawerButton
                   key={opt.value}
                   variant={active ? 'primary' : 'secondary'}
+                  pressInOnly
                   disabled={lacksCapacity}
                   aria-pressed={active}
                   title={lacksCapacity ? 'Insufficient headroom or 24h quota' : undefined}

@@ -1174,7 +1174,7 @@ export function Sidebar({
           currentNav === 'files' && styles.navItemActive,
           dragOverNav === 'files' && styles.navItemDragOver
         )}
-        {...bindTap(() => onSelectNav('files'))}
+        {...bindTap(() => onSelectNav('files'), { pressInOnly: true })}
         onDragOver={(e) => {
           if (activePool?.isSharePool) return;
           if (rejectInvalidInternalDragOver(e, '/', () => setDragOverNav((prev) => (prev === 'files' ? null : prev)))) return;
@@ -1222,7 +1222,7 @@ export function Sidebar({
           currentNav === 'trash' && styles.navItemActive,
           dragOverNav === 'trash' && styles.navItemDragOverTrash
         )}
-        {...bindTap(() => onSelectNav('trash'))}
+        {...bindTap(() => onSelectNav('trash'), { pressInOnly: true })}
         onDragOver={(e) => {
           if (currentNav !== 'trash' && e.dataTransfer?.types?.includes('application/x-tsubasa-items')) {
             e.preventDefault();
@@ -1267,7 +1267,7 @@ export function Sidebar({
         <button
           ref={selectToggleRef}
           type="button"
-          {...bindTap(toggleSelectionMode)}
+          {...bindTap(toggleSelectionMode, { pressInOnly: true })}
           {...stylex.props(
             styles.selectToggleBtn,
             isSelectionMode && styles.selectToggleBtnActive

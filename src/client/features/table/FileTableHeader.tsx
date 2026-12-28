@@ -268,7 +268,7 @@ export function FileTableHeader({
             <button
               type="button"
               {...stylex.props(styles.headerBtn, rowStyles.headerLabel, isActive && styles.headerBtnActive)}
-              {...bindTap(() => onSort(col.column))}
+              {...bindTap(() => onSort(col.column), !isActive ? { pressInOnly: true } : undefined)}
               aria-label={`Sort by ${subject} in ${nextDirection === 'asc' ? 'ascending' : 'descending'} order`}
             >
               <span>{label}</span>

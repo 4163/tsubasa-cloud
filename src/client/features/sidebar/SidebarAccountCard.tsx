@@ -838,7 +838,10 @@ export function SidebarAccountCard({
                     styles.accountIconBtn,
                     isFiltered && styles.accountFilterBtnActive
                   )}
-                  {...bindTap(() => onToggleAccountFilter?.(acc.id), { stopPropagation: true })}
+                  {...bindTap(() => onToggleAccountFilter?.(acc.id), {
+                    stopPropagation: true,
+                    pressInOnly: true,
+                  })}
                   title={isFiltered ? 'Clear account filter' : 'Filter by account'}
                   aria-label={
                     isFiltered
