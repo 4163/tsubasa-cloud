@@ -2270,6 +2270,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
               const boxes = [rect(burger), rect(searchBox), ...controls];
               return {
                 header: rect(element), burger: rect(burger), search: rect(searchBox), controls,
+                contentRight: rect(element).right - Number.parseFloat(getComputedStyle(element).paddingRight),
                 overlaps: boxes.flatMap((box, i) => boxes.slice(i + 1).filter(other =>
                   Math.min(box.right, other.right) > Math.max(box.left, other.left) &&
                   Math.min(box.bottom, other.bottom) > Math.max(box.top, other.top)
@@ -2289,6 +2290,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
               const burgerCenterY = geometry.burger.top + geometry.burger.height / 2;
               const contentCenterY = (geometry.search.top + Math.max(...geometry.controls.map(control => control.bottom))) / 2;
               expect(Math.abs(burgerCenterY - contentCenterY)).toBeLessThanOrEqual(1.5);
+              const controlsCenterX = (Math.min(...geometry.controls.map(control => control.left)) + Math.max(...geometry.controls.map(control => control.right))) / 2;
+              expect(Math.abs(controlsCenterX - (geometry.search.left + geometry.search.right) / 2)).toBeLessThanOrEqual(1.5);
+            } else {
+              expect(Math.abs(Math.max(...geometry.controls.map(control => control.right)) - geometry.contentRight)).toBeLessThanOrEqual(1.5);
             }
             for (const control of geometry.controls) {
               expect(control.left).toBeGreaterThanOrEqual(0);
