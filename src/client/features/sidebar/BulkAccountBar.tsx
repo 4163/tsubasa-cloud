@@ -1,5 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors, motion, radius, spacing, typography } from '../../tokens.stylex.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { AccountItem } from '../../types.js';
 import type { BulkAccountActionOutcome, SidebarBulkActionCallbacks } from './bulkAccountTypes.js';
 
@@ -31,6 +32,9 @@ const styles = stylex.create({
     borderTopColor: colors.borderSubtle,
     flexShrink: 0,
     boxSizing: 'border-box',
+    '@media (max-width: 768px)': {
+      paddingBottom: spacing.space2,
+    },
   },
   topRow: {
     display: 'flex',
@@ -72,10 +76,12 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover:not(:disabled)': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.borderSubtle,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover:not(:disabled)': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.borderSubtle,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -122,10 +128,12 @@ const styles = stylex.create({
     textOverflow: 'ellipsis',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover:not(:disabled)': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
-      color: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover:not(:disabled)': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+        color: colors.brandAccent,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -146,18 +154,22 @@ const styles = stylex.create({
   },
   enableBtn: {
     color: colors.success,
-    ':hover:not(:disabled)': {
-      backgroundColor: colors.successSurface,
-      borderColor: colors.success,
-      color: colors.success,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover:not(:disabled)': {
+        backgroundColor: colors.successSurface,
+        borderColor: colors.success,
+        color: colors.success,
+      },
     },
   },
   dangerBtn: {
     color: colors.danger,
-    ':hover:not(:disabled)': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
-      color: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover:not(:disabled)': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+        color: colors.danger,
+      },
     },
   },
 });
@@ -174,6 +186,7 @@ export function BulkAccountBar({
   onSettled,
   onPreserveFocus,
 }: BulkAccountBarProps) {
+  const bindTap = useTapActivation();
   const isPending = Boolean(bulkActions.isBulkActionPending);
   const selectedCount = selectedAccounts.length;
   const hiddenCount = hiddenSelectedIds.size;
@@ -231,7 +244,7 @@ export function BulkAccountBar({
         <button
           type="button"
           disabled={visibleCount === 0 || isPending}
-          onClick={onSelectVisible}
+          {...bindTap(onSelectVisible)}
           {...stylex.props(styles.linkBtn)}
         >
           {allVisibleSelected ? 'Deselect all' : 'Select all'}
@@ -243,7 +256,7 @@ export function BulkAccountBar({
           type="button"
           disabled={moveDisabled}
           title={moveTitle}
-          onClick={() => bulkActions.onBulkMovePool?.(selectedAccounts, hiddenSelectedIds, onSettled)}
+          {...bindTap(() => bulkActions.onBulkMovePool?.(selectedAccounts, hiddenSelectedIds, onSettled))}
           {...stylex.props(styles.actionBtn)}
         >
           Move pool
@@ -252,10 +265,10 @@ export function BulkAccountBar({
           type="button"
           disabled={enableDisabled}
           title={enableTitle}
-          onClick={() => {
+          {...bindTap(() => {
             onPreserveFocus?.();
             bulkActions.onBulkEnableAccounts?.(selectedAccounts, onSettled);
-          }}
+          })}
           {...stylex.props(styles.actionBtn, styles.enableBtn)}
         >
           Enable
@@ -264,10 +277,10 @@ export function BulkAccountBar({
           type="button"
           disabled={disableDisabled}
           title={disableTitle}
-          onClick={() => {
+          {...bindTap(() => {
             onPreserveFocus?.();
             bulkActions.onBulkDisableAccounts?.(selectedAccounts, onSettled);
-          }}
+          })}
           {...stylex.props(styles.actionBtn)}
         >
           Disable
@@ -276,9 +289,9 @@ export function BulkAccountBar({
           type="button"
           disabled={removeDisabled}
           title={removeTitle}
-          onClick={() =>
+          {...bindTap(() =>
             bulkActions.onBulkRemoveAccounts?.(selectedAccounts, hiddenSelectedIds, onSettled)
-          }
+          )}
           {...stylex.props(styles.actionBtn, styles.dangerBtn)}
         >
           Remove

@@ -1,6 +1,7 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, typography, motion } from '../../tokens.stylex.js';
 import { IconTrash, IconPlus, IconEdit, IconChevronDown } from '../../primitives/Icons.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { PoolSummary } from '../../types.js';
 
 const styles = stylex.create({
@@ -16,12 +17,17 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+    },
   },
   poolHeaderRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.space2,
+    flexWrap: 'wrap',
   },
   poolHeadingLabel: {
     fontSize: typography.fontSizeBadge,
@@ -34,6 +40,7 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space1,
+    flexWrap: 'wrap',
   },
   poolActionBtn: {
     backgroundColor: 'transparent',
@@ -54,10 +61,12 @@ const styles = stylex.create({
     gap: '3px',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       borderColor: colors.focusRing,
@@ -68,13 +77,17 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
     },
   },
   poolDeleteBtn: {
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
-      color: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+        color: colors.danger,
+      },
     },
   },
   poolSelectWrapper: {
@@ -111,8 +124,10 @@ const styles = stylex.create({
     transitionProperty: 'background-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+      },
     },
     ':focus': {
       borderColor: colors.focusRing,
@@ -127,6 +142,11 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
+    },
+    '@media (pointer: coarse)': {
+      height: 'auto',
+      minHeight: '44px',
+      fontSize: '16px',
     },
   },
   poolSelectChevron: {
@@ -160,6 +180,7 @@ export function SidebarPoolSection({
   onRenamePoolPrompt,
   onDeletePoolPrompt,
 }: SidebarPoolSectionProps) {
+  const bindTap = useTapActivation(activePoolId);
   if (sortedPools.length === 0) {
     return null;
   }
@@ -175,7 +196,7 @@ export function SidebarPoolSection({
             <button
               type="button"
               {...stylex.props(styles.poolActionBtn)}
-              onClick={() => onRenamePoolPrompt(activePool)}
+              {...bindTap(() => onRenamePoolPrompt(activePool))}
               aria-label="Rename storage pool"
             >
               <IconEdit size={11} />
@@ -186,7 +207,7 @@ export function SidebarPoolSection({
             <button
               type="button"
               {...stylex.props(styles.poolActionBtn, styles.poolDeleteBtn)}
-              onClick={() => onDeletePoolPrompt(activePool)}
+              {...bindTap(() => onDeletePoolPrompt(activePool))}
               aria-label="Delete storage pool"
             >
               <IconTrash size={11} />
@@ -197,7 +218,7 @@ export function SidebarPoolSection({
             <button
               type="button"
               {...stylex.props(styles.poolActionBtn)}
-              onClick={onCreatePool}
+              {...bindTap(onCreatePool)}
               aria-label="Create new storage pool"
             >
               <IconPlus size={11} strokeWidth={2.5} />
