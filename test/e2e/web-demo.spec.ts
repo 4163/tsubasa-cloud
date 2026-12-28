@@ -257,6 +257,99 @@ async function expectAccountControl(control: Locator, width: number, height: num
   expect(geometry).toEqual({ width, height, clipped: false });
 }
 
+async function expectTouchActivation(
+  control: Locator,
+  state: Locator,
+  attribute: string,
+  expected: string | null,
+  mode: 'press-in' | 'two-phase' | 'hold' | 'reduced' = 'press-in',
+  holdForMs = 0
+) {
+  await expect(control).toBeVisible();
+  if (mode !== 'reduced') {
+    await expect.poll(() => control.evaluate(element => getComputedStyle(element).transitionDuration.split(',').some(duration => Number.parseFloat(duration) > 0))).toBe(true);
+  }
+  const stateElement = await state.elementHandle();
+  if (!stateElement) throw new Error('Missing activation state element');
+  try {
+    const timeline = await control.evaluate((button, options) => new Promise<{
+      events: string[]; releaseMutations: number; pressedAfterClick: string | null;
+      activatedAfterClick: boolean; effectiveMs: number; activationDelay: number;
+      pressedFinal: string | null; releasingFinal: string | null;
+    }>((resolve, reject) => {
+      const { stateElement, attribute, expected, mode, holdForMs } = options;
+      const active = () => (attribute === 'textContent' ? stateElement.textContent?.trim() : stateElement.getAttribute(attribute)) === expected;
+      if (active()) throw new Error('Control must start inactive');
+      const events: string[] = [];
+      let releaseMutations = 0;
+      let pressedAfterClick: string | null = null;
+      let activatedAfterClick = false;
+      let liftedAt = 0;
+      let effectiveMs = holdForMs;
+      const timer = window.setTimeout(() => {
+        observer.disconnect();
+        reject(new Error(`Touch activation timed out: ${JSON.stringify({ events, releaseMutations, attribute, expected })}`));
+      }, 3000);
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          if (record.target !== button) continue;
+          if (record.attributeName === 'data-pressed') events.push(record.oldValue === null ? 'pressed' : 'cleared');
+          if (record.attributeName === 'data-releasing') {
+            releaseMutations++;
+            if (record.oldValue === null) events.push('releasing');
+          }
+        }
+        if (!active()) return;
+        events.push('activated');
+        window.clearTimeout(timer);
+        observer.disconnect();
+        resolve({ events, releaseMutations, pressedAfterClick, activatedAfterClick, effectiveMs, activationDelay: performance.now() - liftedAt,
+          pressedFinal: button.getAttribute('data-pressed'), releasingFinal: button.getAttribute('data-releasing') });
+      });
+      observer.observe(document.body, {
+        subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true,
+        attributeFilter: ['data-pressed', 'data-releasing', attribute],
+      });
+      button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, isPrimary: true, button: 0, pointerId: 31, pointerType: 'touch' }));
+      const lift = () => {
+        liftedAt = performance.now();
+        button.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, isPrimary: true, button: 0, pointerId: 31, pointerType: 'touch' }));
+        button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+        pressedAfterClick = button.getAttribute('data-pressed');
+        if (pressedAfterClick === 'true') {
+          const style = getComputedStyle(button);
+          const ms = (value: string) => Number.parseFloat(value) * (value.endsWith('ms') ? 1 : 1000);
+          const durations = style.transitionDuration.split(',').map(ms);
+          const delays = style.transitionDelay.split(',').map(ms);
+          effectiveMs = Math.max(...durations.map((duration, i) => duration + delays[i % delays.length]));
+        }
+        activatedAfterClick = active();
+      };
+      if (mode === 'hold') window.setTimeout(lift, holdForMs + 30);
+      else lift();
+    }), { stateElement, attribute, expected, mode, holdForMs });
+    if (mode === 'reduced') {
+      expect(timeline.events).toEqual(['activated']);
+      expect(timeline.pressedAfterClick).toBeNull();
+      expect(timeline.activationDelay).toBeLessThan(50);
+    } else {
+      expect(timeline.effectiveMs).toBeGreaterThan(0);
+      expect(timeline.events).toEqual(mode === 'two-phase'
+        ? ['pressed', 'cleared', 'releasing', 'activated'] : ['pressed', 'cleared', 'activated']);
+      expect(timeline.pressedAfterClick).toBe(mode === 'hold' ? null : 'true');
+      if (mode === 'press-in' || mode === 'two-phase') expect(timeline.activatedAfterClick).toBe(false);
+      if (mode === 'press-in') expect(timeline.activationDelay).toBeGreaterThanOrEqual(timeline.effectiveMs - 20);
+      if (mode === 'hold') expect(timeline.activationDelay).toBeLessThan(50);
+    }
+    expect(timeline.releaseMutations).toBe(mode === 'two-phase' ? 2 : 0);
+    expect(timeline.pressedFinal).toBeNull();
+    expect(timeline.releasingFinal).toBeNull();
+    return timeline;
+  } finally {
+    await stateElement.dispose();
+  }
+}
+
 test.beforeAll(async () => {
   previewServer = await startDemoPreviewServer();
 });
@@ -2746,6 +2839,95 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       });
     } finally {
       await narrowFineCtx.close();
+    }
+  });
+
+  test('press-in-only persistent controls skip release while active sort and narrow theme keep two phases', async ({ browser }) => {
+    for (const mobile of [false, true]) {
+      const context = await createIsolatedContext(browser, {
+        viewport: mobile ? { width: 390, height: 844 } : { width: 1024, height: 768 }, hasTouch: true,
+      });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async guard => {
+          await page.waitForFunction(() => !document.body.classList.contains('resize-animation-stopper'));
+          if (!mobile) {
+            const theme = page.getByRole('group', { name: 'Theme mode' });
+            const light = theme.getByRole('button', { name: 'Light mode', exact: true });
+            const dark = theme.getByRole('button', { name: 'Dark mode', exact: true });
+            const quickThemeTap = await expectTouchActivation(light, light, 'aria-pressed', 'true');
+            await expectTouchActivation(dark, dark, 'aria-pressed', 'true', 'hold', quickThemeTap.effectiveMs);
+            const auto = theme.getByRole('button', { name: 'Auto mode', exact: true });
+            await expectTouchActivation(auto, auto, 'aria-pressed', 'true');
+            await expect(theme.getByRole('button', { name: 'Auto mode', exact: true })).toHaveAttribute('aria-pressed', 'true');
+            await expect(page.locator('html')).not.toHaveClass(/theme-transitioning/);
+            const cancellation = await theme.evaluate(group => new Promise<{ mutations: string[]; firstActive: string | null }>((resolve, reject) => {
+              const first = group.querySelector<HTMLElement>('[aria-label="Light mode"]');
+              const second = group.querySelector<HTMLElement>('[aria-label="Dark mode"]');
+              if (!first || !second) throw new Error('Missing theme siblings');
+              const mutations: string[] = [];
+              const timeout = window.setTimeout(() => { observer.disconnect(); reject(new Error(JSON.stringify(mutations))); }, 3000);
+              const observer = new MutationObserver(records => {
+                for (const record of records) mutations.push(`${record.target === first ? 'first' : 'second'}:${record.attributeName}`);
+                if (second.getAttribute('aria-pressed') !== 'true') return;
+                clearTimeout(timeout);
+                observer.disconnect();
+                resolve({ mutations, firstActive: first.getAttribute('aria-pressed') });
+              });
+              for (const button of [first, second]) observer.observe(button, { attributes: true, attributeFilter: ['data-pressed', 'data-releasing', 'aria-pressed'] });
+              for (const button of [first, second]) {
+                button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, isPrimary: true, button: 0, pointerId: 32, pointerType: 'touch' }));
+                button.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+              }
+            }));
+            expect(cancellation.firstActive).toBe('false');
+            expect(cancellation.mutations.filter(mutation => mutation === 'first:aria-pressed' || mutation.endsWith(':data-releasing'))).toEqual([]);
+            expect(cancellation.mutations.filter(mutation => mutation === 'first:data-pressed')).toHaveLength(2);
+            expect(cancellation.mutations).toContain('second:aria-pressed');
+            await expect(theme.locator('[data-pressed], [data-releasing]')).toHaveCount(0);
+            await page.emulateMedia({ reducedMotion: 'reduce' });
+            await expectTouchActivation(light, light, 'aria-pressed', 'true', 'reduced');
+            await page.emulateMedia({ reducedMotion: 'no-preference' });
+          } else {
+            const theme = page.locator('header button[aria-label^="Switch to "]');
+            const nextTheme = (await page.locator('html').getAttribute('data-theme')) === 'dark' ? 'light' : 'dark';
+            await expectTouchActivation(theme, page.locator('html'), 'data-theme', nextTheme, 'two-phase');
+            await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+          }
+          const filesPane = page.locator('[role="grid"][aria-label="Files"]').locator('..');
+          const nav = page.getByRole('navigation', { name: 'Main Navigation' });
+          await expectTouchActivation(nav.getByRole('button', { name: 'Trash', exact: true }), filesPane, 'inert', '');
+          await expectTouchActivation(nav.getByRole('button', { name: 'All files', exact: true }), filesPane, 'inert', null);
+          if (mobile) {
+            await page.getByRole('button', { name: 'Close navigation drawer' }).click();
+            return;
+          }
+          const sidebar = page.locator('aside');
+          await expectTouchActivation(sidebar.getByRole('button', { name: 'Select', exact: true }), sidebar.getByRole('button', { name: 'Select', exact: true }), 'textContent', 'Done');
+          await expectTouchActivation(sidebar.getByRole('button', { name: 'Done', exact: true }), sidebar.getByRole('button', { name: 'Done', exact: true }), 'textContent', 'Select');
+          const filter = sidebar.getByRole('button', { name: /^Filter files on / }).first();
+          await expectTouchActivation(filter, filter, 'aria-pressed', 'true');
+          await sidebar.getByRole('button', { name: /^Remove filter for / }).click();
+          const size = page.getByRole('button', { name: /^Sort by Size in / });
+          await expectTouchActivation(size, size.locator('..'), 'aria-sort', 'descending');
+          await expectTouchActivation(size, size.locator('..'), 'aria-sort', 'ascending', 'two-phase');
+          await page.locator('input[type="file"][multiple]:not([webkitdirectory])').setInputFiles([
+            { name: 'Welcome to Tsubasa~.txt', mimeType: 'text/plain', buffer: Buffer.from('conflict') },
+          ]);
+          const upload = page.getByRole('dialog', { name: 'Upload files' });
+          const conflict = upload.getByRole('group', { name: 'Apply conflict action to all conflicting files' }).getByRole('button', { name: 'Keep both', exact: true });
+          await expectTouchActivation(conflict, conflict, 'aria-pressed', 'true');
+          await upload.getByRole('button', { name: 'Close upload drawer', exact: true }).click();
+          await expect(upload).toBeHidden();
+          await switchDemoPool(page, '2', guard);
+          await page.getByRole('grid').getByRole('button', { name: 'Share folder Pictures', exact: true }).click();
+          const drive = page.getByRole('listbox', { name: 'Select empty drives for Share Pool' }).getByRole('option').first();
+          await expectTouchActivation(drive, drive, 'aria-selected', 'true');
+          await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click();
+        });
+      } finally {
+        await context.close();
+      }
     }
   });
 
