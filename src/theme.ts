@@ -5,6 +5,7 @@ import {
   createRadialClipAnimator,
   createThemeTransitionRunner,
   getTransitionOrigin,
+  type TransitionOrigin,
   type ThemeTransitionMode,
   type ThemeTransitionRunner,
 } from './themeTransition';
@@ -37,7 +38,7 @@ function notifySiteThemeToggle(theme: SiteTheme): void {
 interface SiteThemeContextValue {
   theme: SiteTheme;
   isDark: boolean;
-  toggleTheme: (event?: React.MouseEvent<HTMLButtonElement>) => void;
+  toggleTheme: (origin?: TransitionOrigin) => void;
 }
 
 const ThemeContext = createContext<SiteThemeContextValue | null>(null);
@@ -224,7 +225,7 @@ export function ThemeProvider({
   }, [commitSyncedTheme, commitThemeImmediate]);
 
   const toggleTheme = useCallback(
-    (event?: React.MouseEvent<HTMLButtonElement>) => {
+    (origin?: TransitionOrigin) => {
       pendingSyncedThemeRef.current = null;
 
       const next: SiteTheme = themeRef.current === 'dark' ? 'light' : 'dark';
@@ -232,7 +233,7 @@ export function ThemeProvider({
       writeStoredTheme(next, backdropRef.current);
       notifySiteThemeToggle(next);
 
-      const animateRadial = createRadialClipAnimator(getTransitionOrigin(event));
+      const animateRadial = createRadialClipAnimator(origin ?? getTransitionOrigin());
       runThemeTransition(next, 'radial', animateRadial);
     },
     [runThemeTransition],

@@ -85,9 +85,9 @@ const styles = stylex.create({
     minHeight: '40px',
     paddingInline: spacing.space7,
     borderRadius: radius.button,
-    backgroundColor: {
-      default: colors.brandAccent,
-      ':hover': colors.brandAccentHover,
+    backgroundColor: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': { backgroundColor: colors.brandAccentHover },
     },
     color: colors.brandAccentText,
     fontSize: '14px',

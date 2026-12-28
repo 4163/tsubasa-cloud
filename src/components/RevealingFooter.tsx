@@ -43,17 +43,20 @@ const styles = stylex.create({
     userSelect: 'none',
   },
   link: {
-    color: {
-      default: colors.brandAccent,
-      ':hover': colors.brandAccentHover,
+    display: 'inline-flex',
+    alignItems: 'center',
+    color: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.brandAccentHover,
+        textDecorationThickness: '2px',
+      },
     },
+    '@media (pointer: coarse)': { minHeight: '44px' },
     fontWeight: '600',
     textDecoration: 'underline',
     textUnderlineOffset: '4px',
-    textDecorationThickness: {
-      default: '1px',
-      ':hover': '2px',
-    },
+    textDecorationThickness: '1px',
     cursor: 'pointer',
     borderRadius: radius.compact,
     outline: 'none',

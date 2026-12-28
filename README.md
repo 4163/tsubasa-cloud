@@ -30,7 +30,7 @@ node scripts/sync-demo.mjs --check # Verify SHA-256 parity between dist/demo/ an
 - **Pages and dither surfaces.** `SiteLayout` wraps `/` (`HomePage`) and `/data-policy` (`DataPolicyPage`) with `SiteHeader`, `RevealingFooter`, and `DitherCanvas` (`home-top` and `home-bottom` on `/`, `policy` on `/data-policy`). `ditherRenderer.ts` owns Bayer 4x4 palette selection, surface caching, and `ImageData` drawing. `ditherCursor.ts` owns the shared pointer listener that toggles the `text` cursor on transition pixels outside `header`, `footer`, `a`, `button`, and `[data-demo-window]`.
 - **Responsive demo frame and grain exclusion.** `DemoWindow` embeds `public/demo/index.html` in a `16:9` frame up to `1280px` wide (`min-height: 640px`) on desktop, switching to a full-width `540px` tall frame at `<= 768px`. It masks host grain with `.grain-masked-none` to prevent double-graining while staying above `.grain-overlay` and below `SiteHeader`, and pins `color-scheme: light dark` on the iframe so `/demo/` `'auto'` mode follows OS `prefers-color-scheme`.
 - **Ready gate and fallback.** `DemoWindow` holds a themed, grained `[data-demo-cover]` overlay over the iframe until `DemoReadyGate` (`useDemoReadySignal`) posts same-origin `tsubasa:demo-ready` on its first animation frame. A `250 ms` fallback timer starts on iframe `onLoad`, or on `tsubasa:demo-ready` when a theme sync is queued, and reveals the iframe if the ready signal or theme ack does not arrive in time.
-- **Theme transitions and cross-frame sync.** Home and Data Policy share `tsubasa-site-theme` and default to the system theme. On both pages, toggles use a radial reveal. Changes from another tab cross-fade when the page is visible.
+- **Theme transitions and cross-frame sync.** Home and Data Policy share `tsubasa-site-theme`, falling back to the system theme. `useThemeToggleInteraction.ts` permits mouse hover only for actual mouse events matching `(hover: hover) and (pointer: fine)`. Pointer clicks release focus and wait for the toggle's return transition before requesting the radial reveal; keyboard activation runs immediately and preserves focus. Visible pages cross-fade changes received from another tab, and hidden pages defer them until visible. Reduced motion or unavailable View Transitions applies the theme directly.
 
   ```mermaid
   flowchart LR
@@ -64,6 +64,7 @@ tsubasa-site/
 │  ├─ ditherCursor.ts        # Shared pointer listener for dither transition-pixel cursor state
 │  ├─ theme.ts               # ThemeProvider, site theme storage and cross-tab sync, toggle pub-sub
 │  ├─ themeTransition.ts     # View Transitions runner, radial clip animator, stale-transition cancel
+│  ├─ useThemeToggleInteraction.ts # Fine-pointer hover gating and pointer-click rest-transition delay for theme toggle
 │  ├─ tokens.stylex.ts       # Light and dark StyleX tokens and root theme colors
 │  ├─ url.ts                 # siteUrl() helper honoring import.meta.env.BASE_URL
 │  └─ global.css             # Fonts, grain overlay, demo cover, View Transition and reduced-motion rules

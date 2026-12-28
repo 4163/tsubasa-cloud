@@ -1,5 +1,5 @@
 import * as stylex from '@stylexjs/stylex';
-import { useEffect, useState } from 'react';
+import { useThemeToggleInteraction } from '../useThemeToggleInteraction';
 import { colors, layout, motion, radius, spacing, typography } from '../tokens.stylex';
 import { useSiteTheme } from '../theme';
 import { siteUrl } from '../url';
@@ -30,7 +30,10 @@ const styles = stylex.create({
     width: '100%',
     maxWidth: '1120px',
     display: 'grid',
-    gridTemplateColumns: '1fr auto 1fr',
+    gridTemplateColumns: {
+      default: '1fr auto 1fr',
+      '@media (max-width: 768px)': '44px minmax(0, 1fr) 44px',
+    },
     alignItems: 'center',
     columnGap: {
       default: '24px',
@@ -53,7 +56,10 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: '28px',
+    gap: {
+      default: '28px',
+      '@media (max-width: 768px)': spacing.space5,
+    },
     userSelect: 'none',
   },
   navLink: {
@@ -72,11 +78,13 @@ const styles = stylex.create({
     outline: 'none',
     borderRadius: radius.compact,
     transition: motion.transitionFast,
-    ':hover': {
-      color: colors.primaryText,
-      textDecoration: 'underline',
-      textUnderlineOffset: '6px',
-      textDecorationThickness: '1px',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+        textDecoration: 'underline',
+        textUnderlineOffset: '6px',
+        textDecorationThickness: '1px',
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -94,10 +102,12 @@ const styles = stylex.create({
     textDecorationColor: colors.brandAccent,
     textUnderlineOffset: '6px',
     textDecorationThickness: '2px',
-    ':hover': {
-      color: colors.primaryText,
-      textDecorationColor: colors.brandAccent,
-      textDecorationThickness: '2px',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+        textDecorationColor: colors.brandAccent,
+        textDecorationThickness: '2px',
+      },
     },
   },
   themeToggle: {
@@ -119,12 +129,14 @@ const styles = stylex.create({
     userSelect: 'none',
     transform: 'rotate(0deg)',
     transition: 'background-color 100ms ease-out, border-color 100ms ease-out, transform 100ms ease-out',
-    ':where(:hover, [data-mouse-hover]):not(.theme-transitioning *)': {
-      borderColor: colors.brandAccent,
-      backgroundColor: colors.brandAccentSurface,
-      transform: 'rotate(15deg)',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':is([data-mouse-hover])': {
+        borderColor: colors.brandAccent,
+        backgroundColor: colors.brandAccentSurface,
+        transform: 'rotate(15deg)',
+      },
     },
-    ':where(:active):not(.theme-transitioning *)': {
+    ':is([data-pressed])': {
       backgroundColor: colors.selectionBg,
       transition: motion.transitionTap,
     },
@@ -186,26 +198,7 @@ function MoonIcon() {
 
 export function SiteHeader({ activeRoute }: SiteHeaderProps) {
   const { isDark, toggleTheme } = useSiteTheme();
-  const [hoveredToggle, setHoveredToggle] = useState<HTMLButtonElement | null>(null);
-
-  useEffect(() => {
-    if (!hoveredToggle) return;
-    const controller = new AbortController();
-    const options = { signal: controller.signal };
-    const clearHover = () => setHoveredToggle(null);
-    window.addEventListener('pointermove', (event) => {
-      if (event.target === document.documentElement) {
-        const { x, y, width, height } = hoveredToggle.getBoundingClientRect();
-        const distance = Math.hypot(event.clientX - x - width / 2, event.clientY - y - height / 2);
-        if (distance <= hoveredToggle.offsetWidth / 2) return;
-      }
-      clearHover();
-    }, options);
-    window.addEventListener('blur', clearHover, options);
-    window.addEventListener('resize', clearHover, options);
-    document.addEventListener('pointerleave', clearHover, options);
-    return () => controller.abort();
-  }, [hoveredToggle]);
+  const interaction = useThemeToggleInteraction(toggleTheme);
 
   const nextLabel = isDark ? 'Switch to light theme' : 'Switch to dark theme';
   const headerProps = stylex.props(styles.header);
@@ -216,12 +209,8 @@ export function SiteHeader({ activeRoute }: SiteHeaderProps) {
         <div {...stylex.props(styles.leftSlot)}>
           <button
             type="button"
-            data-mouse-hover={hoveredToggle ? '' : undefined}
-            onPointerDown={(event) => {
-              if (event.pointerType === 'mouse' && event.button === 0) setHoveredToggle(event.currentTarget);
-            }}
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={toggleTheme}
+            data-site-theme-toggle=""
+            {...interaction}
             aria-label={nextLabel}
             title={nextLabel}
             {...stylex.props(styles.themeToggle)}

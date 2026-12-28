@@ -205,9 +205,8 @@ a[href] {
   z-index: 2;
 }
 
-.theme-transitioning header button,
 .theme-sync-transitioning,
-.theme-sync-transitioning *,
+.theme-sync-transitioning *:not([data-site-theme-toggle]),
 .theme-sync-transitioning *::before,
 .theme-sync-transitioning *::after {
   transition: none !important;
@@ -233,8 +232,10 @@ a[href] {
   border-radius: 9999px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background-color: var(--scrollbar-thumb-hover);
+@media (hover: hover) and (pointer: fine) {
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--scrollbar-thumb-hover);
+  }
 }
 
 /* Touch interaction and tap physics (unlayered hover resets omitted so @layer StyleX button backgrounds stay intact) */
