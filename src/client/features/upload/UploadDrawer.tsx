@@ -614,7 +614,7 @@ export function UploadDrawer({
 
   const transferStats = useMemo(() => {
     let activeCount = 0;
-    let pausedCount = 0;
+    const pausedCount = activity?.pausedCount ?? 0;
     let completedCount = 0;
     let failedCount = 0;
     let cancelledCount = 0;
@@ -636,7 +636,6 @@ export function UploadDrawer({
           loadedBytes += p?.loaded ?? 0;
         }
       } else if (st === 'paused') {
-        pausedCount += 1;
         loadedBytes += p?.loaded ?? 0;
       } else if (st === 'error') {
         failedCount += 1;
@@ -690,7 +689,7 @@ export function UploadDrawer({
       isAllComplete,
       hasMultiplePools: poolIds.size > 1,
     };
-  }, [committedItems, committedEmptyFolders, fileProgress, hasCommittedQueue, isCreatingEmptyFolders]);
+  }, [activity?.pausedCount, committedItems, committedEmptyFolders, fileProgress, hasCommittedQueue, isCreatingEmptyFolders]);
 
   const transferRows = useMemo<TransferDisplayRow[]>(() => {
     const rows: TransferDisplayRow[] = [];

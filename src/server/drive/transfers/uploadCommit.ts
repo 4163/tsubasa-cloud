@@ -13,6 +13,7 @@ import {
 } from '../../storage/index.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { getDriveClient } from '../core/client.js';
+import { buildDriveUploadFilesUrl } from '../core/endpoint.js';
 import {
   SharePoolReadOnlyError,
   UploadConflictError,
@@ -241,7 +242,7 @@ export function buildDriveMultipartBody(
   metadata: Record<string, unknown>,
   mimeType: string,
   payloadBuffer: Buffer
-): { boundary: string; bodyBuffer: Buffer<ArrayBuffer> } {
+): { boundary: string; body: ReadableStream<Uint8Array>; contentLength: number } {
   const boundary = `tsubasa_${randomUUID().replace(/-/g, '')}`;
   const metadataPart =
     `--${boundary}\r\n` +
@@ -250,12 +251,39 @@ export function buildDriveMultipartBody(
     `--${boundary}\r\n` +
     `Content-Type: ${mimeType}\r\n\r\n`;
   const closingPart = `\r\n--${boundary}--`;
-  const bodyBuffer = Buffer.concat([
-    Buffer.from(metadataPart, 'utf8'),
-    payloadBuffer,
-    Buffer.from(closingPart, 'utf8'),
-  ]);
-  return { boundary, bodyBuffer };
+  const prefix = Buffer.from(metadataPart, 'utf8');
+  const suffix = Buffer.from(closingPart, 'utf8');
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(prefix);
+      controller.enqueue(payloadBuffer);
+      controller.enqueue(suffix);
+      controller.close();
+    },
+  });
+  return { boundary, body, contentLength: prefix.byteLength + payloadBuffer.byteLength + suffix.byteLength };
+}
+
+export function uploadDriveMultipart(
+  metadata: Record<string, unknown>,
+  mimeType: string,
+  payload: Buffer,
+  accessToken: string,
+  signal: AbortSignal
+): Promise<Response> {
+  const { boundary, body, contentLength } = buildDriveMultipartBody(metadata, mimeType, payload);
+  const request: RequestInit & { duplex: 'half' } = {
+    method: 'POST',
+    signal,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': `multipart/related; boundary=${boundary}`,
+      'Content-Length': String(contentLength),
+    },
+    body,
+    duplex: 'half',
+  };
+  return fetch(buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'), request);
 }
 
 export async function deleteRemoteDriveFileWithFallback(

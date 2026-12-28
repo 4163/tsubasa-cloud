@@ -9,8 +9,16 @@ import { readResponseError } from '../../utils/workspaceHelpers.js';
 
 export type TransportConflictMode = 'reject' | 'replace' | 'keep_both';
 
-function resolveInstanceHeader(override?: string | null): string | null {
-  return override !== undefined ? override : getActiveInstanceId();
+const inactiveInstance = {
+  outcome: 'error',
+  error: 'This window no longer owns the upload. Retry when it is active.',
+  code: 'INSTANCE_NOT_ACTIVE',
+  retryable: false,
+} as const;
+
+function uploadInstanceHeaders(instanceId: string | null | undefined): Record<string, string> | null {
+  if (!__DEMO_MODE__ && (!instanceId?.trim() || instanceId !== getActiveInstanceId())) return null;
+  return instanceId ? { [TSUBASA_INSTANCE_HEADER]: instanceId } : {};
 }
 
 function parseJsonErrorPayload(responseText: string): { error: string | null; code: string | null } {
@@ -31,7 +39,7 @@ export interface SmallUploadXhrParams {
   poolId: number;
   targetAccountId?: string;
   conflictMode: TransportConflictMode;
-  instanceId?: string | null;
+  instanceId: string | null;
   onProgress: (loaded: number, total: number) => void;
   onRegisterXhr: (xhr: XMLHttpRequest | null) => void;
 }
@@ -51,6 +59,8 @@ export function uploadSmallFileXhr({
   onProgress,
   onRegisterXhr,
 }: SmallUploadXhrParams): Promise<SmallUploadXhrResult> {
+  const headers = uploadInstanceHeaders(instanceId);
+  if (!headers) return Promise.resolve(inactiveInstance);
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     onRegisterXhr(xhr);
@@ -102,9 +112,8 @@ export function uploadSmallFileXhr({
     try {
       xhr.open('POST', uploadUrl, true);
       xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
-      const activeInstanceId = resolveInstanceHeader(instanceId);
-      if (activeInstanceId) {
-        xhr.setRequestHeader(TSUBASA_INSTANCE_HEADER, activeInstanceId);
+      if (headers[TSUBASA_INSTANCE_HEADER]) {
+        xhr.setRequestHeader(TSUBASA_INSTANCE_HEADER, headers[TSUBASA_INSTANCE_HEADER]);
       }
       xhr.send(file);
     } catch (err) {
@@ -133,14 +142,12 @@ export async function initChunkedUpload(params: {
   poolId: number;
   targetAccountId?: string;
   conflictMode: TransportConflictMode;
-  instanceId?: string | null;
+  instanceId: string | null;
   signal?: AbortSignal;
 }): Promise<InitChunkedUploadOutcome> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const activeInstanceId = resolveInstanceHeader(params.instanceId);
-  if (activeInstanceId) {
-    headers[TSUBASA_INSTANCE_HEADER] = activeInstanceId;
-  }
+  const headers = uploadInstanceHeaders(params.instanceId);
+  if (!headers) throw Object.assign(new Error(inactiveInstance.error), inactiveInstance);
+  headers['Content-Type'] = 'application/json';
   const res = await fetch('/api/transfers/upload', {
     method: 'POST',
     signal: params.signal,
@@ -202,7 +209,7 @@ export async function probeChunkedUpload(params: {
   sizeBytes: number;
   mtimeMs: number;
   localMd5?: string;
-  instanceId?: string | null;
+  instanceId: string | null;
   signal?: AbortSignal;
 }): Promise<ProbeChunkedUploadOutcome> {
   const query = new URLSearchParams({
@@ -213,11 +220,8 @@ export async function probeChunkedUpload(params: {
     query.set('localMd5', params.localMd5);
   }
 
-  const headers: Record<string, string> = {};
-  const activeInstanceId = resolveInstanceHeader(params.instanceId);
-  if (activeInstanceId) {
-    headers[TSUBASA_INSTANCE_HEADER] = activeInstanceId;
-  }
+  const headers = uploadInstanceHeaders(params.instanceId);
+  if (!headers) return inactiveInstance;
 
   let res: Response;
   try {
@@ -249,7 +253,7 @@ export async function probeChunkedUpload(params: {
       if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error;
     } catch {
     }
-    if (res.status === 404 || code === 'NOT_FOUND' || code === 'JOB_NOT_ACTIVE' || code === 'UPLOAD_JOB_STATE') {
+    if (res.status === 404 || code === 'NOT_FOUND') {
       return { outcome: 'reinit_required' };
     }
     const { retryable } = classifyUploadChunkError(res.status, code);
@@ -264,13 +268,14 @@ export async function probeChunkedUpload(params: {
 
   const data = (await res.json()) as {
     status: 'running' | 'completed';
+    completed?: boolean;
     offsetBytes?: number;
     chunkSizeBytes?: number;
     sessionRestarted?: boolean;
     needsLocalMd5?: boolean;
   };
 
-  if (data.status === 'completed') {
+  if (data.completed ?? data.status === 'completed') {
     return { outcome: 'completed' };
   }
 
@@ -307,10 +312,12 @@ export function uploadChunkXhr(params: {
   total: number;
   mimeType: string;
   localMd5?: string;
-  instanceId?: string | null;
+  instanceId: string | null;
   onProgress: (chunkLoaded: number) => void;
   onRegisterXhr: (xhr: XMLHttpRequest | null) => void;
 }): Promise<UploadChunkXhrOutcome> {
+  const headers = uploadInstanceHeaders(params.instanceId);
+  if (!headers) return Promise.resolve({ ...inactiveInstance, ambiguous: false });
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
     params.onRegisterXhr(xhr);
@@ -333,7 +340,7 @@ export function uploadChunkXhr(params: {
             offsetBytes?: number;
             needsLocalMd5?: boolean;
           };
-          const completed = Boolean(parsed.completed || parsed.status === 'completed');
+          const completed = parsed.completed ?? parsed.status === 'completed';
           const offsetBytes =
             typeof parsed.offsetBytes === 'number' && parsed.offsetBytes >= 0
               ? parsed.offsetBytes
@@ -346,7 +353,7 @@ export function uploadChunkXhr(params: {
           });
           return;
         } catch {
-          resolve({ outcome: 'chunk_ok', offsetBytes: params.end + 1, completed: params.end + 1 >= params.total });
+          resolve({ outcome: 'chunk_ok', offsetBytes: params.end + 1, completed: false });
           return;
         }
       }
@@ -388,9 +395,8 @@ export function uploadChunkXhr(params: {
       if (params.localMd5) {
         xhr.setRequestHeader('X-Tsubasa-Local-Md5', params.localMd5);
       }
-      const activeInstanceId = resolveInstanceHeader(params.instanceId);
-      if (activeInstanceId) {
-        xhr.setRequestHeader(TSUBASA_INSTANCE_HEADER, activeInstanceId);
+      if (headers[TSUBASA_INSTANCE_HEADER]) {
+        xhr.setRequestHeader(TSUBASA_INSTANCE_HEADER, headers[TSUBASA_INSTANCE_HEADER]);
       }
       xhr.send(params.chunkBlob);
     } catch (err) {
@@ -411,10 +417,13 @@ export type PauseServerUploadOutcome =
   | { outcome: 'not_active' }
   | { outcome: 'network_error' };
 
-export async function pauseServerUploadJob(jobId: string): Promise<PauseServerUploadOutcome> {
+export async function pauseServerUploadJob(jobId: string, instanceId: string): Promise<PauseServerUploadOutcome> {
+  const headers = uploadInstanceHeaders(instanceId);
+  if (!headers) return { outcome: 'not_active' };
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/pause`, {
       method: 'POST',
+      headers,
     });
     if (res.ok) {
       const data = (await res.json()) as {
@@ -441,24 +450,25 @@ export async function pauseServerUploadJob(jobId: string): Promise<PauseServerUp
   }
 }
 
-export function pauseServerUploadJobKeepalive(jobId: string): void {
+export function pauseServerUploadJobKeepalive(jobId: string, instanceId: string | undefined): void {
+  const headers = uploadInstanceHeaders(instanceId);
+  if (!headers) return;
   const url = `/api/jobs/${encodeURIComponent(jobId)}/pause`;
-  if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-    if (navigator.sendBeacon(url)) {
-      return;
-    }
-  }
   void fetch(url, {
     method: 'POST',
+    headers,
     keepalive: true,
   }).catch(() => {
   });
 }
 
-export async function cancelServerUploadJob(jobId: string): Promise<void> {
+export async function cancelServerUploadJob(jobId: string, instanceId: string | undefined): Promise<void> {
+  const headers = uploadInstanceHeaders(instanceId);
+  if (!headers) return;
   try {
     await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
       method: 'POST',
+      headers,
     });
   } catch {
   }

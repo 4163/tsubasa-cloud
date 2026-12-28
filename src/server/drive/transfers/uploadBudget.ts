@@ -1,7 +1,7 @@
 import type crypto from 'node:crypto';
 import { MAX_IN_FLIGHT_RAM_BYTES } from '../../../shared/storageLimits.js';
 import type { CapacityRelease } from '../../storage/index.js';
-import { UploadValidationError } from '../core/errors.js';
+import { UploadOwnerMismatchError, UploadValidationError } from '../core/errors.js';
 import {
   getInFlightUploadPathsSnapshot,
   releaseInFlightUploadPath,
@@ -22,13 +22,14 @@ export interface ActiveUploadReservation {
   virtualPath: string;
   inFlightKey: string;
   token: string;
-  ownerInstanceId: string | null;
+  readonly ownerInstanceId: string | null;
   lastActivityAtMs: number;
 }
 
 interface ActiveDirectUploadEntry {
   controller: AbortController;
   ownerInstanceId: string | null;
+  settled?: Promise<void>;
 }
 
 export interface ResumableUploadDebugSnapshot {
@@ -78,18 +79,24 @@ export function setActiveUploadReservation(jobId: string, reservation: ActiveUpl
   activeUploadReservations.set(jobId, reservation);
 }
 
-export function touchActiveUploadReservation(
-  jobId: string,
-  ownerInstanceId?: string | null,
-  nowMs: number = Date.now()
-): void {
+export interface UploadOwnerOptions {
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
+}
+
+export function assertUploadOwner(jobId: string, owner?: UploadOwnerOptions): void {
+  const instanceId = owner?.ownerInstanceId;
+  if (instanceId == null) return;
   const entry = activeUploadReservations.get(jobId);
-  if (!entry) {
-    return;
+  if ((entry && entry.ownerInstanceId !== instanceId) || owner?.isOwnerInstanceActive?.(instanceId) === false) {
+    throw new UploadOwnerMismatchError();
   }
-  entry.lastActivityAtMs = nowMs;
-  if (ownerInstanceId && entry.ownerInstanceId === null) {
-    entry.ownerInstanceId = ownerInstanceId;
+}
+
+export function touchActiveUploadReservation(jobId: string): void {
+  const entry = activeUploadReservations.get(jobId);
+  if (entry) {
+    entry.lastActivityAtMs = Date.now();
   }
 }
 
@@ -101,16 +108,6 @@ export function getActiveUploadJobIdsForInstance(instanceId: string): string[] {
   const matching: string[] = [];
   for (const [jobId, entry] of activeUploadReservations) {
     if (entry.ownerInstanceId === instanceId) {
-      matching.push(jobId);
-    }
-  }
-  return matching;
-}
-
-export function getAllInstanceOwnedUploadJobIds(): string[] {
-  const matching: string[] = [];
-  for (const [jobId, entry] of activeUploadReservations) {
-    if (entry.ownerInstanceId !== null) {
       matching.push(jobId);
     }
   }
@@ -132,12 +129,14 @@ export function getStaleUploadReservationJobIds(nowMs: number, idleTimeoutMs: nu
 
 export function registerActiveDirectUpload(
   ownerInstanceId: string | null | undefined,
-  upstreamSignal?: AbortSignal
+  upstreamSignal?: AbortSignal,
+  settled?: Promise<void>
 ): { controller: AbortController; signal: AbortSignal; unregister: () => void } {
   const controller = new AbortController();
   const entry: ActiveDirectUploadEntry = {
     controller,
     ownerInstanceId: ownerInstanceId ?? null,
+    settled,
   };
   activeDirectUploads.add(entry);
   const signal = upstreamSignal
@@ -152,35 +151,24 @@ export function registerActiveDirectUpload(
   };
 }
 
-export function abortDirectUploadsForInstance(instanceId: string): number {
+export async function abortDirectUploadsForInstance(instanceId: string): Promise<number> {
   let aborted = 0;
+  const settlements: Promise<void>[] = [];
   for (const entry of Array.from(activeDirectUploads)) {
     if (entry.ownerInstanceId !== instanceId) {
       continue;
     }
-    activeDirectUploads.delete(entry);
-    aborted += 1;
-    try {
+    if (entry.settled) {
+      settlements.push(entry.settled);
+    } else {
+      activeDirectUploads.delete(entry);
+    }
+    if (!entry.controller.signal.aborted) {
+      aborted += 1;
       entry.controller.abort();
-    } catch {
     }
   }
-  return aborted;
-}
-
-export function abortAllInstanceDirectUploads(): number {
-  let aborted = 0;
-  for (const entry of Array.from(activeDirectUploads)) {
-    if (entry.ownerInstanceId === null) {
-      continue;
-    }
-    activeDirectUploads.delete(entry);
-    aborted += 1;
-    try {
-      entry.controller.abort();
-    } catch {
-    }
-  }
+  await Promise.all(settlements);
   return aborted;
 }
 
@@ -356,6 +344,48 @@ export async function acquireChunkMemoryBudget(chunkBytes: number, signal?: Abor
     inFlightChunkBytesTotal = Math.max(0, inFlightChunkBytesTotal - chunkBytes);
     drainChunkBudgetWaiters();
   };
+}
+
+export async function readSmallUpload(
+  stream: ReadableStream<Uint8Array> | null,
+  sizeBytes: number,
+  virtualPath: string,
+  md5: crypto.Hash,
+  signal: AbortSignal
+): Promise<Buffer> {
+  const payload = Buffer.allocUnsafe(sizeBytes);
+  let offset = 0;
+  const reader = stream?.getReader();
+  const cancel = () => {
+    void reader?.cancel().catch(() => undefined);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    while (reader) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      if (value.byteLength > sizeBytes - offset) {
+        throw new UploadValidationError(`Upload stream exceeded declared sizeBytes (${sizeBytes})`);
+      }
+      payload.set(value, offset);
+      md5.update(value);
+      offset += value.byteLength;
+    }
+    if (offset !== sizeBytes) {
+      throw new UploadValidationError(
+        `Upload size mismatch for "${virtualPath}": expected ${sizeBytes} bytes, received ${offset}`
+      );
+    }
+    return payload;
+  } catch (err) {
+    cancel();
+    throw err;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader?.releaseLock();
+  }
 }
 
 export function serializeJobChunk<T>(jobId: string, fn: () => Promise<T>): Promise<T> {

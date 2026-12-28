@@ -24,13 +24,16 @@ import {
   LocalFileChangedError,
   UploadIntegrityError,
   UploadJobStateError,
+  UploadOwnerMismatchError,
   UploadSessionExpiredError,
 } from '../drive/index.js';
+import { isRemoteRequest } from '../lan.js';
 import {
   FileExceedsCeilingError,
   InsufficientStorageError,
 } from '../storage/index.js';
 import { getAccountPoolId } from '../storage/catalogQuery.js';
+import { redactLocalPathsInError } from '../storage/transferJobs.js';
 
 export { getAccountPoolId };
 
@@ -118,20 +121,24 @@ export function checkPoolEtag(c: Context, key: string, poolId: number): boolean 
   return false;
 }
 
+function remoteSafeErrorMessage(c: Context, message: string): string {
+  return isRemoteRequest(c) ? (redactLocalPathsInError(message) ?? message) : message;
+}
+
 export function mapDomainErrorToResponse(c: Context, err: unknown) {
   if (err instanceof SharePoolReadOnlyError) {
-    return c.json(sharePoolReadOnlyError(err.message), 403);
+    return c.json(sharePoolReadOnlyError(remoteSafeErrorMessage(c, err.message)), 403);
   }
   if (err instanceof UploadValidationError) {
-    return c.json({ error: err.message }, 400);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message) }, 400);
   }
   if (err instanceof UploadConflictError || err instanceof ItemConflictError) {
-    return c.json({ error: err.message, code: 'ITEM_EXISTS' }, 409);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'ITEM_EXISTS' }, 409);
   }
   if (err instanceof MoveConflictError) {
     return c.json(
       {
-        error: err.message,
+        error: remoteSafeErrorMessage(c, err.message),
         code: 'MOVE_CONFLICT',
         conflicts: err.conflicts,
         cleanCount: err.cleanCount,
@@ -140,39 +147,43 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
     );
   }
   if (err instanceof ItemNotFoundError || err instanceof SharePoolNotFoundError) {
-    return c.json({ error: err.message, code: 'NOT_FOUND' }, 404);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'NOT_FOUND' }, 404);
   }
   if (err instanceof FileExceedsCeilingError) {
-    return c.json({ error: err.message, code: 'EXCEEDS_CEILING' }, 400);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'EXCEEDS_CEILING' }, 400);
   }
   if (err instanceof InsufficientStorageError) {
-    return c.json({ error: err.message, code: 'INSUFFICIENT_STORAGE' }, 507);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'INSUFFICIENT_STORAGE' }, 507);
   }
   if (err instanceof AccountPoolLockedError) {
-    return c.json({ error: err.message, code: 'ACCOUNT_POOL_LOCKED' }, 409);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'ACCOUNT_POOL_LOCKED' }, 409);
   }
   if (err instanceof DownloadAuthError) {
-    return c.json({ error: err.message, code: err.code }, err.status);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code }, err.status);
   }
   if (
     err instanceof RebalanceValidationError ||
     err instanceof ShareValidationError ||
     err instanceof DownloadValidationError
   ) {
-    return c.json({ error: err.message, code: 'VALIDATION_ERROR' }, 400);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'VALIDATION_ERROR' }, 400);
   }
   console.error('[server] Unhandled route error:', err instanceof Error ? (err.stack ?? err.message) : err);
-  return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+  const rawMessage = err instanceof Error ? err.message : String(err);
+  return c.json({ error: remoteSafeErrorMessage(c, rawMessage) }, 500);
 }
 
 export function mapTransferError(c: Context, err: unknown) {
+  if (err instanceof UploadOwnerMismatchError) {
+    return c.json({ error: err.message, code: 'INSTANCE_NOT_ACTIVE' }, 409);
+  }
   if (err instanceof UploadAbortedError) {
     return c.json({ error: 'Upload request aborted', code: err.code }, 499 as UnofficialStatusCode);
   }
   if (err instanceof UploadSessionExpiredError) {
     return c.json(
       {
-        error: err.message,
+        error: remoteSafeErrorMessage(c, err.message),
         code: err.code,
         jobId: err.jobId,
         restartRequired: true,
@@ -181,16 +192,16 @@ export function mapTransferError(c: Context, err: unknown) {
     );
   }
   if (err instanceof LocalFileChangedError) {
-    return c.json({ error: err.message, code: err.code }, 409);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code }, 409);
   }
   if (err instanceof UploadJobStateError) {
-    return c.json({ error: err.message, code: err.code }, 409);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code }, 409);
   }
   if (err instanceof EvacuationInProgressError) {
-    return c.json({ error: err.message, code: err.code, jobId: err.jobId }, 409);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code, jobId: err.jobId }, 409);
   }
   if (err instanceof UploadIntegrityError) {
-    return c.json({ error: err.message, code: err.code }, 502);
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code }, 502);
   }
   return mapDomainErrorToResponse(c, err);
 }

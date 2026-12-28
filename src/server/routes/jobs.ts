@@ -1,4 +1,5 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { TSUBASA_INSTANCE_HEADER } from '../../shared/lanAccess.js';
 import {
   cancelAccountEvacuationJob,
   resumeAccountEvacuationJob,
@@ -13,18 +14,76 @@ import {
   pauseUploadJob,
   probeOrResumeUploadJob,
   type TrackedBackgroundJob,
+  type TransferJobFailedItemSummary,
+  type UploadOwnerOptions,
 } from '../drive/index.js';
 import {
   cancelGenericTransferJob,
   getPersistedTransferJobBasic,
   getPersistedTransferJobDetails,
   listPersistedTransferJobs,
+  redactLocalPathsInError,
 } from '../storage/transferJobs.js';
-import { isRemoteRequest } from '../lan.js';
+import { isBrowserRequest, isRemoteRequest } from '../lan.js';
 import { getUploadInstanceId, isUploadInstanceActive } from './instance.js';
 import { mapTransferError } from './shared.js';
 
-function serializeBackgroundJob(bg: TrackedBackgroundJob) {
+const IMPORT_DRIVE_LOOPBACK_ERROR = {
+  error: 'External Drive imports are available on desktop localhost only',
+  code: 'LOOPBACK_ONLY',
+} as const;
+
+const INACTIVE_UPLOAD_OWNER_ERROR = {
+  error: 'Inactive upload owner',
+  code: 'INSTANCE_NOT_ACTIVE',
+} as const;
+
+function resolveUploadOwnerOptions(c: Context): UploadOwnerOptions | null {
+  const ownerInstanceId = getUploadInstanceId(c);
+  if (
+    (isRemoteRequest(c) || Boolean(c.req.header(TSUBASA_INSTANCE_HEADER)) || isBrowserRequest(c)) &&
+    !ownerInstanceId
+  ) {
+    return null;
+  }
+  return {
+    ownerInstanceId,
+    isOwnerInstanceActive: isUploadInstanceActive,
+  };
+}
+
+function isBlockedRemoteImportJob(c: Context, kind: string): boolean {
+  return kind === 'import_drive' && isRemoteRequest(c);
+}
+
+function sanitizeRemoteJobResult<
+  T extends {
+    lastError?: string | null;
+    pauseReason?: string | null;
+    failedItemDetails?: TransferJobFailedItemSummary[];
+  },
+>(c: Context, result: T): T {
+  if (!isRemoteRequest(c)) {
+    return result;
+  }
+  return {
+    ...result,
+    ...(result.lastError !== undefined ? { lastError: redactLocalPathsInError(result.lastError) } : {}),
+    ...(result.pauseReason !== undefined
+      ? { pauseReason: redactLocalPathsInError(result.pauseReason) }
+      : {}),
+    ...(result.failedItemDetails !== undefined
+      ? {
+          failedItemDetails: result.failedItemDetails.map((item) => ({
+            ...item,
+            lastError: redactLocalPathsInError(item.lastError),
+          })),
+        }
+      : {}),
+  };
+}
+
+function serializeBackgroundJob(bg: TrackedBackgroundJob, redactLocalPaths: boolean) {
   return {
     id: bg.id,
     kind: bg.kind,
@@ -42,7 +101,7 @@ function serializeBackgroundJob(bg: TrackedBackgroundJob) {
     totalBytes: 0,
     transferredBytes: 0,
     pauseReason: null,
-    lastError: bg.error ?? null,
+    lastError: redactLocalPaths ? redactLocalPathsInError(bg.error ?? null) : (bg.error ?? null),
     metadata: bg.result !== undefined ? { result: bg.result } : null,
     createdAt: bg.startedAt,
     updatedAt: bg.finishedAt ?? bg.startedAt,
@@ -65,17 +124,18 @@ const router = new Hono()
       limit = parsed;
     }
 
+    const redactLocalPaths = isRemoteRequest(c);
     const persistedJobs = listPersistedTransferJobs({
       kind: kindFilter,
       status: statusFilter,
       limit,
-      redactLocalPaths: isRemoteRequest(c),
+      redactLocalPaths,
     });
 
     const liveColdSyncJobs = listBackgroundJobs()
       .filter((bg) => bg.kind === 'oauth_cold_sync')
       .filter((bg) => (!kindFilter || kindFilter === bg.kind) && (!statusFilter || statusFilter === bg.status))
-      .map(serializeBackgroundJob);
+      .map((bg) => serializeBackgroundJob(bg, redactLocalPaths));
 
     const jobs = [...liveColdSyncJobs, ...persistedJobs]
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -107,15 +167,16 @@ const router = new Hono()
       itemsOffset = parsed;
     }
 
+    const redactLocalPaths = isRemoteRequest(c);
     const details = getPersistedTransferJobDetails(jobId, {
       itemStatus: itemStatusFilter,
       itemsLimit,
       itemsOffset,
-      redactLocalPaths: isRemoteRequest(c),
+      redactLocalPaths,
     });
 
     if (details) {
-      const diagnostics = readTransferJobDiagnostics(jobId, 50);
+      const diagnostics = readTransferJobDiagnostics(jobId, 50, { redactLocalPaths });
 
       return c.json({
         job: details.job,
@@ -132,7 +193,7 @@ const router = new Hono()
     const liveBg = listBackgroundJobs().find((bg) => bg.id === jobId);
     if (liveBg) {
       return c.json({
-        job: serializeBackgroundJob(liveBg),
+        job: serializeBackgroundJob(liveBg, redactLocalPaths),
         itemSummary: {},
         activeShareCount: 0,
         itemsPagination: {
@@ -161,8 +222,13 @@ const router = new Hono()
       return c.json({ error: `Job '${jobId}' (${job.kind}) cannot be paused`, code: 'JOB_NOT_PAUSABLE' }, 409);
     }
 
+    const owner = resolveUploadOwnerOptions(c);
+    if (!owner) {
+      return c.json(INACTIVE_UPLOAD_OWNER_ERROR, 409);
+    }
+
     try {
-      return c.json(await pauseUploadJob(jobId), 200);
+      return c.json(sanitizeRemoteJobResult(c, await pauseUploadJob(jobId, 'USER_PAUSED', owner)), 200);
     } catch (err) {
       return mapTransferError(c, err);
     }
@@ -184,18 +250,25 @@ const router = new Hono()
 
     try {
       if (row.kind === 'upload') {
-        const result = await cancelUploadJob(jobId);
+        const owner = resolveUploadOwnerOptions(c);
+        if (!owner) {
+          return c.json(INACTIVE_UPLOAD_OWNER_ERROR, 409);
+        }
+        const result = await cancelUploadJob(jobId, owner);
         return c.json(result, 200);
       }
       if (row.kind === 'cross_pool_move') {
         const result = await cancelCrossPoolMoveJob(jobId);
-        return c.json(result, 200);
+        return c.json(sanitizeRemoteJobResult(c, result), 200);
       }
       if (row.kind === 'account_evacuate') {
         const result = await cancelAccountEvacuationJob(jobId);
-        return c.json(result, 200);
+        return c.json(sanitizeRemoteJobResult(c, result), 200);
       }
       if (row.kind === 'import_drive') {
+        if (isBlockedRemoteImportJob(c, row.kind)) {
+          return c.json(IMPORT_DRIVE_LOOPBACK_ERROR, 403);
+        }
         const result = await cancelImportDriveJob(jobId);
         return c.json(result, 200);
       }
@@ -229,33 +302,29 @@ const router = new Hono()
 
     try {
       if (row.kind === 'upload') {
-        const ownerInstanceId = getUploadInstanceId(c);
+        const owner = resolveUploadOwnerOptions(c);
+        if (!owner) {
+          return c.json(INACTIVE_UPLOAD_OWNER_ERROR, 409);
+        }
         const result = await probeOrResumeUploadJob(jobId, {
           sizeBytes: typeof body.sizeBytes === 'number' ? body.sizeBytes : undefined,
           mtimeMs: typeof body.mtimeMs === 'number' ? body.mtimeMs : undefined,
           localMd5: typeof body.localMd5 === 'string' ? body.localMd5 : undefined,
-          ownerInstanceId,
-          isOwnerInstanceActive: isUploadInstanceActive,
+          ...owner,
         });
         return c.json(result, 200);
       }
       if (row.kind === 'cross_pool_move') {
         const result = await resumeCrossPoolMoveJob(jobId, wait);
-        return c.json(result, result.queued ? 202 : 200);
+        return c.json(sanitizeRemoteJobResult(c, result), result.queued ? 202 : 200);
       }
       if (row.kind === 'account_evacuate') {
         const result = await resumeAccountEvacuationJob(jobId, wait);
-        return c.json(result, result.queued ? 202 : 200);
+        return c.json(sanitizeRemoteJobResult(c, result), result.queued ? 202 : 200);
       }
       if (row.kind === 'import_drive') {
-        if (isRemoteRequest(c)) {
-          return c.json(
-            {
-              error: 'External Drive imports are available on desktop localhost only',
-              code: 'LOOPBACK_ONLY',
-            },
-            403
-          );
+        if (isBlockedRemoteImportJob(c, row.kind)) {
+          return c.json(IMPORT_DRIVE_LOOPBACK_ERROR, 403);
         }
         const result = await resumeImportDriveJob(jobId, wait);
         return c.json(result, result.queued ? 202 : 200);

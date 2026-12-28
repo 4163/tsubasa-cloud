@@ -16,6 +16,7 @@ import { buildTsubasaAppProperties } from '../core/appProperties.js';
 import { getAccessToken, getDriveClient } from '../core/client.js';
 import { buildDriveMediaDownloadUrl, buildDriveUploadFilesUrl } from '../core/endpoint.js';
 import {
+  awaitWithUploadAbort,
   ItemNotFoundError,
   normalizeMd5,
   UploadAbortedError,
@@ -30,15 +31,16 @@ import { getAccountRootFolderId } from '../core/remoteTree.js';
 import { readBoundedErrorBody } from './downloadErrorBody.js';
 import {
   acquireChunkMemoryBudget,
+  readSmallUpload,
   registerActiveDirectUpload,
 } from './uploadBudget.js';
 import {
-  buildDriveMultipartBody,
   commitUploadedFileToSqlite,
   deleteRemoteDriveFileWithFallback,
   resolveUploadConflictAndPath,
   resolveUploadPoolIdSync,
   selectOrValidateAndReserveUploadAccount,
+  uploadDriveMultipart,
   validateUploadPath,
   type ResumableSessionInfo,
   type UploadConflictMode,
@@ -71,8 +73,10 @@ interface PreparedUploadTarget {
 
 async function prepareUploadTarget(
   options: UploadOptions,
-  reserveInFlight = false
+  reserveInFlight = false,
+  signal?: AbortSignal
 ): Promise<PreparedUploadTarget> {
+  signal?.throwIfAborted();
   const { sizeBytes, mimeType = 'application/octet-stream', hash, conflictMode = 'reject' } = options;
 
   if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
@@ -152,12 +156,15 @@ async function prepareUploadTarget(
   }
 
   try {
-    const rootFolderId = await getAccountRootFolderId(accountId);
+    const rootFolderId = await awaitWithUploadAbort(getAccountRootFolderId(accountId), signal);
     const drive = getDriveClient(accountId);
     const folderDir = path.posix.dirname(virtualPath);
-    const remoteParentFolderId = await ensureRemoteFolderHierarchy(drive, rootFolderId, folderDir);
+    const remoteParentFolderId = await awaitWithUploadAbort(
+      ensureRemoteFolderHierarchy(drive, rootFolderId, folderDir),
+      signal
+    );
 
-    const accessToken = await getAccessToken(accountId);
+    const accessToken = await awaitWithUploadAbort(getAccessToken(accountId), signal);
     const fileName = path.posix.basename(virtualPath);
     const fileId = randomUUID();
 
@@ -241,61 +248,9 @@ export async function initiateResumableUpload(
   };
 }
 
-async function readStreamToBuffer(
-  stream: ReadableStream<Uint8Array> | null,
-  signal?: AbortSignal
-): Promise<Buffer> {
-  if (!stream) {
-    return Buffer.alloc(0);
-  }
-  if (signal?.aborted) {
-    await stream.cancel().catch(() => {});
-    throw new UploadAbortedError('Upload request aborted');
-  }
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let abortRead: (() => void) | null = null;
-  const onAbort = () => {
-    abortRead?.();
-    void reader.cancel().catch(() => {});
-  };
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    while (true) {
-      if (signal?.aborted) {
-        throw new UploadAbortedError('Upload request aborted');
-      }
-      const { done, value } = signal
-        ? await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
-            abortRead = () => reject(new UploadAbortedError('Upload request aborted'));
-            reader.read().then(
-              (result) => {
-                abortRead = null;
-                resolve(result);
-              },
-              (err) => {
-                abortRead = null;
-                reject(err);
-              }
-            );
-          })
-        : await reader.read();
-      if (done) {
-        break;
-      }
-      chunks.push(value);
-    }
-    return Buffer.concat(chunks);
-  } finally {
-    abortRead = null;
-    signal?.removeEventListener('abort', onAbort);
-    reader.releaseLock();
-  }
-}
-
 export async function executeStreamingUpload(
   options: UploadOptions,
-  bodyStream: ReadableStream | null,
+  bodyStream: ReadableStream<Uint8Array> | null,
   signal?: AbortSignal
 ): Promise<FileRecord> {
   const ownerInstanceId = options.ownerInstanceId ?? null;
@@ -303,19 +258,14 @@ export async function executeStreamingUpload(
     throw new UploadAbortedError('Upload owner instance is no longer active');
   }
 
-  const directHandle = registerActiveDirectUpload(ownerInstanceId, signal);
+  const cleanup = Promise.withResolvers<void>();
+  const directHandle = registerActiveDirectUpload(ownerInstanceId, signal, cleanup.promise);
   const effectiveSignal = directHandle.signal;
-  let target: PreparedUploadTarget;
-  try {
-    target = await prepareUploadTarget(options, true);
-  } catch (err) {
-    directHandle.unregister();
-    throw err;
-  }
-
+  let prepared: PreparedUploadTarget | undefined;
   let releaseChunkBudget: (() => void) | undefined;
-
   try {
+    const target = await prepareUploadTarget(options, true, effectiveSignal);
+    prepared = target;
     if (effectiveSignal.aborted) {
       throw new UploadAbortedError('Upload request aborted');
     }
@@ -330,59 +280,39 @@ export async function executeStreamingUpload(
 
     let actualBytes = 0;
     const md5Hasher = crypto.createHash('md5');
-    const countingStream = bodyStream
-      ? bodyStream.pipeThrough(
-          new TransformStream<Uint8Array, Uint8Array>({
-            transform(chunk, controller) {
-              actualBytes += chunk.byteLength;
-              if (actualBytes > MAX_SINGLE_FILE_BYTES) {
-                controller.error(new FileExceedsCeilingError(actualBytes));
-                return;
-              }
-              if (actualBytes > target.sizeBytes || (target.sizeBytes === 0 && actualBytes > 0)) {
-                controller.error(
-                  new UploadValidationError(
-                    `Upload stream exceeded declared sizeBytes (${target.sizeBytes})`
-                  )
-                );
-                return;
-              }
-              md5Hasher.update(chunk);
-              controller.enqueue(chunk);
-            },
-          })
-        )
-      : null;
-
     let uploadRes: Response;
     if (target.sizeBytes <= SMALL_UPLOAD_FAST_PATH_BYTES) {
       releaseChunkBudget = await acquireChunkMemoryBudget(target.sizeBytes, effectiveSignal);
-      const payloadBuffer = await readStreamToBuffer(countingStream, effectiveSignal);
-      if (payloadBuffer.byteLength !== target.sizeBytes) {
-        throw new UploadValidationError(
-          `Upload size mismatch for "${target.virtualPath}": expected ${target.sizeBytes} bytes, received ${payloadBuffer.byteLength}`
-        );
-      }
-      const { boundary, bodyBuffer } = buildDriveMultipartBody(
-        target.metadata,
-        target.mimeType,
-        payloadBuffer
-      );
-
-      uploadRes = await fetch(
-        buildDriveUploadFilesUrl('multipart', 'id,name,size,md5Checksum,sha256Checksum'),
-        {
-          method: 'POST',
-          signal: effectiveSignal,
-          headers: {
-            Authorization: `Bearer ${target.accessToken}`,
-            'Content-Type': `multipart/related; boundary=${boundary}`,
-            'Content-Length': String(bodyBuffer.byteLength),
-          },
-          body: bodyBuffer,
-        }
+      const payload = await readSmallUpload(bodyStream, target.sizeBytes, target.virtualPath, md5Hasher, effectiveSignal);
+      actualBytes = payload.byteLength;
+      uploadRes = await uploadDriveMultipart(
+        target.metadata, target.mimeType, payload, target.accessToken, effectiveSignal
       );
     } else {
+      const countingStream = bodyStream
+        ? bodyStream.pipeThrough(
+            new TransformStream<Uint8Array, Uint8Array>({
+              transform(chunk, controller) {
+                actualBytes += chunk.byteLength;
+                if (actualBytes > MAX_SINGLE_FILE_BYTES) {
+                  controller.error(new FileExceedsCeilingError(actualBytes));
+                  return;
+                }
+                if (actualBytes > target.sizeBytes) {
+                  controller.error(
+                    new UploadValidationError(
+                      `Upload stream exceeded declared sizeBytes (${target.sizeBytes})`
+                    )
+                  );
+                  return;
+                }
+                md5Hasher.update(chunk);
+                controller.enqueue(chunk);
+              },
+            })
+          )
+        : null;
+
       const uploadLocation = await createResumableSession(target, effectiveSignal);
       const requestInit: RequestInit & { duplex?: string } = {
         method: 'PUT',
@@ -520,10 +450,13 @@ export async function executeStreamingUpload(
     }
     throw err;
   } finally {
-    directHandle.unregister();
     releaseChunkBudget?.();
-    target.releaseCapacity();
-    releaseInFlightUploadPath(target.poolId, target.virtualPath, target.uploadToken);
+    if (prepared) {
+      prepared.releaseCapacity();
+      releaseInFlightUploadPath(prepared.poolId, prepared.virtualPath, prepared.uploadToken);
+    }
+    directHandle.unregister();
+    cleanup.resolve();
   }
 }
 

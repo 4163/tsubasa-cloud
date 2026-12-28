@@ -837,7 +837,7 @@ export function deriveUploadActivitySummary(params: {
       ? emptyFoldersPendingCount
       : 0
     : activeFiles;
-  const pausedCount = isEmptyFoldersOnly ? 0 : pausedFiles;
+  const pausedCount = pausedFiles + (isCreatingEmptyFolders ? 0 : emptyFoldersPendingCount);
   const failedCount = isEmptyFoldersOnly
     ? emptyFoldersFailedCount > 0
       ? emptyFoldersFailedCount
@@ -862,7 +862,7 @@ export function deriveUploadActivitySummary(params: {
   let status: UploadActivityStatus;
   if (activeFiles > 0 || isCreatingEmptyFolders) {
     status = 'uploading';
-  } else if (pausedFiles > 0) {
+  } else if (pausedCount > 0) {
     status = 'paused';
   } else if (failedFiles > 0 || hasFailedEmptyFolders) {
     status = completedCount > 0 ? 'partial' : 'error';
@@ -902,6 +902,7 @@ export function deriveUploadActivitySummary(params: {
 
 export const MAX_CHUNK_RETRIES = 4;
 export const MAX_SMALL_UPLOAD_RETRIES = 2;
+const MAX_CONFIRMATION_PROBES = 3;
 export const UPLOAD_RETRY_BASE_DELAY_MS = 1_000;
 export const UPLOAD_RETRY_MAX_DELAY_MS = 15_000;
 
@@ -952,6 +953,14 @@ export function classifySmallUploadError(
     return { retryable: true };
   }
   return { retryable: false };
+}
+
+export function nextUploadConfirmationAttempt(offsetBytes: number, totalBytes: number, attempts: number): number {
+  if (offsetBytes < totalBytes) return attempts;
+  if (attempts >= MAX_CONFIRMATION_PROBES) {
+    throw new Error('Drive did not confirm the upload. Retry to check its status.');
+  }
+  return attempts + 1;
 }
 
 export function evaluateChunkAckOutcome(params: {
