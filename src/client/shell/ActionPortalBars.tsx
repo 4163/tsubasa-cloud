@@ -325,9 +325,11 @@ const styles = stylex.create({
       height: 'auto',
       minHeight: '44px',
     },
-  },
-  clearBtnPinned: {
-    alignSelf: 'flex-start',
+    '@media (min-width: 600px)': {
+      gridColumn: '3',
+      justifySelf: 'end',
+      alignSelf: 'center',
+    },
   },
   clipboardBannerLabel: {
     color: colors.primaryText,
@@ -335,9 +337,9 @@ const styles = stylex.create({
     fontSize: typography.fontSizeBody,
     fontWeight: typography.fontWeightTitle,
     minWidth: 0,
-  },
-  clipboardBannerAction: {
-    marginLeft: 'auto',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   clusterDivider: {
     width: '1px',
@@ -517,6 +519,10 @@ export function SelectionSummaryContent({
         {remainingSelectedGroups.map((group) => {
           const canTruncateName = group.accountName.length > 3;
           const isAccountBusy = Boolean(busyTransferAccountIds?.has(group.accountId));
+          const action = isAccountBusy
+            ? 'Account is busy moving files'
+            : 'Move selected files to another account';
+          const totalBytes = formatBytes(group.totalBytes);
           return (
             <button
               key={group.accountId}
@@ -529,11 +535,8 @@ export function SelectionSummaryContent({
                 !canTruncateName && styles.badgeNoShrink
               )}
               {...bindTap(() => onOpenMoveFilesModal?.(group))}
-              title={
-                isAccountBusy
-                  ? 'Account is busy moving files'
-                  : 'Move selected files to another account'
-              }
+              aria-label={`${group.accountName}, ${group.itemCount} selected, ${totalBytes}, ${action}`}
+              title={action}
             >
               {canTruncateName ? (
                 <span
@@ -565,7 +568,7 @@ export function SelectionSummaryContent({
                   )}
                 </span>
                 <span {...stylex.props(styles.selectionBadgeBtnSize)}>
-                  · {formatBytes(group.totalBytes)}
+                  · {totalBytes}
                 </span>
               </span>
             </button>
@@ -610,13 +613,11 @@ export function SelectionSummaryContent({
 export interface SelectionClearButtonProps {
   onClearSelection?: () => void;
   shareResetTrigger: string;
-  pinnedRight?: boolean;
 }
 
 export function SelectionClearButton({
   onClearSelection,
   shareResetTrigger,
-  pinnedRight = false,
 }: SelectionClearButtonProps) {
   const bindTap = useTapActivation(shareResetTrigger);
   if (!onClearSelection) return null;
@@ -624,11 +625,7 @@ export function SelectionClearButton({
   return (
     <button
       type="button"
-      {...stylex.props(
-        styles.clearBtn,
-        actionButtonStyles.focusRing,
-        pinnedRight && styles.clearBtnPinned
-      )}
+      {...stylex.props(styles.clearBtn, actionButtonStyles.focusRing)}
       {...bindTap(onClearSelection)}
       aria-label="Clear selection"
     >
@@ -1011,14 +1008,12 @@ export function ClipboardBannerContent({ clipboard, onPaste }: ClipboardBannerCo
 
   return (
     <>
-      <span {...stylex.props(styles.clipboardBannerLabel)}>{statusText}</span>
+      <span {...stylex.props(styles.clipboardBannerLabel)} onMouseEnter={syncOverflowTitle}>
+        {statusText}
+      </span>
       <button
         type="button"
-        {...stylex.props(
-          actionButtonStyles.secondaryBtn,
-          actionButtonStyles.focusRing,
-          styles.clipboardBannerAction
-        )}
+        {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing)}
         {...bindTap(onPaste)}
         aria-label={`Paste ${count} item(s)`}
       >
