@@ -1013,8 +1013,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
       const desktopPortalCheck = await page.evaluate(() => {
         const header = document.querySelector<HTMLElement>('header');
-        const portal = header?.nextElementSibling as HTMLElement | null;
-        if (!portal) throw new Error('ActionPortal element missing');
+        const portal = header?.nextElementSibling?.querySelector<HTMLElement>(
+          '[data-action-portal-bar="true"]'
+        );
+        if (!portal) throw new Error('ActionPortal bar element missing');
         const portalRect = portal.getBoundingClientRect();
         const buttons = Array.from(portal.querySelectorAll<HTMLButtonElement>('button')).filter(
           (btn) => getComputedStyle(btn).display !== 'none' && btn.getBoundingClientRect().width > 0
@@ -1045,8 +1047,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
       const narrowPortalCheck = await page.evaluate(() => {
         const header = document.querySelector<HTMLElement>('header');
-        const portal = header?.nextElementSibling as HTMLElement | null;
-        if (!portal) throw new Error('ActionPortal missing at narrow width');
+        const portal = header?.nextElementSibling?.querySelector<HTMLElement>(
+          '[data-action-portal-bar="true"]'
+        );
+        if (!portal) throw new Error('ActionPortal bar missing at narrow width');
         const portalRect = portal.getBoundingClientRect();
         const buttons = Array.from(portal.querySelectorAll<HTMLButtonElement>('button')).filter(
           (btn) => getComputedStyle(btn).display !== 'none' && btn.getBoundingClientRect().width > 0
@@ -1439,8 +1443,13 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     const matrix: ReadonlyArray<{
       label: string;
       viewport: { width: number; height: number };
+      hasTouch?: boolean;
+      isMobile?: boolean;
       theme: 'light' | 'dark';
       expectedRowHeightPx: number;
+      expectedPortalHeightPx: number;
+      expectedHeaderHeightPx: number;
+      expectedHeaderTracks: number;
       expectDesktopChrome: boolean;
     }> = [
       {
@@ -1448,6 +1457,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         viewport: { width: 1366, height: 768 },
         theme: 'light',
         expectedRowHeightPx: 36,
+        expectedPortalHeightPx: 48,
+        expectedHeaderHeightPx: 36,
+        expectedHeaderTracks: 7,
         expectDesktopChrome: true,
       },
       {
@@ -1455,6 +1467,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         viewport: { width: 1366, height: 768 },
         theme: 'dark',
         expectedRowHeightPx: 36,
+        expectedPortalHeightPx: 48,
+        expectedHeaderHeightPx: 36,
+        expectedHeaderTracks: 7,
         expectDesktopChrome: true,
       },
       {
@@ -1462,6 +1477,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         viewport: { width: 390, height: 844 },
         theme: 'light',
         expectedRowHeightPx: 64,
+        expectedPortalHeightPx: 48,
+        expectedHeaderHeightPx: 44,
+        expectedHeaderTracks: 5,
         expectDesktopChrome: false,
       },
       {
@@ -1469,6 +1487,33 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         viewport: { width: 390, height: 844 },
         theme: 'dark',
         expectedRowHeightPx: 64,
+        expectedPortalHeightPx: 48,
+        expectedHeaderHeightPx: 44,
+        expectedHeaderTracks: 5,
+        expectDesktopChrome: false,
+      },
+      {
+        label: 'coarse-mobile-light',
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+        theme: 'light',
+        expectedRowHeightPx: 64,
+        expectedPortalHeightPx: 53,
+        expectedHeaderHeightPx: 44,
+        expectedHeaderTracks: 5,
+        expectDesktopChrome: false,
+      },
+      {
+        label: 'coarse-mobile-wrapped-light',
+        viewport: { width: 375, height: 667 },
+        hasTouch: true,
+        isMobile: true,
+        theme: 'light',
+        expectedRowHeightPx: 64,
+        expectedPortalHeightPx: 53,
+        expectedHeaderHeightPx: 84,
+        expectedHeaderTracks: 3,
         expectDesktopChrome: false,
       },
     ];
@@ -1478,7 +1523,11 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
 
     for (const entry of matrix) {
-      const ctx = await createIsolatedContext(browser, { viewport: entry.viewport });
+      const ctx = await createIsolatedContext(browser, {
+        viewport: entry.viewport,
+        hasTouch: entry.hasTouch,
+        isMobile: entry.isMobile,
+      });
       try {
         await ctx.addInitScript((chosenTheme: 'light' | 'dark') => {
           if (window.location.origin !== 'null') {
@@ -1599,19 +1648,19 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
               expect(live.theme).toBe(entry.theme);
               expect(Math.abs(live.headerHeight - 56)).toBeLessThanOrEqual(1);
-              expect(Math.abs(live.actionPortalHeight - 48)).toBeLessThanOrEqual(1);
+              expect(Math.abs(live.actionPortalHeight - entry.expectedPortalHeightPx)).toBeLessThanOrEqual(1);
+              expect(live.tableHeaderVisible).toBe(true);
+              expect(Math.abs(live.tableHeaderHeight - entry.expectedHeaderHeightPx)).toBeLessThanOrEqual(1);
+              expect(live.tableHeaderTracksPx.length).toBe(entry.expectedHeaderTracks);
+              await expect(page.getByRole('button', { name: 'Open folder', exact: true })).toHaveCount(0);
               if (entry.expectDesktopChrome) {
                 expect(live.sidebarVisible).toBe(true);
                 expect(Math.abs(live.sidebarWidth - 280)).toBeLessThanOrEqual(1);
                 expect(live.ditherVisible).toBe(true);
                 expect(Math.abs(live.ditherWidth - 6)).toBeLessThanOrEqual(1);
-                expect(live.tableHeaderVisible).toBe(true);
-                expect(Math.abs(live.tableHeaderHeight - 36)).toBeLessThanOrEqual(1);
-                expect(live.tableHeaderTracksPx.length).toBe(7);
               } else {
                 expect(live.sidebarVisible).toBe(false);
                 expect(live.ditherVisible).toBe(false);
-                expect(live.tableHeaderVisible).toBe(false);
               }
             } finally {
               await releaseGate();
@@ -1622,6 +1671,1060 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       } finally {
         await ctx.close();
       }
+    }
+  });
+
+  test('mobile Header single toggle, wrapped ActionPortal, full-viewport Sidebar at 390x540 & 360x640, and RedactedEmail touch behavior', async ({
+    browser,
+  }) => {
+    const ctx = await createIsolatedContext(browser, {
+      viewport: { width: 1366, height: 768 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      await ctx.addInitScript(() => {
+        if (window.location.origin !== 'null') {
+          window.localStorage.setItem('tsubasa-demo-theme-choice', 'auto');
+        }
+      });
+      const page = await ctx.newPage();
+      await withGuardedDemoPage(page, async (guard) => {
+        await expect(page.getByRole('group', { name: 'Theme mode' })).toBeVisible();
+
+        await page.setViewportSize({ width: 320, height: 568 });
+        await expect(page.getByRole('group', { name: 'Theme mode' })).toBeHidden();
+        const narrowToggle = page.locator(
+          'header button[aria-label="Switch to light theme"], header button[aria-label="Switch to dark theme"]'
+        );
+        await expect(narrowToggle).toBeVisible();
+        expect(await page.evaluate(() => window.localStorage.getItem('tsubasa-demo-theme-choice'))).toBe('auto');
+        const overflow320 = await page.evaluate(() => ({
+          scrollWidth: document.documentElement.scrollWidth,
+          clientWidth: document.documentElement.clientWidth,
+        }));
+        expect(overflow320.scrollWidth).toBeLessThanOrEqual(overflow320.clientWidth);
+
+        await page.setViewportSize({ width: 1366, height: 768 });
+        await expect(page.getByRole('button', { name: 'Auto mode' })).toHaveAttribute('aria-pressed', 'true');
+        expect(await page.evaluate(() => window.localStorage.getItem('tsubasa-demo-theme-choice'))).toBe('auto');
+
+        await page.setViewportSize({ width: 360, height: 640 });
+        const beforeTheme = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+        const expectedNextTheme = beforeTheme === 'dark' ? 'light' : 'dark';
+        await narrowToggle.click();
+        await page.waitForFunction(
+          (expected: string) => document.documentElement.getAttribute('data-theme') === expected,
+          expectedNextTheme
+        );
+        expect(await page.evaluate(() => window.localStorage.getItem('tsubasa-demo-theme-choice'))).toBe(
+          expectedNextTheme
+        );
+
+        const measureNarrowPortalStack = async (viewportWidth: number, expectClipboard: boolean, expectSelection: boolean) => {
+          return page.evaluate(
+            ({ vw, needClipboard, needSelection }) => {
+              const bar = document.querySelector<HTMLElement>('[data-action-portal-bar="true"]');
+              if (!bar) throw new Error('Primary ActionPortal bar missing');
+              const summaryBanner = document.querySelector<HTMLElement>(
+                '[data-action-portal-banner="selection-summary"]'
+              );
+              const actionsBanner = document.querySelector<HTMLElement>(
+                '[data-action-portal-banner="selection-actions"]'
+              );
+              const clipboardBanner = document.querySelector<HTMLElement>(
+                '[data-action-portal-banner="clipboard"]'
+              );
+
+              if (needSelection && (!summaryBanner || !actionsBanner)) {
+                throw new Error('Expected selection-summary and selection-actions banners');
+              }
+              if (!needSelection && (summaryBanner || actionsBanner)) {
+                throw new Error('Selection banners should be unmounted when nothing is selected');
+              }
+              if (needClipboard && !clipboardBanner) {
+                throw new Error('Expected clipboard banner');
+              }
+
+              const stack = [bar, summaryBanner, actionsBanner, clipboardBanner].filter(
+                (el): el is HTMLElement => Boolean(el)
+              );
+
+              let overlapCount = 0;
+              let clippedCount = 0;
+              let horizontalOverflowCount = 0;
+              for (let i = 0; i < stack.length; i += 1) {
+                const container = stack[i];
+                const rect = container.getBoundingClientRect();
+                if (container.scrollWidth > container.clientWidth + 1 || rect.right > vw + 1) {
+                  horizontalOverflowCount += 1;
+                }
+                if (i > 0) {
+                  const prevRect = stack[i - 1].getBoundingClientRect();
+                  if (rect.top < prevRect.bottom - 1) {
+                    overlapCount += 1;
+                  }
+                }
+                const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>('button')).filter(
+                  (btn) => getComputedStyle(btn).display !== 'none' && btn.getBoundingClientRect().width > 0
+                );
+                for (const btn of buttons) {
+                  const r = btn.getBoundingClientRect();
+                  if (
+                    r.top < rect.top - 1 ||
+                    r.bottom > rect.bottom + 1 ||
+                    r.left < rect.left - 1 ||
+                    r.right > rect.right + 1
+                  ) {
+                    clippedCount += 1;
+                  }
+                }
+              }
+
+              const syncBtn = bar.querySelector<HTMLButtonElement>('button[aria-label="Fetch Drive changes"]');
+              const syncLabel = syncBtn?.querySelector<HTMLElement>('[data-compact-label="true"]');
+              const clearInBar = Boolean(bar.querySelector('button[aria-label="Clear selection"]'));
+              const clearInSummary = Boolean(
+                summaryBanner?.querySelector('button[aria-label="Clear selection"]')
+              );
+              const pasteBtn = clipboardBanner?.querySelector<HTMLButtonElement>('button[aria-label^="Paste "]');
+
+              return {
+                barOverflowX: getComputedStyle(bar).overflowX,
+                syncLabelDisplay: syncLabel ? getComputedStyle(syncLabel).display : 'missing',
+                clearInBar,
+                clearInSummary,
+                pasteText: pasteBtn?.textContent?.trim() ?? null,
+                overlapCount,
+                clippedCount,
+                horizontalOverflowCount,
+              };
+            },
+            { vw: viewportWidth, needClipboard: expectClipboard, needSelection: expectSelection }
+          );
+        };
+
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page
+          .locator('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
+          .getByRole('checkbox')
+          .click();
+        await expect(page.locator('[data-action-portal-banner="selection-summary"]')).toBeVisible();
+        await expect(page.locator('[data-action-portal-banner="selection-actions"]')).toBeVisible();
+
+        const stack390Selected = await measureNarrowPortalStack(390, false, true);
+        expect(stack390Selected.barOverflowX).not.toBe('auto');
+        expect(stack390Selected.syncLabelDisplay).toBe('none');
+        expect(stack390Selected.clearInBar).toBe(false);
+        expect(stack390Selected.clearInSummary).toBe(true);
+        expect(stack390Selected.overlapCount).toBe(0);
+        expect(stack390Selected.clippedCount).toBe(0);
+        expect(stack390Selected.horizontalOverflowCount).toBe(0);
+
+        await page
+          .locator('[data-action-portal-banner="selection-actions"]')
+          .getByRole('button', { name: 'Cut selected items' })
+          .click();
+        await expect(page.locator('[data-action-portal-banner="clipboard"]')).toBeVisible();
+
+        const stack390WithClipboard = await measureNarrowPortalStack(390, true, true);
+        expect(stack390WithClipboard.pasteText).toBe('Paste (1)');
+        expect(stack390WithClipboard.overlapCount).toBe(0);
+        expect(stack390WithClipboard.clippedCount).toBe(0);
+        expect(stack390WithClipboard.horizontalOverflowCount).toBe(0);
+
+        await page.setViewportSize({ width: 320, height: 568 });
+        const stack320WithClipboard = await measureNarrowPortalStack(320, true, true);
+        expect(stack320WithClipboard.pasteText).toBe('Paste (1)');
+        expect(stack320WithClipboard.clearInSummary).toBe(true);
+        expect(stack320WithClipboard.overlapCount).toBe(0);
+        expect(stack320WithClipboard.clippedCount).toBe(0);
+        expect(stack320WithClipboard.horizontalOverflowCount).toBe(0);
+
+        await page
+          .locator('[data-action-portal-banner="selection-summary"]')
+          .getByRole('button', { name: 'Clear selection' })
+          .click();
+        await expect(page.locator('[data-action-portal-banner="selection-summary"]')).toHaveCount(0);
+        await expect(page.locator('[data-action-portal-banner="clipboard"]')).toBeVisible();
+
+        const stack320ClipboardOnly = await measureNarrowPortalStack(320, true, false);
+        expect(stack320ClipboardOnly.pasteText).toBe('Paste (1)');
+        expect(stack320ClipboardOnly.overlapCount).toBe(0);
+        expect(stack320ClipboardOnly.clippedCount).toBe(0);
+        expect(stack320ClipboardOnly.horizontalOverflowCount).toBe(0);
+
+        await page.setViewportSize({ width: 390, height: 540 });
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
+        await expect(mobileSidebar).toBeVisible();
+
+        const sidebarMetrics = await mobileSidebar.evaluate((dialog) => {
+          const rect = dialog.getBoundingClientRect();
+          const aside = dialog.querySelector<HTMLElement>('aside');
+          const scroller = aside?.querySelector<HTMLElement>(':scope > div[tabindex="-1"]') ?? null;
+          const searchInput = dialog.querySelector<HTMLInputElement>('input[aria-label="Find accounts"]');
+          const closeBtn = dialog.querySelector<HTMLButtonElement>(
+            'button[aria-label="Close navigation drawer"]'
+          );
+          const poolSelect = dialog.querySelector<HTMLSelectElement>(
+            'select[aria-label="Select active storage pool"]'
+          );
+          const navBtn = dialog.querySelector<HTMLButtonElement>('nav[aria-label="Main Navigation"] button');
+          const accountFilterBtns = Array.from(
+            dialog.querySelectorAll<HTMLElement>('button[aria-label^="Filter files on"]')
+          );
+          const firstAccount = accountFilterBtns[0];
+          const lastAccount = accountFilterBtns[accountFilterBtns.length - 1];
+          const footerTitle = Array.from(dialog.querySelectorAll<HTMLElement>('div')).find(
+            (el) => el.textContent?.trim() === 'Pooled storage'
+          );
+          const footer = footerTitle?.parentElement?.parentElement ?? null;
+          if (!aside || !scroller || !searchInput || !closeBtn || !poolSelect || !navBtn || !firstAccount || !lastAccount || !footer) {
+            throw new Error('Missing expected mobile sidebar controls');
+          }
+          const scrollerRect = scroller.getBoundingClientRect();
+          const searchRect = searchInput.getBoundingClientRect();
+          const footerRectBefore = footer.getBoundingClientRect();
+          const card = firstAccount.closest('div')?.parentElement?.parentElement?.parentElement;
+          const cardRect = card?.getBoundingClientRect();
+
+          scroller.scrollTop = scroller.scrollHeight;
+          const scrolledTop = scroller.scrollTop;
+          const lastAccountRect = lastAccount.getBoundingClientRect();
+          const footerRectAfter = footer.getBoundingClientRect();
+          scroller.scrollTop = 0;
+
+          return {
+            width: rect.width,
+            height: rect.height,
+            asideBorderRightWidth: getComputedStyle(aside).borderRightWidth,
+            closeHeight: closeBtn.getBoundingClientRect().height,
+            selectHeight: poolSelect.getBoundingClientRect().height,
+            selectFontPx: Number.parseFloat(getComputedStyle(poolSelect).fontSize),
+            navHeight: navBtn.getBoundingClientRect().height,
+            cardVisibleInViewport: Boolean(cardRect && cardRect.top < scrollerRect.bottom && cardRect.bottom > scrollerRect.top),
+            footerInsideScroller: scroller.contains(footer),
+            footerBelowSearch: footerRectBefore.top >= searchRect.bottom - 1,
+            footerBottomDelta: Math.abs(footerRectBefore.bottom - rect.bottom),
+            footerMovedOnScroll:
+              Math.abs(footerRectAfter.top - footerRectBefore.top) > 1 ||
+              Math.abs(footerRectAfter.bottom - footerRectBefore.bottom) > 1,
+            scrollerHeight: scrollerRect.height,
+            scrollerCanScroll: scroller.scrollHeight > scroller.clientHeight && scrolledTop > 0,
+            lastAccountReachable:
+              lastAccountRect.top >= scrollerRect.top - 1 &&
+              lastAccountRect.bottom <= scrollerRect.bottom + 1,
+          };
+        });
+        expect(Math.abs(sidebarMetrics.width - 390)).toBeLessThanOrEqual(1);
+        expect(Math.abs(sidebarMetrics.height - 540)).toBeLessThanOrEqual(1);
+        expect(sidebarMetrics.asideBorderRightWidth).toBe('0px');
+        expect(sidebarMetrics.closeHeight).toBeGreaterThanOrEqual(44);
+        expect(sidebarMetrics.selectHeight).toBeGreaterThanOrEqual(44);
+        expect(sidebarMetrics.selectFontPx).toBeGreaterThanOrEqual(16);
+        expect(sidebarMetrics.navHeight).toBeGreaterThanOrEqual(44);
+        expect(sidebarMetrics.cardVisibleInViewport).toBe(true);
+        expect(sidebarMetrics.footerInsideScroller).toBe(false);
+        expect(sidebarMetrics.footerBelowSearch).toBe(true);
+        expect(sidebarMetrics.footerBottomDelta).toBeLessThanOrEqual(1);
+        expect(sidebarMetrics.footerMovedOnScroll).toBe(false);
+        expect(sidebarMetrics.scrollerHeight).toBeGreaterThan(100);
+        expect(sidebarMetrics.scrollerCanScroll).toBe(true);
+        expect(sidebarMetrics.lastAccountReachable).toBe(true);
+
+        const redactedSpan = mobileSidebar
+          .locator('span:not(:has(span))', { hasText: /•+.*@/ })
+          .first();
+        await expect(redactedSpan).toBeVisible();
+        const maskedText = await redactedSpan.textContent();
+        await redactedSpan.evaluate((el) => {
+          el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'touch' }));
+        });
+        expect(await redactedSpan.textContent()).toBe(maskedText);
+        await redactedSpan.hover();
+        expect(await redactedSpan.textContent()).not.toBe(maskedText);
+        await page.mouse.move(0, 0);
+        expect(await redactedSpan.textContent()).toBe(maskedText);
+
+        await mobileSidebar.getByRole('button', { name: 'Select', exact: true }).click();
+        await expect(mobileSidebar.getByRole('region', { name: 'Bulk account actions' })).toBeVisible();
+        await expect(mobileSidebar.getByRole('checkbox', { name: /^Select / }).first()).toBeVisible();
+        await mobileSidebar.getByRole('button', { name: 'Done', exact: true }).click();
+
+        await mobileSidebar.getByRole('button', { name: 'Close navigation drawer' }).click();
+        await expect(mobileSidebar).toBeHidden();
+
+        await page.setViewportSize({ width: 1366, height: 768 });
+        await switchDemoPool(page, '2', guard);
+        const firstRow = page.locator('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]');
+        await firstRow.getByRole('button', { name: /^Share / }).click();
+        const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expect(shareModal).toBeVisible();
+        await shareModal.getByRole('button', { name: 'Auto-select' }).click();
+        await shareModal.getByRole('button', { name: 'Share', exact: true }).click();
+        await expect(shareModal).toContainText('Share links ready', { timeout: 15_000 });
+        await expect(shareModal).toHaveAttribute('closedby', 'any', { timeout: 15_000 });
+        await shareModal.getByRole('button', { name: 'Done' }).click();
+        await expect(shareModal).toBeHidden();
+
+        await switchDemoPool(page, '1000000', guard);
+        await page.setViewportSize({ width: 360, height: 640 });
+        await expect(page.getByRole('button', { name: 'Clear share pool' })).toBeVisible();
+        await expect(
+          page.locator('button[aria-label="Clear share pool"] [data-compact-label="true"]')
+        ).toBeHidden();
+      });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('mobile overlays enforce fullscreen drawers/modals vs compact centered modals and ExternalChangesDrawer survives 768px resize', async ({
+    browser,
+  }) => {
+    const ctx = await createIsolatedContext(browser, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await ctx.newPage();
+      await withGuardedDemoPage(page, async () => {
+        await page.getByRole('button', { name: 'New folder' }).click();
+        const compactModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expect(compactModal).toBeVisible();
+        const compactBox = await compactModal.boundingBox();
+        expect(compactBox).not.toBeNull();
+        expect(compactBox!.width).toBeLessThanOrEqual(390 - 20);
+        expect(compactBox!.height).toBeLessThan(844);
+        await compactModal.getByRole('button', { name: 'Cancel' }).click();
+        await expect(compactModal).toBeHidden();
+
+        const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        });
+        await firstFile.getByRole('button', { name: /^Share / }).click();
+        const fullscreenModal = page.locator(
+          'dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"][open]'
+        );
+        await expect(fullscreenModal).toBeVisible();
+        const fullModalBox = await fullscreenModal.boundingBox();
+        const fullModalSurfaceBox = await fullscreenModal.locator(':scope > div').boundingBox();
+        expect(fullModalBox).not.toBeNull();
+        expect(fullModalSurfaceBox).not.toBeNull();
+        expect(Math.abs(fullModalBox!.width - 390)).toBeLessThanOrEqual(1);
+        expect(Math.abs(fullModalBox!.height - 844)).toBeLessThanOrEqual(1);
+        expect(Math.abs(fullModalSurfaceBox!.width - 390)).toBeLessThanOrEqual(1);
+        expect(Math.abs(fullModalSurfaceBox!.height - 844)).toBeLessThanOrEqual(1);
+        await fullscreenModal.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(fullscreenModal).toBeHidden();
+
+        const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+        await fileInput.setInputFiles([
+          { name: 'mobile-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
+        ]);
+        const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+        await expect(uploadDrawer).toBeVisible();
+        const uploadBox = await uploadDrawer.boundingBox();
+        expect(uploadBox).not.toBeNull();
+        expect(Math.abs(uploadBox!.width - 390)).toBeLessThanOrEqual(1);
+        expect(Math.abs(uploadBox!.height - 844)).toBeLessThanOrEqual(1);
+        await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
+        await expect(uploadDrawer).toBeHidden();
+
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
+        await expect(mobileSidebar).toBeVisible();
+        await mobileSidebar.getByRole('button', { name: 'Changes', exact: true }).first().click();
+
+        const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
+        await expect(changesDrawer).toBeVisible();
+        const changesMobileBox = await changesDrawer.boundingBox();
+        expect(changesMobileBox).not.toBeNull();
+        expect(Math.abs(changesMobileBox!.width - 390)).toBeLessThanOrEqual(1);
+        expect(Math.abs(changesMobileBox!.height - 844)).toBeLessThanOrEqual(1);
+
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await expect(changesDrawer).toBeVisible();
+        await expect(page.locator('#mobile-sidebar-dialog[open]')).toHaveCount(0);
+        const changesDesktopBox = await changesDrawer.boundingBox();
+        expect(changesDesktopBox).not.toBeNull();
+        expect(Math.abs(changesDesktopBox!.width - 460)).toBeLessThanOrEqual(1);
+
+        await page.setViewportSize({ width: 390, height: 844 });
+        await expect(changesDrawer).toBeVisible();
+        await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
+        await expect(changesDrawer).toBeHidden();
+      });
+    } finally {
+      await ctx.close();
+    }
+
+    const narrowFineCtx = await createIsolatedContext(browser, {
+      viewport: { width: 600, height: 768 },
+      hasTouch: false,
+      isMobile: false,
+    });
+    try {
+      const page = await narrowFineCtx.newPage();
+      await withGuardedDemoPage(page, async () => {
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        const fineSidebar = page.locator('#mobile-sidebar-dialog[open]');
+        await expect(fineSidebar).toBeVisible();
+        const fineSidebarMetrics = await fineSidebar.evaluate((dialog) => {
+          const rect = dialog.getBoundingClientRect();
+          const aside = dialog.querySelector<HTMLElement>('aside');
+          if (!aside) throw new Error('Missing sidebar aside');
+          return {
+            left: rect.left,
+            width: rect.width,
+            height: rect.height,
+            borderRightWidth: getComputedStyle(aside).borderRightWidth,
+          };
+        });
+        expect(fineSidebarMetrics.left).toBeLessThanOrEqual(1);
+        expect(Math.abs(fineSidebarMetrics.width - 300)).toBeLessThanOrEqual(1);
+        expect(fineSidebarMetrics.width).toBeLessThanOrEqual(600 * 0.85 + 1);
+        expect(fineSidebarMetrics.borderRightWidth).toBe('1px');
+
+        await page.mouse.click(480, 300);
+        await expect(fineSidebar).toBeHidden();
+
+        const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
+        });
+        await firstFile.getByRole('button', { name: /^Share / }).click();
+        const shareModal = page.locator(
+          'dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"][open]'
+        );
+        await expect(shareModal).toBeVisible();
+        const shareModalMetrics = await shareModal.evaluate((dialog) => {
+          const rect = dialog.getBoundingClientRect();
+          const surface = dialog.firstElementChild as HTMLElement | null;
+          if (!surface) throw new Error('Missing modal surface');
+          return {
+            width: rect.width,
+            height: rect.height,
+            borderRadius: getComputedStyle(surface).borderRadius,
+          };
+        });
+        expect(shareModalMetrics.width).toBeLessThan(600);
+        expect(shareModalMetrics.height).toBeLessThan(768);
+        expect(shareModalMetrics.borderRadius).not.toBe('0px');
+        await shareModal.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(shareModal).toBeHidden();
+
+        const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+        await fileInput.setInputFiles([
+          { name: 'fine-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
+        ]);
+        const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+        await expect(uploadDrawer).toBeVisible();
+        const uploadFineBox = await uploadDrawer.boundingBox();
+        expect(uploadFineBox).not.toBeNull();
+        expect(Math.abs(uploadFineBox!.width - 600)).toBeLessThanOrEqual(1);
+        expect(uploadFineBox!.y).toBeLessThanOrEqual(1);
+        expect(uploadFineBox!.height).toBeLessThanOrEqual(768 * 0.92 + 1);
+        expect(uploadFineBox!.height).toBeLessThan(768);
+        await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
+        await expect(uploadDrawer).toBeHidden();
+      });
+    } finally {
+      await narrowFineCtx.close();
+    }
+  });
+
+  test('pointer-tied touch gestures (short tap, hold-to-select, synthetic DnD, cancellations) and useTapActivation work without regressing desktop mouse', async ({
+    browser,
+  }) => {
+    const touchCtx = await createIsolatedContext(browser, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await touchCtx.newPage();
+      await withGuardedDemoPage(page, async (guard) => {
+        const dispatchTouch = async (
+          locator: Locator,
+          type: 'pointerdown' | 'pointermove' | 'pointerup',
+          opts: { pointerId: number; x?: number; y?: number; onWindow?: boolean }
+        ) => {
+          const box = await locator.boundingBox();
+          if (!box) throw new Error('Target element has no bounding box');
+          const clientX = opts.x ?? box.x + Math.min(box.width, 200) / 2;
+          const clientY = opts.y ?? box.y + box.height / 2;
+          await locator.evaluate(
+            (el, args) => {
+              const target = args.onWindow ? window : el;
+              target.dispatchEvent(
+                new PointerEvent(args.type, {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: args.pointerId,
+                  pointerType: 'touch',
+                  clientX: args.clientX,
+                  clientY: args.clientY,
+                })
+              );
+            },
+            { type, pointerId: opts.pointerId, clientX, clientY, onWindow: Boolean(opts.onWindow) }
+          );
+          return { clientX, clientY };
+        };
+
+        const assertCenteredDropStrip = async (viewportWidth: number, viewportTopBeforeDrag: number) => {
+          const metrics = await page.evaluate((vw) => {
+            const bar = document.querySelector<HTMLElement>('[data-action-portal-bar="true"]');
+            const strip = document.querySelector<HTMLElement>('[data-touch-drop-strip="true"]');
+            const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+            if (!bar || !strip || !viewport) {
+              throw new Error('Missing bar, touch drop strip, or file table viewport');
+            }
+            const barRect = bar.getBoundingClientRect();
+            const stripRect = strip.getBoundingClientRect();
+            const viewportRect = viewport.getBoundingClientRect();
+            const chips = Array.from(
+              strip.querySelectorAll<HTMLElement>('[data-drop-path], [data-drop-trash="true"]')
+            ).map((el) => el.getBoundingClientRect());
+            if (chips.length === 0) {
+              throw new Error('Touch drop strip has no drop targets');
+            }
+            const chipsLeft = Math.min(...chips.map((r) => r.left));
+            const chipsRight = Math.max(...chips.map((r) => r.right));
+            return {
+              vw,
+              barBottom: barRect.bottom,
+              stripLeft: stripRect.left,
+              stripRight: stripRect.right,
+              stripTop: stripRect.top,
+              stripHeight: stripRect.height,
+              chipsLeft,
+              chipsRight,
+              chipsCenter: (chipsLeft + chipsRight) / 2,
+              viewportTop: viewportRect.top,
+            };
+          }, viewportWidth);
+
+          expect(metrics.stripLeft).toBeLessThanOrEqual(1);
+          expect(metrics.stripRight).toBeGreaterThanOrEqual(viewportWidth - 1);
+          expect(Math.abs(metrics.stripTop - metrics.barBottom)).toBeLessThanOrEqual(1);
+          expect(metrics.stripHeight).toBeGreaterThanOrEqual(56);
+          expect(metrics.chipsLeft).toBeGreaterThanOrEqual(0);
+          expect(metrics.chipsRight).toBeLessThanOrEqual(viewportWidth);
+          expect(Math.abs(metrics.chipsCenter - viewportWidth / 2)).toBeLessThanOrEqual(2);
+          expect(Math.abs(metrics.viewportTop - viewportTopBeforeDrag)).toBeLessThanOrEqual(1);
+        };
+
+        const firstFolderRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"] [data-item-kind="folder"]')
+          .first();
+        const folderName = (await firstFolderRow.locator('[role="gridcell"]').nth(1).innerText()).trim();
+        expect(folderName.length).toBeGreaterThan(0);
+
+        const rowTapTimeline = await firstFolderRow.evaluate(
+          (el, expectedFolderName) =>
+            new Promise<{ events: string[]; navigatedAtRelease: boolean }>((resolve, reject) => {
+              const events: string[] = [];
+              let navigatedAtRelease = false;
+              const breadcrumb = document.querySelector('nav[aria-label="Breadcrumb"]');
+              if (!breadcrumb) {
+                reject(new Error('Breadcrumb nav missing'));
+                return;
+              }
+              const timeout = window.setTimeout(() => {
+                observer.disconnect();
+                reject(
+                  new Error(
+                    `Timed out waiting for 2-phase folder tap (events=${JSON.stringify(events)}, breadcrumb=${breadcrumb.textContent})`
+                  )
+                );
+              }, 3000);
+              const finish = () => {
+                window.clearTimeout(timeout);
+                observer.disconnect();
+                resolve({ events, navigatedAtRelease });
+              };
+              const checkBreadcrumb = () => {
+                if ((breadcrumb.textContent ?? '').includes(expectedFolderName)) {
+                  if (events[events.length - 1] !== 'navigated') {
+                    events.push('navigated');
+                  }
+                  finish();
+                }
+              };
+              const observer = new MutationObserver(() => {
+                const pressed = el.getAttribute('data-pressed');
+                if (pressed === 'true' && !events.includes('pressed')) {
+                  events.push('pressed');
+                } else if (pressed === null && events.includes('pressed') && !events.includes('released')) {
+                  navigatedAtRelease = (breadcrumb.textContent ?? '').includes(expectedFolderName);
+                  events.push('released');
+                }
+                checkBreadcrumb();
+              });
+              observer.observe(el, { attributes: true, attributeFilter: ['data-pressed'] });
+              observer.observe(breadcrumb, { childList: true, subtree: true, characterData: true });
+
+              const rect = el.getBoundingClientRect();
+              const x = rect.left + Math.min(rect.width, 200) / 2;
+              const y = rect.top + rect.height / 2;
+              el.dispatchEvent(
+                new PointerEvent('pointerdown', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+              if (el.getAttribute('data-pressed') === 'true' && !events.includes('pressed')) {
+                events.push('pressed');
+              }
+              window.dispatchEvent(
+                new PointerEvent('pointerup', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+            }),
+          folderName
+        );
+        expect(rowTapTimeline.events).toEqual(['pressed', 'released', 'navigated']);
+        expect(rowTapTimeline.navigatedAtRelease).toBe(false);
+        await expect(page.locator('nav[aria-label="Breadcrumb"]')).toContainText(folderName);
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+        const parentRow = page.locator('[data-file-table-viewport="true"] [data-item-kind="parent"]');
+        await expect(parentRow).toBeVisible();
+        await dispatchTouch(parentRow, 'pointerdown', { pointerId: 2 });
+        await dispatchTouch(parentRow, 'pointerup', { pointerId: 2, onWindow: true });
+        await expect(page.locator('[data-file-table-viewport="true"] [data-item-kind="parent"]')).toHaveCount(0);
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+        const fileRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Welcome to Tsubasa~.txt',
+          })
+          .locator('[data-row="true"]');
+        let fileTapDownloads = 0;
+        const onDemoDownload = () => {
+          fileTapDownloads += 1;
+        };
+        page.on('download', onDemoDownload);
+        try {
+          const fileShortTap = await fileRow.evaluate(
+            (el) =>
+              new Promise<{ pressedOnDown: string | null; releasedAfterTap: boolean }>((resolve, reject) => {
+                let released = false;
+                const timeout = window.setTimeout(() => {
+                  observer.disconnect();
+                  reject(new Error('Timed out waiting for file short tap press-out'));
+                }, 2000);
+                const observer = new MutationObserver(() => {
+                  if (el.getAttribute('data-pressed') === null) {
+                    released = true;
+                    window.clearTimeout(timeout);
+                    observer.disconnect();
+                    resolve({ pressedOnDown, releasedAfterTap: released });
+                  }
+                });
+                observer.observe(el, { attributes: true, attributeFilter: ['data-pressed'] });
+                const rect = el.getBoundingClientRect();
+                const x = rect.left + Math.min(rect.width, 200) / 2;
+                const y = rect.top + rect.height / 2;
+                el.dispatchEvent(
+                  new PointerEvent('pointerdown', {
+                    bubbles: true,
+                    cancelable: true,
+                    isPrimary: true,
+                    button: 0,
+                    pointerId: 15,
+                    pointerType: 'touch',
+                    clientX: x,
+                    clientY: y,
+                  })
+                );
+                const pressedOnDown = el.getAttribute('data-pressed');
+                window.dispatchEvent(
+                  new PointerEvent('pointerup', {
+                    bubbles: true,
+                    cancelable: true,
+                    isPrimary: true,
+                    button: 0,
+                    pointerId: 15,
+                    pointerType: 'touch',
+                    clientX: x,
+                    clientY: y,
+                  })
+                );
+              })
+          );
+          expect(fileShortTap.pressedOnDown).toBe('true');
+          expect(fileShortTap.releasedAfterTap).toBe(true);
+          await page.waitForTimeout(300);
+          expect(fileTapDownloads).toBe(0);
+          await expect(fileRow.locator('..')).toHaveAttribute('aria-selected', 'false');
+        } finally {
+          page.off('download', onDemoDownload);
+        }
+
+        await dispatchTouch(fileRow, 'pointerdown', { pointerId: 3 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(fileRow, 'pointerup', { pointerId: 3, onWindow: true });
+        await expect(fileRow.locator('..')).toHaveAttribute('aria-selected', 'true');
+
+        await dispatchTouch(firstFolderRow, 'pointerdown', { pointerId: 4 });
+        await dispatchTouch(firstFolderRow, 'pointerup', { pointerId: 4, onWindow: true });
+        await expect(firstFolderRow.locator('..')).toHaveAttribute('aria-selected', 'true');
+        await page.getByRole('button', { name: 'Clear selection' }).click();
+        await expect(fileRow.locator('..')).toHaveAttribute('aria-selected', 'false');
+
+        const viewportTopBeforeEscapeDrag = await page
+          .locator('[data-file-table-viewport="true"]')
+          .evaluate((el) => el.getBoundingClientRect().top);
+        const fileStart = await dispatchTouch(fileRow, 'pointerdown', { pointerId: 5 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(fileRow, 'pointermove', {
+          pointerId: 5,
+          x: fileStart.clientX + 12,
+          y: fileStart.clientY,
+          onWindow: true,
+        });
+        await expect(page.locator('html')).toHaveAttribute('data-touch-dragging', 'true');
+        const dropStrip = page.locator('[data-touch-drop-strip="true"]');
+        await expect(dropStrip).toBeVisible();
+        await assertCenteredDropStrip(390, viewportTopBeforeEscapeDrag);
+
+        await page.keyboard.press('Escape');
+        await expect(page.locator('html')).not.toHaveAttribute('data-touch-dragging', 'true');
+        await expect(dropStrip).toBeHidden();
+        await expect(fileRow.locator('..')).toHaveAttribute('aria-selected', 'false');
+
+        const dragStart = await dispatchTouch(fileRow, 'pointerdown', { pointerId: 6 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(fileRow, 'pointermove', {
+          pointerId: 6,
+          x: dragStart.clientX + 12,
+          y: dragStart.clientY,
+          onWindow: true,
+        });
+        await expect(page.locator('html')).toHaveAttribute('data-touch-dragging', 'true');
+        const targetFolderBox = await firstFolderRow.boundingBox();
+        expect(targetFolderBox).not.toBeNull();
+        const targetFolderX = targetFolderBox!.x + Math.min(targetFolderBox!.width, 200) / 2;
+        await dispatchTouch(fileRow, 'pointermove', {
+          pointerId: 6,
+          x: targetFolderX,
+          y: targetFolderBox!.y + targetFolderBox!.height / 2,
+          onWindow: true,
+        });
+        await dispatchTouch(fileRow, 'pointerup', {
+          pointerId: 6,
+          x: targetFolderX,
+          y: targetFolderBox!.y + targetFolderBox!.height / 2,
+          onWindow: true,
+        });
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await expect(
+          page.locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Welcome to Tsubasa~.txt',
+          })
+        ).toHaveCount(0);
+
+        await dispatchTouch(firstFolderRow, 'pointerdown', { pointerId: 7 });
+        await dispatchTouch(firstFolderRow, 'pointerup', { pointerId: 7, onWindow: true });
+        await expect(page.locator('nav[aria-label="Breadcrumb"]')).toContainText(folderName);
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        const movedFileRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Welcome to Tsubasa~.txt',
+          })
+          .locator('[data-row="true"]');
+        await expect(movedFileRow).toBeVisible();
+
+        const viewportTopBeforeNestedDrag = await page
+          .locator('[data-file-table-viewport="true"]')
+          .evaluate((el) => el.getBoundingClientRect().top);
+        const backStart = await dispatchTouch(movedFileRow, 'pointerdown', { pointerId: 8 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(movedFileRow, 'pointermove', {
+          pointerId: 8,
+          x: backStart.clientX + 12,
+          y: backStart.clientY,
+          onWindow: true,
+        });
+        const nestedDropStrip = page.locator('[data-touch-drop-strip="true"]');
+        const rootDropTarget = nestedDropStrip.locator('[data-drop-path="/"]');
+        const nestedTrashTarget = nestedDropStrip.locator('[data-drop-trash="true"]');
+        await expect(rootDropTarget).toBeVisible();
+        await expect(nestedTrashTarget).toBeVisible();
+        await assertCenteredDropStrip(390, viewportTopBeforeNestedDrag);
+        const rootDropBox = await rootDropTarget.boundingBox();
+        expect(rootDropBox).not.toBeNull();
+        await dispatchTouch(movedFileRow, 'pointermove', {
+          pointerId: 8,
+          x: rootDropBox!.x + rootDropBox!.width / 2,
+          y: rootDropBox!.y + rootDropBox!.height / 2,
+          onWindow: true,
+        });
+        await dispatchTouch(movedFileRow, 'pointerup', {
+          pointerId: 8,
+          x: rootDropBox!.x + rootDropBox!.width / 2,
+          y: rootDropBox!.y + rootDropBox!.height / 2,
+          onWindow: true,
+        });
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await expect(movedFileRow).toHaveCount(0);
+
+        await page.setViewportSize({ width: 320, height: 568 });
+        await page.getByRole('button', { name: 'New folder' }).click();
+        const deepModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await deepModal.getByLabel('Folder name').fill('Very Long Wrapped Subfolder');
+        await deepModal.getByRole('button', { name: 'Create' }).click();
+        await expect(deepModal).toBeHidden();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await page.getByRole('button', { name: 'Clear selection' }).click();
+        const deepFolderRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Very Long Wrapped Subfolder',
+          })
+          .locator('[data-row="true"]');
+        await dispatchTouch(deepFolderRow, 'pointerdown', { pointerId: 13 });
+        await dispatchTouch(deepFolderRow, 'pointerup', { pointerId: 13, onWindow: true });
+        await expect(page.locator('nav[aria-label="Breadcrumb"]')).toContainText(
+          'Very Long Wrapped Subfolder'
+        );
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await page.getByRole('button', { name: 'New folder' }).click();
+        const deepChildModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await deepChildModal.getByLabel('Folder name').fill('Inner Item');
+        await deepChildModal.getByRole('button', { name: 'Create' }).click();
+        await expect(deepChildModal).toBeHidden();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await page.getByRole('button', { name: 'Clear selection' }).click();
+        const innerRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'Inner Item' })
+          .locator('[data-row="true"]');
+        const viewportTopBeforeWrappedDrag = await page
+          .locator('[data-file-table-viewport="true"]')
+          .evaluate((el) => el.getBoundingClientRect().top);
+        const wrappedStart = await dispatchTouch(innerRow, 'pointerdown', { pointerId: 14 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(innerRow, 'pointermove', {
+          pointerId: 14,
+          x: wrappedStart.clientX + 12,
+          y: wrappedStart.clientY,
+          onWindow: true,
+        });
+        await expect(nestedDropStrip).toBeVisible();
+        await assertCenteredDropStrip(320, viewportTopBeforeWrappedDrag);
+        await page.keyboard.press('Escape');
+        await expect(nestedDropStrip).toBeHidden();
+        await page.setViewportSize({ width: 390, height: 844 });
+
+        await page.locator('nav[aria-label="Breadcrumb"] button', { hasText: 'All files' }).click();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await expect(fileRow).toBeVisible();
+
+        const trashStart = await dispatchTouch(fileRow, 'pointerdown', { pointerId: 9 });
+        await page.waitForTimeout(450);
+        await dispatchTouch(fileRow, 'pointermove', {
+          pointerId: 9,
+          x: trashStart.clientX + 12,
+          y: trashStart.clientY,
+          onWindow: true,
+        });
+        const trashDropTarget = page.locator('[data-touch-drop-strip="true"] [data-drop-trash="true"]');
+        await expect(trashDropTarget).toBeVisible();
+        const trashDropBox = await trashDropTarget.boundingBox();
+        expect(trashDropBox).not.toBeNull();
+        await dispatchTouch(fileRow, 'pointermove', {
+          pointerId: 9,
+          x: trashDropBox!.x + trashDropBox!.width / 2,
+          y: trashDropBox!.y + trashDropBox!.height / 2,
+          onWindow: true,
+        });
+        await dispatchTouch(fileRow, 'pointerup', {
+          pointerId: 9,
+          x: trashDropBox!.x + trashDropBox!.width / 2,
+          y: trashDropBox!.y + trashDropBox!.height / 2,
+          onWindow: true,
+        });
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await expect(fileRow).toHaveCount(0);
+
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
+        await mobileSidebar.locator('nav[aria-label="Main Navigation"] button', { hasText: 'Trash' }).click();
+        await mobileSidebar.getByRole('button', { name: 'Close navigation drawer' }).click();
+        await expect(mobileSidebar).toBeHidden();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        const trashedRow = page
+          .locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Welcome to Tsubasa~.txt',
+          })
+          .locator('[data-row="true"]');
+        await expect(trashedRow).toBeVisible();
+        await dispatchTouch(trashedRow, 'pointerdown', { pointerId: 10 });
+        await dispatchTouch(trashedRow, 'pointerup', { pointerId: 10, onWindow: true });
+        await expect(trashedRow.locator('..')).toHaveAttribute('aria-selected', 'true');
+
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        await expect(mobileSidebar).toBeVisible();
+        await mobileSidebar.locator('nav[aria-label="Main Navigation"] button', { hasText: 'All files' }).click();
+        await mobileSidebar.getByRole('button', { name: 'Close navigation drawer' }).click();
+        await expect(mobileSidebar).toBeHidden();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+
+        const newFolderBtn = page.getByRole('button', { name: 'New folder' });
+        const tapTimeline = await newFolderBtn.evaluate(
+          (btn) =>
+            new Promise<{
+              events: string[];
+              openDuringPress: boolean;
+              openAtRelease: boolean;
+              pressedAtOpen: string | null;
+              releasingAtOpen: string | null;
+            }>((resolve, reject) => {
+              const events: string[] = [];
+              let openDuringPress = false;
+              let openAtRelease = false;
+              let pressedAtOpen: string | null = null;
+              let releasingAtOpen: string | null = null;
+              const isModalOpen = () =>
+                Boolean(document.querySelector('dialog[data-tsubasa-dialog="modal"][open]'));
+              const timeout = window.setTimeout(() => {
+                observer.disconnect();
+                reject(
+                  new Error(`Timed out waiting for 2-phase button tap (events=${JSON.stringify(events)})`)
+                );
+              }, 3000);
+              const observer = new MutationObserver(() => {
+                const pressed = btn.getAttribute('data-pressed');
+                const releasing = btn.getAttribute('data-releasing');
+                if (pressed === 'true' && !events.includes('pressed')) {
+                  events.push('pressed');
+                  openDuringPress = isModalOpen();
+                }
+                if (
+                  pressed === null &&
+                  releasing === 'true' &&
+                  events.includes('pressed') &&
+                  !events.includes('releasing')
+                ) {
+                  events.push('releasing');
+                  openAtRelease = isModalOpen();
+                }
+                if (isModalOpen() && !events.includes('opened')) {
+                  pressedAtOpen = btn.getAttribute('data-pressed');
+                  releasingAtOpen = btn.getAttribute('data-releasing');
+                  events.push('opened');
+                  window.clearTimeout(timeout);
+                  observer.disconnect();
+                  resolve({
+                    events,
+                    openDuringPress,
+                    openAtRelease,
+                    pressedAtOpen,
+                    releasingAtOpen,
+                  });
+                }
+              });
+              observer.observe(btn, { attributes: true, attributeFilter: ['data-pressed', 'data-releasing'] });
+              observer.observe(document.body, {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ['open'],
+              });
+
+              btn.dispatchEvent(
+                new PointerEvent('pointerdown', {
+                  bubbles: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 11,
+                  pointerType: 'touch',
+                })
+              );
+              btn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+              if (btn.getAttribute('data-pressed') === 'true' && !events.includes('pressed')) {
+                events.push('pressed');
+                openDuringPress = isModalOpen();
+              }
+            })
+        );
+        expect(tapTimeline.events).toEqual(['pressed', 'releasing', 'opened']);
+        expect(tapTimeline.openDuringPress).toBe(false);
+        expect(tapTimeline.openAtRelease).toBe(false);
+        expect(tapTimeline.pressedAtOpen).toBeNull();
+        expect(tapTimeline.releasingAtOpen).toBeNull();
+        const modalAfterDelay = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expect(modalAfterDelay).toBeVisible();
+        await modalAfterDelay.getByRole('button', { name: 'Cancel' }).click();
+        await expect(modalAfterDelay).toBeHidden();
+
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        const reducedTapState = await newFolderBtn.evaluate((btn) => {
+          btn.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 12,
+              pointerType: 'touch',
+            })
+          );
+          btn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+          return {
+            pressed: btn.getAttribute('data-pressed'),
+            releasing: btn.getAttribute('data-releasing'),
+          };
+        });
+        expect(reducedTapState.pressed).toBeNull();
+        expect(reducedTapState.releasing).toBeNull();
+        await expect(page.locator('dialog[open]')).toBeVisible();
+        await page.locator('dialog[open]').getByRole('button', { name: 'Cancel' }).click();
+      });
+    } finally {
+      await touchCtx.close();
+    }
+
+    const narrowMouseCtx = await createIsolatedContext(browser, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: false,
+      isMobile: false,
+    });
+    try {
+      const page = await narrowMouseCtx.newPage();
+      await withGuardedDemoPage(page, async (guard) => {
+        const firstFolder = page
+          .locator('[data-file-table-viewport="true"] [role="row"] [data-item-kind="folder"]')
+          .first();
+        const folderName = (await firstFolder.locator('[role="gridcell"]').nth(1).innerText()).trim();
+        await firstFolder.click();
+        await expect(firstFolder.locator('..')).toHaveAttribute('aria-selected', 'true');
+        await expect(page.locator('nav[aria-label="Breadcrumb"]')).not.toContainText(folderName);
+
+        await firstFolder.dblclick();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await expect(page.locator('nav[aria-label="Breadcrumb"]')).toContainText(folderName);
+      });
+    } finally {
+      await narrowMouseCtx.close();
     }
   });
 });

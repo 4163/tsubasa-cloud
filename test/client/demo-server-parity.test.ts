@@ -736,7 +736,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
 
   it('handles LAN pairing stubs in demo and rejects loopback pairing on server', async () => {
     try {
-      const [serverRes, demoBadRes, demoGoodRes] = await Promise.all([
+      const [serverRes, demoBadRes, demoNonDigitRes, demoGoodRes] = await Promise.all([
         serverApp.request('/api/lan/pair', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -752,11 +752,18 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ code: 'DEMO-1234' }),
         }),
+        demoFetch('/api/lan/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: '12345678' }),
+        }),
       ]);
       assert.equal(serverRes.status, 400);
       assert.equal(((await serverRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
       assert.equal(demoBadRes.status, 401);
       assert.equal(((await demoBadRes.json()) as { code?: string }).code, 'INVALID_PAIRING_CODE');
+      assert.equal(demoNonDigitRes.status, 401);
+      assert.equal(((await demoNonDigitRes.json()) as { code?: string }).code, 'INVALID_PAIRING_CODE');
       assert.equal(demoGoodRes.status, 200);
       const pairBody = (await demoGoodRes.json()) as Record<string, unknown>;
       assert.equal(pairBody.paired, true);

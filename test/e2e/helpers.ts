@@ -61,8 +61,17 @@ export async function waitForWorkspaceIdle(
 }
 
 export async function applyTheme(page: Page, theme: 'light' | 'dark'): Promise<void> {
-  const label = theme === 'dark' ? 'Dark mode' : 'Light mode';
-  await page.getByRole('button', { name: label }).click();
+  const desktopLabel = theme === 'dark' ? 'Dark mode' : 'Light mode';
+  const desktopBtn = page.getByRole('button', { name: desktopLabel });
+  if (await desktopBtn.isVisible()) {
+    await desktopBtn.click();
+  } else {
+    const current = await page.evaluate(() => document.documentElement.getAttribute('data-theme'));
+    if (current !== theme) {
+      const mobileLabel = theme === 'dark' ? 'Switch to dark theme' : 'Switch to light theme';
+      await page.getByRole('button', { name: mobileLabel }).click();
+    }
+  }
   await page.waitForFunction(
     (expected: string) => {
       const htmlTheme = document.documentElement.getAttribute('data-theme');

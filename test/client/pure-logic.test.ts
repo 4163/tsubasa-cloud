@@ -52,6 +52,11 @@ import {
   filterMovableItemsToPath,
 } from '../../src/client/utils/virtualPath.js';
 import {
+  dragItem,
+  getDragPayload,
+  type SelectableItem,
+} from '../../src/client/features/table/tableDrag.js';
+import {
   applyMoveResultsToClipboard,
   reportDevError,
 } from '../../src/client/utils/workspaceHelpers.js';
@@ -1145,5 +1150,73 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     assert.equal(shouldComputeFinalChunkMd5({ isFinal: false, needsLocalMd5: true }), false);
     assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: false }), false);
     assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: true }), true);
+  });
+
+  it('builds single-item and multi-selected table drag payloads without mixing unrelated selections', () => {
+    const folderEntry: SelectableItem = {
+      kind: 'folder',
+      data: {
+        id: 'folder-1',
+        poolId: 1,
+        parentFolderId: null,
+        name: 'Projects',
+        virtualPath: '/Projects',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    };
+    const fileEntry: SelectableItem = {
+      kind: 'file',
+      data: {
+        id: 'file-1',
+        poolId: 1,
+        name: 'notes.txt',
+        virtualPath: '/notes.txt',
+        mimeType: 'text/plain',
+        folderId: null,
+        sizeBytes: 12,
+        accountId: 'acc-1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        isTrashed: false,
+      },
+    };
+    const trashedEntry: SelectableItem = {
+      kind: 'trash',
+      data: {
+        id: 'file-trash',
+        poolId: 1,
+        name: 'old.txt',
+        virtualPath: '/old.txt',
+        mimeType: 'text/plain',
+        folderId: null,
+        sizeBytes: 8,
+        accountId: 'acc-1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        isTrashed: true,
+      },
+    };
+    const items: SelectableItem[] = [folderEntry, fileEntry, trashedEntry];
+
+    const folderPayload = dragItem(folderEntry);
+    const filePayload = dragItem(fileEntry);
+    const trashPayload = dragItem(trashedEntry);
+
+    assert.deepEqual(folderPayload, {
+      kind: 'folder',
+      id: 'folder-1',
+      name: 'Projects',
+      virtualPath: '/Projects',
+    });
+    assert.equal(trashPayload.isTrashed, true);
+    assert.equal(filePayload.isTrashed, undefined);
+
+    assert.deepEqual(getDragPayload(filePayload, new Set(['folder-1']), items), [filePayload]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['file-1']), items), [filePayload]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['folder-1', 'file-1']), items), [
+      folderPayload,
+      filePayload,
+    ]);
   });
 });

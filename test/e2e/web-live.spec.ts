@@ -2196,4 +2196,230 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await context.close();
     }
   });
+
+  test('mobile touch short-tap on file does not download or select, explicit Download button downloads, and touch drag to ActionPortal drop strip trashes file against live server', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const acc = seedAuthorizedAccount('acc-touch-live', 'touch-live@example.com', 'Touch Live');
+    const payload = Buffer.from('live touch gesture payload');
+    seedSyncedFile({
+      id: 'file-touch-live-1',
+      account: acc,
+      driveFileId: 'drv-touch-live-1',
+      virtualPath: '/touch-check.txt',
+      content: payload,
+      mimeType: 'text/plain',
+    });
+
+    const context = await browser.newContext({
+      viewport: MOBILE_VIEWPORT,
+      hasTouch: true,
+      isMobile: true,
+      acceptDownloads: true,
+    });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+
+      const row = page
+        .locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'touch-check.txt' })
+        .locator('[data-row="true"]');
+      await expect(row).toBeVisible();
+
+      let shortTapDownloadEvents = 0;
+      let shortTapDownloadRequests = 0;
+      const onDownload = () => {
+        shortTapDownloadEvents += 1;
+      };
+      const onRequest = (req: { url: () => string }) => {
+        if (req.url().includes('/api/items/download')) {
+          shortTapDownloadRequests += 1;
+        }
+      };
+      page.on('download', onDownload);
+      page.on('request', onRequest);
+      try {
+        const shortTapFeedback = await row.evaluate(
+          (el) =>
+            new Promise<{ pressedOnDown: string | null; releasedAfterTap: boolean }>((resolve, reject) => {
+              const timeout = window.setTimeout(() => {
+                observer.disconnect();
+                reject(new Error('Timed out waiting for file row press release'));
+              }, 2000);
+              const observer = new MutationObserver(() => {
+                if (el.getAttribute('data-pressed') === null) {
+                  window.clearTimeout(timeout);
+                  observer.disconnect();
+                  resolve({ pressedOnDown, releasedAfterTap: true });
+                }
+              });
+              observer.observe(el, { attributes: true, attributeFilter: ['data-pressed'] });
+              const rect = el.getBoundingClientRect();
+              const x = rect.left + Math.min(rect.width, 200) / 2;
+              const y = rect.top + rect.height / 2;
+              el.dispatchEvent(
+                new PointerEvent('pointerdown', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+              const pressedOnDown = el.getAttribute('data-pressed');
+              window.dispatchEvent(
+                new PointerEvent('pointerup', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+            })
+        );
+        expect(shortTapFeedback.pressedOnDown).toBe('true');
+        expect(shortTapFeedback.releasedAfterTap).toBe(true);
+        await page.waitForTimeout(300);
+        expect(shortTapDownloadEvents).toBe(0);
+        expect(shortTapDownloadRequests).toBe(0);
+        await expect(row.locator('..')).toHaveAttribute('aria-selected', 'false');
+      } finally {
+        page.off('download', onDownload);
+        page.off('request', onRequest);
+      }
+
+      const download = await captureNativeDownload(page, guard, async () => {
+        await row.getByRole('button', { name: 'Download file' }).click();
+      });
+      expect(await readDownloadBuffer(download)).toEqual(payload);
+
+      const viewportTopBeforeDrag = await page
+        .locator('[data-file-table-viewport="true"]')
+        .evaluate((el) => el.getBoundingClientRect().top);
+      const startBox = await row.boundingBox();
+      expect(startBox).not.toBeNull();
+      const startX = startBox!.x + startBox!.width / 2;
+      const startY = startBox!.y + startBox!.height / 2;
+      await row.evaluate(
+        (el, { x, y }) => {
+          el.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+        },
+        { x: startX, y: startY }
+      );
+      await page.waitForTimeout(450);
+      await page.evaluate(
+        ({ x, y }) => {
+          window.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x + 12,
+              clientY: y,
+            })
+          );
+        },
+        { x: startX, y: startY }
+      );
+
+      const trashTarget = page.locator('[data-touch-drop-strip="true"] [data-drop-trash="true"]');
+      await expect(trashTarget).toBeVisible();
+      const stripMetrics = await page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-action-portal-bar="true"]');
+        const strip = document.querySelector<HTMLElement>('[data-touch-drop-strip="true"]');
+        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+        if (!bar || !strip || !viewport) throw new Error('Missing touch drop strip or table viewport');
+        const chips = Array.from(
+          strip.querySelectorAll<HTMLElement>('[data-drop-path], [data-drop-trash="true"]')
+        ).map((el) => el.getBoundingClientRect());
+        const chipsLeft = Math.min(...chips.map((r) => r.left));
+        const chipsRight = Math.max(...chips.map((r) => r.right));
+        const stripRect = strip.getBoundingClientRect();
+        return {
+          barBottom: bar.getBoundingClientRect().bottom,
+          stripLeft: stripRect.left,
+          stripRight: stripRect.right,
+          stripTop: stripRect.top,
+          chipsCenter: (chipsLeft + chipsRight) / 2,
+          viewportTop: viewport.getBoundingClientRect().top,
+        };
+      });
+      expect(stripMetrics.stripLeft).toBeLessThanOrEqual(1);
+      expect(stripMetrics.stripRight).toBeGreaterThanOrEqual(MOBILE_VIEWPORT.width - 1);
+      expect(Math.abs(stripMetrics.stripTop - stripMetrics.barBottom)).toBeLessThanOrEqual(1);
+      expect(Math.abs(stripMetrics.chipsCenter - MOBILE_VIEWPORT.width / 2)).toBeLessThanOrEqual(2);
+      expect(Math.abs(stripMetrics.viewportTop - viewportTopBeforeDrag)).toBeLessThanOrEqual(1);
+      const trashBox = await trashTarget.boundingBox();
+      expect(trashBox).not.toBeNull();
+      const trashX = trashBox!.x + trashBox!.width / 2;
+      const trashY = trashBox!.y + trashBox!.height / 2;
+
+      const trashResponse = watchResponse(
+        page,
+        (res) => res.url().includes('/api/files/file-touch-live-1/trash') && res.request().method() === 'POST'
+      );
+      await page.evaluate(
+        ({ x, y }) => {
+          window.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+        },
+        { x: trashX, y: trashY }
+      );
+      expect((await guard.race(trashResponse)).status()).toBe(200);
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await expect(row).toHaveCount(0);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
 });
