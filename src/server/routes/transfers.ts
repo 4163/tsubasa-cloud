@@ -21,6 +21,7 @@ import {
   type UploadPlanCandidateItem,
   type UploadPlanConflictPolicy,
 } from '../storage/uploadPlan.js';
+import { isBrowserRequest, isRemoteRequest } from '../lan.js';
 import { getUploadInstanceId, isUploadInstanceActive } from './instance.js';
 import {
   INVALID_POOL_ID_ERROR,
@@ -142,6 +143,16 @@ const router = new Hono()
     );
     if (!parsedConflict.ok) {
       return c.json({ error: parsedConflict.error, code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    if (body?.localPath !== undefined && (isRemoteRequest(c) || isBrowserRequest(c))) {
+      return c.json(
+        {
+          error: 'Local file paths are only accepted from native local CLI requests',
+          code: 'LOOPBACK_ONLY',
+        },
+        403
+      );
     }
 
     const chunkSizeBytes =

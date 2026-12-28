@@ -1,6 +1,7 @@
 import type { drive_v3 } from 'googleapis';
 import { sqlite } from '../../db/index.js';
 import { type CapacityRelease, recordTransferSync, reserveAccountCapacity } from '../../storage/index.js';
+import { extractJobKnownLocalPaths, redactLocalPathsInError } from '../../storage/transferJobs.js';
 import { getDriveClient, refreshAccountLiveQuota } from '../core/client.js';
 import { copyDriveFileCrossAccountWithMeta, type CopyCrossAccountResult } from '../core/crossAccountCopy.js';
 import { scaleDriveDelayMs } from '../core/endpoint.js';
@@ -739,7 +740,16 @@ export interface TransferJobDiagnostics {
   failedItemsTotal: number;
 }
 
-export function readTransferJobDiagnostics(jobId: string, failedLimit = 50): TransferJobDiagnostics {
+export interface ReadTransferJobDiagnosticsOptions {
+  redactLocalPaths?: boolean;
+}
+
+export function readTransferJobDiagnostics(
+  jobId: string,
+  failedLimit = 50,
+  options?: ReadTransferJobDiagnosticsOptions
+): TransferJobDiagnostics {
+  const redactLocalPaths = options?.redactLocalPaths === true;
   const accountRows = sqlite
     .prepare(
       `SELECT target_account_id as accountId,
@@ -786,20 +796,40 @@ export function readTransferJobDiagnostics(jobId: string, failedLimit = 50): Tra
     .get(jobId) as { cnt: number } | undefined;
   const failedItemsTotal = Number(failedCountRow?.cnt ?? 0);
 
-  const failedItems =
-    failedItemsTotal > 0
+  let failedItems: TransferJobFailedItemSummary[] = [];
+  if (failedItemsTotal > 0) {
+    const rawFailedItems = sqlite
+      .prepare(
+        `SELECT id, virtual_path as virtualPath, file_name as fileName,
+                source_account_id as sourceAccountId, target_account_id as targetAccountId,
+                size_bytes as sizeBytes, last_error as lastError, local_path as localPath
+         FROM transfer_job_items
+         WHERE job_id = ? AND status = 'failed'
+         ORDER BY updated_at DESC, rowid ASC
+         LIMIT ?`
+      )
+      .all(jobId, failedLimit) as Array<TransferJobFailedItemSummary & { localPath: string | null }>;
+
+    const jobMetaJson = redactLocalPaths
       ? (sqlite
-          .prepare(
-            `SELECT id, virtual_path as virtualPath, file_name as fileName,
-                    source_account_id as sourceAccountId, target_account_id as targetAccountId,
-                    size_bytes as sizeBytes, last_error as lastError
-             FROM transfer_job_items
-             WHERE job_id = ? AND status = 'failed'
-             ORDER BY updated_at DESC, rowid ASC
-             LIMIT ?`
-          )
-          .all(jobId, failedLimit) as TransferJobFailedItemSummary[])
-      : [];
+          .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ? LIMIT 1')
+          .get(jobId) as { metadataJson: string | null } | undefined)?.metadataJson
+      : undefined;
+    const knownJobPaths = redactLocalPaths ? extractJobKnownLocalPaths(jobMetaJson) : undefined;
+
+    failedItems = rawFailedItems.map(({ localPath, ...item }) => {
+      if (!redactLocalPaths) {
+        return item;
+      }
+      const itemKnownPaths = localPath
+        ? extractJobKnownLocalPaths(jobMetaJson, [localPath])
+        : knownJobPaths;
+      return {
+        ...item,
+        lastError: redactLocalPathsInError(item.lastError, itemKnownPaths),
+      };
+    });
+  }
 
   return {
     targetAccountSummary,

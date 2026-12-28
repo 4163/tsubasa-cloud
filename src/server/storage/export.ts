@@ -15,6 +15,7 @@ import {
   scrubEmailsInString,
   toAccountRef,
 } from '../../shared/redact.js';
+import { extractJobKnownLocalPaths, redactLocalPathsInError } from './transferJobs.js';
 
 export const EXPORT_SCHEMA_VERSION = 1;
 
@@ -52,6 +53,7 @@ export interface ExportOptions {
   path?: string;
   trashed?: ExportTrashedMode;
   showEmails?: boolean;
+  redactLocalPaths?: boolean;
 }
 
 export class ExportValidationError extends Error {
@@ -75,6 +77,18 @@ function scrubEmails(text: string | null, redacted: boolean): string | null {
   return scrubEmailsInString(text);
 }
 
+function scrubExportText(
+  text: string | null,
+  plan: ResolvedExportPlan,
+  knownPaths?: readonly string[]
+): string | null {
+  if (text === null) return null;
+  const pathSafe = plan.redactLocalPaths
+    ? (redactLocalPathsInError(text, knownPaths) ?? text)
+    : text;
+  return scrubEmails(pathSafe, plan.redacted);
+}
+
 function secondsToMs(sec: number | null | undefined): number | null {
   if (sec === null || sec === undefined) return null;
   return Math.trunc(Number(sec)) * 1000;
@@ -84,6 +98,7 @@ interface ResolvedExportPlan {
   preset: ExportPreset;
   entities: ExportEntityName[];
   redacted: boolean;
+  redactLocalPaths: boolean;
   poolId: number | null;
   accountId: string | null;
   pathPrefix: string | null;
@@ -182,6 +197,7 @@ function resolvePlan(conn: SqliteConnection, options: ExportOptions): ResolvedEx
     preset,
     entities,
     redacted: options.showEmails !== true,
+    redactLocalPaths: options.redactLocalPaths === true,
     poolId,
     accountId,
     pathPrefix,
@@ -707,7 +723,7 @@ function* iterateOutbox(conn: SqliteConnection, plan: ResolvedExportPlan): Gener
       status: row.status,
       attempts: row.attempts,
       nextRetryAt: Number(row.nextRetryAt),
-      lastError: scrubEmails(row.lastError, plan.redacted),
+      lastError: scrubExportText(row.lastError, plan),
       createdAt: secondsToMs(row.createdAt),
       updatedAt: secondsToMs(row.updatedAt),
     };
@@ -733,6 +749,7 @@ function* iterateTransferJobs(conn: SqliteConnection, plan: ResolvedExportPlan):
             failed_items as failedItems, skipped_items as skippedItems,
             total_bytes as totalBytes, transferred_bytes as transferredBytes,
             pause_reason as pauseReason, last_error as lastError,
+            metadata_json as metadataJson,
             created_at as createdAt, updated_at as updatedAt, completed_at as completedAt
      FROM transfer_jobs
      ${where}
@@ -757,10 +774,12 @@ function* iterateTransferJobs(conn: SqliteConnection, plan: ResolvedExportPlan):
       transferredBytes: number;
       pauseReason: string | null;
       lastError: string | null;
+      metadataJson: string | null;
       createdAt: number;
       updatedAt: number;
       completedAt: number | null;
     };
+    const knownPaths = plan.redactLocalPaths ? extractJobKnownLocalPaths(row.metadataJson) : undefined;
     yield {
       id: row.id,
       kind: row.kind,
@@ -781,8 +800,8 @@ function* iterateTransferJobs(conn: SqliteConnection, plan: ResolvedExportPlan):
       skippedItems: row.skippedItems,
       totalBytes: row.totalBytes,
       transferredBytes: row.transferredBytes,
-      pauseReason: scrubEmails(row.pauseReason, plan.redacted),
-      lastError: scrubEmails(row.lastError, plan.redacted),
+      pauseReason: scrubExportText(row.pauseReason, plan, knownPaths),
+      lastError: scrubExportText(row.lastError, plan, knownPaths),
       createdAt: secondsToMs(row.createdAt),
       updatedAt: secondsToMs(row.updatedAt),
       completedAt: secondsToMs(row.completedAt),
