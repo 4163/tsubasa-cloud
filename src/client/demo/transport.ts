@@ -173,6 +173,7 @@ async function dispatchDemoRequest(
     return jsonResponse({
       status: 'ok',
       service: 'tsubasa-demo',
+      lanFrontend: 'static',
       dbFingerprint: 'demo-v1',
       timestamp: Date.now(),
       sqlite: { journalMode: 'indexeddb' },

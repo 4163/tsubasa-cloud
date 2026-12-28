@@ -5,10 +5,16 @@ import {
   type LanPairingCode,
   type LanStatus,
 } from '../../../shared/lanAccess.js';
+import { registerDemoResetListener } from '../db.js';
 import { DemoHttpError } from './shared.js';
 
 let demoLanEnabled = false;
 let demoSessionCount = 0;
+
+registerDemoResetListener(() => {
+  demoLanEnabled = false;
+  demoSessionCount = 0;
+});
 
 function buildDemoLanStatus(): LanStatus {
   return {
@@ -47,6 +53,9 @@ export function handleIssueDemoPairingCode(): LanPairingCode {
 }
 
 export function handlePairDemo(code: string): LanPairResult {
+  if (!demoLanEnabled) {
+    throw new DemoHttpError(403, 'Mobile browser access is off', 'LAN_ACCESS_DISABLED');
+  }
   if (!/^\d{8}$/.test(code.trim())) {
     throw new DemoHttpError(401, 'Invalid or expired pairing code', 'INVALID_PAIRING_CODE');
   }
@@ -63,5 +72,6 @@ export function handleRevokeDemoLanSessions(): LanStatus {
 }
 
 export function handleLogoutDemoLan(): { paired: false } {
+  demoSessionCount = Math.max(0, demoSessionCount - 1);
   return { paired: false };
 }
