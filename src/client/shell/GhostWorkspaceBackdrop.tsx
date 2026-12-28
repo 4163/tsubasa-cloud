@@ -31,6 +31,7 @@ import {
 import { AccountPill } from '../features/table/AccountCell.js';
 import { rowStyles } from '../features/table/rowStyles.js';
 import { actionButtonStyles } from './ActionPortalBars.js';
+import { headerLayout } from './Header.js';
 import { useActionPortalLayout } from './useActionPortalLayout.js';
 import { DitherDivider } from '../primitives/DitherDivider.js';
 import brandLogo from '../assets/svg-r44.svg';
@@ -640,71 +641,6 @@ const styles = stylex.create({
       paddingLeft: '0px',
     },
   },
-  placeholderHeader: {
-    height: layout.headerHeight,
-    backgroundColor: colors.surface,
-    borderBottomWidth: '1px',
-    borderBottomStyle: 'solid',
-    borderBottomColor: colors.borderSubtle,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
-    gap: spacing.space4,
-    boxSizing: 'border-box',
-    flexShrink: 0,
-    '@media (max-width: 768px)': {
-      paddingLeft: spacing.space4,
-      paddingRight: spacing.space4,
-      gap: spacing.space2,
-    },
-  },
-  headerLeftGroup: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: spacing.space4,
-    flex: 1,
-    maxWidth: layout.searchMaxWidth,
-    minWidth: 0,
-    '@media (max-width: 768px)': {
-      gap: spacing.space2,
-    },
-  },
-  mobileMenuMock: {
-    display: 'none',
-    alignItems: 'center',
-    justifyContent: 'center',
-    padding: spacing.space2,
-    color: colors.primaryText,
-    flexShrink: 0,
-    '@media (max-width: 768px)': {
-      display: 'inline-flex',
-    },
-    '@media (pointer: coarse)': {
-      minWidth: '44px',
-      minHeight: '44px',
-    },
-  },
-  searchBar: {
-    display: 'flex',
-    alignItems: 'center',
-    backgroundColor: colors.surfaceAlt,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
-    borderRadius: radius.button,
-    paddingLeft: spacing.space4,
-    paddingRight: spacing.space3,
-    height: layout.searchHeight,
-    flex: 1,
-    minWidth: 0,
-    boxSizing: 'border-box',
-    '@media (max-width: 768px)': {
-      paddingLeft: spacing.space3,
-      paddingRight: spacing.space2,
-    },
-  },
   searchPlaceholder: {
     flex: 1,
     minWidth: 0,
@@ -715,39 +651,7 @@ const styles = stylex.create({
     fontSize: typography.fontSizeBody,
     lineHeight: typography.lineHeightBody,
   },
-  searchIcon: {
-    width: '14px',
-    height: '14px',
-    color: colors.secondaryText,
-    marginRight: spacing.space2,
-    flexShrink: 0,
-  },
-  headerRightGroup: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: spacing.space4,
-    flexShrink: 0,
-    '@media (max-width: 768px)': {
-      gap: spacing.space2,
-    },
-  },
   compactHideText: {
-    '@media (max-width: 768px)': {
-      display: 'none',
-    },
-  },
-  themeSelector: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: '28px',
-    backgroundColor: colors.surfaceAlt,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
-    borderRadius: radius.button,
-    padding: spacing.space1,
-    gap: spacing.space1,
-    boxSizing: 'border-box',
     '@media (max-width: 768px)': {
       display: 'none',
     },
@@ -785,6 +689,9 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space2,
     boxSizing: 'border-box',
+    '@media (pointer: coarse)': {
+      minHeight: '36px',
+    },
   },
   themeBtnActive: {
     backgroundColor: colors.surfaceElevated,
@@ -1250,53 +1157,53 @@ export function GhostWorkspaceBackdrop({
       <div {...stylex.props(styles.placeholderMain)}>
         <DitherDivider orientation="vertical" isDark={effectiveTheme === 'dark'} />
 
-        <header {...stylex.props(styles.placeholderHeader)}>
-          <div {...stylex.props(styles.headerLeftGroup)}>
-            <span {...stylex.props(styles.mobileMenuMock)}>
-              <IconMenu size={13} />
-            </span>
-            <div {...stylex.props(styles.searchBar)}>
-              <IconSearch size={14} {...stylex.props(styles.searchIcon)} />
+        <header {...stylex.props(headerLayout.header)}>
+          <span {...stylex.props(headerLayout.mobileMenuBtn)}>
+            <IconMenu size={13} />
+          </span>
+          <div {...stylex.props(headerLayout.headerContent)}>
+            <div {...stylex.props(headerLayout.searchContainer)}>
+              <IconSearch size={14} {...stylex.props(headerLayout.searchIcon)} />
               <span {...stylex.props(styles.searchPlaceholder)}>Search pooled files and directories...</span>
             </div>
-          </div>
-          <div {...stylex.props(styles.headerRightGroup)}>
-            <div {...stylex.props(styles.themeSelector)}>
-              <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'auto' && styles.themeBtnActive)}>
-                <IconMonitor size={13} />
-                <span>Auto</span>
+            <div {...stylex.props(headerLayout.rightGroup)}>
+              <div {...stylex.props(headerLayout.themeSelector)}>
+                <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'auto' && styles.themeBtnActive)}>
+                  <IconMonitor size={13} />
+                  <span>Auto</span>
+                </span>
+                <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'light' && styles.themeBtnActive)}>
+                  <IconSun size={13} />
+                  <span>Light</span>
+                </span>
+                <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'dark' && styles.themeBtnActive)}>
+                  <IconMoon size={13} />
+                  <span>Dark</span>
+                </span>
+              </div>
+              <span {...stylex.props(styles.narrowThemeChip)}>
+                {effectiveTheme === 'dark' ? <IconSun size={13} /> : <IconMoon size={13} />}
               </span>
-              <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'light' && styles.themeBtnActive)}>
-                <IconSun size={13} />
-                <span>Light</span>
-              </span>
-              <span {...stylex.props(styles.themeBtn, activeThemeChoice === 'dark' && styles.themeBtnActive)}>
-                <IconMoon size={13} />
-                <span>Dark</span>
-              </span>
-            </div>
-            <span {...stylex.props(styles.narrowThemeChip)}>
-              {effectiveTheme === 'dark' ? <IconSun size={13} /> : <IconMoon size={13} />}
-            </span>
-            <span {...stylex.props(styles.githubChip)}>
-              {showExternalDemoLink ? (
-                <>
-                  <IconExternalLink size={13} />
-                  <span {...stylex.props(styles.compactHideText)}>{DEMO_EXTERNAL_LABEL}</span>
-                </>
-              ) : (
-                <>
-                  <IconGitHub size={14} />
-                  <span {...stylex.props(styles.compactHideText)}>GitHub</span>
-                </>
-              )}
-            </span>
-            {isDemoMode && (
               <span {...stylex.props(styles.githubChip)}>
-                <IconRefreshCw size={13} />
-                <span {...stylex.props(styles.compactHideText)}>Reset demo</span>
+                {showExternalDemoLink ? (
+                  <>
+                    <IconExternalLink size={13} />
+                    <span {...stylex.props(styles.compactHideText)}>{DEMO_EXTERNAL_LABEL}</span>
+                  </>
+                ) : (
+                  <>
+                    <IconGitHub size={14} />
+                    <span {...stylex.props(styles.compactHideText)}>GitHub</span>
+                  </>
+                )}
               </span>
-            )}
+              {isDemoMode && (
+                <span {...stylex.props(styles.githubChip)}>
+                  <IconRefreshCw size={13} />
+                  <span {...stylex.props(styles.compactHideText)}>Reset demo</span>
+                </span>
+              )}
+            </div>
           </div>
         </header>
 

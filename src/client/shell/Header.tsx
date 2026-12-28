@@ -22,7 +22,7 @@ interface HeaderProps {
   isResettingDemo?: boolean;
 }
 
-const styles = stylex.create({
+export const headerLayout = stylex.create({
   header: {
     height: layout.headerHeight,
     backgroundColor: colors.surface,
@@ -31,27 +31,31 @@ const styles = stylex.create({
     borderBottomColor: colors.borderSubtle,
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'space-between',
     paddingLeft: spacing.space6,
     paddingRight: spacing.space6,
     boxSizing: 'border-box',
     gap: spacing.space4,
-    zIndex: 10,
-    contain: 'layout style paint',
+    flexShrink: 0,
     '@media (max-width: 768px)': {
+      height: 'auto',
+      minHeight: layout.headerHeight,
+      flexWrap: 'wrap',
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
       paddingLeft: spacing.space4,
       paddingRight: spacing.space4,
       gap: spacing.space2,
     },
   },
-  leftGroup: {
+  headerContent: {
     display: 'flex',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: spacing.space4,
-    flex: 1,
+    flex: '1 1 72px',
     minWidth: 0,
-    maxWidth: layout.searchMaxWidth,
     '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
       gap: spacing.space2,
     },
   },
@@ -59,29 +63,10 @@ const styles = stylex.create({
     display: 'none',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: 'transparent',
-    borderWidth: '0px',
-    cursor: 'pointer',
+    boxSizing: 'border-box',
+    flexShrink: 0,
     padding: spacing.space2,
     color: colors.primaryText,
-    borderRadius: radius.compact,
-    outline: 'none',
-    transition: motion.transitionFast,
-    '@media (hover: hover) and (pointer: fine)': {
-      ':hover': {
-        backgroundColor: colors.rowHover,
-      },
-    },
-    ':active': {
-      backgroundColor: colors.selectionBg,
-      transition: motion.transitionTap,
-    },
-    ':focus-visible': {
-      outlineWidth: '2px',
-      outlineStyle: 'solid',
-      outlineColor: colors.focusRing,
-      outlineOffset: '2px',
-    },
     '@media (max-width: 768px)': {
       display: 'inline-flex',
     },
@@ -102,16 +87,9 @@ const styles = stylex.create({
     paddingRight: spacing.space3,
     height: layout.searchHeight,
     flex: 1,
-    minWidth: 0,
+    minWidth: '72px',
+    maxWidth: layout.searchMaxWidth,
     boxSizing: 'border-box',
-    transition: motion.transitionFast,
-    ':focus-within': {
-      borderColor: colors.accentGold,
-      outlineWidth: '2px',
-      outlineStyle: 'solid',
-      outlineColor: colors.focusRing,
-      outlineOffset: '-2px',
-    },
     '@media (max-width: 768px)': {
       paddingLeft: spacing.space3,
       paddingRight: spacing.space2,
@@ -123,6 +101,78 @@ const styles = stylex.create({
     color: colors.secondaryText,
     marginRight: spacing.space2,
     flexShrink: 0,
+  },
+  rightGroup: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space4,
+    flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+      maxWidth: '100%',
+      marginLeft: 'auto',
+      justifyContent: 'flex-end',
+      gap: spacing.space2,
+    },
+  },
+  themeSelector: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: '28px',
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    borderRadius: radius.button,
+    padding: spacing.space1,
+    gap: spacing.space1,
+    boxSizing: 'border-box',
+    '@media (pointer: coarse)': {
+      height: 'auto',
+    },
+    '@media (max-width: 768px)': {
+      display: 'none',
+    },
+  },
+});
+
+const styles = stylex.create({
+  header: {
+    zIndex: 10,
+    contain: 'layout style paint',
+  },
+  mobileMenuBtn: {
+    backgroundColor: 'transparent',
+    borderWidth: '0px',
+    cursor: 'pointer',
+    borderRadius: radius.compact,
+    outline: 'none',
+    transition: motion.transitionFast,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
+    },
+    ':active': {
+      backgroundColor: colors.selectionBg,
+      transition: motion.transitionTap,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '2px',
+    },
+  },
+  searchContainer: {
+    transition: motion.transitionFast,
+    ':focus-within': {
+      borderColor: colors.accentGold,
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '-2px',
+    },
   },
   searchInput: {
     backgroundColor: 'transparent',
@@ -171,34 +221,6 @@ const styles = stylex.create({
     '@media (pointer: coarse)': {
       minWidth: '36px',
       minHeight: '36px',
-    },
-  },
-  rightGroup: {
-    display: 'flex',
-    alignItems: 'center',
-    gap: spacing.space4,
-    flexShrink: 0,
-    '@media (max-width: 768px)': {
-      gap: spacing.space2,
-    },
-  },
-  themeSelector: {
-    display: 'inline-flex',
-    alignItems: 'center',
-    height: '28px',
-    backgroundColor: colors.surfaceAlt,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
-    borderRadius: radius.button,
-    padding: '2px',
-    gap: '2px',
-    boxSizing: 'border-box',
-    '@media (pointer: coarse)': {
-      height: 'auto',
-    },
-    '@media (max-width: 768px)': {
-      display: 'none',
     },
   },
   themeBtn: {
@@ -427,24 +449,24 @@ export function Header({
   const narrowThemeLabel = resolvedTheme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
 
   return (
-    <header {...stylex.props(styles.header)}>
-      <div {...stylex.props(styles.leftGroup)}>
-        {onToggleMobileMenu && (
-          <button
-            type="button"
-            {...stylex.props(styles.mobileMenuBtn)}
-            {...bindTap(onToggleMobileMenu)}
-            aria-label="Toggle navigation drawer"
-            aria-expanded={isMobileMenuOpen}
-            aria-controls={mobileMenuControlsId}
-            title="Menu"
-          >
-            <IconMenu {...stylex.props(styles.iconSvg)} />
-          </button>
-        )}
+    <header {...stylex.props(headerLayout.header, styles.header)}>
+      {onToggleMobileMenu && (
+        <button
+          type="button"
+          {...stylex.props(headerLayout.mobileMenuBtn, styles.mobileMenuBtn)}
+          {...bindTap(onToggleMobileMenu)}
+          aria-label="Toggle navigation drawer"
+          aria-expanded={isMobileMenuOpen}
+          aria-controls={mobileMenuControlsId}
+          title="Menu"
+        >
+          <IconMenu {...stylex.props(styles.iconSvg)} />
+        </button>
+      )}
 
-        <div {...stylex.props(styles.searchContainer)}>
-          <IconSearch {...stylex.props(styles.searchIcon)} />
+      <div {...stylex.props(headerLayout.headerContent)}>
+        <div {...stylex.props(headerLayout.searchContainer, styles.searchContainer)}>
+          <IconSearch {...stylex.props(headerLayout.searchIcon)} />
           <input
             type="text"
             placeholder="Search pooled files and directories..."
@@ -478,99 +500,99 @@ export function Header({
             </button>
           )}
         </div>
-      </div>
 
-      <div {...stylex.props(styles.rightGroup)}>
-        <div {...stylex.props(styles.themeSelector)} role="group" aria-label="Theme mode">
+        <div {...stylex.props(headerLayout.rightGroup)}>
+          <div {...stylex.props(headerLayout.themeSelector)} role="group" aria-label="Theme mode">
+            <button
+              type="button"
+              {...stylex.props(styles.themeBtn, theme === 'auto' && styles.themeBtnActive)}
+              {...bindTap(() => onThemeChange('auto'))}
+              aria-label="Auto mode"
+              aria-pressed={theme === 'auto'}
+            >
+              <IconMonitor {...stylex.props(styles.iconSvg)} />
+              Auto
+            </button>
+
+            <button
+              type="button"
+              {...stylex.props(styles.themeBtn, theme === 'light' && styles.themeBtnActive)}
+              {...bindTap(() => onThemeChange('light'))}
+              aria-label="Light mode"
+              aria-pressed={theme === 'light'}
+            >
+              <IconSun {...stylex.props(styles.iconSvg)} />
+              Light
+            </button>
+
+            <button
+              type="button"
+              {...stylex.props(styles.themeBtn, theme === 'dark' && styles.themeBtnActive)}
+              {...bindTap(() => onThemeChange('dark'))}
+              aria-label="Dark mode"
+              aria-pressed={theme === 'dark'}
+            >
+              <IconMoon {...stylex.props(styles.iconSvg)} />
+              Dark
+            </button>
+          </div>
+
           <button
             type="button"
-            {...stylex.props(styles.themeBtn, theme === 'auto' && styles.themeBtnActive)}
-            {...bindTap(() => onThemeChange('auto'))}
-            aria-label="Auto mode"
-            aria-pressed={theme === 'auto'}
+            {...stylex.props(styles.narrowThemeBtn)}
+            {...bindTap(() => onThemeChange(nextTheme))}
+            aria-label={narrowThemeLabel}
+            title={narrowThemeLabel}
           >
-            <IconMonitor {...stylex.props(styles.iconSvg)} />
-            Auto
+            {resolvedTheme === 'dark' ? (
+              <IconSun {...stylex.props(styles.iconSvg)} />
+            ) : (
+              <IconMoon {...stylex.props(styles.iconSvg)} />
+            )}
           </button>
 
-          <button
-            type="button"
-            {...stylex.props(styles.themeBtn, theme === 'light' && styles.themeBtnActive)}
-            {...bindTap(() => onThemeChange('light'))}
-            aria-label="Light mode"
-            aria-pressed={theme === 'light'}
-          >
-            <IconSun {...stylex.props(styles.iconSvg)} />
-            Light
-          </button>
-
-          <button
-            type="button"
-            {...stylex.props(styles.themeBtn, theme === 'dark' && styles.themeBtnActive)}
-            {...bindTap(() => onThemeChange('dark'))}
-            aria-label="Dark mode"
-            aria-pressed={theme === 'dark'}
-          >
-            <IconMoon {...stylex.props(styles.iconSvg)} />
-            Dark
-          </button>
-        </div>
-
-        <button
-          type="button"
-          {...stylex.props(styles.narrowThemeBtn)}
-          {...bindTap(() => onThemeChange(nextTheme))}
-          aria-label={narrowThemeLabel}
-          title={narrowThemeLabel}
-        >
-          {resolvedTheme === 'dark' ? (
-            <IconSun {...stylex.props(styles.iconSvg)} />
+          {showExternalDemoLink ? (
+            <a
+              href={getDemoExternalUrl()}
+              target="_blank"
+              rel="noopener noreferrer"
+              {...stylex.props(styles.githubLink)}
+              aria-label="Open full demo in new tab"
+              title={isGitHubIconOnly ? DEMO_EXTERNAL_LABEL : undefined}
+            >
+              <IconExternalLink size={13} />
+              <span {...stylex.props(styles.githubText)}>{DEMO_EXTERNAL_LABEL}</span>
+            </a>
           ) : (
-            <IconMoon {...stylex.props(styles.iconSvg)} />
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              {...stylex.props(styles.githubLink)}
+              aria-label="GitHub repository"
+              title={isGitHubIconOnly ? 'GitHub' : undefined}
+            >
+              <IconGitHub size={14} />
+              <span {...stylex.props(styles.githubText)}>GitHub</span>
+            </a>
           )}
-        </button>
 
-        {showExternalDemoLink ? (
-          <a
-            href={getDemoExternalUrl()}
-            target="_blank"
-            rel="noopener noreferrer"
-            {...stylex.props(styles.githubLink)}
-            aria-label="Open full demo in new tab"
-            title={isGitHubIconOnly ? DEMO_EXTERNAL_LABEL : undefined}
-          >
-            <IconExternalLink size={13} />
-            <span {...stylex.props(styles.githubText)}>{DEMO_EXTERNAL_LABEL}</span>
-          </a>
-        ) : (
-          <a
-            href={GITHUB_REPO_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            {...stylex.props(styles.githubLink)}
-            aria-label="GitHub repository"
-            title={isGitHubIconOnly ? 'GitHub' : undefined}
-          >
-            <IconGitHub size={14} />
-            <span {...stylex.props(styles.githubText)}>GitHub</span>
-          </a>
-        )}
-
-        {__DEMO_MODE__ && onResetDemo && (
-          <button
-            type="button"
-            {...stylex.props(styles.resetDemoBtn)}
-            {...bindTap(onResetDemo)}
-            disabled={isResettingDemo}
-            aria-label={isResettingDemo ? 'Resetting demo' : 'Reset demo'}
-            title={isGitHubIconOnly ? (isResettingDemo ? 'Resetting...' : 'Reset demo') : undefined}
-          >
-            <IconRefreshCw size={13} />
-            <span {...stylex.props(styles.githubText)}>
-              {isResettingDemo ? 'Resetting...' : 'Reset demo'}
-            </span>
-          </button>
-        )}
+          {__DEMO_MODE__ && onResetDemo && (
+            <button
+              type="button"
+              {...stylex.props(styles.resetDemoBtn)}
+              {...bindTap(onResetDemo)}
+              disabled={isResettingDemo}
+              aria-label={isResettingDemo ? 'Resetting demo' : 'Reset demo'}
+              title={isGitHubIconOnly ? (isResettingDemo ? 'Resetting...' : 'Reset demo') : undefined}
+            >
+              <IconRefreshCw size={13} />
+              <span {...stylex.props(styles.githubText)}>
+                {isResettingDemo ? 'Resetting...' : 'Reset demo'}
+              </span>
+            </button>
+          )}
+        </div>
       </div>
     </header>
   );
