@@ -26,7 +26,12 @@ import {
   IconSun,
   IconTrash,
   IconUpload,
+  IconUser,
 } from '../primitives/Icons.js';
+import { AccountPill } from '../features/table/AccountCell.js';
+import { rowStyles } from '../features/table/rowStyles.js';
+import { actionButtonStyles } from './ActionPortalBars.js';
+import { useActionPortalLayout } from './useActionPortalLayout.js';
 import { DitherDivider } from '../primitives/DitherDivider.js';
 import brandLogo from '../assets/svg-r44.svg';
 
@@ -814,38 +819,7 @@ const styles = stylex.create({
     },
   },
   placeholderPortal: {
-    height: {
-      default: layout.actionsPortalHeight,
-      '@media (min-width: 769px)': {
-        default: layout.actionsPortalHeight,
-        '@media (pointer: coarse)': 'auto',
-      },
-      '@media (max-width: 768px)': 'auto',
-    },
-    minHeight: {
-      default: null,
-      '@media (min-width: 769px)': {
-        default: null,
-        '@media (pointer: coarse)': layout.actionsPortalHeight,
-      },
-      '@media (max-width: 768px)': layout.actionsPortalHeight,
-    },
-    paddingTop: {
-      default: null,
-      '@media (min-width: 769px)': {
-        default: null,
-        '@media (pointer: coarse)': spacing.space1,
-      },
-      '@media (max-width: 768px)': spacing.space2,
-    },
-    paddingBottom: {
-      default: null,
-      '@media (min-width: 769px)': {
-        default: null,
-        '@media (pointer: coarse)': spacing.space1,
-      },
-      '@media (max-width: 768px)': spacing.space2,
-    },
+    height: layout.actionsPortalHeight,
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -860,24 +834,21 @@ const styles = stylex.create({
       default: spacing.space6,
       '@media (max-width: 768px)': spacing.space4,
     },
-    rowGap: {
-      default: spacing.space3,
-      '@media (max-width: 768px)': spacing.space2,
-    },
-    columnGap: {
-      default: spacing.space3,
-      '@media (max-width: 768px)': spacing.space2,
-    },
-    flexWrap: {
-      default: 'nowrap',
-      '@media (max-width: 768px)': 'wrap',
-    },
-    overflowX: {
-      default: 'hidden',
-      '@media (max-width: 768px)': 'clip',
-    },
+    gap: spacing.space3,
+    flexWrap: 'nowrap',
+    overflowX: 'hidden',
     boxSizing: 'border-box',
     flexShrink: 0,
+  },
+  portalSplit: {
+    height: 'auto',
+    minHeight: layout.actionsPortalHeight,
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    gap: spacing.space2,
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    overflowX: 'clip',
   },
   breadcrumbsWrap: {
     display: 'flex',
@@ -885,11 +856,31 @@ const styles = stylex.create({
     gap: spacing.space2,
     marginRight: 'auto',
     paddingRight: spacing.space2,
+    fontSize: typography.fontSizeBody,
+    fontFamily: typography.fontFamilyBody,
     whiteSpace: 'nowrap',
     flexShrink: 0,
-    '@media (max-width: 768px)': {
-      paddingRight: spacing.space0,
-    },
+  },
+  breadcrumbsSplit: {
+    flexWrap: 'wrap',
+    whiteSpace: 'normal',
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: '100%',
+    paddingRight: spacing.space0,
+    gap: spacing.space1,
+  },
+  commandSlot: {
+    display: 'contents',
+  },
+  commandSlotSplit: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.space2,
+    minWidth: 0,
+    maxWidth: '100%',
   },
   breadcrumbActive: {
     fontSize: typography.fontSizeBody,
@@ -899,65 +890,38 @@ const styles = stylex.create({
     paddingBottom: spacing.space1,
     paddingLeft: spacing.space2,
     paddingRight: spacing.space2,
-  },
-  primaryBtnMock: {
-    height: '32px',
-    paddingLeft: spacing.space5,
-    paddingRight: spacing.space5,
-    borderRadius: radius.button,
-    backgroundColor: colors.brandAccent,
-    color: colors.brandAccentText,
-    fontSize: typography.fontSizeBody,
-    fontWeight: typography.fontWeightTitle,
     display: 'inline-flex',
     alignItems: 'center',
-    gap: spacing.space2,
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
     boxSizing: 'border-box',
-    '@media (pointer: coarse)': {
-      height: 'auto',
-      minHeight: '44px',
-    },
-  },
-  secondaryBtnMock: {
-    height: '32px',
-    paddingLeft: spacing.space4,
-    paddingRight: spacing.space4,
-    borderRadius: radius.button,
     borderWidth: '1px',
     borderStyle: 'solid',
-    borderColor: colors.border,
-    color: colors.primaryText,
-    fontSize: typography.fontSizeBody,
-    fontWeight: '500',
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: spacing.space2,
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
-    boxSizing: 'border-box',
+    borderColor: 'transparent',
     '@media (pointer: coarse)': {
-      height: 'auto',
       minHeight: '44px',
     },
   },
-  portalCompactIconBtn: {
-    '@media (max-width: 960px)': {
-      width: '32px',
-      paddingLeft: spacing.space0,
-      paddingRight: spacing.space0,
-      justifyContent: 'center',
-      '@media (pointer: coarse)': {
-        width: '44px',
-        minWidth: '44px',
-        minHeight: '44px',
+  commandButton: {
+    boxSizing: 'border-box',
+  },
+  desktopCompactButton: {
+    '@media (min-width: 769px)': {
+      '@media (max-width: 960px)': {
+        '@media (pointer: fine)': {
+          width: '32px',
+          paddingLeft: spacing.space0,
+          paddingRight: spacing.space0,
+          justifyContent: 'center',
+        },
       },
     },
   },
-  portalCompactLabel: {
-    '@media (max-width: 960px)': {
-      display: 'none',
+  desktopCompactLabel: {
+    '@media (min-width: 769px)': {
+      '@media (max-width: 960px)': {
+        '@media (pointer: fine)': {
+          display: 'none',
+        },
+      },
     },
   },
   placeholderTable: {
@@ -986,17 +950,6 @@ const styles = stylex.create({
     borderLeftColor: 'transparent',
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
-    gridTemplateColumns: {
-      default: layout.tableGridColumns,
-      '@media (min-width: 769px)': {
-        default: layout.tableGridColumns,
-        '@media (pointer: coarse)': layout.tableGridColumnsCoarse,
-      },
-      '@media (max-width: 768px)': {
-        default: layout.mobileTableHeaderColumns,
-        '@media (max-width: 379px)': layout.mobileTableHeaderWrappedColumns,
-      },
-    },
     alignItems: 'stretch',
     paddingLeft: {
       default: '0px',
@@ -1013,11 +966,6 @@ const styles = stylex.create({
       rowGap: spacing.space2,
       alignContent: 'center',
       gridAutoRows: layout.tableRowActionSizeCoarse,
-    },
-  },
-  tableHeaderDesktopOnly: {
-    '@media (max-width: 768px)': {
-      display: 'none',
     },
   },
   tableHeaderSelectAllCell: {
@@ -1038,9 +986,6 @@ const styles = stylex.create({
     gap: spacing.space1,
     paddingLeft: spacing.space1,
     paddingRight: spacing.space2,
-    '@media (min-width: 769px)': {
-      marginLeft: '-4px',
-    },
     '@media (max-width: 768px)': {
       width: '100%',
       paddingLeft: 0,
@@ -1090,38 +1035,6 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     flexShrink: 0,
   },
-  gutterCell: {
-    width: '16px',
-    height: '100%',
-    flexShrink: 0,
-    '@media (max-width: 768px)': {
-      display: 'none',
-    },
-  },
-  rowMain: {
-    flex: 1,
-    minWidth: 0,
-    height: '100%',
-    display: 'grid',
-    gridTemplateColumns: {
-      default: layout.tableRowGridColumns,
-      '@media (min-width: 769px)': {
-        default: layout.tableRowGridColumns,
-        '@media (pointer: coarse)': layout.tableRowGridColumnsCoarse,
-      },
-      '@media (max-width: 768px)': '36px minmax(0, 1fr) auto',
-    },
-    alignItems: 'center',
-    paddingLeft: {
-      default: '0px',
-      '@media (max-width: 768px)': spacing.space2,
-    },
-    paddingRight: {
-      default: spacing.space4,
-      '@media (max-width: 768px)': spacing.space3,
-    },
-    boxSizing: 'border-box',
-  },
   rowNameGroup: {
     display: 'flex',
     alignItems: 'center',
@@ -1141,95 +1054,16 @@ const styles = stylex.create({
     borderRadius: radius.compact,
     backgroundColor: colors.surfaceAlt,
   },
-  rowAccountCell: {
-    display: 'flex',
-    alignItems: 'center',
-    minWidth: 0,
-    height: '100%',
-    paddingLeft: '2px',
-    paddingRight: spacing.space6,
-    overflow: 'hidden',
-    '@media (max-width: 768px)': {
-      display: 'none',
-    },
-  },
-  rowFolderPill: {
-    fontSize: typography.fontSizeBadge,
-    fontFamily: typography.fontFamilyMono,
-    display: 'inline-block',
-    maxWidth: '100%',
-    height: '22px',
-    lineHeight: '18px',
-    paddingTop: '1px',
-    paddingBottom: '1px',
-    paddingLeft: spacing.space2,
-    paddingRight: spacing.space2,
-    borderRadius: radius.compact,
-    backgroundColor: colors.brandAccentSurface,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
-    color: colors.brandAccent,
-    boxSizing: 'border-box',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
-    verticalAlign: 'middle',
-  },
   rowAccountSelectMock: {
-    position: 'relative',
     display: 'inline-flex',
     alignItems: 'center',
-    minWidth: 0,
-    maxWidth: '136px',
-    height: '22px',
-    lineHeight: '18px',
-    paddingTop: '1px',
-    paddingBottom: '1px',
-    paddingLeft: spacing.space2,
-    paddingRight: '22px',
-    borderRadius: radius.compact,
-    backgroundColor: colors.brandAccentSurface,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.borderSubtle,
-    color: colors.brandAccent,
-    boxSizing: 'border-box',
   },
   rowAccountSelectBar: {
     height: '8px',
     borderRadius: radius.compact,
     backgroundColor: colors.borderSubtle,
   },
-  rowAccountSelectChevron: {
-    position: 'absolute',
-    right: '7px',
-    top: '50%',
-    transform: 'translateY(-50%)',
-    color: colors.brandAccent,
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   barWidth: (width: string) => ({ width }),
-  rowDesktopCellLeft: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'flex-start',
-    paddingRight: spacing.space2,
-    '@media (max-width: 768px)': {
-      display: 'none',
-    },
-  },
-  rowActionIcons: {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'flex-start',
-    gap: spacing.space1,
-    '@media (max-width: 768px)': {
-      justifyContent: 'flex-end',
-    },
-  },
   rowBtnMock: {
     minWidth: '26px',
     minHeight: '26px',
@@ -1257,6 +1091,9 @@ export function GhostWorkspaceBackdrop({
   themeChoice,
   isDemoMode = false,
 }: GhostWorkspaceBackdropProps) {
+  const { portalRef, commandSlotRef, splitPortal, primaryCompact } = useActionPortalLayout('ghost-idle', false);
+  const compactButton = splitPortal && primaryCompact ? actionButtonStyles.iconOnlyBtn : styles.desktopCompactButton;
+  const compactLabel = splitPortal && primaryCompact ? actionButtonStyles.compactHiddenLabel : styles.desktopCompactLabel;
   const activeThemeChoice: ThemeChoice = themeChoice ?? effectiveTheme;
   const showExternalDemoLink = isDemoMode && isEmbeddedDemo();
   return (
@@ -1463,56 +1300,58 @@ export function GhostWorkspaceBackdrop({
           </div>
         </header>
 
-        <div {...stylex.props(styles.placeholderPortal)}>
-          <div {...stylex.props(styles.breadcrumbsWrap)}>
+        <div ref={portalRef} {...stylex.props(styles.placeholderPortal, splitPortal && styles.portalSplit)}>
+          <div {...stylex.props(styles.breadcrumbsWrap, splitPortal && styles.breadcrumbsSplit)}>
             <span {...stylex.props(styles.breadcrumbActive)}>All files</span>
           </div>
-          <span {...stylex.props(styles.primaryBtnMock, styles.portalCompactIconBtn)}>
-            <IconUpload size={14} strokeWidth={2.5} />
-            <span {...stylex.props(styles.portalCompactLabel)}>Upload file</span>
-          </span>
-          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
-            <IconFolderPlus size={14} />
-            <span {...stylex.props(styles.portalCompactLabel)}>Upload folder</span>
-          </span>
-          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
-            <IconFolder size={14} />
-            <span {...stylex.props(styles.portalCompactLabel)}>New folder</span>
-          </span>
-          <span {...stylex.props(styles.secondaryBtnMock, styles.portalCompactIconBtn)}>
-            <IconRefreshCw size={14} />
-            <span {...stylex.props(styles.portalCompactLabel)}>Fetch Drive changes</span>
-          </span>
+          <div ref={commandSlotRef} {...stylex.props(splitPortal ? styles.commandSlotSplit : styles.commandSlot)}>
+            <span data-compact-btn="primary" {...stylex.props(actionButtonStyles.primaryBtn, styles.commandButton, compactButton)}>
+              <IconUpload size={14} strokeWidth={2.5} />
+              <span data-compact-label="true" {...stylex.props(compactLabel)}>Upload file</span>
+            </span>
+            <span data-compact-btn="secondary" {...stylex.props(actionButtonStyles.secondaryBtn, styles.commandButton, compactButton)}>
+              <IconFolderPlus size={14} />
+              <span data-compact-label="true" {...stylex.props(compactLabel)}>Upload folder</span>
+            </span>
+            <span data-compact-btn="secondary" {...stylex.props(actionButtonStyles.secondaryBtn, styles.commandButton, compactButton)}>
+              <IconFolder size={14} />
+              <span data-compact-label="true" {...stylex.props(compactLabel)}>New folder</span>
+            </span>
+            <span data-compact-btn="secondary" {...stylex.props(actionButtonStyles.secondaryBtn, styles.commandButton, compactButton)}>
+              <IconRefreshCw size={14} />
+              <span data-compact-label="true" {...stylex.props(compactLabel)}>Fetch Drive changes</span>
+            </span>
+          </div>
         </div>
 
         <div {...stylex.props(styles.placeholderTable)}>
-          <div {...stylex.props(styles.tableHeaderRow)}>
-            <div {...stylex.props(styles.tableHeaderDesktopOnly)} />
+          <div {...stylex.props(styles.tableHeaderRow, rowStyles.headerGrid)}>
+            <div {...stylex.props(rowStyles.gutterCell)} />
             <div {...stylex.props(styles.tableCellCenter, styles.tableHeaderSelectAllCell)}>
               <div {...stylex.props(styles.checkboxMock)} />
             </div>
             <div {...stylex.props(styles.tableHeaderCell)}>
-              <span {...stylex.props(styles.tableHeaderInnerLeft, styles.tableHeaderInnerActive)}>
+              <span {...stylex.props(styles.tableHeaderInnerLeft, rowStyles.headerLabel, styles.tableHeaderInnerActive)}>
                 <span>Name</span>
                 <IconChevronUp size={12} strokeWidth={2.5} />
               </span>
             </div>
             <div {...stylex.props(styles.tableHeaderCell)}>
-              <span {...stylex.props(styles.tableHeaderInnerLeft)}>Account</span>
+              <span {...stylex.props(styles.tableHeaderInnerLeft, rowStyles.headerLabel)}>Account</span>
             </div>
             <div {...stylex.props(styles.tableHeaderCell)}>
-              <span {...stylex.props(styles.tableHeaderInnerLeft)}>Size</span>
+              <span {...stylex.props(styles.tableHeaderInnerLeft, rowStyles.headerLabel)}>Size</span>
             </div>
             <div {...stylex.props(styles.tableHeaderCell)}>
-              <span {...stylex.props(styles.tableHeaderInnerLeft)}>Modified</span>
+              <span {...stylex.props(styles.tableHeaderInnerLeft, rowStyles.headerLabel)}>Modified</span>
             </div>
-            <div {...stylex.props(styles.tableHeaderCell, styles.tableHeaderDesktopOnly)}>Actions</div>
+            <div {...stylex.props(styles.tableHeaderCell, rowStyles.headerActions)}>Actions</div>
           </div>
 
           {PLACEHOLDER_ROWS.map((row, idx) => (
             <div key={idx} {...stylex.props(styles.rowWrapper)}>
-              <div {...stylex.props(styles.gutterCell)} />
-              <div {...stylex.props(styles.rowMain)}>
+              <div {...stylex.props(rowStyles.gutterCell)} />
+              <div {...stylex.props(rowStyles.rowMain)}>
                 <div {...stylex.props(styles.tableCellCenter)}>
                   <div {...stylex.props(styles.checkboxMock)} />
                 </div>
@@ -1524,25 +1363,28 @@ export function GhostWorkspaceBackdrop({
                   )}
                   <div {...stylex.props(styles.rowBar, styles.barWidth(row.nameWidth))} />
                 </div>
-                <div {...stylex.props(styles.rowAccountCell)}>
+                <div {...stylex.props(rowStyles.accountCell)}>
                   {row.accountWidth ? (
-                    <div {...stylex.props(styles.rowAccountSelectMock)}>
-                      <div {...stylex.props(styles.rowAccountSelectBar, styles.barWidth(row.accountWidth))} />
-                      <span {...stylex.props(styles.rowAccountSelectChevron)}>
+                    <div {...stylex.props(rowStyles.selectWrapper)}>
+                      <div {...stylex.props(rowStyles.accountSelect, styles.rowAccountSelectMock, rowStyles.fullAccountContent)}>
+                        <div {...stylex.props(styles.rowAccountSelectBar, styles.barWidth(row.accountWidth))} />
+                      </div>
+                      <span {...stylex.props(rowStyles.selectChevron)}>
+                        <IconUser size={15} {...stylex.props(rowStyles.compactAccountContent)} />
                         <IconChevronDown size={10} strokeWidth={2.5} />
                       </span>
                     </div>
                   ) : (
-                    <span {...stylex.props(styles.rowFolderPill)}>Cluster folder</span>
+                    <AccountPill kind="cluster" />
                   )}
                 </div>
-                <div {...stylex.props(styles.rowDesktopCellLeft)}>
+                <div {...stylex.props(rowStyles.tabularCell)}>
                   <div {...stylex.props(styles.rowBar, styles.barWidth(row.sizeWidth))} />
                 </div>
-                <div {...stylex.props(styles.rowDesktopCellLeft)}>
+                <div {...stylex.props(rowStyles.tabularCell, rowStyles.dateCell)}>
                   <div {...stylex.props(styles.rowBar, styles.barWidth(row.dateWidth))} />
                 </div>
-                <div {...stylex.props(styles.rowActionIcons)}>
+                <div {...stylex.props(rowStyles.actionsCell)}>
                   <span {...stylex.props(styles.rowBtnMock)}>
                     <IconShare size={14} />
                   </span>
