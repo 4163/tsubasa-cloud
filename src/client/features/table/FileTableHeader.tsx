@@ -49,7 +49,6 @@ const styles = stylex.create({
     borderLeftColor: 'transparent',
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
-    gridTemplateColumns: layout.tableGridColumns,
     alignItems: 'stretch',
     marginLeft: layout.ditherStripHeight,
     paddingLeft: '0px',
@@ -61,11 +60,6 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     overflow: 'hidden',
     flexShrink: 0,
-    '@media (min-width: 769px)': {
-      '@media (pointer: coarse)': {
-        gridTemplateColumns: layout.tableGridColumnsCoarse,
-      },
-    },
   },
   mobileHeaderRow: {
     marginLeft: 0,
@@ -77,23 +71,30 @@ const styles = stylex.create({
     alignContent: 'center',
     gridAutoRows: layout.tableRowActionSizeCoarse,
     height: layout.mobileTableHeaderHeight,
-    gridTemplateColumns: layout.mobileTableHeaderColumns,
     '@media (max-width: 379px)': {
       height: layout.mobileTableHeaderWrappedHeight,
-      gridTemplateColumns: layout.mobileTableHeaderWrappedColumns,
     },
   },
   headerRowSearching: {
     gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 154px',
-    '@media (min-width: 769px)': {
+    '@media (min-width: 1080px)': {
       '@media (pointer: coarse)': {
-        gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 200px',
+        gridTemplateColumns: layout.tableGridColumnsCoarseSearching,
       },
     },
-  },
-  desktopOnly: {
-    '@media (max-width: 768px)': {
-      display: 'none',
+    '@media (min-width: 900px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseCompactSearching,
+        },
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableHeaderColumnsCoarseNarrow,
+        },
+      },
     },
   },
   selectAllCell: {
@@ -106,11 +107,6 @@ const styles = stylex.create({
       width: layout.tableRowActionSizeCoarse,
       height: layout.tableRowActionSizeCoarse,
     },
-  },
-  headerGutter: {
-    width: '16px',
-    height: '100%',
-    boxSizing: 'border-box',
   },
   headerCell: {
     height: '100%',
@@ -159,11 +155,6 @@ const styles = stylex.create({
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
-    },
-  },
-  headerBtnLeft: {
-    '@media (min-width: 769px)': {
-      marginLeft: '-4px',
     },
   },
   headerBtnActive: {
@@ -227,11 +218,11 @@ export function FileTableHeader({
       aria-rowindex={1}
       {...stylex.props(
         styles.headerRow,
-        isSearchActionsExpanded && styles.headerRowSearching,
+        !isMobile && isSearchActionsExpanded ? styles.headerRowSearching : rowStyles.headerGrid,
         isMobile && styles.mobileHeaderRow
       )}
     >
-      <div {...stylex.props(styles.headerGutter, styles.desktopOnly)} data-marquee-gutter="true" aria-hidden="true" />
+      <div {...stylex.props(rowStyles.gutterCell)} data-marquee-gutter="true" aria-hidden="true" />
       <div role="columnheader" {...stylex.props(rowStyles.checkboxCell, styles.selectAllCell)}>
         <button
           type="button"
@@ -276,7 +267,7 @@ export function FileTableHeader({
           >
             <button
               type="button"
-              {...stylex.props(styles.headerBtn, styles.headerBtnLeft, isActive && styles.headerBtnActive)}
+              {...stylex.props(styles.headerBtn, rowStyles.headerLabel, isActive && styles.headerBtnActive)}
               {...bindTap(() => onSort(col.column))}
               aria-label={`Sort by ${subject} in ${nextDirection === 'asc' ? 'ascending' : 'descending'} order`}
             >
@@ -301,7 +292,7 @@ export function FileTableHeader({
           </div>
         );
       })}
-      <div role="columnheader" {...stylex.props(styles.headerCell, styles.desktopOnly)}>Actions</div>
+      <div role="columnheader" {...stylex.props(styles.headerCell, rowStyles.headerActions)}>Actions</div>
     </div>
   );
 }

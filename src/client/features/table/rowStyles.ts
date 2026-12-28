@@ -13,6 +13,64 @@ export const rowStyles = stylex.create({
     '@media (max-width: 768px)': {
       display: 'none',
     },
+    '@media (pointer: coarse)': {
+      display: 'none',
+    },
+  },
+  headerGrid: {
+    gridTemplateColumns: layout.tableGridColumns,
+    '@media (min-width: 1080px)': {
+      '@media (pointer: coarse)': {
+        gridTemplateColumns: layout.tableGridColumnsCoarse,
+      },
+    },
+    '@media (min-width: 900px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseCompact,
+        },
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableHeaderColumnsCoarseNarrow,
+        },
+      },
+    },
+    '@media (max-width: 768px)': {
+      gridTemplateColumns: layout.mobileTableHeaderColumns,
+      '@media (max-width: 379px)': {
+        gridTemplateColumns: layout.mobileTableHeaderWrappedColumns,
+      },
+    },
+  },
+  headerLabel: {
+    '@media (min-width: 769px)': {
+      '@media (pointer: fine)': {
+        marginLeft: '-4px',
+      },
+      '@media (pointer: coarse)': {
+        '@media (max-width: 899px)': {
+          width: '100%',
+          paddingLeft: 0,
+          paddingRight: 0,
+          justifyContent: 'center',
+        },
+      },
+    },
+  },
+  headerActions: {
+    '@media (max-width: 768px)': {
+      display: 'none',
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          display: 'none',
+        },
+      },
+    },
   },
   rowWrapper: {
     position: 'absolute',
@@ -86,9 +144,23 @@ export const rowStyles = stylex.create({
     fontFamily: typography.fontFamilyBody,
     backgroundColor: 'transparent',
     transition: motion.transitionFast,
-    '@media (min-width: 769px)': {
+    '@media (min-width: 1080px)': {
       '@media (pointer: coarse)': {
-        gridTemplateColumns: layout.tableRowGridColumnsCoarse,
+        gridTemplateColumns: layout.tableGridColumnsCoarse,
+      },
+    },
+    '@media (min-width: 900px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseCompact,
+        },
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseNarrow,
+        },
       },
     },
     '@media (max-width: 768px)': {
@@ -99,9 +171,23 @@ export const rowStyles = stylex.create({
   },
   rowMainSearching: {
     gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 154px',
-    '@media (min-width: 769px)': {
+    '@media (min-width: 1080px)': {
       '@media (pointer: coarse)': {
-        gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 200px',
+        gridTemplateColumns: layout.tableGridColumnsCoarseSearching,
+      },
+    },
+    '@media (min-width: 900px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseCompactSearching,
+        },
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseNarrowSearching,
+        },
       },
     },
     '@media (max-width: 768px)': {
@@ -204,16 +290,68 @@ export const rowStyles = stylex.create({
     paddingLeft: '2px',
     paddingRight: spacing.space6,
     overflow: 'hidden',
+    '@media (min-width: 1080px)': {
+      '@media (pointer: coarse)': {
+        paddingRight: '10px',
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          paddingLeft: 0,
+          paddingRight: 0,
+          justifyContent: 'center',
+        },
+      },
+    },
     '@media (max-width: 768px)': {
       display: 'none',
+    },
+  },
+  fullAccountContent: {
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          display: 'none',
+        },
+      },
+    },
+  },
+  compactAccountContent: {
+    display: 'none',
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          display: 'inline-flex',
+        },
+      },
     },
   },
   selectWrapper: {
     position: 'relative',
     display: 'inline-flex',
     alignItems: 'center',
+    width: '100%',
     minWidth: 0,
     maxWidth: '136px',
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          width: layout.tableRowActionSizeCoarse,
+          height: layout.tableRowActionSizeCoarse,
+          justifyContent: 'center',
+          boxSizing: 'border-box',
+          borderRadius: radius.compact,
+          backgroundColor: colors.brandAccentSurface,
+          ':focus-within': {
+            outlineWidth: '2px',
+            outlineStyle: 'solid',
+            outlineColor: colors.focusRing,
+            outlineOffset: '-2px',
+          },
+        },
+      },
+    },
   },
   selectChevron: {
     position: 'absolute',
@@ -225,6 +363,22 @@ export const rowStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          position: 'static',
+          transform: 'none',
+          width: '100%',
+          height: '100%',
+          boxSizing: 'border-box',
+          borderRadius: radius.compact,
+          borderWidth: '1px',
+          borderStyle: 'solid',
+          borderColor: colors.borderSubtle,
+          gap: spacing.space1,
+        },
+      },
+    },
   },
   accountSelect: {
     appearance: 'none',
@@ -277,6 +431,19 @@ export const rowStyles = stylex.create({
     '@media (pointer: coarse)': {
       minHeight: '36px',
     },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          position: 'absolute',
+          inset: 0,
+          height: '100%',
+          paddingLeft: 0,
+          paddingRight: 0,
+          fontSize: '16px',
+          opacity: 0,
+        },
+      },
+    },
   },
   accountSelectTransferring: {
     opacity: 0.5,
@@ -327,6 +494,16 @@ export const rowStyles = stylex.create({
     '@media (pointer: coarse)': {
       minHeight: '36px',
     },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          width: layout.tableRowActionSizeCoarse,
+          justifyContent: 'center',
+          paddingLeft: 0,
+          paddingRight: 0,
+        },
+      },
+    },
   },
   moveProgressChipQueued: {
     backgroundColor: colors.surfaceAlt,
@@ -356,9 +533,24 @@ export const rowStyles = stylex.create({
     fontSize: typography.fontSizeBadge,
     fontFamily: typography.fontFamilyMono,
     display: 'inline-block',
-    maxWidth: '100%',
-    height: '22px',
-    lineHeight: '18px',
+    '@media (min-width: 769px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          display: 'none',
+        },
+      },
+    },
+    width: '100%',
+    minWidth: 0,
+    maxWidth: '136px',
+    height: {
+      default: '22px',
+      '@media (pointer: coarse)': '36px',
+    },
+    lineHeight: {
+      default: '18px',
+      '@media (pointer: coarse)': '32px',
+    },
     paddingTop: '1px',
     paddingBottom: '1px',
     paddingLeft: spacing.space2,
@@ -375,7 +567,19 @@ export const rowStyles = stylex.create({
     whiteSpace: 'nowrap',
     verticalAlign: 'middle',
     cursor: 'default',
-    userSelect: 'none',
+  },
+  compactAccountPill: {
+    width: layout.tableRowActionSizeCoarse,
+    height: layout.tableRowActionSizeCoarse,
+    boxSizing: 'border-box',
+    borderRadius: radius.compact,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.surfaceAlt,
+    color: colors.secondaryText,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   tabularCell: {
     fontVariantNumeric: 'tabular-nums',
@@ -388,9 +592,21 @@ export const rowStyles = stylex.create({
     '@media (max-width: 768px)': {
       display: 'none',
     },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          display: 'none',
+        },
+      },
+    },
   },
   dateCell: {
     paddingRight: spacing.space4,
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        paddingRight: spacing.space2,
+      },
+    },
   },
   actionsCell: {
     display: 'flex',

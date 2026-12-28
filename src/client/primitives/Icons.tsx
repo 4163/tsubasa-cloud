@@ -14,6 +14,15 @@ const baseProps = {
   'aria-hidden': true as const,
 };
 
+export function IconUser({ size = 16, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} {...baseProps} {...props}>
+      <circle cx="12" cy="7" r="4" />
+      <path d="M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2" />
+    </svg>
+  );
+}
+
 export function IconFolder({ size = 18, ...props }: IconProps) {
   return (
     <svg width={size} height={size} {...baseProps} {...props}>

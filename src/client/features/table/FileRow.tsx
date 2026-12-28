@@ -14,11 +14,10 @@ import { markDropHandled, type DragItemPayload } from '../../utils/virtualPath.j
 import { isInternalItemDrag } from '../../utils/dataTransfer.js';
 import { formatDate } from '../../utils/fileTableSort.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import type { AccountItem, ActiveFileMoveEntry, ClientFileRecord } from '../../types.js';
 import { rowStyles } from './rowStyles.js';
 import { useTapActivation } from '../../hooks/useTapActivation.js';
-import { AccountMoveProgressChip, AccountTransferSelect } from './FolderRow.js';
+import { AccountMoveProgressChip, AccountPill, AccountTransferSelect } from './AccountCell.js';
 
 function renderFileMoveChip(
   file: ClientFileRecord,
@@ -240,10 +239,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
               onSelectTarget={(id) => onTransferFile(file.id, id)}
             />
           ) : (
-            <RedactedEmail
-              email={fileAcc?.email || file.accountId}
-              style={rowStyles.accountPill}
-            />
+            <AccountPill kind="account" email={fileAcc?.email || file.accountId} />
           )}
         </div>
 

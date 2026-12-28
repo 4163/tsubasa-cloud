@@ -237,7 +237,7 @@ const styles = stylex.create({
     userSelect: 'none',
     '@media (min-width: 769px)': {
       '@media (pointer: coarse)': {
-        minWidth: '899px',
+        minWidth: 0,
       },
     },
     '@media (max-width: 768px)': {
@@ -249,7 +249,7 @@ const styles = stylex.create({
     minWidth: '893px',
     '@media (min-width: 769px)': {
       '@media (pointer: coarse)': {
-        minWidth: '939px',
+        minWidth: 0,
       },
     },
     '@media (max-width: 768px)': {
