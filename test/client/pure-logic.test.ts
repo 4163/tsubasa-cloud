@@ -13,6 +13,10 @@ import {
   splitStorageSize,
 } from '../../src/shared/storageFormat.js';
 import { evaluateAccountTransferCandidate } from '../../src/client/utils/accountTransfer.js';
+import {
+  ACTION_PORTAL_EXPAND_HYSTERESIS_PX,
+  resolvePortalCompact,
+} from '../../src/client/utils/actionPortalLayout.js';
 import { countExternalDragItems } from '../../src/client/utils/dataTransfer.js';
 import { formatBytes, formatSignedBytes } from '../../src/client/utils/format.js';
 import {
@@ -61,6 +65,27 @@ import {
   applyMoveResultsToClipboard,
   reportDevError,
 } from '../../src/client/utils/workspaceHelpers.js';
+
+describe('action portal label fit', () => {
+  it('keeps exact fits expanded and collapses a one-pixel overflow', () => {
+    assert.equal(resolvePortalCompact(400, 400, false), false);
+    assert.equal(resolvePortalCompact(401, 400, false), true);
+  });
+
+  it('requires eight pixels of recovery space after collapsing', () => {
+    assert.equal(ACTION_PORTAL_EXPAND_HYSTERESIS_PX, 8);
+    assert.equal(resolvePortalCompact(400, 407, true), true);
+    assert.equal(resolvePortalCompact(400, 408, true), false);
+    assert.equal(resolvePortalCompact(400, 407, false), false);
+  });
+
+  it('preserves the prior state until the available width is positive', () => {
+    for (const availableWidth of [0, -1]) {
+      assert.equal(resolvePortalCompact(400, availableWidth, true), true);
+      assert.equal(resolvePortalCompact(400, availableWidth, false), false);
+    }
+  });
+});
 
 function makeAccount(
   id: string,

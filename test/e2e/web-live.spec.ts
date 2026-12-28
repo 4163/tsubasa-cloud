@@ -495,6 +495,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     { name: 'fine desktop', viewport: DESKTOP_VIEWPORT, hasTouch: false, rowHeight: 36, actionSize: 26 },
     { name: 'coarse desktop', viewport: DESKTOP_VIEWPORT, hasTouch: true, rowHeight: 44, actionSize: 36 },
     { name: 'coarse mobile', viewport: MOBILE_VIEWPORT, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 768px boundary', viewport: { width: 768, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 570px portal', viewport: { width: 570, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 769px narrow', viewport: { width: 769, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse 915px compact', viewport: { width: 915, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse 1024px compact', viewport: { width: 1024, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse wide', viewport: { width: 1198, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
   ]) {
     test(`two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry (${scenario.name})`, async ({
       browser,
@@ -526,6 +532,18 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         expect(liveAction).toMatchObject({ width: scenario.actionSize, height: scenario.actionSize });
 
         const liveGeometry = await measureShellGeometry(page1, 'live');
+        if (scenario.hasTouch) {
+          const width = scenario.viewport.width;
+          expect(liveGeometry.tableHeaderTracksPx).toHaveLength(width >= 900 ? 6 : 5);
+          expect(liveGeometry.firstRowMainTracksPx).toHaveLength(width > 768 ? width >= 900 ? 6 : 4 : 3);
+          expect(liveGeometry.breadcrumbHeight).toBe(44);
+          const table = await page1.locator('[data-file-table-viewport="true"]').evaluate(element => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
+          expect(table.scrollWidth).toBeLessThanOrEqual(table.clientWidth);
+        }
+        if (scenario.viewport.width === 570) {
+          expect(liveGeometry.portalLabelsVisible).toEqual([true, true, true, true]);
+          expect(liveGeometry.actionPortalHeight).toBe(101);
+        }
 
         const page2 = await context.newPage();
         guard2 = attachPageErrorGuards(page2);
@@ -1939,7 +1957,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     );
     expect(preClaim.status).toBe(200);
 
-    const lanContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    const lanContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT, hasTouch: true });
     let lanGuard: PageErrorGuard | undefined;
     const instanceRequests: string[] = [];
     try {
@@ -1955,6 +1973,27 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       const dialog = lanPage.locator('dialog[open]');
       await expect(dialog).toBeVisible();
       await expect(dialog.getByRole('heading', { name: 'Mobile browser access' })).toBeVisible();
+      for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
+        await lanPage.setViewportSize(viewport);
+        await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
+        const geometry = await dialog.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const surface = element.firstElementChild;
+          if (!(surface instanceof HTMLElement)) throw new Error('Missing LAN modal surface');
+          const style = getComputedStyle(surface);
+          return {
+            width: rect.width, height: rect.height, borderRadius: style.borderRadius, borderWidth: style.borderWidth,
+            centerX: rect.left + rect.width / 2, centerY: rect.top + rect.height / 2,
+          };
+        });
+        expect(geometry.width).toBeLessThanOrEqual(viewport.width - 24 + 1);
+        expect(geometry.height).toBeLessThanOrEqual(viewport.height - 24 + 1);
+        expect(geometry.borderRadius).toBe('8px');
+        expect(geometry.borderWidth).toBe('1px');
+        expect(geometry.centerX).toBeCloseTo(viewport.width / 2, 0);
+        expect(geometry.centerY).toBeCloseTo(viewport.height / 2, 0);
+      }
+      await lanPage.setViewportSize(DESKTOP_VIEWPORT);
       await expect(lanPage).toHaveTitle('Mobile browser access · Tsubasa~ Cloud');
 
       const backdrop = lanPage.locator('[data-theme] > div[aria-hidden="true"]');

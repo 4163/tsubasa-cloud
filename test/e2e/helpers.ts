@@ -103,6 +103,8 @@ export interface ShellGeometryMeasurement {
   headerWidth: number;
   actionPortalHeight: number;
   actionPortalWidth: number;
+  breadcrumbHeight: number;
+  portalLabelsVisible: boolean[];
   tableHeaderVisible: boolean;
   tableHeaderHeight: number;
   tableHeaderTracksPx: number[];
@@ -217,6 +219,8 @@ export async function measureShellGeometry(
         headerWidth: headerRect.width,
         actionPortalHeight: portalRect.height,
         actionPortalWidth: portalRect.width,
+        breadcrumbHeight: portal.querySelector<HTMLElement>(':scope > div > span')?.getBoundingClientRect().height ?? 0,
+        portalLabelsVisible: Array.from(portal.querySelectorAll<HTMLElement>('[data-compact-label="true"]')).map(label => label.getBoundingClientRect().width > 0),
         tableHeaderVisible,
         tableHeaderHeight: tableHeaderVisible && tableHeaderRect ? tableHeaderRect.height : 0,
         tableHeaderTracksPx:
@@ -310,6 +314,8 @@ export async function measureShellGeometry(
       headerWidth: headerRect.width,
       actionPortalHeight: portalRect.height,
       actionPortalWidth: portalRect.width,
+      breadcrumbHeight: portal.querySelector<HTMLElement>('nav[aria-label="Breadcrumb"] > :last-child')?.getBoundingClientRect().height ?? 0,
+      portalLabelsVisible: Array.from(portal.querySelectorAll<HTMLElement>('[data-compact-label="true"]')).map(label => label.getBoundingClientRect().width > 0),
       tableHeaderVisible,
       tableHeaderHeight: tableHeaderVisible && tableHeaderRect ? tableHeaderRect.height : 0,
       tableHeaderTracksPx:
@@ -382,6 +388,8 @@ export function assertGeometryParity(
   checkClose('headerWidth', ghost.headerWidth, live.headerWidth);
   checkClose('actionPortalHeight', ghost.actionPortalHeight, live.actionPortalHeight);
   checkClose('actionPortalWidth', ghost.actionPortalWidth, live.actionPortalWidth);
+  checkClose('breadcrumbHeight', ghost.breadcrumbHeight, live.breadcrumbHeight);
+  checkEqual('portalLabelsVisible', ghost.portalLabelsVisible.join(','), live.portalLabelsVisible.join(','));
   checkEqual('tableHeaderVisible', ghost.tableHeaderVisible, live.tableHeaderVisible);
   checkClose('tableHeaderHeight', ghost.tableHeaderHeight, live.tableHeaderHeight);
 

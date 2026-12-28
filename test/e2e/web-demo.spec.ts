@@ -79,6 +79,184 @@ async function createIsolatedContext(
   return browser.newContext(options);
 }
 
+async function expectPortalLabels(group: Locator, compact: boolean, expectedCount: number): Promise<void> {
+  const buttons = group.locator('button[data-compact-btn]');
+  await expect(buttons).toHaveCount(expectedCount);
+  for (const button of await buttons.all()) {
+    const label = button.locator('[data-compact-label="true"]');
+    await expect(label).toHaveCount(1);
+    if (compact) {
+      const geometry = await group.evaluate(element => ({
+        width: element.getBoundingClientRect().width,
+        clientWidth: element.clientWidth,
+        buttons: Array.from(element.querySelectorAll('button')).map(button => ({
+          text: button.textContent, width: button.getBoundingClientRect().width,
+        })),
+      }));
+      await expect(label, JSON.stringify(geometry)).toBeHidden();
+      await expect(button).toHaveAttribute('title', /\S/);
+    } else {
+      await expect(label).toBeVisible();
+      await expect(button).not.toHaveAttribute('title');
+    }
+  }
+}
+
+async function measureCenteredLines(group: Locator) {
+  return group.evaluate(element => {
+    const bounds = element.getBoundingClientRect();
+    const lines: Array<{ top: number; left: number; right: number }> = [];
+    for (const child of Array.from(element.children)) {
+      const rect = child.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const centerY = rect.top + rect.height / 2;
+      const line = lines.find(entry => Math.abs(entry.top - centerY) <= 2);
+      if (line) {
+        line.left = Math.min(line.left, rect.left);
+        line.right = Math.max(line.right, rect.right);
+      } else {
+        lines.push({ top: centerY, left: rect.left, right: rect.right });
+      }
+    }
+    if (lines.length === 0) throw new Error('Expected centered content');
+    return {
+      centerX: bounds.left + bounds.width / 2,
+      lineOffsets: lines.map(line => Math.abs((line.left + line.right) / 2 - (bounds.left + bounds.width / 2))),
+      lineCount: lines.length,
+      scrollWidth: element.scrollWidth,
+      clientWidth: element.clientWidth,
+    };
+  });
+}
+
+async function expectCenteredLines(group: Locator, minimumLines = 1) {
+  await expect(group).toBeVisible();
+  await expect.poll(async () => Math.max(...(await measureCenteredLines(group)).lineOffsets)).toBeLessThanOrEqual(2);
+  const geometry = await measureCenteredLines(group);
+  expect(geometry.lineCount).toBeGreaterThanOrEqual(minimumLines);
+  for (const offset of geometry.lineOffsets) expect(offset).toBeLessThanOrEqual(2);
+  expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth);
+  return geometry;
+}
+
+async function openDemoFolder(page: Page, name: string) {
+  const row = page.locator('[data-file-table-viewport="true"] [role="row"]', { hasText: name });
+  await row.getByText(name, { exact: true }).click();
+  await expect(row).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toContainText(name);
+}
+
+async function selectDemoFolders(page: Page, names: readonly string[]) {
+  for (const name of names) {
+    const checkbox = page.getByRole('checkbox', { name: `Select folder ${name}`, exact: true });
+    await checkbox.click();
+    await expect(checkbox).toHaveAttribute('aria-checked', 'true');
+  }
+}
+
+async function expectCenteredModal(dialog: Locator, viewport: { width: number; height: number }, clearance = 24) {
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
+  await expect.poll(() => dialog.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return Math.max(Math.abs(rect.left + rect.width / 2 - innerWidth / 2), Math.abs(rect.top + rect.height / 2 - innerHeight / 2));
+  })).toBeLessThanOrEqual(1);
+  const geometry = await dialog.evaluate(element => {
+    const surface = element.firstElementChild;
+    if (!(surface instanceof HTMLElement)) throw new Error('Missing modal surface');
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(surface);
+    const transform = new DOMMatrixReadOnly(getComputedStyle(element).transform);
+    const footer = surface.querySelector('footer') ?? surface.lastElementChild;
+    if (!footer) throw new Error('Missing modal footer');
+    const footerRect = footer.getBoundingClientRect();
+    return {
+      width: rect.width, height: rect.height, borderRadius: style.borderRadius, borderWidth: style.borderWidth,
+      slideX: transform.m41, slideY: transform.m42,
+      footerVisible: footerRect.height > 0 && footerRect.top >= rect.top && footerRect.bottom <= rect.bottom + 1,
+    };
+  });
+  expect(geometry.width).toBeLessThanOrEqual(viewport.width - clearance + 1);
+  expect(geometry.height).toBeLessThanOrEqual(viewport.height - clearance + 1);
+  expect(geometry.borderRadius).toBe('8px');
+  expect(geometry.borderWidth).toBe('1px');
+  expect(geometry.slideX).toBe(0);
+  expect(geometry.slideY).toBe(0);
+  expect(geometry.footerVisible).toBe(true);
+}
+
+async function expectFullscreenDrawer(dialog: Locator, viewport: { width: number; height: number }) {
+  await expect(dialog).toBeVisible();
+  await expect.poll(() => dialog.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    return Math.max(Math.abs(rect.left), Math.abs(rect.top));
+  })).toBeLessThanOrEqual(1);
+  const geometry = await dialog.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    const surface = element.querySelector('aside') ?? element;
+    return { width: rect.width, height: rect.height, borderWidth: getComputedStyle(surface).borderWidth };
+  });
+  expect(geometry.width).toBeCloseTo(viewport.width, 0);
+  expect(geometry.height).toBeCloseTo(viewport.height, 0);
+  expect(geometry.borderWidth).toBe('0px');
+}
+
+async function expectCoarseTable(page: Page, width: number, searching = false) {
+  const grid = page.getByRole('grid');
+  const geometry = await grid.evaluate(element => {
+    const viewport = element.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+    const header = element.querySelector<HTMLElement>(':scope > [role="row"]');
+    if (!viewport || !header) throw new Error('Missing table viewport or sort bar');
+    const bounds = viewport.getBoundingClientRect();
+    const rows = Array.from(viewport.querySelectorAll<HTMLElement>('[data-row="true"]'));
+    const controls = Array.from(element.querySelectorAll<HTMLElement>('button, select'))
+      .filter(control => control.getBoundingClientRect().width > 0);
+    return {
+      scrollWidth: viewport.scrollWidth, clientWidth: viewport.clientWidth,
+      docScrollWidth: document.documentElement.scrollWidth, docClientWidth: document.documentElement.clientWidth,
+      headerTracks: getComputedStyle(header).gridTemplateColumns.split(/\s+/).map(Number.parseFloat),
+      rowTracks: rows.map(row => getComputedStyle(row).gridTemplateColumns.split(/\s+/).map(Number.parseFloat)),
+      rowHeights: rows.map(row => row.closest('[role="row"]')?.getBoundingClientRect().height ?? 0),
+      gutters: Array.from(element.querySelectorAll<HTMLElement>('[data-marquee-gutter="true"]')).map(gutter => getComputedStyle(gutter).display),
+      undersized: controls.filter(control => {
+        const rect = control.getBoundingClientRect();
+        return rect.width < 36 || rect.height < 36;
+      }).map(control => ({ label: control.getAttribute('aria-label'), width: control.getBoundingClientRect().width, height: control.getBoundingClientRect().height })),
+      clipped: controls.filter(control => {
+        const rect = control.getBoundingClientRect();
+        const cell = control.closest('[role="gridcell"], [role="columnheader"]')?.getBoundingClientRect();
+        return rect.left < bounds.left - 1 || rect.right > bounds.right + 1 || Boolean(cell && (rect.left < cell.left - 1 || rect.right > cell.right + 1));
+      }).map(control => ({ label: control.getAttribute('aria-label'), left: control.getBoundingClientRect().left, right: control.getBoundingClientRect().right })),
+    };
+  });
+  expect(geometry.scrollWidth, JSON.stringify(geometry)).toBeLessThanOrEqual(geometry.clientWidth);
+  expect(geometry.docScrollWidth).toBeLessThanOrEqual(geometry.docClientWidth);
+  expect(geometry.headerTracks).toHaveLength(width < 900 ? 5 : 6);
+  expect(geometry.rowTracks.length).toBeGreaterThan(0);
+  for (const tracks of geometry.rowTracks) {
+    expect(tracks).toHaveLength(width < 900 ? 4 : 6);
+    expect(tracks.at(-1)).toBe(searching ? 152 : 116);
+  }
+  for (const height of geometry.rowHeights) expect(Math.abs(height - 44)).toBeLessThanOrEqual(1);
+  expect(geometry.gutters.length).toBeGreaterThan(0);
+  expect(geometry.gutters.every(display => display === 'none')).toBe(true);
+  expect(geometry.undersized).toEqual([]);
+  expect(geometry.clipped).toEqual([]);
+  return geometry.headerTracks;
+}
+
+async function expectAccountControl(control: Locator, width: number, height: number) {
+  await expect(control).toBeVisible();
+  const geometry = await control.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    const cell = element.closest('[role="gridcell"]')?.getBoundingClientRect();
+    if (!cell) throw new Error('Missing Account cell');
+    return { width: rect.width, height: rect.height, clipped: rect.left < cell.left || rect.right > cell.right };
+  });
+  expect(geometry).toEqual({ width, height, clipped: false });
+}
+
 test.beforeAll(async () => {
   previewServer = await startDemoPreviewServer();
 });
@@ -1450,6 +1628,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       expectedPortalHeightPx: number;
       expectedHeaderHeightPx: number;
       expectedHeaderTracks: number;
+      expectedRowTracks?: number;
       expectDesktopChrome: boolean;
     }> = [
       {
@@ -1504,6 +1683,25 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         expectedHeaderTracks: 5,
         expectDesktopChrome: false,
       },
+      ...[
+        { label: 'coarse-portal-light', viewport: { width: 570, height: 900 }, desktop: false },
+        { label: 'coarse-boundary-light', viewport: { width: 768, height: 900 }, desktop: false },
+        { label: 'coarse-narrow-light', viewport: { width: 769, height: 900 }, desktop: true },
+        { label: 'coarse-compact-light', viewport: { width: 915, height: 900 }, desktop: true },
+        { label: 'coarse-tablet-light', viewport: { width: 1024, height: 900 }, desktop: true },
+        { label: 'coarse-wide-light', viewport: { width: 1198, height: 900 }, desktop: true },
+      ].map(entry => ({
+        label: entry.label,
+        viewport: entry.viewport,
+        hasTouch: true,
+        theme: 'light' as const,
+        expectedRowHeightPx: entry.desktop ? 44 : 64,
+        expectedPortalHeightPx: entry.viewport.width === 570 ? 101 : 53,
+        expectedHeaderHeightPx: entry.desktop ? 36 : 44,
+        expectedHeaderTracks: entry.viewport.width >= 900 ? 6 : 5,
+        expectedRowTracks: entry.desktop ? entry.viewport.width >= 900 ? 6 : 4 : 3,
+        expectDesktopChrome: entry.desktop,
+      })),
       {
         label: 'coarse-mobile-wrapped-light',
         viewport: { width: 375, height: 667 },
@@ -1652,6 +1850,16 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
               expect(live.tableHeaderVisible).toBe(true);
               expect(Math.abs(live.tableHeaderHeight - entry.expectedHeaderHeightPx)).toBeLessThanOrEqual(1);
               expect(live.tableHeaderTracksPx.length).toBe(entry.expectedHeaderTracks);
+              if (entry.expectedRowTracks !== undefined) {
+                expect(live.firstRowMainTracksPx.length).toBe(entry.expectedRowTracks);
+              }
+              if (entry.hasTouch) {
+                expect(live.breadcrumbHeight).toBe(44);
+                expect(live.portalLabelsVisible).toHaveLength(4);
+              }
+              if (entry.viewport.width === 570) {
+                expect(live.portalLabelsVisible).toEqual([true, true, true, true]);
+              }
               await expect(page.getByRole('button', { name: 'Open folder', exact: true })).toHaveCount(0);
               if (entry.expectDesktopChrome) {
                 expect(live.sidebarVisible).toBe(true);
@@ -1673,6 +1881,362 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       }
     }
   });
+
+  test('split portal preserves primary labels by bar width and centers wrapped commands through nested navigation', async ({ browser }) => {
+    const context = await createIsolatedContext(browser, {
+      viewport: { width: 768, height: 900 }, hasTouch: true,
+    });
+    try {
+      const page = await context.newPage();
+      await withGuardedDemoPage(page, async guard => {
+        const bar = page.locator('[data-action-portal-bar="true"]');
+        const commands = bar.locator(':scope > div').last();
+        for (const width of [768, 720, 390, 720]) {
+          await page.setViewportSize({ width, height: 900 });
+          await expectPortalLabels(commands, width === 390, 4);
+        }
+        await page.getByRole('button', { name: 'New folder', exact: true }).click();
+        const modal = page.locator('dialog[open]');
+        const folderName = 'A long folder path for centered workspace commands';
+        await modal.getByLabel('Folder name').fill(folderName);
+        await modal.getByRole('button', { name: 'Create', exact: true }).click();
+        await expect(modal).toBeHidden();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+        await openDemoFolder(page, folderName);
+        await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toContainText(folderName);
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        for (const width of [768, 720, 680, 390, 768]) {
+          await page.setViewportSize({ width, height: 900 });
+          await expectPortalLabels(commands, width === 390, 4);
+          await expect.poll(async () => bar.evaluate(element => {
+            const crumbs = element.querySelector('nav');
+            const slot = element.lastElementChild;
+            if (!crumbs || !slot) throw new Error('Missing breadcrumbs or command slot');
+            const a = crumbs.getBoundingClientRect();
+            const b = slot.getBoundingClientRect();
+            return b.top >= a.bottom;
+          })).toBe(true);
+          await expectCenteredLines(commands);
+          const offset = await commands.evaluate(element => {
+            const a = element.getBoundingClientRect();
+            const b = element.parentElement?.getBoundingClientRect();
+            if (!b) throw new Error('Missing primary bar');
+            return Math.abs(a.left + a.width / 2 - b.left - b.width / 2);
+          });
+          expect(offset).toBeLessThanOrEqual(2);
+        }
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('split portal centers adaptive selection banners and clipboard with a vertically centered Clear', async ({ browser }) => {
+    const context = await createIsolatedContext(browser, {
+      viewport: { width: 640, height: 900 }, hasTouch: true,
+    });
+    try {
+      const page = await context.newPage();
+      await withGuardedDemoPage(page, async () => {
+        const summary = page.locator('[data-action-portal-banner="selection-summary"]');
+        const pills = summary.locator(':scope > div');
+        const actions = page.locator('[data-action-portal-banner="selection-actions"]');
+        await selectDemoFolders(page, ['Media', 'Photos']);
+        await expectPortalLabels(actions, false, 5);
+        const summaryGeometry = await expectCenteredLines(pills);
+        const actionsGeometry = await expectCenteredLines(actions);
+        expect(Math.abs(summaryGeometry.centerX - actionsGeometry.centerX)).toBeLessThanOrEqual(2);
+        await expect(summary).toHaveCSS('grid-template-columns', /^64px .* 64px$/);
+        await selectDemoFolders(page, ['Projects']);
+        for (const width of [466, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await expectPortalLabels(actions, width === 390, 5);
+          await expectCenteredLines(pills, 2);
+          const actionGeometry = await expectCenteredLines(actions);
+          expect(actionGeometry.lineCount).toBe(1);
+          const clearOffset = await summary.evaluate(element => {
+            const clear = element.querySelector('[aria-label="Clear selection"]');
+            if (!clear) throw new Error('Missing Clear selection');
+            const a = element.getBoundingClientRect();
+            const b = clear.getBoundingClientRect();
+            return Math.abs(a.top + a.height / 2 - b.top - b.height / 2);
+          });
+          expect(clearOffset).toBeLessThanOrEqual(2);
+          await expect(summary).toHaveCSS('display', 'flex');
+        }
+        await actions.getByRole('button', { name: 'Copy selected items', exact: true }).click();
+        const clipboard = page.locator('[data-action-portal-banner="clipboard"]');
+        await expect(clipboard).toContainText('3 items copied');
+        const paste = clipboard.getByRole('button', { name: 'Paste 3 item(s)', exact: true });
+        await expect(paste).toHaveText('Paste (3)');
+        await expect(paste).not.toHaveAttribute('title');
+        const clipboardGeometry = await expectCenteredLines(clipboard);
+        expect(clipboardGeometry.lineCount).toBe(1);
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  for (const viewport of [
+    { width: 769, height: 900 }, { width: 844, height: 390 }, { width: 899, height: 900 },
+    { width: 900, height: 900 }, { width: 1079, height: 900 }, { width: 1080, height: 900 },
+    { width: 1198, height: 900 },
+  ]) {
+    test(`coarse table fits Files, Search, Trash, and Share Pool at ${viewport.width}x${viewport.height}`, async ({ browser }) => {
+      const context = await createIsolatedContext(browser, { viewport, hasTouch: true });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async guard => {
+          const grid = page.getByRole('grid');
+          const compact = viewport.width < 1080;
+          const accountWidth = compact ? 36 : 136;
+          const rootTracks = await expectCoarseTable(page, viewport.width);
+          const transfer = grid.locator('select[aria-label^="Move all files"]').first();
+          await expectAccountControl(transfer, accountWidth, 36);
+          if (compact) {
+            await expect(transfer).toHaveCSS('opacity', '0');
+            await expect(transfer).toHaveCSS('font-size', '16px');
+            await expect(transfer.locator('..').locator('svg')).toHaveCount(2);
+          }
+
+          const cluster = compact ? grid.getByRole('img', { name: 'Cluster folder' }).first()
+            : grid.getByText('Cluster folder', { exact: true }).first();
+          await expectAccountControl(cluster, accountWidth, 36);
+          if (compact) {
+            await expect(cluster.locator('svg')).toHaveCount(1);
+            await expect(cluster).toHaveCSS('background-color', await grid.locator('[aria-rowindex="1"]').evaluate(element => getComputedStyle(element).backgroundColor));
+          }
+          await openDemoFolder(page, 'Photos');
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          const parent = compact ? grid.getByRole('img', { name: 'Parent folder' })
+            : grid.getByText('Parent folder', { exact: true });
+          await expectAccountControl(parent, accountWidth, 36);
+          if (compact) await expect(parent.locator('svg')).toHaveCount(1);
+
+          const search = page.getByRole('textbox', { name: 'Search pooled files and directories' });
+          await search.fill('/Documents/');
+          await search.press('Enter');
+          await expect(grid.getByRole('checkbox', { name: 'Select file Apartment-Lease-2026.pdf', exact: true })).toBeVisible();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          const searchTracks = await expectCoarseTable(page, viewport.width, true);
+          if (viewport.width < 900) expect(searchTracks).toEqual(rootTracks);
+          for (const [subject, firstFile] of [
+            ['Size', 'Apartment-Lease-2026.pdf'], ['Date modified', 'Meeting-Notes.md'],
+          ]) {
+            const sort = grid.getByRole('button', { name: `Sort by ${subject} in descending order`, exact: true });
+            await sort.click();
+            await expect(grid.getByRole('button', { name: new RegExp(`^Sort by ${subject} in `) }).locator('..')).toHaveAttribute('aria-sort', 'descending');
+            await expect(grid.locator('[data-file-table-viewport="true"] [role="row"]').first()).toContainText(firstFile);
+          }
+          expect(await expectCoarseTable(page, viewport.width, true)).toEqual(searchTracks);
+          if (viewport.width < 900) {
+            const row = grid.locator('[data-file-table-viewport="true"] [role="row"]').first();
+            await expect(row.getByRole('gridcell', { includeHidden: true }).nth(3)).toBeHidden();
+            await expect(row.getByRole('gridcell', { includeHidden: true }).nth(4)).toBeHidden();
+          }
+
+          await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+          await page.getByRole('navigation', { name: 'Main Navigation' }).getByRole('button', { name: 'Trash', exact: true }).click();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          await expectCoarseTable(page, viewport.width);
+          await expect(grid.getByRole('columnheader', { name: /Date trashed/ })).toBeVisible();
+          for (const subject of ['Size', 'Date trashed']) {
+            await grid.getByRole('button', { name: `Sort by ${subject} in descending order`, exact: true }).click();
+            await expect(grid.locator('[data-file-table-viewport="true"] [role="row"]').first()).toContainText('screen-recording-2026-02.mkv');
+          }
+          await grid.getByRole('button', { name: 'Sort by Date trashed in ascending order', exact: true }).click();
+          await expect(grid.locator('[data-file-table-viewport="true"] [role="row"]').first()).toContainText('old-draft-v1.docx');
+          const emailCell = grid.locator('[data-file-table-viewport="true"] [role="row"]').first().locator('[role="gridcell"]').nth(2);
+          const email = compact ? emailCell.getByRole('img') : emailCell.locator('span').first();
+          await expectAccountControl(email, accountWidth, 36);
+          if (compact) {
+            await expect(email.locator('svg')).toHaveCount(1);
+            await expect(email).toHaveAttribute('aria-label', /•.*@/);
+            expect(await emailCell.innerText()).toBe('');
+          }
+
+          await page.getByRole('navigation', { name: 'Main Navigation' }).getByRole('button', { name: 'All files', exact: true }).click();
+          await switchDemoPool(page, '2', guard);
+          const pictures = grid.locator('[role="row"]', { hasText: 'Pictures' });
+          await pictures.getByRole('button', { name: 'Share folder Pictures', exact: true }).click();
+          const share = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+          await share.getByRole('button', { name: 'Auto-select' }).click();
+          await share.getByRole('button', { name: 'Share', exact: true }).click();
+          await expect(share).toContainText('Share links ready', { timeout: 15_000 });
+          await expect(share).toHaveAttribute('closedby', 'any', { timeout: 15_000 });
+          await share.getByRole('button', { name: 'Done', exact: true }).click();
+          await expect(share).toBeHidden();
+          const poolSelect = page.locator('select[aria-label="Select active storage pool"]');
+          const sharePoolId = await poolSelect.locator('option', { hasText: /^Share Pool \(/ }).getAttribute('value');
+          if (!sharePoolId) throw new Error('Missing Share Pool option');
+          await poolSelect.selectOption(sharePoolId);
+          await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('button', { name: 'All files', exact: true }).click();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          await expectCoarseTable(page, viewport.width);
+          await expect(grid.getByRole('button', { name: /Copy.*link/i }).first()).toBeVisible();
+          await search.fill('Pictures/');
+          await search.press('Enter');
+          await expect(grid.getByRole('checkbox', { name: /^Select file / }).first()).toBeVisible();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          await expectCoarseTable(page, viewport.width, true);
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  for (const width of [769, 900, 1079, 1080, 1198]) {
+    test(`native Account select starts a move and its progress chip opens the modal at ${width}px coarse`, async ({ browser }) => {
+      const context = await createIsolatedContext(browser, { viewport: { width, height: 900 }, hasTouch: true });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async guard => {
+          const row = page.getByRole('grid').locator('[role="row"]', { hasText: 'Projects' });
+          const transfer = row.locator('select');
+          const target = await transfer.evaluate(element => {
+            if (!(element instanceof HTMLSelectElement)) throw new Error('Expected native Account select');
+            const option = Array.from(element.options).find(option => !option.disabled && option.value !== element.value);
+            if (!option) throw new Error('Missing eligible transfer account');
+            return option.value;
+          });
+          await transfer.selectOption(target);
+          const chip = row.getByRole('button', { name: /^Moving \d+ of \d+ files/ });
+          await expectAccountControl(chip, width < 1080 ? 36 : 136, 36);
+          await chip.click();
+          const modal = page.getByRole('dialog');
+          await expect(modal.getByRole('heading', { name: 'Account move progress', exact: true })).toBeVisible();
+          await expect(modal).toContainText('wireframes-v3.fig');
+          await expect(modal.getByRole('button', { name: 'Done', exact: true })).toBeVisible({ timeout: 15_000 });
+          await modal.getByRole('button', { name: 'Close', exact: true }).click();
+          await expect(modal).toBeHidden();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          await expect(row.locator('select')).toHaveValue(target);
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  for (const viewport of [{ width: 900, height: 768 }, { width: 1198, height: 900 }]) {
+    test(`fine-pointer table preserves desktop geometry at ${viewport.width}x${viewport.height}`, async ({ browser }) => {
+      const context = await createIsolatedContext(browser, { viewport });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async () => {
+          const geometry = await measureShellGeometry(page, 'live');
+          expect(geometry.tableHeaderTracksPx).toHaveLength(7);
+          expect(geometry.tableHeaderTracksPx[0]).toBe(16);
+          expect(geometry.firstRowHeight).toBe(36);
+          await expectAccountControl(page.getByRole('grid').locator('select').first(), 136, 22);
+          const viewportGeometry = await page.locator('[data-file-table-viewport="true"]').evaluate(element => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
+          if (viewport.width === 900) {
+            expect(viewportGeometry.scrollWidth).toBeGreaterThan(viewportGeometry.clientWidth);
+          } else {
+            expect(viewportGeometry.scrollWidth).toBe(viewportGeometry.clientWidth);
+          }
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  for (const hasTouch of [true, false]) {
+    test(`wide ${hasTouch ? 'coarse' : 'fine'} portal keeps sidebar and ${hasTouch ? 'centered split banners' : '48px single row'}`, async ({ browser }) => {
+      const context = await createIsolatedContext(browser, {
+        viewport: { width: 1198, height: 900 }, hasTouch,
+      });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async () => {
+          await selectDemoFolders(page, ['Media', 'Photos']);
+          await page.getByRole('button', { name: 'Copy selected items', exact: true }).click();
+          const viewports = hasTouch
+            ? [{ width: 1198, height: 900 }, { width: 1024, height: 768 }, { width: 769, height: 900 }]
+            : [{ width: 1198, height: 900 }, { width: 900, height: 768 }, { width: 1366, height: 768 }];
+          for (const viewport of viewports) {
+            await page.setViewportSize(viewport);
+            await expect(page.getByRole('navigation', { name: 'Main Navigation' })).toBeVisible();
+            const bar = page.locator('[data-action-portal-bar="true"]');
+            if (hasTouch) {
+              for (const name of ['selection-summary', 'selection-actions', 'clipboard']) {
+                const banner = page.locator(`[data-action-portal-banner="${name}"]`);
+                await expect(banner).toBeVisible();
+                const centered = name === 'selection-summary' ? banner.locator(':scope > div') : banner;
+                const geometry = await expectCenteredLines(centered);
+                const barCenter = await bar.evaluate(element => {
+                  const rect = element.getBoundingClientRect();
+                  return rect.left + rect.width / 2;
+                });
+                expect(Math.abs(geometry.centerX - barCenter)).toBeLessThanOrEqual(2);
+              }
+            } else {
+              await expect(page.locator('[data-action-portal-banner]')).toHaveCount(0);
+              await expect(bar).toHaveCSS('height', '48px');
+            }
+            const overflow = await page.locator('[data-action-portal-region="true"]').evaluate(element =>
+              [element, ...Array.from(element.querySelectorAll<HTMLElement>('[data-action-portal-bar], [data-action-portal-banner]'))]
+                .map(node => ({ scrollWidth: node.scrollWidth, clientWidth: node.clientWidth }))
+            );
+            if (hasTouch) {
+              for (const geometry of overflow) expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.clientWidth);
+            }
+          }
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  for (const hasTouch of [true, false]) {
+    test(`account pills match transfer select geometry with ${hasTouch ? 'coarse' : 'fine'} pointer`, async ({ browser }) => {
+      const context = await createIsolatedContext(browser, {
+        viewport: hasTouch ? { width: 1198, height: 900 } : { width: 1366, height: 768 }, hasTouch,
+      });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async guard => {
+          const grid = page.getByRole('grid', { name: 'Files', exact: true });
+          const transfer = grid.locator('select[aria-label^="Move all files"]').first();
+          const measurePill = async (pill: Locator) => {
+            await expect(pill).toBeVisible();
+            const geometry = await pill.evaluate(element => {
+              const rect = element.getBoundingClientRect();
+              const cell = element.closest('[role="gridcell"]')?.getBoundingClientRect();
+              if (!cell) throw new Error('Missing account cell');
+              return { width: rect.width, height: rect.height, clipped: rect.left < cell.left || rect.right > cell.right, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
+            });
+            expect(geometry.width).toBe(136);
+            expect(geometry.height).toBe(hasTouch ? 36 : 22);
+            expect(geometry.clipped).toBe(false);
+            return { width: geometry.width, height: geometry.height };
+          };
+          await expect(transfer).toBeVisible();
+          const selectGeometry = await transfer.evaluate(element => {
+            const { width, height } = element.getBoundingClientRect();
+            return { width, height };
+          });
+          expect(selectGeometry).toEqual({ width: 136, height: hasTouch ? 36 : 22 });
+          expect(await measurePill(grid.getByText('Cluster folder', { exact: true }).first())).toEqual(selectGeometry);
+          await openDemoFolder(page, 'Photos');
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          expect(await measurePill(grid.getByText('Parent folder', { exact: true }))).toEqual(selectGeometry);
+          await page.getByRole('navigation', { name: 'Main Navigation' }).getByRole('button', { name: 'Trash', exact: true }).click();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          const staticEmail = page.getByRole('grid', { name: 'Trash files', exact: true })
+            .locator('[data-file-table-viewport="true"] [role="row"]').first().locator('[role="gridcell"]').nth(2).locator('span').first();
+          expect(await measurePill(staticEmail)).toEqual(selectGeometry);
+        });
+      } finally {
+        await context.close();
+      }
+    });
+  }
 
   test('mobile Header single toggle, wrapped ActionPortal, full-viewport Sidebar at 390x540 & 360x640, and RedactedEmail touch behavior', async ({
     browser,
@@ -1971,94 +2535,76 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await switchDemoPool(page, '1000000', guard);
         await page.setViewportSize({ width: 360, height: 640 });
         await expect(page.getByRole('button', { name: 'Clear share pool' })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Clear share pool' })).not.toHaveAttribute('title');
         await expect(
           page.locator('button[aria-label="Clear share pool"] [data-compact-label="true"]')
-        ).toBeHidden();
+        ).toBeVisible();
       });
     } finally {
       await ctx.close();
     }
   });
 
-  test('mobile overlays enforce fullscreen drawers/modals vs compact centered modals and ExternalChangesDrawer survives 768px resize', async ({
+  test('mobile modals stay centered while drawers fill the viewport and survive 768px resize', async ({
     browser,
   }) => {
-    const ctx = await createIsolatedContext(browser, {
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-      isMobile: true,
-    });
-    try {
-      const page = await ctx.newPage();
-      await withGuardedDemoPage(page, async () => {
-        await page.getByRole('button', { name: 'New folder' }).click();
-        const compactModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-        await expect(compactModal).toBeVisible();
-        const compactBox = await compactModal.boundingBox();
-        expect(compactBox).not.toBeNull();
-        expect(compactBox!.width).toBeLessThanOrEqual(390 - 20);
-        expect(compactBox!.height).toBeLessThan(844);
-        await compactModal.getByRole('button', { name: 'Cancel' }).click();
-        await expect(compactModal).toBeHidden();
-
-        const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
-          hasText: 'Welcome to Tsubasa~.txt',
-        });
-        await firstFile.getByRole('button', { name: /^Share / }).click();
-        const fullscreenModal = page.locator(
-          'dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"][open]'
-        );
-        await expect(fullscreenModal).toBeVisible();
-        const fullModalBox = await fullscreenModal.boundingBox();
-        const fullModalSurfaceBox = await fullscreenModal.locator(':scope > div').boundingBox();
-        expect(fullModalBox).not.toBeNull();
-        expect(fullModalSurfaceBox).not.toBeNull();
-        expect(Math.abs(fullModalBox!.width - 390)).toBeLessThanOrEqual(1);
-        expect(Math.abs(fullModalBox!.height - 844)).toBeLessThanOrEqual(1);
-        expect(Math.abs(fullModalSurfaceBox!.width - 390)).toBeLessThanOrEqual(1);
-        expect(Math.abs(fullModalSurfaceBox!.height - 844)).toBeLessThanOrEqual(1);
-        await fullscreenModal.getByRole('button', { name: 'Close', exact: true }).click();
-        await expect(fullscreenModal).toBeHidden();
-
-        const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
-        await fileInput.setInputFiles([
-          { name: 'mobile-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
-        ]);
-        const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
-        await expect(uploadDrawer).toBeVisible();
-        const uploadBox = await uploadDrawer.boundingBox();
-        expect(uploadBox).not.toBeNull();
-        expect(Math.abs(uploadBox!.width - 390)).toBeLessThanOrEqual(1);
-        expect(Math.abs(uploadBox!.height - 844)).toBeLessThanOrEqual(1);
-        await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
-        await expect(uploadDrawer).toBeHidden();
-
-        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
-        const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
-        await expect(mobileSidebar).toBeVisible();
-        await mobileSidebar.getByRole('button', { name: 'Changes', exact: true }).first().click();
-
-        const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
-        await expect(changesDrawer).toBeVisible();
-        const changesMobileBox = await changesDrawer.boundingBox();
-        expect(changesMobileBox).not.toBeNull();
-        expect(Math.abs(changesMobileBox!.width - 390)).toBeLessThanOrEqual(1);
-        expect(Math.abs(changesMobileBox!.height - 844)).toBeLessThanOrEqual(1);
-
-        await page.setViewportSize({ width: 1024, height: 768 });
-        await expect(changesDrawer).toBeVisible();
-        await expect(page.locator('#mobile-sidebar-dialog[open]')).toHaveCount(0);
-        const changesDesktopBox = await changesDrawer.boundingBox();
-        expect(changesDesktopBox).not.toBeNull();
-        expect(Math.abs(changesDesktopBox!.width - 460)).toBeLessThanOrEqual(1);
-
-        await page.setViewportSize({ width: 390, height: 844 });
-        await expect(changesDrawer).toBeVisible();
-        await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
-        await expect(changesDrawer).toBeHidden();
+    for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
+      const ctx = await createIsolatedContext(browser, {
+        viewport,
+        hasTouch: true,
+        isMobile: true,
       });
-    } finally {
-      await ctx.close();
+      try {
+        const page = await ctx.newPage();
+        await withGuardedDemoPage(page, async () => {
+          await page.getByRole('button', { name: 'New folder' }).click();
+          const compactModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+          await expectCenteredModal(compactModal, viewport);
+          await compactModal.getByRole('button', { name: 'Cancel' }).click();
+          await expect(compactModal).toBeHidden();
+
+          const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
+            hasText: 'Welcome to Tsubasa~.txt',
+          });
+          await firstFile.getByRole('button', { name: /^Share / }).click();
+          const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+          await expectCenteredModal(shareModal, viewport);
+          await expect(shareModal.getByRole('button', { name: 'Share', exact: true })).toBeInViewport();
+          await shareModal.getByRole('button', { name: 'Close', exact: true }).click();
+          await expect(shareModal).toBeHidden();
+
+          const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+          await fileInput.setInputFiles([
+            { name: 'mobile-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
+          ]);
+          const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+          await expectFullscreenDrawer(uploadDrawer, viewport);
+          await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
+          await expect(uploadDrawer).toBeHidden();
+
+          await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+          const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
+          await expectFullscreenDrawer(mobileSidebar, viewport);
+          await mobileSidebar.getByRole('button', { name: 'Changes', exact: true }).first().click();
+
+          const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
+          await expectFullscreenDrawer(changesDrawer, viewport);
+
+          await page.setViewportSize({ width: 1024, height: 768 });
+          await expect(changesDrawer).toBeVisible();
+          await expect(page.locator('#mobile-sidebar-dialog[open]')).toHaveCount(0);
+          const changesDesktopBox = await changesDrawer.boundingBox();
+          expect(changesDesktopBox).not.toBeNull();
+          expect(Math.abs(changesDesktopBox!.width - 460)).toBeLessThanOrEqual(1);
+
+          await page.setViewportSize(viewport);
+          await expectFullscreenDrawer(changesDrawer, viewport);
+          await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
+          await expect(changesDrawer).toBeHidden();
+        });
+      } finally {
+        await ctx.close();
+      }
     }
 
     const narrowFineCtx = await createIsolatedContext(browser, {
@@ -2095,23 +2641,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           hasText: 'Welcome to Tsubasa~.txt',
         });
         await firstFile.getByRole('button', { name: /^Share / }).click();
-        const shareModal = page.locator(
-          'dialog[data-tsubasa-dialog="modal"][data-mobile-fullscreen="true"][open]'
-        );
-        await expect(shareModal).toBeVisible();
-        const shareModalMetrics = await shareModal.evaluate((dialog) => {
-          const rect = dialog.getBoundingClientRect();
-          const surface = dialog.firstElementChild as HTMLElement | null;
-          if (!surface) throw new Error('Missing modal surface');
-          return {
-            width: rect.width,
-            height: rect.height,
-            borderRadius: getComputedStyle(surface).borderRadius,
-          };
-        });
-        expect(shareModalMetrics.width).toBeLessThan(600);
-        expect(shareModalMetrics.height).toBeLessThan(768);
-        expect(shareModalMetrics.borderRadius).not.toBe('0px');
+        const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expectCenteredModal(shareModal, { width: 600, height: 768 }, 32);
         await shareModal.getByRole('button', { name: 'Close', exact: true }).click();
         await expect(shareModal).toBeHidden();
 
