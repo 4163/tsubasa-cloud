@@ -58,9 +58,9 @@ export function useMarqueeSelection({
     };
   }, [clearClickSuppression]);
 
-  const handleMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (e.button !== 0) return;
+  const handleMousePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType !== 'mouse' || e.button !== 0) return;
 
       const target = e.target as HTMLElement | null;
       const isMarqueeGutter = Boolean(target?.closest('[data-marquee-gutter="true"]'));
@@ -280,6 +280,6 @@ export function useMarqueeSelection({
     justFinishedMarquee,
     hideMarqueeBox,
     cancelMarquee,
-    handleMouseDown,
+    handleMousePointerDown,
   };
 }

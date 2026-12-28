@@ -10,13 +10,14 @@ import {
   IconShare,
 } from '../../primitives/Icons.js';
 import { formatBytes, maskEmail } from '../../utils/format.js';
-import { markDropHandled } from '../../utils/virtualPath.js';
+import { markDropHandled, type DragItemPayload } from '../../utils/virtualPath.js';
 import { isInternalItemDrag } from '../../utils/dataTransfer.js';
 import { formatDate } from '../../utils/fileTableSort.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import type { AccountItem, ActiveFileMoveEntry, ClientFileRecord } from '../../types.js';
-import { rowStyles, type DragItemPayload } from './rowStyles.js';
+import { rowStyles } from './rowStyles.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { AccountMoveProgressChip, AccountTransferSelect } from './FolderRow.js';
 
 function renderFileMoveChip(
@@ -124,6 +125,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
   onRestore,
   onPermanentDelete,
 }: MemoFileRowProps) {
+  const bindTap = useTapActivation(file.virtualPath);
   return (
     <div
       role="row"
@@ -146,6 +148,9 @@ export const MemoFileRow = React.memo(function MemoFileRow({
       <div
         data-row="true"
         data-file-row="true"
+        data-item-id={file.id}
+        data-item-kind={isTrashItem ? 'trash' : 'file'}
+        data-drag-disabled={isTransferring || isTrashItem ? 'true' : undefined}
         draggable={!isTrashView && !isTransferring}
         onDragStart={(e) =>
           onRowDragStart(e, {
@@ -259,10 +264,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                   {...stylex.props(rowStyles.rowBtn)}
                   aria-label="Restore to original location"
                   title="Restore"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRestore(file);
-                  }}
+                  {...bindTap(() => onRestore(file), { stopPropagation: true })}
                 >
                   <IconRotateCcw {...stylex.props(rowStyles.actionIcon)} />
                 </button>
@@ -273,10 +275,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                   {...stylex.props(rowStyles.rowBtn, rowStyles.rowBtnDanger)}
                   aria-label="Delete permanently from Google Drive"
                   title="Purge"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onPermanentDelete(file);
-                  }}
+                  {...bindTap(() => onPermanentDelete(file), { stopPropagation: true })}
                 >
                   <IconTrash {...stylex.props(rowStyles.actionIcon)} />
                 </button>
@@ -290,14 +289,11 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                   {...stylex.props(rowStyles.rowBtn)}
                   aria-label={`Open file location for ${file.name}`}
                   title="Open file location"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenFileLocation({
-                      kind: 'file',
-                      id: file.id,
-                      virtualPath: file.virtualPath,
-                    });
-                  }}
+                  {...bindTap(() => onOpenFileLocation({
+                    kind: 'file',
+                    id: file.id,
+                    virtualPath: file.virtualPath,
+                  }), { stopPropagation: true })}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
                   <IconFolderOpen {...stylex.props(rowStyles.actionIcon)} />
@@ -310,15 +306,12 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                   disabled={isTransferring}
                   aria-label={`Share file ${file.name}`}
                   title={isTransferring ? 'Moving file to another account' : 'Share'}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onShareItem({
-                      kind: 'file',
-                      id: file.id,
-                      name: file.name,
-                      virtualPath: file.virtualPath,
-                    });
-                  }}
+                  {...bindTap(() => onShareItem({
+                    kind: 'file',
+                    id: file.id,
+                    name: file.name,
+                    virtualPath: file.virtualPath,
+                  }), { stopPropagation: true })}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
                   <IconShare {...stylex.props(rowStyles.actionIcon)} />
@@ -342,10 +335,7 @@ export const MemoFileRow = React.memo(function MemoFileRow({
                 disabled={isTransferring}
                 aria-label="Move to trash"
                 title={isTransferring ? 'Moving file to another account' : 'Delete'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onTrash(file);
-                }}
+                {...bindTap(() => onTrash(file), { stopPropagation: true })}
               >
                 <IconTrash {...stylex.props(rowStyles.actionIcon)} />
               </button>

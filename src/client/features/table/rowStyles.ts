@@ -1,14 +1,6 @@
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 
-export interface DragItemPayload {
-  kind: 'file' | 'folder';
-  id: string;
-  name: string;
-  virtualPath: string;
-  isTrashed?: boolean;
-}
-
 export const rowStyles = stylex.create({
   gutterCell: {
     width: '16px',
@@ -38,17 +30,21 @@ export const rowStyles = stylex.create({
     flexDirection: 'row',
     alignItems: 'stretch',
     boxSizing: 'border-box',
-    backgroundColor: {
-      default: 'transparent',
-      ':has([data-row="true"]:hover)': colors.rowHover,
+    backgroundColor: 'transparent',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':has([data-row="true"]:hover)': {
+        backgroundColor: colors.rowHover,
+      },
     },
     userSelect: 'none',
     transition: motion.transitionFast,
-    '@media (pointer: coarse)': {
-      height: layout.tableRowHeightCoarse,
-      ':has([data-row="true"]:active)': {
-        backgroundColor: colors.rowHover,
-        transition: motion.transitionTap,
+    ':has([data-row="true"][data-pressed="true"])': {
+      backgroundColor: colors.rowHover,
+      transition: motion.transitionTap,
+    },
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        height: layout.tableRowHeightCoarse,
       },
     },
     '@media (max-width: 768px)': {
@@ -57,16 +53,20 @@ export const rowStyles = stylex.create({
   },
   rowWrapperSelected: {
     borderLeftColor: colors.accentGold,
-    backgroundColor: {
-      default: colors.selectionBg,
-      ':has([data-row="true"]:hover)': colors.selectionBg,
+    backgroundColor: colors.selectionBg,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':has([data-row="true"]:hover)': {
+        backgroundColor: colors.selectionBg,
+      },
     },
   },
   rowWrapperDragOver: {
     borderLeftColor: colors.accentGold,
-    backgroundColor: {
-      default: colors.brandAccentSurface,
-      ':has([data-row="true"]:hover)': colors.brandAccentSurface,
+    backgroundColor: colors.brandAccentSurface,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':has([data-row="true"]:hover)': {
+        backgroundColor: colors.brandAccentSurface,
+      },
     },
   },
   rowMain: {
@@ -86,8 +86,10 @@ export const rowStyles = stylex.create({
     fontFamily: typography.fontFamilyBody,
     backgroundColor: 'transparent',
     transition: motion.transitionFast,
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: layout.tableRowGridColumnsCoarse,
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        gridTemplateColumns: layout.tableRowGridColumnsCoarse,
+      },
     },
     '@media (max-width: 768px)': {
       gridTemplateColumns: '36px minmax(0, 1fr) auto',
@@ -97,8 +99,10 @@ export const rowStyles = stylex.create({
   },
   rowMainSearching: {
     gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 154px',
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 200px',
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        gridTemplateColumns: '40px minmax(240px, 3fr) 160px 110px 156px 200px',
+      },
     },
     '@media (max-width: 768px)': {
       gridTemplateColumns: '36px minmax(0, 1fr) auto',
@@ -130,8 +134,10 @@ export const rowStyles = stylex.create({
     outline: 'none',
     boxSizing: 'border-box',
     flexShrink: 0,
-    ':hover': {
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -248,9 +254,11 @@ export const rowStyles = stylex.create({
     transitionProperty: 'background-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':focus': {
       borderColor: colors.focusRing,
@@ -304,9 +312,11 @@ export const rowStyles = stylex.create({
     transitionProperty: 'background-color, border-color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.brandAccent,
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.brandAccent,
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -406,9 +416,11 @@ export const rowStyles = stylex.create({
     outline: 'none',
     boxSizing: 'border-box',
     transition: motion.transitionFast,
-    ':hover': {
-      color: colors.primaryText,
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -432,9 +444,11 @@ export const rowStyles = stylex.create({
     },
   },
   rowBtnDanger: {
-    ':hover': {
-      color: colors.danger,
-      backgroundColor: colors.dangerSurface,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.danger,
+        backgroundColor: colors.dangerSurface,
+      },
     },
     ':disabled': {
       color: colors.secondaryText,
