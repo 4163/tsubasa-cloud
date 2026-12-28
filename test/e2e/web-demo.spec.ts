@@ -2238,6 +2238,84 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   }
 
+  test('ultra-narrow Header wraps controls below a usable search box and standard mobile widths stay on one row', async ({ browser }) => {
+    for (const scenario of [
+      { width: 200, height: 640, hasTouch: true, wrapped: true },
+      { width: 180, height: 640, hasTouch: false, wrapped: true },
+      { width: 390, height: 844, hasTouch: true, wrapped: false },
+      { width: 768, height: 900, hasTouch: true, wrapped: false },
+    ]) {
+      const context = await createIsolatedContext(browser, {
+        viewport: { width: scenario.width, height: scenario.height }, hasTouch: scenario.hasTouch,
+      });
+      try {
+        const page = await context.newPage();
+        await withGuardedDemoPage(page, async () => {
+          const header = page.getByRole('banner');
+          const search = header.getByRole('textbox', { name: 'Search pooled files and directories' });
+          await expect(header.getByRole('button', { name: /^Switch to (light|dark) theme$/ })).toBeVisible();
+          await expect(header.getByRole('link', { name: 'GitHub repository', exact: true })).toBeVisible();
+          await expect(header.getByRole('button', { name: 'Reset demo', exact: true })).toBeVisible();
+          const checkGeometry = async () => {
+            const geometry = await header.evaluate(element => {
+              const rect = (control: Element) => {
+                const { left, top, right, bottom, width, height } = control.getBoundingClientRect();
+                return { left, top, right, bottom, width, height };
+              };
+              const burger = element.querySelector('button[aria-label="Toggle navigation drawer"]');
+              const searchBox = element.querySelector('input[aria-label="Search pooled files and directories"]')?.parentElement;
+              if (!burger || !searchBox) throw new Error('Missing Header menu or search box');
+              const controls = Array.from(element.querySelectorAll(':scope > div:last-child > div:last-child button, :scope > div:last-child > div:last-child a'))
+                .filter(control => control.getBoundingClientRect().width > 0).map(rect);
+              const boxes = [rect(burger), rect(searchBox), ...controls];
+              return {
+                header: rect(element), burger: rect(burger), search: rect(searchBox), controls,
+                overlaps: boxes.flatMap((box, i) => boxes.slice(i + 1).filter(other =>
+                  Math.min(box.right, other.right) > Math.max(box.left, other.left) &&
+                  Math.min(box.bottom, other.bottom) > Math.max(box.top, other.top)
+                ).map(other => ({ box, other }))),
+              };
+            });
+            expect(geometry.controls).toHaveLength(3);
+            expect(geometry.search.width).toBeGreaterThanOrEqual(72);
+            expect(geometry.search.height).toBeGreaterThanOrEqual(36);
+            expect(geometry.search.width).toBeGreaterThanOrEqual(geometry.search.height * 2 - 1);
+            expect(geometry.overlaps, JSON.stringify({ scenario, geometry })).toEqual([]);
+            if (scenario.hasTouch) {
+              expect(geometry.burger.width).toBeGreaterThanOrEqual(44);
+              expect(geometry.burger.height).toBeGreaterThanOrEqual(44);
+            }
+            if (scenario.wrapped) {
+              const burgerCenterY = geometry.burger.top + geometry.burger.height / 2;
+              const contentCenterY = (geometry.search.top + Math.max(...geometry.controls.map(control => control.bottom))) / 2;
+              expect(Math.abs(burgerCenterY - contentCenterY)).toBeLessThanOrEqual(1.5);
+            }
+            for (const control of geometry.controls) {
+              expect(control.left).toBeGreaterThanOrEqual(0);
+              expect(control.right).toBeLessThanOrEqual(scenario.width);
+              expect(control.bottom).toBeLessThanOrEqual(geometry.header.bottom);
+              if (scenario.wrapped) {
+                expect(control.top).toBeGreaterThanOrEqual(geometry.search.bottom - 1);
+              } else {
+                expect(Math.abs(control.top + control.height / 2 - geometry.search.top - geometry.search.height / 2)).toBeLessThanOrEqual(1);
+              }
+            }
+            if (!scenario.wrapped) expect(geometry.header.height).toBeLessThanOrEqual(57);
+          };
+          await checkGeometry();
+          await search.fill('Welcome');
+          await expect(search).toHaveValue('Welcome');
+          await checkGeometry();
+          await header.getByRole('button', { name: 'Clear search', exact: true }).click();
+          await expect(search).toHaveValue('');
+          await checkGeometry();
+        });
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
   test('mobile Header single toggle, wrapped ActionPortal, full-viewport Sidebar at 390x540 & 360x640, and RedactedEmail touch behavior', async ({
     browser,
   }) => {
