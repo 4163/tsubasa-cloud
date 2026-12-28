@@ -224,7 +224,6 @@ export async function createServerTestEnv(
     const started = await startTsubasaServer({
       homeDir,
       port: 0,
-      hostname: '127.0.0.1',
       skipBackgroundStartup: true,
       closeDbOnClose: false,
       enableHttpLogger: false,

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { CodeChallengeMethod, type OAuth2Client, type Credentials } from 'google-auth-library';
 import dotenv from 'dotenv';
+import { isLoopbackHostname } from '../../../shared/lanAccess.js';
 import { renameAccountInDb } from '../../db/index.js';
 import { resolveOAuthsDir } from '../../paths.js';
 import { getDefaultAuthCallbackUrl } from '../../ports.js';
@@ -681,7 +682,7 @@ class AuthPool {
     }
 
     const redirect = new URL(redirectUri);
-    if (redirect.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(redirect.hostname) ||
+    if (redirect.protocol !== 'http:' || !isLoopbackHostname(redirect.hostname) ||
       redirect.username || redirect.password || redirect.search || redirect.hash ||
       !['/api/auth/callback', '/callback'].includes(redirect.pathname)) {
       throw new Error('A loopback OAuth redirect is required');

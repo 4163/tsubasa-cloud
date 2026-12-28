@@ -808,7 +808,6 @@ describe('S5-2: src/electron/serverHost.ts', () => {
         ...process.env,
         TSUBASA_HOME: homeDir,
         PORT: '0',
-        TSUBASA_HOSTNAME: '127.0.0.1',
         TSUBASA_SERVE_STATIC: '0',
         TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
         TSUBASA_DRIVE_RETRY_SCALE: '0.01',

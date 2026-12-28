@@ -454,7 +454,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
 
       server = await env.startServer({
         port: 0,
-        hostname: '127.0.0.1',
         skipBackgroundStartup: true,
         enableCompress: true,
         staticDir,

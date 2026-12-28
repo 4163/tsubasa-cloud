@@ -224,7 +224,6 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
     }
     const { startTsubasaServer } = await import('../server/index.js');
     const started = await startTsubasaServer({
-      hostname: '127.0.0.1',
       port: bindPort,
       fallbackToEphemeralPort: true,
       staticDir,

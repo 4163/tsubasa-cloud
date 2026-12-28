@@ -53,16 +53,13 @@ export interface LanPairingCode {
   links: string[];
 }
 
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+export function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(hostname.toLowerCase());
+}
+
 export interface LanPairResult {
   paired: true;
   expiresAt: number;
 }
-
-export type LanErrorCode =
-  | 'VALIDATION_ERROR' | 'INVALID_OAUTH_STATE'
-  | 'PAIRING_REQUIRED' | 'INVALID_PAIRING_CODE'
-  | 'LAN_ACCESS_DISABLED' | 'LOOPBACK_ONLY' | 'OAUTH_DESKTOP_ONLY'
-  | 'ORIGIN_DENIED' | 'INVALID_ELECTRON_PROOF'
-  | 'INSTANCE_NOT_ACTIVE' | 'INSTANCE_CONFLICT'
-  | 'PAYLOAD_TOO_LARGE' | 'PAIRING_RATE_LIMITED'
-  | 'LAN_BIND_FAILED' | 'LAN_FRONTEND_UNAVAILABLE';

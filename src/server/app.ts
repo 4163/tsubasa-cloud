@@ -4,8 +4,8 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
-import { isLanControlPath, TSUBASA_INSTANCE_HEADER } from '../shared/lanAccess.js';
-import { acceptsOrigin, isRemoteRequest, LanAccess } from './lan.js';
+import { isLanControlPath, TSUBASA_INSTANCE_HEADER, type LanFrontend } from '../shared/lanAccess.js';
+import { acceptsOrigin, isBrowserRequest, isRemoteRequest, LanAccess } from './lan.js';
 import { getPackageRootDir } from './paths.js';
 import lanRouter, { DESKTOP_EVENTS_PATH } from './routes/lan.js';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
@@ -102,10 +102,28 @@ function hasFrontend(dir: string): boolean {
   }
 }
 
-export function resolveLanFrontendDir({ staticDir, lanStaticDir }: CreateAppOptions): string | undefined {
-  if (staticDir && hasFrontend(staticDir)) return staticDir;
-  if (lanStaticDir && hasFrontend(lanStaticDir)) return lanStaticDir;
-  return staticDir !== distDir && hasFrontend(distDir) ? distDir : undefined;
+export function resolveLanFrontend({
+  staticDir,
+  lanStaticDir,
+}: CreateAppOptions): { mode: LanFrontend; dir: string | undefined } {
+  if (staticDir) {
+    return hasFrontend(staticDir)
+      ? { mode: 'static', dir: staticDir }
+      : { mode: 'none', dir: undefined };
+  }
+  if (lanStaticDir) {
+    return {
+      mode: 'dev',
+      dir: hasFrontend(lanStaticDir) ? lanStaticDir : hasFrontend(distDir) ? distDir : undefined,
+    };
+  }
+  return hasFrontend(distDir)
+    ? { mode: 'static', dir: distDir }
+    : { mode: 'none', dir: undefined };
+}
+
+export function resolveLanFrontendDir(options: CreateAppOptions): string | undefined {
+  return resolveLanFrontend(options).dir;
 }
 
 function isFrontendAsset(pathname: string): boolean {
@@ -124,9 +142,9 @@ function attachStaticFrontend(router: { on: Hono['on'] }, options: CreateAppOpti
     const control = isLanControlPath(reqPath);
     const asset = isFrontendAsset(reqPath);
     if (!options.staticDir && !remote && !control && !asset) return c.notFound();
-    const dir = remote || control || asset ? resolveLanFrontendDir(options) : options.staticDir;
-    if (!dir) return c.notFound();
-    const resolvedStaticDir = path.resolve(dir);
+    const frontend = resolveLanFrontend(options);
+    if (!frontend.dir) return c.notFound();
+    const resolvedStaticDir = path.resolve(frontend.dir);
     const indexHtmlPath = path.join(resolvedStaticDir, 'index.html');
 
     let decodedPath: string;
@@ -151,7 +169,7 @@ function attachStaticFrontend(router: { on: Hono['on'] }, options: CreateAppOpti
 
       const content = await readStaticFileIfExists(candidatePath);
       if (content !== null) {
-        const cacheControl = isAssetRequest && options.staticDir ? 'public, max-age=31536000, immutable' : 'no-cache';
+        const cacheControl = isAssetRequest && frontend.mode === 'static' ? 'public, max-age=31536000, immutable' : 'no-cache';
         return createStaticResponse(c.req.method, candidatePath, content, cacheControl);
       }
 
@@ -217,11 +235,10 @@ export function createApp(options: CreateAppOptions = {}) {
   }
 
   const lan = options.lan ?? new LanAccess();
-  const lanFrontend = staticDir ? 'static' : options.lanStaticDir ? 'dev' : 'none';
   app.use('*', async (c, next) => {
-    if (!acceptsOrigin(c)) return c.json({ error: 'Untrusted host or origin', code: 'ORIGIN_DENIED' }, 403);
+    if (!acceptsOrigin(c, !staticDir)) return c.json({ error: 'Untrusted host or origin', code: 'ORIGIN_DENIED' }, 403);
     c.set('lanAccess', lan);
-    c.set('lanFrontend', lanFrontend);
+    c.set('lanFrontend', resolveLanFrontend(options).mode);
     return next();
   });
   app.use('/api/*', cors({
@@ -259,8 +276,12 @@ export function createApp(options: CreateAppOptions = {}) {
       if (path.startsWith('/api/instance/') || path === '/api/lan/logout') return next();
       if (!hasWorkspaceLease(c)) return c.json({ error: 'Inactive session', code: 'INSTANCE_NOT_ACTIVE' }, 409);
     }
-    const upload = /^\/api\/(?:files\/upload|transfers\/(?:upload|[^/]+\/(?:probe|chunk))|jobs\/[^/]+\/resume)$/;
-    if (upload.test(path) && (remote || c.req.header(TSUBASA_INSTANCE_HEADER)) && !getUploadInstanceId(c)) {
+    const upload = /^\/api\/(?:files\/upload|transfers\/(?:upload|[^/]+\/(?:probe|chunk)))$/;
+    if (
+      upload.test(path) &&
+      (remote || Boolean(c.req.header(TSUBASA_INSTANCE_HEADER)) || isBrowserRequest(c)) &&
+      !getUploadInstanceId(c)
+    ) {
       return c.json({ error: 'Inactive upload owner', code: 'INSTANCE_NOT_ACTIVE' }, 409);
     }
     return next();

@@ -1,6 +1,7 @@
 import http from 'node:http';
 import type { WebContents } from 'electron';
 import {
+  isLoopbackHostname,
   TSUBASA_ELECTRON_BOOTSTRAP_HEADER,
   TSUBASA_ELECTRON_HEADER,
   type DesktopControlEvent,
@@ -11,7 +12,7 @@ const DEFAULT_RECONNECT_BASE_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 2_000;
 
 function isLoopbackHttpUrl(target: URL): boolean {
-  return target.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(target.hostname);
+  return target.protocol === 'http:' && isLoopbackHostname(target.hostname);
 }
 
 function parseControlEvent(raw: string): DesktopControlEvent | null {

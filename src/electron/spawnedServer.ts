@@ -156,7 +156,6 @@ export async function startSpawnedDevServer(options: {
       ...process.env,
       TSUBASA_HOME: options.homeDir,
       PORT: String(options.preferredPort),
-      TSUBASA_HOSTNAME: '127.0.0.1',
       TSUBASA_FALLBACK_EPHEMERAL: '1',
       TSUBASA_SERVE_STATIC: '1',
       TSUBASA_STATIC_DIR: options.staticDir,

@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http';
 import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import {
-  LAN_SESSION_COOKIE, LAN_SESSION_TTL_MS, PAIRING_CODE_TTL_MS,
+  isLoopbackHostname, LAN_SESSION_COOKIE, LAN_SESSION_TTL_MS, PAIRING_CODE_TTL_MS,
   TSUBASA_ELECTRON_HEADER, type DesktopControlEvent, type LanFrontend, type LanPairingCode, type LanStatus,
 } from '../shared/lanAccess.js';
 import { DEFAULT_WEB_DEV_PORT } from './ports.js';
@@ -32,7 +32,11 @@ export function isRemoteRequest(c: Context): boolean {
   return address !== '::1' && !(isIPv4(address) && address.startsWith('127.'));
 }
 
-export function acceptsOrigin(c: Context): boolean {
+export function isBrowserRequest(c: Context): boolean {
+  return Boolean(c.req.header('origin') || c.req.header('sec-fetch-site') || c.req.header('sec-fetch-dest'));
+}
+
+export function acceptsOrigin(c: Context, allowDevOrigin = false): boolean {
   const url = new URL(c.req.url);
   const socket = incoming(c)?.socket;
   const remote = isRemoteRequest(c);
@@ -40,7 +44,7 @@ export function acceptsOrigin(c: Context): boolean {
     if (!peerAddress(c)) return false;
     const host = url.hostname;
     if (remote ? host !== socket?.localAddress?.replace(/^::ffff:/i, '')
-      : !['127.0.0.1', 'localhost', '[::1]'].includes(host)) return false;
+      : !isLoopbackHostname(host)) return false;
     if (socket?.localPort && Number(url.port || (url.protocol === 'https:' ? 443 : 80)) !== socket.localPort) return false;
   }
   const origin = c.req.header('Origin');
@@ -48,7 +52,7 @@ export function acceptsOrigin(c: Context): boolean {
     return c.req.header('Sec-Fetch-Site') !== 'cross-site' ||
       (c.req.method === 'GET' && (c.req.path === '/api/auth/callback' || c.req.path === '/' || c.req.path === '/index.html'));
   }
-  return origin === url.origin || (!remote && (
+  return origin === url.origin || (allowDevOrigin && !remote && (
     origin === `http://localhost:${DEFAULT_WEB_DEV_PORT}` ||
     origin === `http://127.0.0.1:${DEFAULT_WEB_DEV_PORT}`
   ));

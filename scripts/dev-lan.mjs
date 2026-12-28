@@ -6,7 +6,7 @@ import { config as loadDotenv } from 'dotenv';
 import { createProbeOnlyTransport } from '../src/cli/transport.ts';
 import { readWriterLock } from '../src/server/lock.ts';
 import { getDefaultServerPort, DEFAULT_SERVER_PORT, DEFAULT_WEB_DEV_PORT, isValidPort } from '../src/server/ports.ts';
-import { buildLanControlUrl } from '../src/shared/lanAccess.ts';
+import { buildLanControlUrl, isLoopbackHostname } from '../src/shared/lanAccess.ts';
 import { buildLanWeb, PROJECT_ROOT } from './lanWebBuild.mjs';
 
 const START_HINT = 'Start npm run dev, npm start, or the desktop app, then run this again.';
@@ -32,7 +32,7 @@ export function parseLanArgs(args) {
 
 function loopbackUrl(raw) {
   const url = new URL(raw);
-  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
+  if (url.protocol !== 'http:' || !isLoopbackHostname(url.hostname) ||
       url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new Error('LAN control requires a loopback HTTP server URL without credentials or a path.');
   }

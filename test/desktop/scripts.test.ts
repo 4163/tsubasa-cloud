@@ -896,7 +896,6 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
         cwd: REPO_ROOT,
         env: buildIsolatedEnv(homeDir, {
           PORT: '0',
-          TSUBASA_HOSTNAME: '127.0.0.1',
         }),
         stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
         windowsHide: true,
@@ -1001,7 +1000,6 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
         cwd: REPO_ROOT,
         env: buildIsolatedEnv(lockedHome, {
           PORT: '0',
-          TSUBASA_HOSTNAME: '127.0.0.1',
         }),
         timeoutMs: 15_000,
       });

@@ -595,7 +595,6 @@ async function runDaemon(configPath) {
 
     server = await env.startServer({
       port: 0,
-      hostname: '127.0.0.1',
       skipBackgroundStartup: true,
       staticDir: config.staticDir || undefined,
       closeDbOnClose: true,

@@ -10,7 +10,6 @@ import type { AuthCompletedEvent } from './routes/accounts.js';
 
 export interface StartTsubasaServerOptions {
   port?: number;
-  hostname?: string;
   fallbackToEphemeralPort?: boolean;
   staticDir?: string;
   lanStaticDir?: string;
@@ -127,7 +126,7 @@ export async function startTsubasaServer(
   const [
     { sqlite },
     { initializeDatabase },
-    { createApp, resolveLanFrontendDir },
+    { createApp, resolveLanFrontend },
     { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup,
       startUploadJobSweeper, stopUploadJobSweeper },
   ] = loadedModules;
@@ -141,7 +140,7 @@ export async function startTsubasaServer(
         if ('closeAllConnections' in bound.server) bound.server.closeAllConnections();
       },
     };
-  }, () => Boolean(resolveLanFrontendDir(options)));
+  }, () => Boolean(resolveLanFrontend(options).dir));
 
   const cleanupResources = () => {
     lan.stop();
@@ -378,13 +377,11 @@ async function runStandalone(): Promise<void> {
   const staticDir = serveStatic
     ? process.env.TSUBASA_STATIC_DIR?.trim() || path.join(getPackageRootDir(), 'dist')
     : undefined;
-  const hostname = process.env.TSUBASA_HOSTNAME?.trim() || undefined;
   const fallbackToEphemeralPort = process.env.TSUBASA_FALLBACK_EPHEMERAL === '1';
 
   let started: StartedTsubasaServer;
   try {
     started = await startTsubasaServer({
-      hostname,
       fallbackToEphemeralPort,
       staticDir,
       lanStaticDir: process.env.TSUBASA_LAN_STATIC_DIR?.trim() || undefined,
