@@ -1233,7 +1233,9 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: false }), false);
     assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: true }), true);
   });
+});
 
+describe('tableDrag pure logic', () => {
   it('builds single-item and multi-selected table drag payloads without mixing unrelated selections', () => {
     const folderEntry: SelectableItem = {
       kind: 'folder',
@@ -1300,5 +1302,6 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
       folderPayload,
       filePayload,
     ]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['file-1', 'missing-id']), items), [filePayload]);
   });
 });

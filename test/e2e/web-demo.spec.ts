@@ -1925,11 +1925,33 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
               );
 
               const ghost = await measureShellGeometry(page, 'ghost');
+              const measurePool = async (target: 'ghost' | 'live') => page.locator(
+                target === 'ghost' ? '[aria-label="Loading workspace"] aside' : '#root > [data-theme] > aside'
+              ).evaluate(sidebar => {
+                const section = sidebar.querySelector('section');
+                const actions = section?.querySelector(':scope > div > div');
+                const select = section?.lastElementChild;
+                const nav = sidebar.querySelector('nav');
+                if (!actions || !select || !nav) throw new Error('Missing sidebar pool controls');
+                const heights = Array.from(actions.children).map(control => control.getBoundingClientRect().height);
+                return { heights, selectHeight: select.getBoundingClientRect().height, navTop: nav.getBoundingClientRect().top };
+              });
+              const comparePool = entry.hasTouch === true && entry.expectDesktopChrome;
+              const ghostPool = comparePool ? await measurePool('ghost') : null;
 
               await releaseGate();
               await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
 
               const live = await measureShellGeometry(page, 'live');
+              if (comparePool) {
+                if (!ghostPool) throw new Error('Missing coarse ghost pool geometry');
+                const livePool = await measurePool('live');
+                expect(ghostPool.heights).toEqual([36, 36]);
+                expect(livePool.heights).toEqual(ghostPool.heights);
+                expect(ghostPool.selectHeight).toBe(44);
+                expect(livePool.selectHeight).toBe(44);
+                expect(Math.abs(ghostPool.navTop - livePool.navTop)).toBeLessThanOrEqual(1);
+              }
 
               assertGeometryParity(ghost, live, {
                 tolerancePx: 1,
@@ -2019,6 +2041,93 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           });
           expect(offset).toBeLessThanOrEqual(2);
         }
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('short coarse split portal bounds deep breadcrumbs and account badges without clipping touch drops', async ({ browser }) => {
+    const context = await createIsolatedContext(browser, {
+      viewport: { width: 390, height: 540 }, hasTouch: true, isMobile: true,
+    });
+    try {
+      const page = await context.newPage();
+      await withGuardedDemoPage(page, async guard => {
+        const names = ['Media', 'Photos', 'Projects'];
+        await selectDemoFolders(page, names);
+        await page.getByRole('button', { name: 'Cut selected items', exact: true }).click();
+        await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+        for (const name of ['Deep workspace archive', 'Quarterly document collection', 'Nested review materials', 'Final destination directory']) {
+          await page.getByRole('button', { name: 'New folder', exact: true }).click();
+          const modal = page.locator('dialog[open]');
+          await modal.getByLabel('Folder name').fill(name);
+          await modal.getByRole('button', { name: 'Create', exact: true }).click();
+          await expect(modal).toBeHidden();
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+          await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
+          await openDemoFolder(page, name);
+          await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        }
+        await page.getByRole('button', { name: 'Paste 3 item(s)', exact: true }).click();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await selectDemoFolders(page, names);
+        const crumbs = page.getByRole('navigation', { name: 'Breadcrumb' });
+        const pills = page.locator('[data-action-portal-banner="selection-summary"] > div');
+        await expect(pills.getByRole('button')).toHaveCount(2);
+        for (const scroller of [crumbs, pills]) {
+          await expect(scroller).toHaveCSS('max-height', '72px');
+          await expect(scroller).toHaveCSS('overflow-y', 'auto');
+          await expect(scroller).toHaveCSS('overscroll-behavior', 'contain');
+          const bounds = await scroller.evaluate(element => {
+            element.scrollTop = element.scrollHeight;
+            return { height: element.getBoundingClientRect().height, client: element.clientHeight, scroll: element.scrollHeight, top: element.scrollTop };
+          });
+          expect(bounds.height).toBeLessThanOrEqual(72);
+          expect(bounds.scroll).toBeGreaterThan(bounds.client);
+          expect(bounds.top).toBeGreaterThan(0);
+        }
+        const viewport = page.locator('[data-file-table-viewport="true"]');
+        const beforeDrag = await viewport.boundingBox();
+        if (!beforeDrag) throw new Error('Missing file table viewport');
+        expect(beforeDrag.height).toBeGreaterThanOrEqual(128);
+        const row = page.locator('[data-file-table-viewport="true"] [data-item-kind="folder"]').first();
+        await row.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          element.dispatchEvent(new PointerEvent('pointerdown', {
+            bubbles: true, cancelable: true, isPrimary: true, button: 0,
+            pointerId: 41, pointerType: 'touch', clientX: rect.left + 100, clientY: rect.top + rect.height / 2,
+          }));
+        });
+        await page.waitForTimeout(450);
+        await row.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          window.dispatchEvent(new PointerEvent('pointermove', {
+            bubbles: true, cancelable: true, isPrimary: true, button: 0,
+            pointerId: 41, pointerType: 'touch', clientX: rect.left + 112, clientY: rect.top + rect.height / 2,
+          }));
+        });
+        await expect(page.locator('html')).toHaveAttribute('data-touch-dragging', 'true');
+        const strip = page.locator('[data-touch-drop-strip="true"]');
+        await expect(strip).toBeVisible();
+        const stripBounds = await strip.boundingBox();
+        if (!stripBounds) throw new Error('Missing touch drop strip');
+        expect(stripBounds.height).toBeGreaterThanOrEqual(56);
+        expect(stripBounds.y + stripBounds.height).toBeLessThanOrEqual(540);
+        await expect(strip.locator('[data-drop-path], [data-drop-trash="true"]')).toHaveCount(2);
+        for (const target of await strip.locator('[data-drop-path], [data-drop-trash="true"]').all()) {
+          await expect(target).toBeVisible();
+          expect(await target.evaluate(element => {
+            const rect = element.getBoundingClientRect();
+            return element.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+          })).toBe(true);
+        }
+        const afterDrag = await viewport.boundingBox();
+        if (!afterDrag) throw new Error('Missing file table during drag');
+        expect(Math.abs(afterDrag.y - beforeDrag.y)).toBeLessThanOrEqual(1);
+        expect(afterDrag.height).toBeGreaterThanOrEqual(128);
+        await page.keyboard.press('Escape');
+        await expect(page.locator('html')).not.toHaveAttribute('data-touch-dragging', 'true');
       });
     } finally {
       await context.close();
