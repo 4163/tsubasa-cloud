@@ -6,13 +6,13 @@ import {
   IconDownload,
   IconTrash,
   IconChevronRight,
-  IconChevronDown,
   IconCheck,
   IconShare,
   IconLink,
 } from '../../primitives/Icons.js';
 import { formatBytes, maskEmail } from '../../utils/format.js';
 import {
+  type DragItemPayload,
   markDropHandled,
   setActiveInternalDragPayload,
   rejectInvalidInternalDragOver,
@@ -20,124 +20,12 @@ import {
 } from '../../utils/virtualPath.js';
 import { isInternalItemDrag } from '../../utils/dataTransfer.js';
 import { formatDate } from '../../utils/fileTableSort.js';
-import { evaluateAccountTransferCandidate } from '../../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { RedactedEmail } from '../../primitives/RedactedEmail.js';
+import { AccountMoveProgressChip, AccountPill, AccountTransferSelect } from './AccountCell.js';
 import type { AccountItem, AccountMoveJob, ClientFolder } from '../../types.js';
 import type { SingleAccountFolderInfo } from '../../utils/folderAccounts.js';
-import { rowStyles, type DragItemPayload } from './rowStyles.js';
-
-export type { DragItemPayload };
-
-interface AccountTransferSelectProps {
-  ariaLabel: string;
-  currentAccountId: string;
-  currentAccount?: AccountItem;
-  accounts: AccountItem[];
-  requiredBytes: number;
-  isTransferring: boolean;
-  busyTransferAccountIds?: ReadonlySet<string>;
-  onSelectTarget: (targetId: string) => void;
-}
-
-export function AccountTransferSelect({
-  ariaLabel,
-  currentAccountId,
-  currentAccount,
-  accounts,
-  requiredBytes,
-  isTransferring,
-  busyTransferAccountIds,
-  onSelectTarget,
-}: AccountTransferSelectProps) {
-  return (
-    <div {...stylex.props(rowStyles.selectWrapper)}>
-      <select
-        aria-label={ariaLabel}
-        value={currentAccountId}
-        disabled={isTransferring}
-        {...stylex.props(
-          rowStyles.accountSelect,
-          isTransferring && rowStyles.accountSelectTransferring
-        )}
-        onClick={(e) => e.stopPropagation()}
-        onMouseDown={(e) => e.stopPropagation()}
-        onChange={(e) => {
-          e.stopPropagation();
-          const targetId = e.target.value;
-          if (targetId && targetId !== currentAccountId) {
-            onSelectTarget(targetId);
-          }
-        }}
-      >
-        {!currentAccount && (
-          <option value={currentAccountId} disabled>
-            {currentAccountId}
-          </option>
-        )}
-        {accounts.map((acc) => {
-          const { isMuted, optionLabel } = evaluateAccountTransferCandidate(
-            acc,
-            requiredBytes,
-            {
-              isCurrent: acc.id === currentAccountId,
-              isBusy: Boolean(busyTransferAccountIds?.has(acc.id)),
-            }
-          );
-
-          return (
-            <option key={acc.id} value={acc.id} disabled={isMuted}>
-              {optionLabel}
-            </option>
-          );
-        })}
-      </select>
-      <div {...stylex.props(rowStyles.selectChevron)}>
-        <IconChevronDown size={10} strokeWidth={2.5} />
-      </div>
-    </div>
-  );
-}
-
-interface AccountMoveProgressChipProps {
-  label: string;
-  count?: string;
-  tone?: 'brand' | 'queued' | 'warning' | 'danger';
-  title: string;
-  ariaLabel: string;
-  onClick: () => void;
-}
-
-export function AccountMoveProgressChip({
-  label,
-  count,
-  tone = 'brand',
-  title,
-  ariaLabel,
-  onClick,
-}: AccountMoveProgressChipProps) {
-  return (
-    <button
-      type="button"
-      aria-label={ariaLabel}
-      title={title}
-      {...stylex.props(
-        rowStyles.moveProgressChip,
-        tone === 'queued' && rowStyles.moveProgressChipQueued,
-        tone === 'warning' && rowStyles.moveProgressChipWarning,
-        tone === 'danger' && rowStyles.moveProgressChipDanger
-      )}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      onMouseDown={(e) => e.stopPropagation()}
-    >
-      <span {...stylex.props(rowStyles.moveChipLabel)}>{label}</span>
-      {count && <span {...stylex.props(rowStyles.moveChipCount)}>{count}</span>}
-    </button>
-  );
-}
+import { rowStyles } from './rowStyles.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 
 function renderFolderMoveChip(
   job: AccountMoveJob,
@@ -157,6 +45,7 @@ function renderFolderMoveChip(
       : `Moved ${done} of ${total} files to ${targetName}`;
   return (
     <AccountMoveProgressChip
+      jobId={job.jobId}
       label={label}
       count={`${done}/${total}`}
       tone={tone}
@@ -198,6 +87,7 @@ export const MemoParentRow = React.memo(function MemoParentRow({
   onSetDragOverRowId,
   onRowDrop,
 }: MemoParentRowProps) {
+  const bindTap = useTapActivation(path);
   return (
     <div
       role="row"
@@ -220,6 +110,9 @@ export const MemoParentRow = React.memo(function MemoParentRow({
       />
       <div
         data-row="true"
+        data-item-id="__parent__"
+        data-item-kind="parent"
+        data-drop-path={!isSharePoolActive && !isTrashView ? path : undefined}
         {...stylex.props(rowStyles.rowMain)}
         onClick={(e) => {
           e.stopPropagation();
@@ -273,7 +166,7 @@ export const MemoParentRow = React.memo(function MemoParentRow({
           <span {...stylex.props(rowStyles.itemLabel)}>.. (Parent directory)</span>
         </div>
         <div role="gridcell" {...stylex.props(rowStyles.accountCell)}>
-          <span {...stylex.props(rowStyles.accountPill)}>Parent folder</span>
+          <AccountPill kind="parent" />
         </div>
         <div role="gridcell" {...stylex.props(rowStyles.tabularCell)}>—</div>
         <div role="gridcell" {...stylex.props(rowStyles.tabularCell, rowStyles.dateCell)}>—</div>
@@ -283,10 +176,7 @@ export const MemoParentRow = React.memo(function MemoParentRow({
             {...stylex.props(rowStyles.rowBtn)}
             aria-label="Open parent folder"
             title="Open parent folder"
-            onClick={(e) => {
-              e.stopPropagation();
-              onNavigate(path);
-            }}
+            {...bindTap(() => onNavigate(path), { stopPropagation: true })}
           >
             <IconChevronRight {...stylex.props(rowStyles.actionIcon)} />
           </button>
@@ -332,7 +222,6 @@ interface MemoFolderRowProps {
   onCopyBatchLinks?: (folderId: string, folderName: string) => void;
   onDownloadFolder?: (folder: ClientFolder) => void;
   onDeleteFolder?: (folder: ClientFolder) => void;
-  onNavigate: (path: string) => void;
 }
 
 export const MemoFolderRow = React.memo(function MemoFolderRow({
@@ -371,8 +260,8 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
   onCopyBatchLinks,
   onDownloadFolder,
   onDeleteFolder,
-  onNavigate,
 }: MemoFolderRowProps) {
+  const bindTap = useTapActivation(folder.virtualPath);
   return (
     <div
       role="row"
@@ -395,6 +284,10 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
       />
       <div
         data-row="true"
+        data-item-id={folder.id}
+        data-item-kind="folder"
+        data-drop-path={!isSharePoolActive && !isTrashView && !isTransferring ? folder.virtualPath : undefined}
+        data-drag-disabled={isTransferring || isTrashView ? 'true' : undefined}
         draggable={!isTrashView && !isTransferring}
         onDragStart={(e) =>
           onRowDragStart(e, {
@@ -497,12 +390,9 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               onSelectTarget={(id) => onTransferFolder(folder, id)}
             />
           ) : singleAccount ? (
-            <RedactedEmail
-              email={folderAcc?.email || singleAccount.accountId}
-              style={rowStyles.accountPill}
-            />
+            <AccountPill kind="account" email={folderAcc?.email || singleAccount.accountId} />
           ) : (
-            <span {...stylex.props(rowStyles.accountPill)}>Cluster folder</span>
+            <AccountPill kind="cluster" />
           )}
         </div>
 
@@ -522,14 +412,11 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               {...stylex.props(rowStyles.rowBtn)}
               aria-label={`Open file location for ${folder.name}`}
               title="Open file location"
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenFileLocation({
-                  kind: 'folder',
-                  id: folder.id,
-                  virtualPath: folder.virtualPath,
-                });
-              }}
+              {...bindTap(() => onOpenFileLocation({
+                kind: 'folder',
+                id: folder.id,
+                virtualPath: folder.virtualPath,
+              }), { stopPropagation: true })}
               onDoubleClick={(e) => e.stopPropagation()}
             >
               <IconFolderOpen {...stylex.props(rowStyles.actionIcon)} />
@@ -542,15 +429,12 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               disabled={Boolean(isTransferring)}
               aria-label={`Share folder ${folder.name}`}
               title={isTransferring ? 'Moving files to another account' : 'Share'}
-              onClick={(e) => {
-                e.stopPropagation();
-                onShareItem({
-                  kind: 'folder',
-                  id: folder.id,
-                  name: folder.name,
-                  virtualPath: folder.virtualPath,
-                });
-              }}
+              {...bindTap(() => onShareItem({
+                kind: 'folder',
+                id: folder.id,
+                name: folder.name,
+                virtualPath: folder.virtualPath,
+              }), { stopPropagation: true })}
               onDoubleClick={(e) => e.stopPropagation()}
             >
               <IconShare {...stylex.props(rowStyles.actionIcon)} />
@@ -606,26 +490,11 @@ export const MemoFolderRow = React.memo(function MemoFolderRow({
               disabled={Boolean(isTransferring)}
               aria-label="Delete folder"
               title={isTransferring ? 'Moving files to another account' : 'Delete'}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteFolder(folder);
-              }}
+              {...bindTap(() => onDeleteFolder(folder), { stopPropagation: true })}
             >
               <IconTrash {...stylex.props(rowStyles.actionIcon)} />
             </button>
           )}
-          <button
-            type="button"
-            {...stylex.props(rowStyles.rowBtn)}
-            aria-label="Open folder"
-            title="Open folder"
-            onClick={(e) => {
-              e.stopPropagation();
-              onNavigate(folder.virtualPath);
-            }}
-          >
-            <IconChevronRight {...stylex.props(rowStyles.actionIcon)} />
-          </button>
         </div>
       </div>
     </div>

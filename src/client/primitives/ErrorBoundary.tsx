@@ -36,7 +36,10 @@ const styles = stylex.create({
     borderStyle: 'solid',
     borderColor: colors.dangerBorder,
     borderRadius: radius.modal,
-    padding: spacing.space8,
+    padding: {
+      default: spacing.space8,
+      '@media (max-width: 768px)': spacing.space5,
+    },
     display: 'flex',
     flexDirection: 'column',
     gap: spacing.space5,
@@ -101,15 +104,20 @@ const styles = stylex.create({
     fontWeight: typography.fontWeightSection,
     cursor: 'pointer',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
-      borderColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+        borderColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '2px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
     },
   },
   secondaryButton: {
@@ -128,14 +136,19 @@ const styles = stylex.create({
     fontWeight: typography.fontWeightSection,
     cursor: 'pointer',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
       outlineStyle: 'solid',
       outlineColor: colors.focusRing,
       outlineOffset: '2px',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
     },
   },
 });

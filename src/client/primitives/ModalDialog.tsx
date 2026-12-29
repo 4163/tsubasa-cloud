@@ -25,8 +25,20 @@ const styles = stylex.create({
     borderStyle: 'none',
     backgroundColor: 'transparent',
     color: 'inherit',
-    maxWidth: 'calc(100vw - 32px)',
-    maxHeight: 'calc(100dvh - 32px)',
+    maxWidth: {
+      default: 'calc(100vw - 32px)',
+      '@media (max-width: 768px)': {
+        default: 'calc(100vw - 32px)',
+        '@media (pointer: coarse)': 'calc(100vw - 24px)',
+      },
+    },
+    maxHeight: {
+      default: 'calc(100dvh - 32px)',
+      '@media (max-width: 768px)': {
+        default: 'calc(100dvh - 32px)',
+        '@media (pointer: coarse)': 'calc(100dvh - 24px)',
+      },
+    },
     overflow: 'visible',
     boxSizing: 'border-box',
     outline: 'none',
@@ -37,7 +49,13 @@ const styles = stylex.create({
   surface: {
     width: '100%',
     maxWidth: '100%',
-    maxHeight: 'calc(100dvh - 32px)',
+    maxHeight: {
+      default: 'calc(100dvh - 32px)',
+      '@media (max-width: 768px)': {
+        default: 'calc(100dvh - 32px)',
+        '@media (pointer: coarse)': 'calc(100dvh - 24px)',
+      },
+    },
     backgroundColor: colors.surface,
     borderRadius: radius.card,
     borderWidth: '1px',
@@ -94,7 +112,14 @@ export function ModalDialog({
       onPointerUp={handlePointerUp}
       {...stylex.props(styles.dialog)}
     >
-      <div {...stylex.props(styles.surface, surfaceStyle)}>{children}</div>
+      <div
+        {...stylex.props(
+          styles.surface,
+          surfaceStyle
+        )}
+      >
+        {children}
+      </div>
     </dialog>
   );
 }

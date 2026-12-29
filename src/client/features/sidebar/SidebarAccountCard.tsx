@@ -1,5 +1,6 @@
 import { useId } from 'react';
 import * as stylex from '@stylexjs/stylex';
+import type { LeaseTier } from '../../../shared/lanAccess.js';
 import { colors, motion, radius, spacing, typography } from '../../tokens.stylex.js';
 import type { AccountItem } from '../../types.js';
 import { AccountAvatar } from '../../primitives/AccountAvatar.js';
@@ -13,6 +14,7 @@ import {
 } from '../../primitives/Icons.js';
 import { RedactedEmail } from '../../primitives/RedactedEmail.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
 import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
 import type { AccountEvacuationBadge } from './bulkAccountTypes.js';
@@ -31,6 +33,8 @@ export interface SidebarAccountCardProps {
   isResumingEvacuation?: boolean;
   authUrl?: string;
   hasAuthUrlError?: boolean;
+  authUrlDesktopOnly?: boolean;
+  clientTier?: LeaseTier;
   isAuthUrlCopied: boolean;
   onCopyAuthUrl?: (accountId: string) => void;
   isAuthorizing?: boolean;
@@ -91,8 +95,10 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -109,10 +115,12 @@ const styles = stylex.create({
     borderLeftStyle: 'solid',
     borderLeftColor: colors.accentGold,
     backgroundColor: colors.selectionBg,
-    ':hover': {
-      borderLeftWidth: '3px',
-      borderLeftColor: colors.accentGold,
-      backgroundColor: colors.selectionBg,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderLeftWidth: '3px',
+        borderLeftColor: colors.accentGold,
+        backgroundColor: colors.selectionBg,
+      },
     },
     ':focus-visible': {
       borderLeftWidth: '3px',
@@ -152,10 +160,12 @@ const styles = stylex.create({
     backgroundColor: colors.accentGold,
     borderColor: colors.accentGold,
     color: colors.accentGoldText,
-    ':hover': {
-      backgroundColor: colors.accentGold,
-      borderColor: colors.accentGold,
-      color: colors.accentGoldText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.accentGold,
+        borderColor: colors.accentGold,
+        color: colors.accentGoldText,
+      },
     },
   },
   evacuationBlock: {
@@ -262,10 +272,12 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.surface,
-      borderColor: colors.borderSubtle,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        borderColor: colors.borderSubtle,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -286,10 +298,12 @@ const styles = stylex.create({
     backgroundColor: colors.brandAccentSurface,
     borderColor: colors.brandAccent,
     color: colors.brandAccent,
-    ':hover': {
-      backgroundColor: colors.brandAccentSurface,
-      borderColor: colors.brandAccentHover,
-      color: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentSurface,
+        borderColor: colors.brandAccentHover,
+        color: colors.brandAccentHover,
+      },
     },
   },
   accountStatusGroup: {
@@ -357,9 +371,11 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.border,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.border,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -375,6 +391,11 @@ const styles = stylex.create({
       opacity: 0.6,
       cursor: 'not-allowed',
     },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+    },
   },
   authLinkBoxCopied: {
     borderColor: colors.success,
@@ -389,6 +410,21 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     minWidth: 0,
     flex: 1,
+  },
+  authLinkDesktopOnlyNotice: {
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space2,
+    paddingRight: spacing.space2,
+    backgroundColor: colors.surface,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.borderSubtle,
+    borderRadius: radius.compact,
+    fontSize: typography.fontSizeBadge,
+    lineHeight: typography.lineHeightBadge,
+    color: colors.secondaryText,
+    margin: 0,
   },
   authLinkCopyTag: {
     fontFamily: typography.fontFamilyBody,
@@ -470,17 +506,21 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: 'wrap',
     gap: spacing.space2,
     marginTop: '2px',
   },
   accountActionsLeft: {
     display: 'flex',
     alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.space2,
   },
   accountActionsRight: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'flex-end',
+    flexWrap: 'wrap',
     gap: spacing.space2,
     marginLeft: 'auto',
   },
@@ -505,9 +545,11 @@ const styles = stylex.create({
     fontWeight: '600',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -522,6 +564,8 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
     },
   },
   miniSyncBtn: {
@@ -544,10 +588,12 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.surface,
-      borderColor: colors.brandAccent,
-      color: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.surface,
+        borderColor: colors.brandAccent,
+        color: colors.brandAccent,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -564,6 +610,8 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
     },
   },
   miniEnableBtn: {
@@ -586,9 +634,11 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover:not(:disabled)': {
-      backgroundColor: colors.successSurface,
-      borderColor: colors.success,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover:not(:disabled)': {
+        backgroundColor: colors.successSurface,
+        borderColor: colors.success,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -605,6 +655,8 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
     },
   },
   miniDangerBtn: {
@@ -627,9 +679,11 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -645,6 +699,8 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
     },
   },
   breachNotice: {
@@ -669,6 +725,8 @@ export function SidebarAccountCard({
   isResumingEvacuation = false,
   authUrl,
   hasAuthUrlError,
+  authUrlDesktopOnly = false,
+  clientTier = 'desktop-web',
   isAuthUrlCopied,
   onCopyAuthUrl,
   isAuthorizing = false,
@@ -688,6 +746,7 @@ export function SidebarAccountCard({
   const emailDescId = useId();
   const statusDescId = useId();
   const evacuationDescId = useId();
+  const bindTap = useTapActivation(acc.id);
   const tsubasaUsedBytes = acc.tsubasaUsedBytes ?? 0;
   const accountCapacityBytes = tsubasaUsedBytes + acc.headroomBytes;
   const storageRatioDisplay = formatStorageRatio(tsubasaUsedBytes, accountCapacityBytes);
@@ -753,10 +812,7 @@ export function SidebarAccountCard({
                 <button
                   type="button"
                   {...stylex.props(styles.accountIconBtn)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSyncAccount(acc.id);
-                  }}
+                  {...bindTap(() => onSyncAccount(acc.id), { stopPropagation: true })}
                   disabled={isSyncingAccount || isSyncDisabled || isTransferBusy}
                   aria-busy={isSyncingAccount}
                   title={
@@ -782,10 +838,10 @@ export function SidebarAccountCard({
                     styles.accountIconBtn,
                     isFiltered && styles.accountFilterBtnActive
                   )}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleAccountFilter?.(acc.id);
-                  }}
+                  {...bindTap(() => onToggleAccountFilter?.(acc.id), {
+                    stopPropagation: true,
+                    pressInOnly: true,
+                  })}
                   title={isFiltered ? 'Clear account filter' : 'Filter by account'}
                   aria-label={
                     isFiltered
@@ -840,7 +896,7 @@ export function SidebarAccountCard({
                 type="button"
                 disabled={isResumingEvacuation}
                 {...stylex.props(styles.miniEnableBtn)}
-                onClick={() => onResumeEvacuationJob(evacuationBadge.jobId, acc.id)}
+                {...bindTap(() => onResumeEvacuationJob(evacuationBadge.jobId, acc.id))}
               >
                 {isResumingEvacuation ? 'Resuming...' : 'Resume'}
               </button>
@@ -859,16 +915,19 @@ export function SidebarAccountCard({
           <div {...stylex.props(styles.authLinkContainer)}>
             <div {...stylex.props(styles.authLinkLabelRow)}>
               <span {...stylex.props(styles.authLinkLabel)}>Authorize link</span>
-              <span {...stylex.props(styles.authLinkHelp)}>
-                {__DEMO_MODE__ ? 'Click to authorize' : 'Click to copy'}
-              </span>
+              {!__DEMO_MODE__ && clientTier !== 'mobile' && !authUrlDesktopOnly && (
+                <span {...stylex.props(styles.authLinkHelp)}>Click to copy</span>
+              )}
+              {__DEMO_MODE__ && (
+                <span {...stylex.props(styles.authLinkHelp)}>Click to authorize</span>
+              )}
             </div>
             {__DEMO_MODE__ ? (
               <button
                 type="button"
                 {...stylex.props(styles.authLinkBox)}
                 disabled={isAuthorizing}
-                onClick={() => onAuthorizeDemoAccount?.(acc.id)}
+                {...bindTap(() => onAuthorizeDemoAccount?.(acc.id))}
                 aria-label="Authorize account"
               >
                 <span {...stylex.props(styles.authLinkText)}>
@@ -881,6 +940,10 @@ export function SidebarAccountCard({
                   {isAuthorizing ? 'Authorizing...' : 'Authorize'}
                 </span>
               </button>
+            ) : clientTier === 'mobile' || authUrlDesktopOnly ? (
+              <p {...stylex.props(styles.authLinkDesktopOnlyNotice)}>
+                Complete Google sign-in on desktop, or import an authorized credential JSON.
+              </p>
             ) : (
               <button
                 type="button"
@@ -914,7 +977,7 @@ export function SidebarAccountCard({
                   <button
                     type="button"
                     {...stylex.props(styles.miniSyncBtn)}
-                    onClick={() => onOpenMovePool?.(acc)}
+                    {...bindTap(() => onOpenMovePool?.(acc))}
                   >
                     Move pool
                   </button>
@@ -923,7 +986,7 @@ export function SidebarAccountCard({
                   <button
                     type="button"
                     {...stylex.props(styles.miniDangerBtn)}
-                    onClick={() => onRemoveAccount(acc)}
+                    {...bindTap(() => onRemoveAccount(acc))}
                   >
                     Remove
                   </button>
@@ -980,7 +1043,7 @@ export function SidebarAccountCard({
                   {...stylex.props(styles.miniChangesBtnRed)}
                   disabled={isTransferBusy}
                   title={isTransferBusy ? 'Account is busy moving files' : undefined}
-                  onClick={() => onOpenExternalChanges(acc.id)}
+                  {...bindTap(() => onOpenExternalChanges(acc.id))}
                 >
                   Changes
                 </button>
@@ -993,7 +1056,7 @@ export function SidebarAccountCard({
                   {...stylex.props(styles.miniSyncBtn)}
                   disabled={isTransferBusy}
                   title={isTransferBusy ? 'Account is busy moving files' : undefined}
-                  onClick={() => onOpenMovePool?.(acc)}
+                  {...bindTap(() => onOpenMovePool?.(acc))}
                 >
                   Move pool
                 </button>
@@ -1003,7 +1066,7 @@ export function SidebarAccountCard({
                   type="button"
                   {...stylex.props(styles.miniEnableBtn)}
                   disabled={isTransferBusy}
-                  onClick={() => onEnableAccount(acc.id)}
+                  {...bindTap(() => onEnableAccount(acc.id))}
                   title={isTransferBusy ? 'Account is busy moving files' : 'Include in storage pool'}
                 >
                   Enable
@@ -1017,7 +1080,7 @@ export function SidebarAccountCard({
                   title={
                     isTransferBusy ? 'Account is busy moving files' : 'Exclude from storage pool'
                   }
-                  onClick={() => onDisableAccount(acc)}
+                  {...bindTap(() => onDisableAccount(acc))}
                 >
                   Disable
                 </button>
@@ -1028,7 +1091,7 @@ export function SidebarAccountCard({
                   {...stylex.props(styles.miniDangerBtn)}
                   disabled={isTransferBusy}
                   title={isTransferBusy ? 'Account is busy moving files' : undefined}
-                  onClick={() => onRemoveAccount(acc)}
+                  {...bindTap(() => onRemoveAccount(acc))}
                 >
                   Remove
                 </button>

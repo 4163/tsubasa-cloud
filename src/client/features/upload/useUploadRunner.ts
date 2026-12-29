@@ -5,13 +5,23 @@ import {
   SMALL_UPLOAD_FAST_PATH_BYTES,
 } from '../../../shared/storageLimits.js';
 import { client, runDemoUpload } from '../../api.js';
+import { getActiveInstanceId } from '../../hooks/useTabLock.js';
 import type { FileProgressState } from '../../types.js';
 import { computeFileDigest } from '../../utils/fileHash.js';
+import {
+  computeUploadRetryDelayMs,
+  evaluateChunkAckOutcome,
+  MAX_CHUNK_RETRIES,
+  MAX_SMALL_UPLOAD_RETRIES,
+  nextUploadConfirmationAttempt,
+  shouldComputeFinalChunkMd5,
+} from '../../utils/uploadQueueModel.js';
 import { extractErrorMessage, isAbortError } from '../../utils/workspaceHelpers.js';
 import {
   cancelServerUploadJob,
   initChunkedUpload,
   pauseServerUploadJob,
+  pauseServerUploadJobKeepalive,
   probeChunkedUpload,
   uploadChunkXhr,
   uploadSmallFileXhr,
@@ -51,13 +61,38 @@ export interface CommittedEmptyFolderTask {
 
 interface ItemRuntime {
   jobId?: string;
+  ownerInstanceId?: string;
   confirmedOffset: number;
   chunkSizeBytes: number;
-  wasResumed: boolean;
+  needsLocalMd5: boolean;
   cachedMd5?: string;
   abortReason?: 'pause' | 'cancel' | 'reset';
   xhr?: XMLHttpRequest | null;
   controller?: AbortController | null;
+}
+
+function clearUploadJob(rt: ItemRuntime, confirmedOffset = 0) {
+  rt.jobId = undefined;
+  rt.ownerInstanceId = undefined;
+  rt.confirmedOffset = confirmedOffset;
+  rt.needsLocalMd5 = false;
+}
+
+function sleepWithAbort(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timerId);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timerId = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 interface DirtyPoolEntry {
@@ -70,11 +105,13 @@ interface DirtyPoolEntry {
 export interface UseUploadRunnerParams {
   onUploadMutated: (result: UploadMutationResult) => Promise<void>;
   onQueueSettled?: (outcome: { completedCleanly: boolean }) => void;
+  suspendedForHidden?: boolean;
 }
 
 export function useUploadRunner({
   onUploadMutated,
   onQueueSettled,
+  suspendedForHidden = false,
 }: UseUploadRunnerParams) {
   const [items, setItems] = useState<CommittedUploadItem[]>([]);
   const [emptyFolders, setEmptyFolders] = useState<CommittedEmptyFolderTask[]>([]);
@@ -99,6 +136,9 @@ export function useUploadRunner({
   onUploadMutatedRef.current = onUploadMutated;
   const onQueueSettledRef = useRef(onQueueSettled);
   onQueueSettledRef.current = onQueueSettled;
+  const suspendedForHiddenRef = useRef(suspendedForHidden);
+  suspendedForHiddenRef.current = suspendedForHidden;
+  const prevSuspendedForHiddenRef = useRef(suspendedForHidden);
 
   const flushProgressImmediate = useCallback(() => {
     if (rafIdRef.current !== null) {
@@ -129,7 +169,7 @@ export function useUploadRunner({
       rt = {
         confirmedOffset: 0,
         chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
-        wasResumed: false,
+        needsLocalMd5: false,
       };
       runtimeRef.current.set(key, rt);
     }
@@ -217,7 +257,7 @@ export function useUploadRunner({
   const pumpWorkersRef = useRef<() => void>(() => {});
 
   const runChunkedItem = useCallback(
-    async (item: CommittedUploadItem, rt: ItemRuntime, runGen: number): Promise<void> => {
+    async (item: CommittedUploadItem, rt: ItemRuntime, runGen: number, ownerInstanceId: string): Promise<void> => {
       const controller = new AbortController();
       rt.controller = controller;
       const { signal } = controller;
@@ -240,16 +280,25 @@ export function useUploadRunner({
         return digest;
       };
 
+      const markChunkedComplete = () => {
+        clearUploadJob(rt, item.file.size);
+        progressRef.current[item.key] = {
+          loaded: item.file.size,
+          total: item.file.size,
+          status: 'complete',
+        };
+        flushProgressImmediate();
+        recordDirtyPool(item.poolId, item.targetPath, false);
+      };
+
       const handlePausedOrCancelled = async (): Promise<void> => {
         if (generationRef.current !== runGen) return;
         const isStillTracked = () => runtimeRef.current.get(item.key) === rt;
         if (rt.abortReason === 'reset' || rt.abortReason === 'cancel') {
           const jobToCancel = rt.jobId;
-          rt.jobId = undefined;
-          rt.confirmedOffset = 0;
-          rt.wasResumed = false;
+          clearUploadJob(rt);
           if (jobToCancel) {
-            void cancelServerUploadJob(jobToCancel);
+            void cancelServerUploadJob(jobToCancel, ownerInstanceId);
           }
           if (rt.abortReason === 'cancel' && isStillTracked()) {
             progressRef.current[item.key] = {
@@ -286,34 +335,13 @@ export function useUploadRunner({
             flushProgressImmediate();
           }
 
-          const pauseRes = await pauseServerUploadJob(activeJobId);
+          const pauseRes = await pauseServerUploadJob(activeJobId, ownerInstanceId);
           if (generationRef.current !== runGen || rt.abortReason !== 'pause' || !isStillTracked()) {
             return;
           }
 
           if (pauseRes.outcome === 'completed') {
-            rt.jobId = undefined;
-            rt.confirmedOffset = item.file.size;
-            progressRef.current[item.key] = {
-              loaded: item.file.size,
-              total: item.file.size,
-              status: 'complete',
-            };
-            flushProgressImmediate();
-            recordDirtyPool(item.poolId, item.targetPath, false);
-            return;
-          }
-
-          if (pauseRes.outcome === 'not_active') {
-            rt.jobId = undefined;
-            rt.confirmedOffset = 0;
-            rt.wasResumed = false;
-            progressRef.current[item.key] = {
-              loaded: 0,
-              total: item.file.size,
-              status: 'paused',
-            };
-            flushProgressImmediate();
+            markChunkedComplete();
             return;
           }
 
@@ -332,117 +360,178 @@ export function useUploadRunner({
         }
       };
 
-      try {
-        if (rt.jobId) {
-          const localMd5 = await ensureLocalMd5();
-          if (rt.abortReason || generationRef.current !== runGen) {
-            await handlePausedOrCancelled();
-            return;
-          }
+      const probeWithRetry = async (
+        jobId: string,
+        { startingAttempt, localMd5 = rt.cachedMd5, confirming }: {
+          startingAttempt: number;
+          localMd5?: string;
+          confirming: boolean;
+        }
+      ) => {
+        let attempt = startingAttempt;
+        while (true) {
           const probe = await probeChunkedUpload({
-            jobId: rt.jobId,
+            jobId,
+            instanceId: ownerInstanceId,
+            localMd5,
             sizeBytes: item.file.size,
             mtimeMs: item.file.lastModified,
-            localMd5,
             signal,
           });
           if (rt.abortReason || generationRef.current !== runGen) {
+            return { probe, nextAttempt: attempt };
+          }
+          if (probe.outcome === 'error' && probe.code === 'JOB_NOT_ACTIVE') {
+            clearUploadJob(rt);
+          }
+          if (!confirming && probe.outcome === 'error' && probe.retryable && attempt < MAX_CHUNK_RETRIES) {
+            await sleepWithAbort(computeUploadRetryDelayMs(attempt), signal);
+            attempt += 1;
+            continue;
+          }
+          return { probe, nextAttempt: attempt };
+        }
+      };
+
+      const applyProbeReady = (probe: {
+        offsetBytes: number;
+        chunkSizeBytes: number;
+        sessionRestarted: boolean;
+        needsLocalMd5?: boolean;
+      }) => {
+        rt.confirmedOffset = Math.min(item.file.size, probe.offsetBytes);
+        rt.chunkSizeBytes = probe.chunkSizeBytes;
+        rt.needsLocalMd5 = rt.confirmedOffset >= item.file.size
+          ? rt.needsLocalMd5 || (probe.needsLocalMd5 ?? true)
+          : !probe.sessionRestarted && rt.confirmedOffset > 0 && (probe.needsLocalMd5 ?? true);
+      };
+
+      const initNewSession = async (): Promise<'ready' | 'skipped' | 'stopped'> => {
+        const initRes = await initChunkedUpload({
+          instanceId: ownerInstanceId,
+          file: item.file,
+          virtualPath: item.virtualPath,
+          poolId: item.poolId,
+          targetAccountId: item.targetAccountId,
+          conflictMode: item.conflictMode,
+          signal,
+        });
+        if (initRes.outcome === 'ready') {
+          rt.jobId = initRes.jobId;
+          rt.ownerInstanceId = ownerInstanceId;
+          rt.confirmedOffset = initRes.offsetBytes;
+          rt.chunkSizeBytes = initRes.chunkSizeBytes;
+          rt.needsLocalMd5 = false;
+        }
+        if (generationRef.current !== runGen) {
+          if (initRes.outcome === 'ready') {
+            clearUploadJob(rt);
+            void cancelServerUploadJob(initRes.jobId, ownerInstanceId);
+          }
+          return 'stopped';
+        }
+        if (rt.abortReason) {
+          await handlePausedOrCancelled();
+          return 'stopped';
+        }
+        if (initRes.outcome === 'skipped') {
+          clearUploadJob(rt, item.file.size);
+          progressRef.current[item.key] = {
+            loaded: item.file.size,
+            total: item.file.size,
+            status: 'complete',
+          };
+          flushProgressImmediate();
+          return 'skipped';
+        }
+        progressRef.current[item.key] = {
+          loaded: rt.confirmedOffset,
+          total: item.file.size,
+          status: 'uploading',
+          jobId: rt.jobId,
+        };
+        flushProgressImmediate();
+        return 'ready';
+      };
+
+      try {
+        let probeReason: 'resume' | 'expired' | 'retry' | undefined = rt.jobId ? 'resume' : undefined;
+        let retriedExpired = false;
+        let consecutiveRetries = 0;
+        let reinitCount = 0;
+        let confirmationAttempts = 0;
+        while (true) {
+          if (rt.abortReason || generationRef.current !== runGen) {
             await handlePausedOrCancelled();
             return;
           }
-          if (probe.outcome === 'completed') {
-            rt.jobId = undefined;
-            rt.confirmedOffset = item.file.size;
-            progressRef.current[item.key] = {
-              loaded: item.file.size,
-              total: item.file.size,
-              status: 'complete',
-            };
-            flushProgressImmediate();
-            recordDirtyPool(item.poolId, item.targetPath, false);
-            return;
+
+          if (!rt.jobId) {
+            if (await initNewSession() !== 'ready') return;
+            confirmationAttempts = 0;
+            continue;
           }
-          if (probe.outcome === 'ready') {
-            rt.confirmedOffset = probe.offsetBytes;
-            rt.chunkSizeBytes = probe.chunkSizeBytes;
-            rt.wasResumed = true;
+
+          const nextConfirmation = nextUploadConfirmationAttempt(rt.confirmedOffset, item.file.size, confirmationAttempts);
+          const confirming = nextConfirmation > confirmationAttempts;
+          if (probeReason || confirming) {
+            const jobId = rt.jobId;
+            if (confirming && confirmationAttempts > 0) {
+              await sleepWithAbort(computeUploadRetryDelayMs(confirmationAttempts - 1), signal);
+            }
+            confirmationAttempts = nextConfirmation;
+
+            const localMd5 = confirming && rt.needsLocalMd5 ? await ensureLocalMd5() : rt.cachedMd5;
+            signal.throwIfAborted();
+            const { probe, nextAttempt } = await probeWithRetry(jobId, {
+              startingAttempt: probeReason === 'retry' ? consecutiveRetries : 0,
+              localMd5,
+              confirming,
+            });
+            if (rt.abortReason || generationRef.current !== runGen) {
+              await handlePausedOrCancelled();
+              return;
+            }
+            if (probe.outcome === 'completed') {
+              markChunkedComplete();
+              return;
+            }
+            if (probe.outcome === 'error') {
+              if (confirming && probe.retryable) continue;
+              throw new Error(probe.error);
+            }
+            if (probe.outcome === 'reinit_required') {
+              if (probeReason === 'resume' || (probeReason === 'retry' && reinitCount < 1)) {
+                if (probeReason === 'retry') reinitCount += 1;
+                clearUploadJob(rt);
+                probeReason = undefined;
+                continue;
+              }
+              throw new Error('Upload session expired. Retry to start a new upload.');
+            }
+            const previousOffset = rt.confirmedOffset;
+            applyProbeReady(probe);
+            consecutiveRetries = probeReason === 'retry' && rt.confirmedOffset <= previousOffset ? nextAttempt : 0;
+            probeReason = undefined;
             progressRef.current[item.key] = {
-              loaded: probe.offsetBytes,
+              loaded: rt.confirmedOffset,
               total: item.file.size,
               status: 'uploading',
               jobId: rt.jobId,
             };
             flushProgressImmediate();
-          } else if (probe.outcome === 'reinit_required') {
-            rt.jobId = undefined;
-            rt.confirmedOffset = 0;
-            rt.wasResumed = false;
-          } else {
-            progressRef.current[item.key] = {
-              loaded: rt.confirmedOffset,
-              total: item.file.size,
-              status: 'error',
-              error: probe.error,
-              jobId: rt.jobId,
-            };
-            flushProgressImmediate();
-            return;
-          }
-        }
-
-        if (!rt.jobId) {
-          const initRes = await initChunkedUpload({
-            file: item.file,
-            virtualPath: item.virtualPath,
-            poolId: item.poolId,
-            targetAccountId: item.targetAccountId,
-            conflictMode: item.conflictMode,
-          });
-          if (initRes.outcome === 'ready') {
-            rt.jobId = initRes.jobId;
-            rt.confirmedOffset = initRes.offsetBytes;
-            rt.chunkSizeBytes = initRes.chunkSizeBytes;
-          }
-          if (generationRef.current !== runGen) {
-            if (initRes.outcome === 'ready') {
-              rt.jobId = undefined;
-              void cancelServerUploadJob(initRes.jobId);
-            }
-            return;
-          }
-          if (rt.abortReason) {
-            await handlePausedOrCancelled();
-            return;
-          }
-          if (initRes.outcome === 'skipped') {
-            progressRef.current[item.key] = {
-              loaded: item.file.size,
-              total: item.file.size,
-              status: 'complete',
-            };
-            flushProgressImmediate();
-            return;
-          }
-          progressRef.current[item.key] = {
-            loaded: rt.confirmedOffset,
-            total: item.file.size,
-            status: 'uploading',
-            jobId: rt.jobId,
-          };
-          flushProgressImmediate();
-        }
-
-        let retriedExpired = false;
-        while (rt.confirmedOffset < item.file.size) {
-          if (rt.abortReason || generationRef.current !== runGen) {
-            await handlePausedOrCancelled();
-            return;
+            continue;
           }
 
           const start = rt.confirmedOffset;
           const end = Math.min(item.file.size - 1, start + rt.chunkSizeBytes - 1);
           const isFinal = end + 1 >= item.file.size;
-          const localMd5 = isFinal && rt.wasResumed ? await ensureLocalMd5() : undefined;
+          const localMd5 = shouldComputeFinalChunkMd5({
+            isFinal,
+            needsLocalMd5: rt.needsLocalMd5,
+          })
+            ? await ensureLocalMd5()
+            : undefined;
 
           if (rt.abortReason || generationRef.current !== runGen) {
             await handlePausedOrCancelled();
@@ -450,7 +539,8 @@ export function useUploadRunner({
           }
 
           const chunkRes = await uploadChunkXhr({
-            jobId: rt.jobId!,
+            jobId: rt.jobId,
+            instanceId: ownerInstanceId,
             chunkBlob: item.file.slice(start, end + 1),
             start,
             end,
@@ -463,77 +553,61 @@ export function useUploadRunner({
             },
           });
 
-          if (chunkRes.outcome === 'aborted' || rt.abortReason || generationRef.current !== runGen) {
+          if (rt.abortReason || generationRef.current !== runGen) {
             await handlePausedOrCancelled();
             return;
           }
+          if (chunkRes.outcome === 'aborted') throw new Error('Upload interrupted. Retry to resume.');
 
-          if (chunkRes.outcome === 'session_expired' && !retriedExpired && rt.jobId) {
+          if (chunkRes.outcome === 'session_expired') {
+            if (retriedExpired) throw new Error('Upload session expired. Retry to resume.');
             retriedExpired = true;
-            const localMd5ForProbe = await ensureLocalMd5();
-            const probe = await probeChunkedUpload({
-              jobId: rt.jobId,
-              sizeBytes: item.file.size,
-              mtimeMs: item.file.lastModified,
-              localMd5: localMd5ForProbe,
-              signal,
-            });
-            if (rt.abortReason || generationRef.current !== runGen) {
-              await handlePausedOrCancelled();
-              return;
-            }
-            if (probe.outcome === 'completed') {
-              rt.jobId = undefined;
-              rt.confirmedOffset = item.file.size;
-              progressRef.current[item.key] = {
-                loaded: item.file.size,
-                total: item.file.size,
-                status: 'complete',
-              };
-              flushProgressImmediate();
-              recordDirtyPool(item.poolId, item.targetPath, false);
-              return;
-            }
-            if (probe.outcome === 'ready') {
-              rt.confirmedOffset = probe.offsetBytes;
-              rt.chunkSizeBytes = probe.chunkSizeBytes;
-              rt.wasResumed = true;
-              continue;
-            }
-            progressRef.current[item.key] = {
-              loaded: rt.confirmedOffset,
-              total: item.file.size,
-              status: 'error',
-              error: probe.outcome === 'error' ? probe.error : 'Upload session expired',
-              jobId: rt.jobId,
-            };
-            flushProgressImmediate();
-            return;
+            probeReason = 'expired';
+            continue;
           }
 
           if (chunkRes.outcome === 'error') {
-            progressRef.current[item.key] = {
-              loaded: rt.confirmedOffset,
-              total: item.file.size,
-              status: 'error',
-              error: chunkRes.error,
-              jobId: rt.jobId,
-            };
-            flushProgressImmediate();
-            return;
+            if (!chunkRes.retryable || consecutiveRetries >= MAX_CHUNK_RETRIES) {
+              throw new Error(chunkRes.error);
+            }
+            await sleepWithAbort(computeUploadRetryDelayMs(consecutiveRetries), signal);
+            consecutiveRetries += 1;
+            probeReason = 'retry';
+            continue;
           }
 
           if (chunkRes.outcome === 'chunk_ok') {
-            rt.confirmedOffset = Math.min(item.file.size, chunkRes.offsetBytes);
             if (chunkRes.completed) {
-              rt.jobId = undefined;
+              markChunkedComplete();
+              return;
+            }
+            const previousOffset = rt.confirmedOffset;
+            const nextOffset = Math.min(item.file.size, chunkRes.offsetBytes);
+            rt.confirmedOffset = nextOffset;
+            if (nextOffset >= item.file.size) {
+              rt.needsLocalMd5 ||= chunkRes.needsLocalMd5 === true;
+            } else if (chunkRes.needsLocalMd5 !== undefined) {
+              rt.needsLocalMd5 = chunkRes.needsLocalMd5;
+            } else if (nextOffset === 0) {
+              rt.needsLocalMd5 = false;
+            } else if (nextOffset > start && nextOffset < end + 1) {
+              rt.needsLocalMd5 = true;
+            }
+            const ack = evaluateChunkAckOutcome({
+              previousOffset,
+              nextOffset,
+              completed: false,
+              consecutiveRetries,
+            });
+            if (ack.shouldFail) {
               progressRef.current[item.key] = {
-                loaded: item.file.size,
+                loaded: rt.confirmedOffset,
                 total: item.file.size,
-                status: 'complete',
+                status: 'error',
+                error: 'Upload stalled: server did not confirm chunk progress',
+                jobId: rt.jobId,
               };
               flushProgressImmediate();
-              recordDirtyPool(item.poolId, item.targetPath, false);
               return;
             }
             progressRef.current[item.key] = {
@@ -543,10 +617,20 @@ export function useUploadRunner({
               jobId: rt.jobId,
             };
             flushProgressImmediate();
+            if (ack.shouldBackoff) {
+              await sleepWithAbort(computeUploadRetryDelayMs(consecutiveRetries), signal);
+              consecutiveRetries = ack.nextRetries;
+              if (rt.abortReason || generationRef.current !== runGen) {
+                await handlePausedOrCancelled();
+                return;
+              }
+            } else {
+              consecutiveRetries = ack.nextRetries;
+            }
           }
         }
       } catch (err) {
-        if (rt.abortReason || isAbortError(err) || generationRef.current !== runGen) {
+        if (rt.abortReason || signal.aborted || generationRef.current !== runGen) {
           await handlePausedOrCancelled();
           return;
         }
@@ -659,8 +743,20 @@ export function useUploadRunner({
           return;
         }
 
+        const ownerInstanceId = getActiveInstanceId();
+        if (!ownerInstanceId) {
+          progressRef.current[item.key] = {
+            loaded: rt.confirmedOffset,
+            total: item.file.size,
+            status: 'paused',
+            jobId: rt.jobId,
+          };
+          flushProgressImmediate();
+          return;
+        }
+        rt.ownerInstanceId = ownerInstanceId;
         if (item.file.size > SMALL_UPLOAD_FAST_PATH_BYTES) {
-          await runChunkedItem(item, rt, runGen);
+          await runChunkedItem(item, rt, runGen, ownerInstanceId);
           return;
         }
 
@@ -671,25 +767,63 @@ export function useUploadRunner({
         };
         flushProgressImmediate();
 
-        const smallRes = await uploadSmallFileXhr({
-          file: item.file,
-          virtualPath: item.virtualPath,
-          poolId: item.poolId,
-          targetAccountId: item.targetAccountId,
-          conflictMode: item.conflictMode,
-          onProgress: (loaded, total) => {
-            if (generationRef.current !== runGen || rt.abortReason) return;
-            progressRef.current[item.key] = {
-              loaded,
-              total,
-              status: 'uploading',
+        const smallController = new AbortController();
+        rt.controller = smallController;
+        let smallAttempt = 0;
+        let smallRes: Awaited<ReturnType<typeof uploadSmallFileXhr>> = {
+          outcome: 'aborted',
+        };
+
+        try {
+          while (true) {
+            smallRes = await uploadSmallFileXhr({
+              instanceId: ownerInstanceId,
+              file: item.file,
+              virtualPath: item.virtualPath,
+              poolId: item.poolId,
+              targetAccountId: item.targetAccountId,
+              conflictMode: item.conflictMode,
+              onProgress: (loaded, total) => {
+                if (generationRef.current !== runGen || rt.abortReason) return;
+                progressRef.current[item.key] = {
+                  loaded,
+                  total,
+                  status: 'uploading',
+                };
+                scheduleProgressFlush();
+              },
+              onRegisterXhr: (xhr) => {
+                rt.xhr = xhr;
+              },
+            });
+            if (generationRef.current !== runGen) return;
+            if (
+              smallRes.outcome === 'error' &&
+              smallRes.retryable &&
+              smallAttempt < MAX_SMALL_UPLOAD_RETRIES &&
+              !rt.abortReason
+            ) {
+              await sleepWithAbort(computeUploadRetryDelayMs(smallAttempt), smallController.signal);
+              smallAttempt += 1;
+              continue;
+            }
+            break;
+          }
+        } catch (err) {
+          if (isAbortError(err) || rt.abortReason) {
+            smallRes = { outcome: 'aborted' };
+          } else {
+            smallRes = {
+              outcome: 'error',
+              error: extractErrorMessage(err, 'Upload failed'),
+              retryable: false,
             };
-            scheduleProgressFlush();
-          },
-          onRegisterXhr: (xhr) => {
-            rt.xhr = xhr;
-          },
-        });
+          }
+        } finally {
+          if (rt.controller === smallController) {
+            rt.controller = null;
+          }
+        }
 
         if (generationRef.current !== runGen) return;
 
@@ -733,7 +867,7 @@ export function useUploadRunner({
           Math.max(0, (activePerAccountRef.current.get(bucketKey) ?? 1) - 1)
         );
         if (generationRef.current === runGen) {
-          pumpWorkersRef.current();
+          if (__DEMO_MODE__ || getActiveInstanceId()) pumpWorkersRef.current();
           void flushDirtyPoolsAndCheckSettlement(runGen);
         }
       }
@@ -749,6 +883,7 @@ export function useUploadRunner({
   );
 
   const pumpWorkers = useCallback(() => {
+    if (suspendedForHiddenRef.current) return;
     const runGen = generationRef.current;
     while (activeWorkersRef.current.size < MAX_CONCURRENT_UPLOADS) {
       const accountBuckets = new Map<string, CommittedUploadItem[]>();
@@ -801,7 +936,7 @@ export function useUploadRunner({
   pumpWorkersRef.current = pumpWorkers;
 
   const pumpEmptyFolders = useCallback(async () => {
-    if (emptyFolderRunActiveRef.current) return;
+    if (emptyFolderRunActiveRef.current || suspendedForHiddenRef.current) return;
     const runGen = generationRef.current;
     emptyFolderRunActiveRef.current = true;
     emptyFolderAbortRef.current = false;
@@ -809,7 +944,7 @@ export function useUploadRunner({
 
     try {
       while (true) {
-        if (emptyFolderAbortRef.current || generationRef.current !== runGen) break;
+        if (emptyFolderAbortRef.current || suspendedForHiddenRef.current || generationRef.current !== runGen) break;
         const nextFolder = emptyFoldersRef.current.find((f) => f.status === 'queued');
         if (!nextFolder) break;
 
@@ -960,6 +1095,14 @@ export function useUploadRunner({
     [flushProgressImmediate, getOrCreateRuntime, pumpWorkers]
   );
 
+  const cancelRuntimeJob = useCallback((key: string, rt: ItemRuntime) => {
+    if (!rt.jobId) return;
+    const instanceId = activeWorkersRef.current.has(key)
+      ? rt.ownerInstanceId
+      : getActiveInstanceId() ?? rt.ownerInstanceId;
+    void cancelServerUploadJob(rt.jobId, instanceId);
+  }, []);
+
   const cancelItem = useCallback(
     (key: string) => {
       const entry = progressRef.current[key];
@@ -974,14 +1117,9 @@ export function useUploadRunner({
       }
       const rt = getOrCreateRuntime(key);
       rt.abortReason = 'cancel';
-      const jobToCancel = rt.jobId;
-      rt.jobId = undefined;
-      rt.confirmedOffset = 0;
-      rt.wasResumed = false;
       abortRuntimeHandles(rt);
-      if (jobToCancel) {
-        void cancelServerUploadJob(jobToCancel);
-      }
+      cancelRuntimeJob(key, rt);
+      clearUploadJob(rt);
       progressRef.current[key] = {
         loaded: 0,
         total: entry.total,
@@ -990,7 +1128,7 @@ export function useUploadRunner({
       flushProgressImmediate();
       pumpWorkers();
     },
-    [abortRuntimeHandles, flushProgressImmediate, getOrCreateRuntime, pumpWorkers]
+    [abortRuntimeHandles, cancelRuntimeJob, flushProgressImmediate, getOrCreateRuntime, pumpWorkers]
   );
 
   const retryItem = useCallback(
@@ -1000,9 +1138,7 @@ export function useUploadRunner({
       const rt = getOrCreateRuntime(key);
       rt.abortReason = undefined;
       if (entry.status === 'cancelled') {
-        rt.jobId = undefined;
-        rt.confirmedOffset = 0;
-        rt.wasResumed = false;
+        clearUploadJob(rt);
       }
       progressRef.current[key] = {
         loaded: rt.confirmedOffset,
@@ -1029,9 +1165,7 @@ export function useUploadRunner({
         return;
       }
       const rt = runtimeRef.current.get(key);
-      if (rt?.jobId) {
-        void cancelServerUploadJob(rt.jobId);
-      }
+      if (rt) cancelRuntimeJob(key, rt);
       runtimeRef.current.delete(key);
       const nextProgress = { ...progressRef.current };
       delete nextProgress[key];
@@ -1041,7 +1175,7 @@ export function useUploadRunner({
       setItems(nextItems);
       flushProgressImmediate();
     },
-    [flushProgressImmediate]
+    [cancelRuntimeJob, flushProgressImmediate]
   );
 
   const pauseAll = useCallback(() => {
@@ -1143,9 +1277,7 @@ export function useUploadRunner({
       if (entry?.status === 'cancelled') {
         const rt = getOrCreateRuntime(item.key);
         rt.abortReason = undefined;
-        rt.jobId = undefined;
-        rt.confirmedOffset = 0;
-        rt.wasResumed = false;
+        clearUploadJob(rt);
         progressRef.current[item.key] = {
           loaded: 0,
           total: entry.total,
@@ -1180,10 +1312,8 @@ export function useUploadRunner({
     }) || emptyFoldersRef.current.some((f) => f.status === 'queued' || f.status === 'creating');
     if (hasActiveOrPaused) return;
 
-    for (const rt of runtimeRef.current.values()) {
-      if (rt.jobId) {
-        void cancelServerUploadJob(rt.jobId);
-      }
+    for (const [key, rt] of runtimeRef.current) {
+      cancelRuntimeJob(key, rt);
     }
     runtimeRef.current.clear();
     itemsRef.current = [];
@@ -1193,19 +1323,16 @@ export function useUploadRunner({
     setItems([]);
     setEmptyFolders([]);
     flushProgressImmediate();
-  }, [flushProgressImmediate]);
+  }, [cancelRuntimeJob, flushProgressImmediate]);
 
   const resetAll = useCallback(() => {
     generationRef.current += 1;
     emptyFolderAbortRef.current = true;
-    for (const rt of runtimeRef.current.values()) {
+    for (const [key, rt] of runtimeRef.current) {
       rt.abortReason = 'reset';
-      const jobToCancel = rt.jobId;
-      rt.jobId = undefined;
       abortRuntimeHandles(rt);
-      if (jobToCancel) {
-        void cancelServerUploadJob(jobToCancel);
-      }
+      cancelRuntimeJob(key, rt);
+      clearUploadJob(rt);
     }
     runtimeRef.current.clear();
     activeWorkersRef.current.clear();
@@ -1218,16 +1345,33 @@ export function useUploadRunner({
     setEmptyFolders([]);
     setIsCreatingEmptyFolders(false);
     flushProgressImmediate();
-  }, [abortRuntimeHandles, flushProgressImmediate]);
+  }, [abortRuntimeHandles, cancelRuntimeJob, flushProgressImmediate]);
+
+  useEffect(() => {
+    const wasSuspended = prevSuspendedForHiddenRef.current;
+    prevSuspendedForHiddenRef.current = suspendedForHidden;
+    if (!wasSuspended && suspendedForHidden) {
+      pauseAll();
+    }
+  }, [pauseAll, suspendedForHidden]);
 
   useEffect(() => {
     const runtimes = runtimeRef.current;
     return () => {
       generationRef.current += 1;
       emptyFolderAbortRef.current = true;
-      for (const rt of runtimes.values()) {
+      for (const [key, rt] of runtimes.entries()) {
+        const activeJobId = rt.jobId;
+        const status = progressRef.current[key]?.status;
         rt.abortReason = 'reset';
         abortRuntimeHandles(rt);
+        if (
+          !__DEMO_MODE__ &&
+          activeJobId &&
+          (status === 'uploading' || status === 'queued' || status === 'pausing')
+        ) {
+          pauseServerUploadJobKeepalive(activeJobId, rt.ownerInstanceId);
+        }
       }
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);

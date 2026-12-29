@@ -17,7 +17,9 @@ import { useDialogLifecycle } from '../../hooks/useDialogLifecycle.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import { sortPools } from '../../utils/format.js';
 import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../../utils/virtualPath.js';
+import type { LeaseTier } from '../../../shared/lanAccess.js';
 import { formatStorageRatio, formatStorageSize } from '../../../shared/storageFormat.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
 import brandLogo from '../../assets/svg-r44.svg';
@@ -68,6 +70,8 @@ export interface SidebarProps {
   onToggleAccountFilter?: (accountId: string) => void;
   authUrls?: Record<string, string>;
   authUrlErrors?: Record<string, boolean>;
+  desktopOnlyAuthIds?: Record<string, boolean>;
+  clientTier?: LeaseTier;
   copiedAuthUrlId?: string | null;
   onCopyAuthUrl?: (accountId: string) => void;
   authorizingAccountId?: string | null;
@@ -95,13 +99,22 @@ const styles = stylex.create({
   },
   mobileDialog: {
     position: 'fixed',
-    inset: '0 auto 0 0',
+    inset: {
+      default: '0 auto 0 0',
+      '@media (pointer: coarse)': 0,
+    },
     margin: 0,
     padding: 0,
     borderWidth: '0px',
     backgroundColor: 'transparent',
-    width: '300px',
-    maxWidth: '85vw',
+    width: {
+      default: '300px',
+      '@media (pointer: coarse)': '100vw',
+    },
+    maxWidth: {
+      default: '85vw',
+      '@media (pointer: coarse)': '100vw',
+    },
     height: '100dvh',
     maxHeight: '100dvh',
     overflow: 'hidden',
@@ -114,7 +127,10 @@ const styles = stylex.create({
     width: '100%',
     height: '100%',
     backgroundColor: colors.surface,
-    borderRightWidth: '1px',
+    borderRightWidth: {
+      default: '1px',
+      '@media (pointer: coarse)': '0px',
+    },
     borderRightStyle: 'solid',
     borderRightColor: colors.border,
     display: 'flex',
@@ -148,11 +164,23 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space1,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+      paddingLeft: spacing.space4,
+      paddingRight: spacing.space3,
+      minHeight: '48px',
+      justifyContent: 'center',
+      boxSizing: 'border-box',
+    },
   },
   brandRow: {
     display: 'flex',
     alignItems: 'center',
     gap: spacing.space4,
+    '@media (max-width: 768px)': {
+      gap: spacing.space3,
+    },
   },
   brandLogoContainer: {
     width: '40px',
@@ -162,6 +190,47 @@ const styles = stylex.create({
     backgroundColor: colors.accentGold,
     position: 'relative',
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      width: '28px',
+      height: '28px',
+    },
+  },
+  mobileCloseBtn: {
+    marginLeft: 'auto',
+    width: '32px',
+    height: '32px',
+    padding: '0px',
+    borderRadius: radius.compact,
+    borderWidth: '0px',
+    backgroundColor: 'transparent',
+    color: colors.secondaryText,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    cursor: 'pointer',
+    flexShrink: 0,
+    outline: 'none',
+    transition: motion.transitionFast,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
+    },
+    ':active': {
+      backgroundColor: colors.selectionBg,
+      transition: motion.transitionTap,
+    },
+    ':focus-visible': {
+      outlineWidth: '2px',
+      outlineStyle: 'solid',
+      outlineColor: colors.focusRing,
+      outlineOffset: '1px',
+    },
+    '@media (pointer: coarse)': {
+      minWidth: '44px',
+      minHeight: '44px',
+    },
   },
   brandLogoImage: {
     position: 'absolute',
@@ -219,6 +288,9 @@ const styles = stylex.create({
     color: colors.secondaryText,
     fontFamily: typography.fontFamilyBody,
     lineHeight: '1.3',
+    '@media (max-width: 768px)': {
+      display: 'none',
+    },
   },
   navSection: {
     paddingTop: spacing.space2,
@@ -232,6 +304,12 @@ const styles = stylex.create({
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      display: 'grid',
+      gridTemplateColumns: '1fr 1fr',
+      paddingTop: '0px',
+      paddingBottom: '0px',
+    },
   },
   navItem: {
     display: 'flex',
@@ -259,9 +337,11 @@ const styles = stylex.create({
     textAlign: 'left',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -273,33 +353,62 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
     },
+    '@media (max-width: 768px)': {
+      justifyContent: 'center',
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
+      borderLeftWidth: '0px',
+      borderBottomWidth: '3px',
+      borderBottomStyle: 'solid',
+      borderBottomColor: 'transparent',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+    },
   },
   navItemActive: {
     backgroundColor: colors.selectionBg,
     color: colors.primaryText,
     fontWeight: typography.fontWeightTitle,
     borderLeftColor: colors.accentGold,
-    ':hover': {
-      backgroundColor: colors.selectionBg,
-      color: colors.primaryText,
+    '@media (max-width: 768px)': {
+      borderBottomColor: colors.accentGold,
+    },
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.selectionBg,
+        color: colors.primaryText,
+      },
     },
   },
   navItemDragOver: {
     backgroundColor: colors.brandAccentSurface,
     color: colors.brandAccent,
     borderLeftColor: colors.accentGold,
-    ':hover': {
-      backgroundColor: colors.brandAccentSurface,
-      color: colors.brandAccent,
+    '@media (max-width: 768px)': {
+      borderBottomColor: colors.accentGold,
+    },
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentSurface,
+        color: colors.brandAccent,
+      },
     },
   },
   navItemDragOverTrash: {
     backgroundColor: colors.dangerSurface,
     color: colors.danger,
     borderLeftColor: colors.danger,
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      color: colors.danger,
+    '@media (max-width: 768px)': {
+      borderBottomColor: colors.danger,
+    },
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        color: colors.danger,
+      },
     },
   },
   navIcon: {
@@ -321,6 +430,13 @@ const styles = stylex.create({
     backgroundColor: colors.surface,
     flexShrink: 0,
     minWidth: 0,
+    '@media (max-width: 768px)': {
+      position: 'sticky',
+      top: 0,
+      zIndex: 2,
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+    },
   },
   sectionHeading: {
     fontSize: typography.fontSizeBadge,
@@ -353,10 +469,12 @@ const styles = stylex.create({
     flexShrink: 0,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -374,16 +492,21 @@ const styles = stylex.create({
     backgroundColor: colors.brandAccentSurface,
     borderColor: colors.brandAccent,
     color: colors.brandAccent,
-    ':hover': {
-      backgroundColor: colors.brandAccentSurface,
-      borderColor: colors.brandAccentHover,
-      color: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentSurface,
+        borderColor: colors.brandAccentHover,
+        color: colors.brandAccentHover,
+      },
     },
   },
   addAccountWrapper: {
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
     marginBottom: spacing.space2,
+  },
+  addAccountWrapperMobile: {
+    paddingTop: spacing.space3,
   },
   addAccountButton: {
     width: '100%',
@@ -405,9 +528,11 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -422,6 +547,9 @@ const styles = stylex.create({
     ':disabled': {
       opacity: 0.6,
       cursor: 'not-allowed',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
     },
   },
   addAccountButtonDragOver: {
@@ -485,21 +613,17 @@ const styles = stylex.create({
     padding: '0px',
     borderRadius: radius.compact,
     borderWidth: '0px',
-    backgroundColor: {
-      default: 'transparent',
+    backgroundColor: 'transparent',
+    color: colors.dangerTextOnSurface,
+    '@media (hover: hover) and (pointer: fine)': {
       ':hover': {
-        default: colors.rowHover,
-        '@media (pointer: coarse)': 'transparent',
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
       },
-      ':active': colors.selectionBg,
     },
-    color: {
-      default: colors.dangerTextOnSurface,
-      ':hover': {
-        default: colors.primaryText,
-        '@media (pointer: coarse)': colors.dangerTextOnSurface,
-      },
-      ':active': colors.primaryText,
+    ':active': {
+      backgroundColor: colors.selectionBg,
+      color: colors.primaryText,
     },
     cursor: 'pointer',
     flexShrink: 0,
@@ -579,6 +703,15 @@ const styles = stylex.create({
     flexDirection: 'column',
     outline: 'none',
   },
+  mobileUnifiedScrollArea: {
+    paddingTop: '0px',
+    scrollPaddingTop: spacing.space2,
+  },
+  mobilePoolNavBlock: {
+    display: 'flex',
+    flexDirection: 'column',
+    flexShrink: 0,
+  },
   accountsList: {
     display: 'flex',
     flexDirection: 'column',
@@ -616,6 +749,20 @@ const styles = stylex.create({
     gap: spacing.space2,
     marginTop: 'auto',
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      paddingTop: spacing.space2,
+      paddingBottom: spacing.space2,
+      paddingLeft: spacing.space4,
+      paddingRight: spacing.space4,
+      gap: spacing.space1,
+    },
+  },
+  mobileFooterTopRow: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.space2,
+    flexWrap: 'wrap',
   },
   footerTitle: {
     fontSize: typography.fontSizeBadge,
@@ -712,6 +859,8 @@ export function Sidebar({
   onToggleAccountFilter,
   authUrls,
   authUrlErrors,
+  desktopOnlyAuthIds,
+  clientTier = 'desktop-web',
   copiedAuthUrlId,
   onCopyAuthUrl,
   authorizingAccountId,
@@ -722,6 +871,7 @@ export function Sidebar({
 }: SidebarProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const accountsScrollRef = useRef<HTMLDivElement>(null);
+  const mobilePoolNavRef = useRef<HTMLDivElement>(null);
   const selectToggleRef = useRef<HTMLButtonElement>(null);
   const [dragOverNav, setDragOverNav] = useState<'files' | 'trash' | null>(null);
   const [isDragOverOAuth, setIsDragOverOAuth] = useState(false);
@@ -732,6 +882,7 @@ export function Sidebar({
   const [mobileFallbackAnnouncement, setMobileFallbackAnnouncement] = useState('');
   const lastAnnouncementSeqRef = useRef<number | null>(null);
   const isMobileViewport = useMediaQuery('(max-width: 768px)');
+  const bindTap = useTapActivation(activePoolId);
 
   useEffect(() => {
     setAccountSearchQuery('');
@@ -744,10 +895,14 @@ export function Sidebar({
   }, [accounts.length]);
 
   useEffect(() => {
-    if (accountsScrollRef.current) {
-      accountsScrollRef.current.scrollTop = 0;
+    const scroller = accountsScrollRef.current;
+    if (!scroller) return;
+    if (isMobileViewport && accountSearchQuery.trim().length > 0) {
+      scroller.scrollTop = mobilePoolNavRef.current?.offsetHeight ?? 0;
+      return;
     }
-  }, [accountSearchQuery]);
+    scroller.scrollTop = 0;
+  }, [accountSearchQuery, isMobileViewport]);
 
   const indexedAccounts = useMemo(
     () => accounts.map((account, originalIndex) => ({ account, originalIndex })),
@@ -847,6 +1002,7 @@ export function Sidebar({
 
   const {
     dialogRef: mobileDialogRef,
+    requestClose: requestMobileClose,
     handleCancel: handleMobileDialogCancel,
     handleClose: handleMobileDialogClose,
     handlePointerDown: handleMobileDialogPointerDown,
@@ -996,289 +1152,297 @@ export function Sidebar({
   const sortedPools = useMemo(() => (pools ? sortPools(pools) : []), [pools]);
   const activePool = sortedPools.find((p) => p.id === activePoolId) || sortedPools[0];
 
-  const sidebarContent = (
-    <>
-      <div {...stylex.props(styles.brandHeader)}>
-          <div {...stylex.props(styles.brandRow)}>
-            <div {...stylex.props(styles.brandLogoContainer)}>
-              <img src={brandLogo} alt="Tsubasa" draggable={false} {...stylex.props(styles.brandLogoImage)} />
-            </div>
-            <div {...stylex.props(styles.brandTitleGroup)}>
-              <div {...stylex.props(styles.brandTitleRow)}>
-                <h1 {...stylex.props(styles.brandWordmark)}>Tsubasa~</h1>
-                <span {...stylex.props(styles.brandVersionBadge)}>v{__APP_VERSION__}</span>
-              </div>
-              <div {...stylex.props(styles.brandSubtitle)}>Pooled Google Drive Cluster</div>
-            </div>
-          </div>
-        </div>
+  const poolSectionNode = (
+    <SidebarPoolSection
+      sortedPools={sortedPools}
+      activePool={activePool}
+      activePoolId={activePoolId}
+      onSelectPool={onSelectPool}
+      onCreatePool={onCreatePool}
+      onRenamePoolPrompt={onRenamePoolPrompt}
+      onDeletePoolPrompt={onDeletePoolPrompt}
+    />
+  );
 
-        <SidebarPoolSection
-          sortedPools={sortedPools}
-          activePool={activePool}
-          activePoolId={activePoolId}
-          onSelectPool={onSelectPool}
-          onCreatePool={onCreatePool}
-          onRenamePoolPrompt={onRenamePoolPrompt}
-          onDeletePoolPrompt={onDeletePoolPrompt}
-        />
+  const navSectionNode = (
+    <nav aria-label="Main Navigation" {...stylex.props(styles.navSection)}>
+      <button
+        type="button"
+        data-drop-path={!activePool?.isSharePool ? '/' : undefined}
+        {...stylex.props(
+          styles.navItem,
+          currentNav === 'files' && styles.navItemActive,
+          dragOverNav === 'files' && styles.navItemDragOver
+        )}
+        {...bindTap(() => onSelectNav('files'), { pressInOnly: true })}
+        onDragOver={(e) => {
+          if (activePool?.isSharePool) return;
+          if (rejectInvalidInternalDragOver(e, '/', () => setDragOverNav((prev) => (prev === 'files' ? null : prev)))) return;
+          const hasItems = e.dataTransfer?.types?.includes('application/x-tsubasa-items');
+          const hasFiles = e.dataTransfer?.types?.includes('Files');
+          if (hasItems || hasFiles) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = hasItems ? 'move' : 'copy';
+            setDragOverNav('files');
+            setIsDragOverOAuth(false);
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragOverNav((prev) => (prev === 'files' ? null : prev));
+          }
+        }}
+        onDrop={(e) => {
+          if (activePool?.isSharePool) return;
+          e.preventDefault();
+          e.stopPropagation();
+          markDropHandled(e);
+          setDragOverNav(null);
+          if (e.dataTransfer.types.includes('application/x-tsubasa-items')) {
+            const parsed = parseInternalDropItems(e, '/');
+            if (parsed) {
+              onDropItemsToRoot?.(parsed);
+            }
+            return;
+          } else if (e.dataTransfer.types.includes('Files') && e.dataTransfer.files.length > 0) {
+            onDropExternalToRoot?.(e.dataTransfer);
+          }
+        }}
+      >
+        <IconFolder {...stylex.props(styles.navIcon)} />
+        All files
+      </button>
 
-        <nav aria-label="Main Navigation" {...stylex.props(styles.navSection)}>
-          <button
-            type="button"
-            {...stylex.props(
-              styles.navItem,
-              currentNav === 'files' && styles.navItemActive,
-              dragOverNav === 'files' && styles.navItemDragOver
-            )}
-            onClick={() => onSelectNav('files')}
-            onDragOver={(e) => {
-              if (activePool?.isSharePool) return;
-              if (rejectInvalidInternalDragOver(e, '/', () => setDragOverNav((prev) => (prev === 'files' ? null : prev)))) return;
-              const hasItems = e.dataTransfer?.types?.includes('application/x-tsubasa-items');
-              const hasFiles = e.dataTransfer?.types?.includes('Files');
-              if (hasItems || hasFiles) {
-                e.preventDefault();
-                e.stopPropagation();
-                e.dataTransfer.dropEffect = hasItems ? 'move' : 'copy';
-                setDragOverNav('files');
-                setIsDragOverOAuth(false);
+      <button
+        type="button"
+        data-drop-trash={currentNav !== 'trash' ? 'true' : undefined}
+        {...stylex.props(
+          styles.navItem,
+          currentNav === 'trash' && styles.navItemActive,
+          dragOverNav === 'trash' && styles.navItemDragOverTrash
+        )}
+        {...bindTap(() => onSelectNav('trash'), { pressInOnly: true })}
+        onDragOver={(e) => {
+          if (currentNav !== 'trash' && e.dataTransfer?.types?.includes('application/x-tsubasa-items')) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            setDragOverNav('trash');
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
+            setDragOverNav((prev) => (prev === 'trash' ? null : prev));
+          }
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          markDropHandled(e);
+          setDragOverNav(null);
+          if (currentNav !== 'trash' && e.dataTransfer.types.includes('application/x-tsubasa-items')) {
+            try {
+              const raw = e.dataTransfer.getData('application/x-tsubasa-items');
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                onDropItemsToTrash?.(parsed);
               }
-            }}
-            onDragLeave={(e) => {
-              if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
-                setDragOverNav((prev) => (prev === 'files' ? null : prev));
-              }
-            }}
-            onDrop={(e) => {
-              if (activePool?.isSharePool) return;
-              e.preventDefault();
-              e.stopPropagation();
-              markDropHandled(e);
-              setDragOverNav(null);
-              if (e.dataTransfer.types.includes('application/x-tsubasa-items')) {
-                const parsed = parseInternalDropItems(e, '/');
-                if (parsed) {
-                  onDropItemsToRoot?.(parsed);
-                }
-                return;
-              } else if (e.dataTransfer.types.includes('Files') && e.dataTransfer.files.length > 0) {
-                onDropExternalToRoot?.(e.dataTransfer);
-              }
-            }}
-          >
-            <IconFolder {...stylex.props(styles.navIcon)} />
-            All files
-          </button>
+            } catch {}
+          }
+        }}
+      >
+        <IconTrash {...stylex.props(styles.navIcon)} />
+        Trash
+      </button>
+    </nav>
+  );
 
-          <button
-            type="button"
-            {...stylex.props(
-              styles.navItem,
-              currentNav === 'trash' && styles.navItemActive,
-              dragOverNav === 'trash' && styles.navItemDragOverTrash
-            )}
-            onClick={() => onSelectNav('trash')}
-            onDragOver={(e) => {
-              if (currentNav !== 'trash' && e.dataTransfer?.types?.includes('application/x-tsubasa-items')) {
-                e.preventDefault();
-                e.stopPropagation();
-                e.dataTransfer.dropEffect = 'move';
-                setDragOverNav('trash');
-              }
-            }}
-            onDragLeave={(e) => {
-              if (!e.relatedTarget || !e.currentTarget.contains(e.relatedTarget as Node)) {
-                setDragOverNav((prev) => (prev === 'trash' ? null : prev));
-              }
-            }}
-            onDrop={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              markDropHandled(e);
-              setDragOverNav(null);
-              if (currentNav !== 'trash' && e.dataTransfer.types.includes('application/x-tsubasa-items')) {
-                try {
-                  const raw = e.dataTransfer.getData('application/x-tsubasa-items');
-                  const parsed = JSON.parse(raw);
-                  if (Array.isArray(parsed) && parsed.length > 0) {
-                    onDropItemsToTrash?.(parsed);
-                  }
-                } catch {}
-              }
-            }}
-          >
-            <IconTrash {...stylex.props(styles.navIcon)} />
-            Trash
-          </button>
-        </nav>
-
-        <div {...stylex.props(styles.sectionHeadingRow)}>
-          <div {...stylex.props(styles.sectionHeading)}>
-            Connected accounts ({authorizedCount})
-          </div>
-          {bulkActions && accounts.length > 0 && (
-            <button
-              ref={selectToggleRef}
-              type="button"
-              onClick={toggleSelectionMode}
-              {...stylex.props(
-                styles.selectToggleBtn,
-                isSelectionMode && styles.selectToggleBtnActive
-              )}
-            >
-              {isSelectionMode ? 'Done' : 'Select'}
-            </button>
+  const sectionHeadingNode = (
+    <div {...stylex.props(styles.sectionHeadingRow)}>
+      <div {...stylex.props(styles.sectionHeading)}>
+        Connected accounts ({authorizedCount})
+      </div>
+      {bulkActions && accounts.length > 0 && (
+        <button
+          ref={selectToggleRef}
+          type="button"
+          {...bindTap(toggleSelectionMode, { pressInOnly: true })}
+          {...stylex.props(
+            styles.selectToggleBtn,
+            isSelectionMode && styles.selectToggleBtnActive
           )}
-        </div>
+        >
+          {isSelectionMode ? 'Done' : 'Select'}
+        </button>
+      )}
+    </div>
+  );
 
-        <div ref={accountsScrollRef} tabIndex={-1} {...stylex.props(styles.accountsScrollArea)}>
-
-        {onImportOAuth && (
-          <div {...stylex.props(styles.addAccountWrapper)}>
-            <button
-              type="button"
+  const accountsBodyNode = (
+    <>
+      {onImportOAuth && (
+        <div
+          {...stylex.props(
+            styles.addAccountWrapper,
+            isMobileViewport && styles.addAccountWrapperMobile
+          )}
+        >
+          <button
+            type="button"
+            {...stylex.props(
+              styles.addAccountButton,
+              isDragOverOAuth && styles.addAccountButtonDragOver
+            )}
+            onClick={handleImportClick}
+            disabled={!__DEMO_MODE__ && isImporting}
+          >
+            <div
               {...stylex.props(
-                styles.addAccountButton,
-                isDragOverOAuth && styles.addAccountButtonDragOver
+                styles.addAccountIconCircle,
+                isDragOverOAuth && styles.addAccountIconCircleDragOver
               )}
-              onClick={handleImportClick}
-              disabled={!__DEMO_MODE__ && isImporting}
             >
-              <div
-                {...stylex.props(
-                  styles.addAccountIconCircle,
-                  isDragOverOAuth && styles.addAccountIconCircleDragOver
-                )}
+              <IconPlus size={14} strokeWidth={2.5} />
+            </div>
+            <div {...stylex.props(styles.addAccountTextCol)}>
+              <span {...stylex.props(styles.addAccountLabel)}>
+                {!__DEMO_MODE__ && isImporting ? 'Inspecting credential...' : 'Add account'}
+              </span>
+              <span {...stylex.props(styles.addAccountSub)}>
+                {isDragOverOAuth
+                  ? 'Drop OAuth credentials to import'
+                  : __DEMO_MODE__
+                    ? 'Click or drop any .json file'
+                    : 'Import OAuth credentials'}
+              </span>
+            </div>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            {...stylex.props(styles.hiddenInput)}
+            onChange={handleFileChange}
+          />
+        </div>
+      )}
+
+      {sidebarError && (
+        <div {...stylex.props(styles.inlineErrorWrapper)}>
+          <div role="alert" {...stylex.props(styles.inlineErrorAlert)}>
+            <div {...stylex.props(styles.inlineErrorContent)}>
+              <IconAlertTriangle size={13} {...stylex.props(styles.inlineErrorIcon)} />
+              <span {...stylex.props(styles.inlineErrorText)}>
+                {renderSidebarErrorMessage(sidebarError)}
+              </span>
+            </div>
+            {onDismissSidebarError && (
+              <button
+                type="button"
+                aria-label="Dismiss sidebar error"
+                title="Dismiss"
+                {...bindTap(onDismissSidebarError)}
+                {...stylex.props(styles.inlineErrorDismissBtn)}
               >
-                <IconPlus size={14} strokeWidth={2.5} />
-              </div>
-              <div {...stylex.props(styles.addAccountTextCol)}>
-                <span {...stylex.props(styles.addAccountLabel)}>
-                  {!__DEMO_MODE__ && isImporting ? 'Inspecting credential...' : 'Add account'}
-                </span>
-                <span {...stylex.props(styles.addAccountSub)}>
-                  {isDragOverOAuth
-                    ? 'Drop OAuth credentials to import'
-                    : __DEMO_MODE__
-                      ? 'Click or drop any .json file'
-                      : 'Import OAuth credentials'}
-                </span>
-              </div>
-            </button>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".json,application/json"
-              {...stylex.props(styles.hiddenInput)}
-              onChange={handleFileChange}
+                <IconClose size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {accounts.length === 0 && (
+        <div {...stylex.props(styles.emptyNotice)}>
+          No accounts connected yet. Add an account to begin pooling storage.
+        </div>
+      )}
+
+      {accounts.length > 0 && filteredIndexedAccounts.length === 0 && (
+        <div role="status" {...stylex.props(styles.emptyNotice)}>
+          No matching accounts
+        </div>
+      )}
+
+      <div {...stylex.props(styles.accountsList)}>
+        {filteredIndexedAccounts.map(({ account: acc, originalIndex }) => {
+          const evacuationBadge = bulkActions?.evacuationBadgesByAccountId?.get(acc.id);
+          return (
+            <SidebarAccountCard
+              key={acc.id}
+              account={acc}
+              index={originalIndex}
+              isFiltered={Boolean(filteredAccountIds?.has(acc.id))}
+              canMovePool={Boolean(pools && pools.length > 1)}
+              isSharePool={Boolean(activePool?.isSharePool)}
+              isSelectionMode={isSelectionMode && Boolean(bulkActions)}
+              isSelected={selectedAccountIds.has(acc.id)}
+              onToggleSelect={toggleAccount}
+              evacuationBadge={evacuationBadge}
+              onResumeEvacuationJob={bulkActions?.onResumeEvacuationJob}
+              isResumingEvacuation={Boolean(
+                evacuationBadge && bulkActions?.resumingJobIds?.has(evacuationBadge.jobId)
+              )}
+              authUrl={authUrls?.[acc.id]}
+              hasAuthUrlError={authUrlErrors?.[acc.id]}
+              authUrlDesktopOnly={Boolean(desktopOnlyAuthIds?.[acc.id])}
+              clientTier={clientTier}
+              isAuthUrlCopied={copiedAuthUrlId === acc.id}
+              onCopyAuthUrl={onCopyAuthUrl}
+              isAuthorizing={authorizingAccountId === acc.id}
+              onAuthorizeDemoAccount={onAuthorizeDemoAccount}
+              onToggleAccountFilter={onToggleAccountFilter}
+              onRefreshStorage={onRefreshStorage}
+              onSyncAccount={onSyncAccount}
+              isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
+              isSyncDisabled={Boolean(isSyncingAll)}
+              isTransferBusy={Boolean(busyTransferAccountIds?.has(acc.id))}
+              onOpenExternalChanges={onOpenExternalChanges}
+              onOpenMovePool={onOpenMovePool}
+              onEnableAccount={onEnableAccount}
+              onDisableAccount={onDisableAccount}
+              onRemoveAccount={onRemoveAccount}
+            />
+          );
+        })}
+      </div>
+    </>
+  );
+
+  const transferPct =
+    clusterTransfer && clusterTransfer.totalUploadedBytes24h > 0
+      ? Math.round((clusterTransfer.totalUploadedBytes24h / clusterTransfer.dailyUploadLimitBytes) * 100)
+      : 0;
+
+  const footerNode = (
+    <div {...stylex.props(styles.footer)}>
+      {isMobileViewport ? (
+        <>
+          <div {...stylex.props(styles.mobileFooterTopRow)}>
+            <div {...stylex.props(styles.footerTitle)}>Pooled storage</div>
+            <div {...stylex.props(styles.footerStats)}>
+              {tsubasaUsedDisplay} / {poolCapacityDisplay} ({poolPercentage}%)
+            </div>
+          </div>
+          <div {...stylex.props(styles.progressBarContainer)}>
+            <div
+              {...stylex.props(
+                styles.poolProgressBarFill,
+                poolPercentage >= 100 && styles.progressBarBreach,
+                styles.progressScale(Math.min(100, Math.max(0, poolPercentage)) / 100)
+              )}
             />
           </div>
-        )}
-
-        {sidebarError && (
-          <div {...stylex.props(styles.inlineErrorWrapper)}>
-            <div role="alert" {...stylex.props(styles.inlineErrorAlert)}>
-              <div {...stylex.props(styles.inlineErrorContent)}>
-                <IconAlertTriangle size={13} {...stylex.props(styles.inlineErrorIcon)} />
-                <span {...stylex.props(styles.inlineErrorText)}>
-                  {renderSidebarErrorMessage(sidebarError)}
-                </span>
-              </div>
-              {onDismissSidebarError && (
-                <button
-                  type="button"
-                  aria-label="Dismiss sidebar error"
-                  title="Dismiss"
-                  onClick={onDismissSidebarError}
-                  {...stylex.props(styles.inlineErrorDismissBtn)}
-                >
-                  <IconClose size={12} />
-                </button>
-              )}
-            </div>
+          <div {...stylex.props(styles.footerHeadroom)}>
+            {poolHeadroomDisplay} free · {authorizedCount}{' '}
+            {authorizedCount === 1 ? 'account' : 'accounts'} · {SAFETY_BUFFER_LABEL} reserve
+            {clusterTransfer && clusterTransfer.totalUploadedBytes24h > 0
+              ? ` · 24h ${transferPct}%`
+              : ''}
           </div>
-        )}
-
-        {accounts.length === 0 && (
-          <div {...stylex.props(styles.emptyNotice)}>
-            No accounts connected yet. Add an account to begin pooling storage.
-          </div>
-        )}
-
-        {accounts.length > 0 && filteredIndexedAccounts.length === 0 && (
-          <div role="status" {...stylex.props(styles.emptyNotice)}>
-            No matching accounts
-          </div>
-        )}
-
-        <div {...stylex.props(styles.accountsList)}>
-          {filteredIndexedAccounts.map(({ account: acc, originalIndex }) => {
-            const evacuationBadge = bulkActions?.evacuationBadgesByAccountId?.get(acc.id);
-            return (
-              <SidebarAccountCard
-                key={acc.id}
-                account={acc}
-                index={originalIndex}
-                isFiltered={Boolean(filteredAccountIds?.has(acc.id))}
-                canMovePool={Boolean(pools && pools.length > 1)}
-                isSharePool={Boolean(activePool?.isSharePool)}
-                isSelectionMode={isSelectionMode && Boolean(bulkActions)}
-                isSelected={selectedAccountIds.has(acc.id)}
-                onToggleSelect={toggleAccount}
-                evacuationBadge={evacuationBadge}
-                onResumeEvacuationJob={bulkActions?.onResumeEvacuationJob}
-                isResumingEvacuation={Boolean(
-                  evacuationBadge && bulkActions?.resumingJobIds?.has(evacuationBadge.jobId)
-                )}
-                authUrl={authUrls?.[acc.id]}
-                hasAuthUrlError={authUrlErrors?.[acc.id]}
-                isAuthUrlCopied={copiedAuthUrlId === acc.id}
-                onCopyAuthUrl={onCopyAuthUrl}
-                isAuthorizing={authorizingAccountId === acc.id}
-                onAuthorizeDemoAccount={onAuthorizeDemoAccount}
-                onToggleAccountFilter={onToggleAccountFilter}
-                onRefreshStorage={onRefreshStorage}
-                onSyncAccount={onSyncAccount}
-                isSyncingAccount={Boolean(syncingAccountIds?.has(acc.id))}
-                isSyncDisabled={Boolean(isSyncingAll)}
-                isTransferBusy={Boolean(busyTransferAccountIds?.has(acc.id))}
-                onOpenExternalChanges={onOpenExternalChanges}
-                onOpenMovePool={onOpenMovePool}
-                onEnableAccount={onEnableAccount}
-                onDisableAccount={onDisableAccount}
-                onRemoveAccount={onRemoveAccount}
-              />
-            );
-          })}
-        </div>
-        </div>
-
-        {isSelectionMode && bulkActions && (
-          <BulkAccountBar
-            selectedAccounts={selectedAccounts}
-            hiddenSelectedIds={hiddenSelectedIds}
-            visibleCount={filteredIndexedAccounts.length}
-            allVisibleSelected={allVisibleSelected}
-            canMovePool={Boolean(pools && pools.length > 1)}
-            busyTransferAccountIds={busyTransferAccountIds}
-            bulkActions={bulkActions}
-            onSelectVisible={selectVisible}
-            onSettled={handleBulkSettled}
-            onPreserveFocus={handlePreserveSidebarFocus}
-          />
-        )}
-
-        {accounts.length > 0 && (
-          <SidebarAccountSearch
-            value={accountSearchQuery}
-            onChange={setAccountSearchQuery}
-            onClear={handleClearAccountSearch}
-            onEscapeKey={handleSearchEscapeKey}
-          />
-        )}
-
-        <div {...stylex.props(styles.footer)}>
+        </>
+      ) : (
+        <>
           <div {...stylex.props(styles.footerTitle)}>Pooled storage</div>
           <div {...stylex.props(styles.progressBarContainer)}>
             <div
@@ -1297,13 +1461,95 @@ export function Sidebar({
           </div>
           {clusterTransfer && clusterTransfer.totalUploadedBytes24h > 0 && (
             <div {...stylex.props(styles.footerTransfer)}>
-              24h cluster transfers: {formatStorageRatio(clusterTransfer.totalUploadedBytes24h, clusterTransfer.dailyUploadLimitBytes, { usedDecimals: 1, totalDecimals: 1, totalGbDecimals: 0 })} ({Math.round((clusterTransfer.totalUploadedBytes24h / clusterTransfer.dailyUploadLimitBytes) * 100)}%)
+              24h cluster transfers: {formatStorageRatio(clusterTransfer.totalUploadedBytes24h, clusterTransfer.dailyUploadLimitBytes, { usedDecimals: 1, totalDecimals: 1, totalGbDecimals: 0 })} ({transferPct}%)
             </div>
           )}
+        </>
+      )}
+    </div>
+  );
+
+  const sidebarContent = (
+    <>
+      <div {...stylex.props(styles.brandHeader)}>
+        <div {...stylex.props(styles.brandRow)}>
+          <div {...stylex.props(styles.brandLogoContainer)}>
+            <img src={brandLogo} alt="Tsubasa" draggable={false} {...stylex.props(styles.brandLogoImage)} />
+          </div>
+          <div {...stylex.props(styles.brandTitleGroup)}>
+            <div {...stylex.props(styles.brandTitleRow)}>
+              <h1 {...stylex.props(styles.brandWordmark)}>Tsubasa~</h1>
+              <span {...stylex.props(styles.brandVersionBadge)}>v{__APP_VERSION__}</span>
+            </div>
+            <div {...stylex.props(styles.brandSubtitle)}>Pooled Google Drive Cluster</div>
+          </div>
+          {isMobileViewport && (
+            <button
+              type="button"
+              {...stylex.props(styles.mobileCloseBtn)}
+              {...bindTap(() => requestMobileClose())}
+              aria-label="Close navigation drawer"
+              title="Close"
+            >
+              <IconClose size={16} />
+            </button>
+          )}
         </div>
-        <div role="status" aria-live="polite" aria-atomic="true" {...stylex.props(styles.srOnly)}>
-          {liveAnnouncement}
+      </div>
+
+      {isMobileViewport ? (
+        <div
+          ref={accountsScrollRef}
+          tabIndex={-1}
+          {...stylex.props(styles.accountsScrollArea, styles.mobileUnifiedScrollArea)}
+        >
+          <div ref={mobilePoolNavRef} {...stylex.props(styles.mobilePoolNavBlock)}>
+            {poolSectionNode}
+            {navSectionNode}
+          </div>
+          {sectionHeadingNode}
+          {accountsBodyNode}
         </div>
+      ) : (
+        <>
+          {poolSectionNode}
+          {navSectionNode}
+          {sectionHeadingNode}
+          <div ref={accountsScrollRef} tabIndex={-1} {...stylex.props(styles.accountsScrollArea)}>
+            {accountsBodyNode}
+          </div>
+        </>
+      )}
+
+      {isSelectionMode && bulkActions && (
+        <BulkAccountBar
+          selectedAccounts={selectedAccounts}
+          hiddenSelectedIds={hiddenSelectedIds}
+          visibleCount={filteredIndexedAccounts.length}
+          allVisibleSelected={allVisibleSelected}
+          canMovePool={Boolean(pools && pools.length > 1)}
+          busyTransferAccountIds={busyTransferAccountIds}
+          bulkActions={bulkActions}
+          onSelectVisible={selectVisible}
+          onSettled={handleBulkSettled}
+          onPreserveFocus={handlePreserveSidebarFocus}
+        />
+      )}
+
+      {accounts.length > 0 && (
+        <SidebarAccountSearch
+          value={accountSearchQuery}
+          onChange={setAccountSearchQuery}
+          onClear={handleClearAccountSearch}
+          onEscapeKey={handleSearchEscapeKey}
+        />
+      )}
+
+      {footerNode}
+
+      <div role="status" aria-live="polite" aria-atomic="true" {...stylex.props(styles.srOnly)}>
+        {liveAnnouncement}
+      </div>
     </>
   );
 

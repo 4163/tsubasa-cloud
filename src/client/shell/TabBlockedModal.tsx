@@ -1,6 +1,7 @@
 import { useEffect, useId } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, darkColors, spacing, radius, typography } from '../tokens.stylex.js';
+import type { LeaseTier } from '../../shared/lanAccess.js';
 import { IconAlertTriangle, IconCheck } from '../primitives/Icons.js';
 import type { AuthCompletedPayload, TabOwnerKind } from '../hooks/useTabLock.js';
 import { useResolvedTheme } from '../hooks/useResolvedTheme.js';
@@ -9,16 +10,9 @@ import { applyWindowTitle, BASE_WINDOW_TITLE } from '../utils/windowTitle.js';
 import { GhostWorkspaceBackdrop } from './GhostWorkspaceBackdrop.js';
 import { ModalDialog } from '../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 
 const styles = stylex.create({
-  root: {
-    position: 'fixed',
-    inset: 0,
-    backgroundColor: colors.canvas,
-    color: colors.primaryText,
-    fontFamily: typography.fontFamilyBody,
-    overflow: 'hidden',
-  },
   surface: {
     width: '440px',
   },
@@ -76,13 +70,27 @@ const styles = stylex.create({
 
 interface TabBlockedModalProps {
   ownerKind: TabOwnerKind;
+  ownerTier?: LeaseTier | null;
+  clientTier?: LeaseTier;
   authCompleted?: AuthCompletedPayload | null;
+  onRetry?: () => void;
 }
 
-export function TabBlockedModal({ ownerKind, authCompleted }: TabBlockedModalProps) {
+export function TabBlockedModal({
+  ownerKind,
+  ownerTier,
+  clientTier = 'desktop-web',
+  authCompleted,
+  onRetry,
+}: TabBlockedModalProps) {
   const effectiveTheme = useResolvedTheme();
-  const isElectronOwner = ownerKind === 'electron';
+  const effectiveOwnerTier: LeaseTier =
+    ownerTier ?? (ownerKind === 'electron' ? 'electron' : 'desktop-web');
+  const isElectronOwner = effectiveOwnerTier === 'electron';
+  const isMobileOwner = effectiveOwnerTier === 'mobile';
+  const isRemoteViewer = clientTier === 'mobile';
   const isAuthSuccess = authCompleted != null;
+  const tap = useTapActivation(ownerKind);
   const titleId = useId();
 
   useEffect(() => {
@@ -97,25 +105,35 @@ export function TabBlockedModal({ ownerKind, authCompleted }: TabBlockedModalPro
       : 'Your Google account is linked to Tsubasa~ Cloud.'
     : isElectronOwner
       ? 'The Tsubasa~ Cloud desktop app is already running.'
-      : 'Another Tsubasa~ Cloud tab is already open.';
+      : isMobileOwner
+        ? 'Another remote browser session is already active.'
+        : isRemoteViewer
+          ? 'A desktop browser session is already active.'
+          : 'Another Tsubasa~ Cloud tab is already open.';
 
   const bodyMessage = isAuthSuccess
     ? isElectronOwner
       ? 'The desktop app is already running and will pick up the new account. You can close this tab and return to the app.'
       : 'Your active Tsubasa~ Cloud tab is already open and will pick up the new account. You can close this tab and switch back.'
-    : 'This tab is blocked so it cannot conflict with active uploads, syncs, or database writes.';
+    : 'This session is blocked so it cannot conflict with active uploads, syncs, or database writes.';
 
   const instructionMessage = isAuthSuccess
     ? isElectronOwner
       ? 'If the desktop app is no longer open, reload this page to continue here.'
       : 'If you closed the other tab, reload this page to continue here.'
     : isElectronOwner
-      ? 'Switch to the desktop app or close this tab. If you quit the desktop app, reload this page to continue.'
-      : 'Switch to the active tab or close this tab. If you closed the other tab, reload this page to continue.';
+      ? isRemoteViewer
+        ? 'Close or hide the desktop app to the tray, then retry to continue here.'
+        : 'Switch to the desktop app or close this tab. If you quit the desktop app, retry to continue here.'
+      : isMobileOwner
+        ? 'Close the other remote browser session, then retry to continue here.'
+        : isRemoteViewer
+          ? 'Desktop sessions take priority. Close the desktop browser tab, then retry to continue here.'
+          : 'Switch to the active tab or close this tab. If you closed the other tab, retry to continue here.';
 
   return (
     <div
-      {...stylex.props(styles.root, effectiveTheme === 'dark' && darkColors)}
+      {...stylex.props(modalChromeStyles.gateBackdropRoot, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
     >
       <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={readThemeChoice()} />
@@ -149,6 +167,14 @@ export function TabBlockedModal({ ownerKind, authCompleted }: TabBlockedModalPro
 
           <p {...stylex.props(styles.instructionText)}>{instructionMessage}</p>
         </div>
+
+        {onRetry && !isAuthSuccess && (
+          <div {...stylex.props(modalChromeStyles.footer)}>
+            <button type="button" {...tap(onRetry)} {...stylex.props(modalChromeStyles.primaryBtn)}>
+              Retry
+            </button>
+          </div>
+        )}
       </ModalDialog>
     </div>
   );

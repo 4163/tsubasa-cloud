@@ -1,4 +1,7 @@
+import os from 'node:os';
+import path from 'node:path';
 import { sqlite } from '../db/index.js';
+import { resolveTsubasaHome } from '../paths.js';
 
 export interface TransferJobRow {
   id: string;
@@ -76,11 +79,156 @@ const SELECT_TRANSFER_JOB_COLUMNS = `id, kind, status, pool_id as poolId, source
   metadata_json as metadataJson,
   created_at as createdAt, updated_at as updatedAt, completed_at as completedAt`;
 
-export function formatPersistedTransferJob(row: TransferJobRow): PersistedTransferJob {
+export interface FormatPersistedTransferJobOptions {
+  redactLocalPaths?: boolean;
+}
+
+const ALWAYS_REDACTED_METADATA_KEYS = ['driveSessionUri', 'sourceAuthPath', 'homeDir'] as const;
+const KNOWN_PATH_METADATA_KEYS = ['sourceAuthPath', 'localPath', 'homeDir'] as const;
+const REDACTED_LOCAL_PATH = '[redacted local path]';
+
+const CREDENTIAL_NOT_FOUND_RE =
+  /(Source(?:\s+OAuth)?\s+credential\s+file\s+not\s+found:\s*)([^\r\n]+)/gi;
+const CREDENTIAL_INVALID_JSON_RE =
+  /(Invalid JSON in source OAuth credential file\s+)([^\r\n]+?)(:\s)/gi;
+const CREDENTIAL_DESCRIPTOR_RE =
+  /(Source(?:\s+OAuth)?\s+credential\s+file\s+)([^\r\n]+?)(\s+(?:is|appears)\b)/gi;
+const FS_SYSCALL_QUOTED_PATH_RE =
+  /((?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EEXIST|EBUSY|EMFILE|ENOSPC)[^\r\n]*?(?:,\s*(?:open|stat|lstat|scandir|unlink|mkdir|rmdir|rename|copyfile|access|readlink|realpath)\s+))(['"])[^\r\n'"]+\2/gi;
+const FILE_URL_RE = /file:\/\/[^\s"'`()[\]{},;]+/gi;
+const QUOTED_WINDOWS_PATH_RE = /(['"])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/:*?"<>|\r\n]+\\)[^\r\n'"]*\1/g;
+const WINDOWS_UNC_PATH_RE =
+  /\\\\[^\s\\/:*?"<>|\r\n]+\\[^\s\\/:*?"<>|\r\n]+(?:\\[^:*?"<>|\r\n"'`()[\]{},;]*?)?(?=$|[\r\n"'`()[\]{},;]|:\s|\s+(?:is|was|are|were|appears|because|failed|cannot|could|not|for|at|in|on|with|to|from)\b)/g;
+const WINDOWS_DRIVE_PATH_RE =
+  /(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^:*?"<>|\r\n"'`()[\]{},;]*?(?=$|[\r\n"'`()[\]{},;]|:\s|\s+(?:is|was|are|were|appears|because|failed|cannot|could|not|for|at|in|on|with|to|from)\b)/g;
+const POSIX_HOST_ROOT_RE =
+  /(?<![A-Za-z0-9_.:/-])\/(?:Users|home|tmp|var|etc|opt|private|mnt|Volumes|root|srv|usr|proc|sys|dev|run|media|Library|System|Applications)\/[^\r\n"'`<>|()[\]{},;]*?(?=$|[\r\n"'`<>|()[\]{},;]|:\s|\s+(?:is|was|are|were|appears|because|failed|cannot|could|not|for|at|in|on|with|to|from)\b)/g;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function expandPathVariants(rawPaths: ReadonlyArray<string | null | undefined>): string[] {
+  const variants = new Set<string>();
+  const addVariants = (candidate: string) => {
+    const trimmed = candidate.trim();
+    if (trimmed.length < 2 || trimmed === '/' || trimmed === '\\') {
+      return;
+    }
+    variants.add(trimmed);
+    variants.add(trimmed.replace(/\\/g, '/'));
+    variants.add(trimmed.replace(/\//g, '\\'));
+  };
+
+  for (const raw of rawPaths) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length < 2 || trimmed === '/' || trimmed === '\\') continue;
+    addVariants(trimmed);
+    addVariants(path.resolve(trimmed));
+  }
+
+  return Array.from(variants).sort((a, b) => b.length - a.length);
+}
+
+function getHostRootVariants(): string[] {
+  const roots: string[] = [];
+  for (const candidate of [resolveTsubasaHome(), os.homedir(), os.tmpdir()]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim().replace(/[\\/]+$/, '');
+    if (trimmed.length < 3) continue;
+    roots.push(trimmed);
+  }
+  return expandPathVariants(roots);
+}
+
+export function extractJobKnownLocalPaths(
+  metadataJson: string | null | undefined,
+  extraPaths?: ReadonlyArray<string | null | undefined>
+): string[] {
+  const rawPaths: Array<string | null | undefined> = extraPaths ? [...extraPaths] : [];
+  if (metadataJson) {
+    try {
+      const parsed = JSON.parse(metadataJson) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        for (const key of KNOWN_PATH_METADATA_KEYS) {
+          if (typeof record[key] === 'string' && record[key].trim()) {
+            rawPaths.push(record[key]);
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  return expandPathVariants(rawPaths);
+}
+
+export function redactLocalPathsInError(
+  error: string | null,
+  knownPaths?: readonly string[]
+): string | null {
+  if (error === null) {
+    return null;
+  }
+
+  let scrubbed = error;
+  const exactPaths = knownPaths && knownPaths.length > 0 ? expandPathVariants(knownPaths) : [];
+  for (const candidate of exactPaths) {
+    const flags = process.platform === 'win32' ? 'gi' : 'g';
+    scrubbed = scrubbed.replace(new RegExp(escapeRegex(candidate), flags), REDACTED_LOCAL_PATH);
+  }
+
+  scrubbed = scrubbed
+    .replace(CREDENTIAL_NOT_FOUND_RE, `$1${REDACTED_LOCAL_PATH}`)
+    .replace(CREDENTIAL_INVALID_JSON_RE, `$1${REDACTED_LOCAL_PATH}$3`)
+    .replace(CREDENTIAL_DESCRIPTOR_RE, `$1${REDACTED_LOCAL_PATH}$3`)
+    .replace(FS_SYSCALL_QUOTED_PATH_RE, `$1'${REDACTED_LOCAL_PATH}'`)
+    .replace(FILE_URL_RE, REDACTED_LOCAL_PATH)
+    .replace(QUOTED_WINDOWS_PATH_RE, `$1${REDACTED_LOCAL_PATH}$1`);
+
+  const rootFlags = process.platform === 'win32' ? 'gi' : 'g';
+  for (const root of getHostRootVariants()) {
+    const rootPattern = new RegExp(
+      `(?<![A-Za-z0-9_.:/-])${escapeRegex(root)}(?:[\\\\/][^:*?"<>|\\r\\n"'\`()[\\]{},;]*?)?(?=$|[\\r\\n"'\`()[\\]{},;]|:\\s|\\s+(?:is|was|are|were|appears|because|failed|cannot|could|not|for|at|in|on|with|to|from)\\b)`,
+      rootFlags
+    );
+    scrubbed = scrubbed.replace(rootPattern, REDACTED_LOCAL_PATH);
+  }
+
+  return scrubbed
+    .replace(WINDOWS_UNC_PATH_RE, REDACTED_LOCAL_PATH)
+    .replace(WINDOWS_DRIVE_PATH_RE, REDACTED_LOCAL_PATH)
+    .replace(POSIX_HOST_ROOT_RE, REDACTED_LOCAL_PATH);
+}
+
+function sanitizeJobMetadata(
+  raw: Record<string, unknown>,
+  redactLocalPaths: boolean
+): Record<string, unknown> {
+  const sanitized: Record<string, unknown> = { ...raw };
+  for (const key of ALWAYS_REDACTED_METADATA_KEYS) {
+    delete sanitized[key];
+  }
+  if (redactLocalPaths) {
+    delete sanitized.localPath;
+  }
+  return sanitized;
+}
+
+export function formatPersistedTransferJob(
+  row: TransferJobRow,
+  options?: FormatPersistedTransferJobOptions
+): PersistedTransferJob {
+  const redactLocalPaths = options?.redactLocalPaths === true;
+  const knownPaths = redactLocalPaths ? extractJobKnownLocalPaths(row.metadataJson) : undefined;
   let metadata: Record<string, unknown> | null = null;
   if (row.metadataJson) {
     try {
-      metadata = JSON.parse(row.metadataJson) as Record<string, unknown>;
+      const parsed = JSON.parse(row.metadataJson) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        metadata = sanitizeJobMetadata(parsed as Record<string, unknown>, redactLocalPaths);
+      }
     } catch {
       metadata = null;
     }
@@ -101,8 +249,8 @@ export function formatPersistedTransferJob(row: TransferJobRow): PersistedTransf
     skippedItems: row.skippedItems,
     totalBytes: row.totalBytes,
     transferredBytes: row.transferredBytes,
-    pauseReason: row.pauseReason,
-    lastError: row.lastError,
+    pauseReason: redactLocalPaths ? redactLocalPathsInError(row.pauseReason, knownPaths) : row.pauseReason,
+    lastError: redactLocalPaths ? redactLocalPathsInError(row.lastError, knownPaths) : row.lastError,
     metadata,
     createdAt: row.createdAt * 1000,
     updatedAt: row.updatedAt * 1000,
@@ -114,6 +262,7 @@ export function listPersistedTransferJobs(options: {
   kind?: string;
   status?: string;
   limit: number;
+  redactLocalPaths?: boolean;
 }): PersistedTransferJob[] {
   const conditions: string[] = [];
   const params: unknown[] = [];
@@ -137,7 +286,8 @@ export function listPersistedTransferJobs(options: {
     )
     .all(...params, options.limit) as TransferJobRow[];
 
-  return rows.map(formatPersistedTransferJob);
+  const formatOptions = options.redactLocalPaths ? { redactLocalPaths: true } : undefined;
+  return rows.map((row) => formatPersistedTransferJob(row, formatOptions));
 }
 
 export function getPersistedTransferJobBasic(jobId: string): TransferJobBasicRow | undefined {
@@ -148,7 +298,7 @@ export function getPersistedTransferJobBasic(jobId: string): TransferJobBasicRow
 
 export function getPersistedTransferJobDetails(
   jobId: string,
-  options: { itemStatus?: string; itemsLimit: number; itemsOffset: number }
+  options: { itemStatus?: string; itemsLimit: number; itemsOffset: number; redactLocalPaths?: boolean }
 ): TransferJobDetails | null {
   const row = sqlite
     .prepare(
@@ -216,8 +366,11 @@ export function getPersistedTransferJobDetails(
         : [jobId, options.itemsLimit, options.itemsOffset])
     ) as Array<Record<string, unknown> & { createdAt: number; updatedAt: number }>;
 
+  const redactLocalPaths = options.redactLocalPaths === true;
+  const knownJobPaths = redactLocalPaths ? extractJobKnownLocalPaths(row.metadataJson) : undefined;
+
   return {
-    job: formatPersistedTransferJob(row),
+    job: formatPersistedTransferJob(row, redactLocalPaths ? { redactLocalPaths: true } : undefined),
     itemSummary,
     activeShareCount: Number(activeSharesRow?.cnt ?? 0),
     itemsPagination: {
@@ -227,11 +380,27 @@ export function getPersistedTransferJobDetails(
       returned: items.length,
       truncated: options.itemsOffset + items.length < totalMatchingItems,
     },
-    items: items.map((it) => ({
-      ...it,
-      createdAt: Number(it.createdAt) * 1000,
-      updatedAt: Number(it.updatedAt) * 1000,
-    })),
+    items: items.map((it) => {
+      const itemLocalPath = typeof it.localPath === 'string' ? it.localPath : null;
+      const itemKnownPaths =
+        redactLocalPaths && itemLocalPath
+          ? extractJobKnownLocalPaths(row.metadataJson, [itemLocalPath])
+          : knownJobPaths;
+      return {
+        ...it,
+        ...(redactLocalPaths
+          ? {
+              localPath: null,
+              lastError: redactLocalPathsInError(
+                typeof it.lastError === 'string' ? it.lastError : null,
+                itemKnownPaths
+              ),
+            }
+          : {}),
+        createdAt: Number(it.createdAt) * 1000,
+        updatedAt: Number(it.updatedAt) * 1000,
+      };
+    }),
   };
 }
 

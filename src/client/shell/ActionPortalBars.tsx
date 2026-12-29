@@ -16,6 +16,7 @@ import {
 } from '../primitives/Icons.js';
 import { formatBytes } from '../utils/format.js';
 import { useCopiedFeedback } from '../hooks/useCopiedFeedback.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import type {
   ActionPortalClipboard,
@@ -55,8 +56,10 @@ export const actionButtonStyles = stylex.create({
     transitionProperty: 'background-color, transform',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':active': {
       transform: 'scale(0.98)',
@@ -88,10 +91,12 @@ export const actionButtonStyles = stylex.create({
     transitionProperty: 'background-color, border-color, color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
-      color: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+        color: colors.brandAccent,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -124,10 +129,7 @@ export const actionButtonStyles = stylex.create({
   compactHiddenLabel: {
     display: 'none',
   },
-});
-
-const styles = stylex.create({
-  emptyTrashBtn: {
+  dangerBtn: {
     height: '32px',
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
@@ -147,8 +149,10 @@ const styles = stylex.create({
     transitionProperty: 'background-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.dangerHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerHover,
+      },
     },
     ':disabled': {
       opacity: 0.5,
@@ -159,6 +163,9 @@ const styles = stylex.create({
       minHeight: '44px',
     },
   },
+});
+
+const styles = stylex.create({
   selectionBadgeSize: {
     color: colors.secondaryText,
     fontVariantNumeric: 'tabular-nums',
@@ -195,6 +202,7 @@ const styles = stylex.create({
   shareBatchBtn: {
     flexShrink: 1,
     overflow: 'hidden',
+    maxWidth: '100%',
   },
   shareBatchTextWrap: {
     display: 'inline-flex',
@@ -221,13 +229,16 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     whiteSpace: 'nowrap',
     flexShrink: 1,
+    maxWidth: '100%',
     overflow: 'hidden',
     cursor: 'pointer',
     transitionProperty: 'background-color, transform',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.accentGoldHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.accentGoldHover,
+      },
     },
     ':active': {
       transform: 'scale(0.98)',
@@ -265,6 +276,7 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     whiteSpace: 'nowrap',
     flexShrink: 0,
+    maxWidth: '100%',
     '@media (pointer: coarse)': {
       height: 'auto',
       minHeight: '44px',
@@ -273,10 +285,12 @@ const styles = stylex.create({
   deleteSelectedBtn: {
     color: colors.dangerTextOnSurface,
     borderColor: colors.border,
-    ':hover': {
-      backgroundColor: colors.dangerSurface,
-      borderColor: colors.danger,
-      color: colors.dangerTextOnSurface,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerSurface,
+        borderColor: colors.danger,
+        color: colors.dangerTextOnSurface,
+      },
     },
   },
   clearBtn: {
@@ -298,9 +312,11 @@ const styles = stylex.create({
     transitionProperty: 'background-color, color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -309,6 +325,21 @@ const styles = stylex.create({
       height: 'auto',
       minHeight: '44px',
     },
+    '@media (min-width: 600px)': {
+      gridColumn: '3',
+      justifySelf: 'end',
+      alignSelf: 'center',
+    },
+  },
+  clipboardBannerLabel: {
+    color: colors.primaryText,
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBody,
+    fontWeight: typography.fontWeightTitle,
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   clusterDivider: {
     width: '1px',
@@ -445,15 +476,185 @@ export interface SelectionBatchBarProps {
   onCopyStateChange?: () => void;
 }
 
-export function SelectionBatchBar({
+export interface SelectionSummaryContentProps {
+  selectedCount: number;
+  selectedTotalBytes: number;
+  selectedAccountGroups?: SelectedAccountGroup[];
+  onOpenMoveFilesModal?: (group: SelectedAccountGroup) => void;
+  activeMoveSourceAccountIds?: ReadonlySet<string>;
+  busyTransferAccountIds?: ReadonlySet<string>;
+  isSharePoolActive: boolean;
+  compact: boolean;
+  useFullGenericSummary?: boolean;
+  shareResetTrigger: string;
+}
+
+export function SelectionSummaryContent({
   selectedCount,
   selectedTotalBytes,
   selectedAccountGroups,
   onOpenMoveFilesModal,
   activeMoveSourceAccountIds,
   busyTransferAccountIds,
-  hasTransferringSelection = false,
+  isSharePoolActive,
+  compact,
+  useFullGenericSummary = false,
+  shareResetTrigger,
+}: SelectionSummaryContentProps) {
+  const bindTap = useTapActivation(shareResetTrigger);
+  if (selectedCount <= 0) return null;
+
+  const groupedItemsCount = selectedAccountGroups?.reduce((sum, g) => sum + g.itemCount, 0) ?? 0;
+  const nonGroupedCount = selectedCount - groupedItemsCount;
+  const remainingSelectedGroups =
+    selectedAccountGroups?.filter((g) => !activeMoveSourceAccountIds?.has(g.accountId)) ?? [];
+  const compactGenericSummary = compact && !useFullGenericSummary;
+
+  if (!isSharePoolActive && selectedAccountGroups && selectedAccountGroups.length > 0) {
+    return (
+      <>
+        {remainingSelectedGroups.map((group) => {
+          const canTruncateName = group.accountName.length > 3;
+          const isAccountBusy = Boolean(busyTransferAccountIds?.has(group.accountId));
+          const action = isAccountBusy
+            ? 'Account is busy moving files'
+            : 'Move selected files to another account';
+          const totalBytes = formatBytes(group.totalBytes);
+          return (
+            <button
+              key={group.accountId}
+              type="button"
+              disabled={isAccountBusy}
+              data-badge-btn={canTruncateName ? 'true' : undefined}
+              {...stylex.props(
+                actionButtonStyles.focusRing,
+                styles.selectionBadgeBtn,
+                !canTruncateName && styles.badgeNoShrink
+              )}
+              {...bindTap(() => onOpenMoveFilesModal?.(group))}
+              aria-label={`${group.accountName}, ${group.itemCount} selected, ${totalBytes}, ${action}`}
+              title={action}
+            >
+              {canTruncateName ? (
+                <span
+                  data-badge-truncate="true"
+                  {...stylex.props(styles.badgeTruncateText)}
+                  onMouseEnter={syncOverflowTitle}
+                >
+                  {group.accountName}
+                </span>
+              ) : (
+                <span {...stylex.props(styles.badgeStaticText)}>
+                  {group.accountName}
+                </span>
+              )}
+              <span
+                data-badge-static={canTruncateName ? 'true' : undefined}
+                {...stylex.props(styles.badgeStaticWrap)}
+              >
+                <span>
+                  {'· '}
+                  <span
+                    data-compact-label="true"
+                    {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+                  >
+                    {`${group.itemCount} selected`}
+                  </span>
+                  {compact && (
+                    <span data-compact-short="true">{`(${group.itemCount})`}</span>
+                  )}
+                </span>
+                <span {...stylex.props(styles.selectionBadgeBtnSize)}>
+                  · {totalBytes}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+        {nonGroupedCount > 0 && (
+          <span {...stylex.props(styles.selectionBadge)}>
+            <span>
+              {nonGroupedCount} folder{nonGroupedCount === 1 ? '' : 's'}
+            </span>
+          </span>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <span
+      {...stylex.props(styles.selectionBadge)}
+      title={compactGenericSummary ? `${selectedCount} selected` : undefined}
+    >
+      <span>
+        <span
+          data-compact-label="true"
+          {...stylex.props(compactGenericSummary && actionButtonStyles.compactHiddenLabel)}
+        >
+          {`${selectedCount} selected`}
+        </span>
+        {compactGenericSummary && (
+          <span data-compact-short="true">{`(${selectedCount})`}</span>
+        )}
+      </span>
+      {selectedTotalBytes > 0 && (
+        <span {...stylex.props(styles.selectionBadgeSize)}>
+          · {formatBytes(selectedTotalBytes)}
+        </span>
+      )}
+    </span>
+  );
+}
+
+export interface SelectionClearButtonProps {
+  onClearSelection?: () => void;
+  shareResetTrigger: string;
+}
+
+export function SelectionClearButton({
   onClearSelection,
+  shareResetTrigger,
+}: SelectionClearButtonProps) {
+  const bindTap = useTapActivation(shareResetTrigger);
+  if (!onClearSelection) return null;
+
+  return (
+    <button
+      type="button"
+      {...stylex.props(styles.clearBtn, actionButtonStyles.focusRing)}
+      {...bindTap(onClearSelection)}
+      aria-label="Clear selection"
+    >
+      Clear
+    </button>
+  );
+}
+
+export interface SelectionActionsContentProps {
+  selectedCount: number;
+  hasTransferringSelection?: boolean;
+  onDeleteSelected?: () => void;
+  onOpenFileLocation?: () => void;
+  onRenamePrompt?: () => void;
+  onRestoreSelected?: () => void;
+  onCutSelected?: () => void;
+  onCopySelected?: () => void;
+  onShareSelected?: () => void;
+  onDownloadSelected?: () => void;
+  isPreparingDownload?: boolean;
+  isTrashView: boolean;
+  isSharePoolActive: boolean;
+  selectedShareBatches?: SelectedShareBatch[];
+  onCopyShareBatchLinks?: (batchFolderName: string) => Promise<boolean> | void;
+  compact: boolean;
+  shareResetTrigger: string;
+  onCopyStateChange?: () => void;
+}
+
+export function SelectionActionsContent({
+  selectedCount,
+  hasTransferringSelection = false,
   onDeleteSelected,
   onOpenFileLocation,
   onRenamePrompt,
@@ -470,115 +671,18 @@ export function SelectionBatchBar({
   compact,
   shareResetTrigger,
   onCopyStateChange,
-}: SelectionBatchBarProps) {
+}: SelectionActionsContentProps) {
+  const bindTap = useTapActivation(shareResetTrigger);
   if (selectedCount <= 0) return null;
-
-  const groupedItemsCount = selectedAccountGroups?.reduce((sum, g) => sum + g.itemCount, 0) ?? 0;
-  const nonGroupedCount = selectedCount - groupedItemsCount;
-  const remainingSelectedGroups =
-    selectedAccountGroups?.filter((g) => !activeMoveSourceAccountIds?.has(g.accountId)) ?? [];
 
   return (
     <>
-      {selectedCount > 0 && (
-        <>
-          {!isSharePoolActive && selectedAccountGroups && selectedAccountGroups.length > 0 ? (
-            <>
-              {remainingSelectedGroups.map((group) => {
-                const canTruncateName = group.accountName.length > 3;
-                const isAccountBusy = Boolean(busyTransferAccountIds?.has(group.accountId));
-                return (
-                  <button
-                    key={group.accountId}
-                    type="button"
-                    disabled={isAccountBusy}
-                    data-badge-btn={canTruncateName ? 'true' : undefined}
-                    {...stylex.props(
-                      actionButtonStyles.focusRing,
-                      styles.selectionBadgeBtn,
-                      !canTruncateName && styles.badgeNoShrink
-                    )}
-                    onClick={() => onOpenMoveFilesModal?.(group)}
-                    title={
-                      isAccountBusy
-                        ? 'Account is busy moving files'
-                        : 'Move selected files to another account'
-                    }
-                  >
-                    {canTruncateName ? (
-                      <span
-                        data-badge-truncate="true"
-                        {...stylex.props(styles.badgeTruncateText)}
-                        onMouseEnter={syncOverflowTitle}
-                      >
-                        {group.accountName}
-                      </span>
-                    ) : (
-                      <span {...stylex.props(styles.badgeStaticText)}>
-                        {group.accountName}
-                      </span>
-                    )}
-                    <span
-                      data-badge-static={canTruncateName ? 'true' : undefined}
-                      {...stylex.props(styles.badgeStaticWrap)}
-                    >
-                      <span>
-                        {'· '}
-                        <span
-                          data-compact-label="true"
-                          {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
-                        >
-                          {`${group.itemCount} selected`}
-                        </span>
-                        {compact && (
-                          <span data-compact-short="true">{`(${group.itemCount})`}</span>
-                        )}
-                      </span>
-                      <span {...stylex.props(styles.selectionBadgeBtnSize)}>
-                        · {formatBytes(group.totalBytes)}
-                      </span>
-                    </span>
-                  </button>
-                );
-              })}
-              {nonGroupedCount > 0 && (
-                <span {...stylex.props(styles.selectionBadge)}>
-                  <span>
-                    {nonGroupedCount} folder{nonGroupedCount === 1 ? '' : 's'}
-                  </span>
-                </span>
-              )}
-            </>
-          ) : (
-            <span
-              {...stylex.props(styles.selectionBadge)}
-              title={compact ? `${selectedCount} selected` : undefined}
-            >
-              <span>
-                <span
-                  data-compact-label="true"
-                  {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
-                >
-                  {`${selectedCount} selected`}
-                </span>
-                {compact && (
-                  <span data-compact-short="true">{`(${selectedCount})`}</span>
-                )}
-              </span>
-              {selectedTotalBytes > 0 && (
-                <span {...stylex.props(styles.selectionBadgeSize)}>
-                  · {formatBytes(selectedTotalBytes)}
-                </span>
-              )}
-            </span>
-          )}
-
       {isTrashView && onRestoreSelected && (
         <button
           type="button"
           data-compact-btn="primary"
           {...stylex.props(actionButtonStyles.primaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onRestoreSelected}
+          {...bindTap(onRestoreSelected)}
           aria-label="Restore selected items"
           title={compact ? 'Restore' : undefined}
         >
@@ -597,7 +701,7 @@ export function SelectionBatchBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onOpenFileLocation}
+          {...bindTap(onOpenFileLocation)}
           aria-label="Open file location"
           title={compact ? 'Open file location' : undefined}
         >
@@ -616,7 +720,7 @@ export function SelectionBatchBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onRenamePrompt}
+          {...bindTap(onRenamePrompt)}
           disabled={hasTransferringSelection}
           aria-label="Rename item"
           title={
@@ -642,7 +746,7 @@ export function SelectionBatchBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onCutSelected}
+          {...bindTap(onCutSelected)}
           disabled={hasTransferringSelection}
           aria-label="Cut selected items"
           title={
@@ -668,7 +772,7 @@ export function SelectionBatchBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onCopySelected}
+          {...bindTap(onCopySelected)}
           disabled={hasTransferringSelection}
           aria-label="Copy selected items"
           title={
@@ -694,7 +798,7 @@ export function SelectionBatchBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onShareSelected}
+          {...bindTap(onShareSelected)}
           disabled={hasTransferringSelection}
           aria-label="Share selected items"
           title={
@@ -789,7 +893,7 @@ export function SelectionBatchBar({
             styles.deleteSelectedBtn,
             compact && actionButtonStyles.iconOnlyBtn
           )}
-          onClick={onDeleteSelected}
+          {...bindTap(onDeleteSelected)}
           disabled={!isTrashView && hasTransferringSelection}
           aria-label={isTrashView ? 'Purge selected items' : 'Delete selected items'}
           title={
@@ -811,20 +915,108 @@ export function SelectionBatchBar({
           </span>
         </button>
       )}
+    </>
+  );
+}
 
-      {onClearSelection && (
-        <button
-          type="button"
-          {...stylex.props(styles.clearBtn, actionButtonStyles.focusRing)}
-          onClick={onClearSelection}
-          aria-label="Clear selection"
-        >
-          Clear
-        </button>
-      )}
-        </>
-      )}
+export function SelectionBatchBar({
+  selectedCount,
+  selectedTotalBytes,
+  selectedAccountGroups,
+  onOpenMoveFilesModal,
+  activeMoveSourceAccountIds,
+  busyTransferAccountIds,
+  hasTransferringSelection = false,
+  onClearSelection,
+  onDeleteSelected,
+  onOpenFileLocation,
+  onRenamePrompt,
+  onRestoreSelected,
+  onCutSelected,
+  onCopySelected,
+  onShareSelected,
+  onDownloadSelected,
+  isPreparingDownload = false,
+  isTrashView,
+  isSharePoolActive,
+  selectedShareBatches,
+  onCopyShareBatchLinks,
+  compact,
+  shareResetTrigger,
+  onCopyStateChange,
+}: SelectionBatchBarProps) {
+  if (selectedCount <= 0) return null;
+
+  return (
+    <>
+      <SelectionSummaryContent
+        selectedCount={selectedCount}
+        selectedTotalBytes={selectedTotalBytes}
+        selectedAccountGroups={selectedAccountGroups}
+        onOpenMoveFilesModal={onOpenMoveFilesModal}
+        activeMoveSourceAccountIds={activeMoveSourceAccountIds}
+        busyTransferAccountIds={busyTransferAccountIds}
+        isSharePoolActive={isSharePoolActive}
+        compact={compact}
+        shareResetTrigger={shareResetTrigger}
+      />
+      <SelectionActionsContent
+        selectedCount={selectedCount}
+        hasTransferringSelection={hasTransferringSelection}
+        onDeleteSelected={onDeleteSelected}
+        onOpenFileLocation={onOpenFileLocation}
+        onRenamePrompt={onRenamePrompt}
+        onRestoreSelected={onRestoreSelected}
+        onCutSelected={onCutSelected}
+        onCopySelected={onCopySelected}
+        onShareSelected={onShareSelected}
+        onDownloadSelected={onDownloadSelected}
+        isPreparingDownload={isPreparingDownload}
+        isTrashView={isTrashView}
+        isSharePoolActive={isSharePoolActive}
+        selectedShareBatches={selectedShareBatches}
+        onCopyShareBatchLinks={onCopyShareBatchLinks}
+        compact={compact}
+        shareResetTrigger={shareResetTrigger}
+        onCopyStateChange={onCopyStateChange}
+      />
+      <SelectionClearButton
+        onClearSelection={onClearSelection}
+        shareResetTrigger={shareResetTrigger}
+      />
       <div {...stylex.props(styles.clusterDivider)} />
+    </>
+  );
+}
+
+export interface ClipboardBannerContentProps {
+  clipboard: ActionPortalClipboard;
+  onPaste: () => void;
+}
+
+export function ClipboardBannerContent({ clipboard, onPaste }: ClipboardBannerContentProps) {
+  const bindTap = useTapActivation();
+  const count = clipboard.items.length;
+  const itemLabel = count === 1 ? 'item' : 'items';
+  const statusText =
+    clipboard.mode === 'cut'
+      ? `${count} ${itemLabel} ready to move`
+      : `${count} ${itemLabel} copied`;
+
+  return (
+    <>
+      <span {...stylex.props(styles.clipboardBannerLabel)} onMouseEnter={syncOverflowTitle}>
+        {statusText}
+      </span>
+      <button
+        type="button"
+        {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing)}
+        {...bindTap(onPaste)}
+        aria-label={`Paste ${count} item(s)`}
+      >
+        <IconClipboard {...stylex.props(actionButtonStyles.btnIcon)} />
+        <span>{`Paste (${count})`}</span>
+      </button>
     </>
   );
 }
@@ -844,6 +1036,7 @@ export function ClipboardPasteBar({
   onPaste,
   compact,
 }: ClipboardPasteBarProps) {
+  const bindTap = useTapActivation();
   if (!clipboard || isTrashView || isSharePoolActive || !onPaste) {
     return null;
   }
@@ -854,7 +1047,7 @@ export function ClipboardPasteBar({
         type="button"
         data-compact-btn="secondary"
         {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-        onClick={onPaste}
+        {...bindTap(onPaste)}
         aria-label={`Paste ${clipboard.items.length} item(s)`}
         title={compact ? `Paste (${clipboard.items.length})` : undefined}
       >
@@ -894,6 +1087,7 @@ export function SharePoolBar({
   shareResetTrigger,
   onCopyStateChange,
 }: SharePoolBarProps) {
+  const bindTap = useTapActivation(shareResetTrigger);
   if (!isSharePoolActive || isTrashView) {
     return null;
   }
@@ -923,12 +1117,23 @@ export function SharePoolBar({
       {sharePoolItemCount > 0 && onClearSharePool && (
         <button
           type="button"
-          {...stylex.props(styles.emptyTrashBtn, actionButtonStyles.focusRing)}
-          onClick={onClearSharePool}
+          data-compact-btn="secondary"
+          {...stylex.props(
+            actionButtonStyles.dangerBtn,
+            actionButtonStyles.focusRing,
+            compact && actionButtonStyles.iconOnlyBtn
+          )}
+          {...bindTap(onClearSharePool)}
           aria-label="Clear share pool"
+          title={compact ? 'Clear share pool' : undefined}
         >
           <IconTrash {...stylex.props(actionButtonStyles.btnIcon)} />
-          Clear share pool
+          <span
+            data-compact-label="true"
+            {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+          >
+            Clear share pool
+          </span>
         </button>
       )}
     </>

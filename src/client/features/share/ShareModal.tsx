@@ -15,6 +15,7 @@ import { MAX_SINGLE_FILE_LABEL } from '../../../shared/storageLimits.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { useCopiedFeedback } from '../../hooks/useCopiedFeedback.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { ShareTargetItem, ShareExecuteResult } from '../../types.js';
 import { useShareWizard } from './useShareWizard.js';
 import { ShareDrivePicker } from './ShareDrivePicker.js';
@@ -31,19 +32,6 @@ export interface ShareModalProps {
 const styles = stylex.create({
   surface: {
     width: layout.shareModalWidth,
-  },
-  bodyScroll: {
-    overflowY: 'auto',
-    scrollPaddingTop: spacing.space2,
-    scrollPaddingBottom: spacing.space2,
-    flex: 1,
-    minHeight: 0,
-  },
-  form: {
-    display: 'flex',
-    flexDirection: 'column',
-    flex: 1,
-    minHeight: 0,
   },
   summaryRow: {
     display: 'flex',
@@ -200,6 +188,7 @@ export function ShareModal({
   });
 
   const { copiedKey, markCopied, clearCopied } = useCopiedFeedback<string>();
+  const tap = useTapActivation(isOpen ? `${sourcePoolId}:${items.length}` : null);
   const titleId = useId();
 
   useEffect(() => {
@@ -286,8 +275,8 @@ export function ShareModal({
           errorBanner={errorBanner}
         />
       ) : (
-        <form onSubmit={handleSubmit} {...stylex.props(styles.form)}>
-          <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced, styles.bodyScroll)}>
+        <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
+          <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced)}>
             <div {...stylex.props(styles.summaryRow)}>
               <div {...stylex.props(styles.summaryMain)}>
                 <span
@@ -379,7 +368,7 @@ export function ShareModal({
                 modalChromeStyles.cancelBtnSurface,
                 styles.coarseMobileBtn
               )}
-              onClick={handleDismiss}
+              {...tap(handleDismiss)}
               disabled={isSubmitting}
             >
               Cancel

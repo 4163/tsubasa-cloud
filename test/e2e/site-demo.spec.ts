@@ -48,6 +48,10 @@ interface ThemeSyncMessageRecord {
   sourceIsParent: boolean;
 }
 
+interface ThemeButtonProbeWindow extends Window {
+  __themeButtonCaptureRotations?: number[];
+}
+
 interface InstrumentedHostWindow extends Window {
   __tsubasaSiteReadyProbe?: DemoReadyProbeState;
 }
@@ -96,6 +100,61 @@ async function waitForEmbeddedDemoReady(page: Page, guard: PageErrorGuard): Prom
   return frame;
 }
 
+async function expectThemeToggleRest(page: Page, theme: 'light' | 'dark') {
+  await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+  await expect.poll(() => page.evaluate(() => {
+    const button = document.querySelector<HTMLButtonElement>('[data-site-theme-toggle]');
+    const header = document.querySelector('header');
+    if (!button || !header) throw new Error('Missing site theme controls');
+    const style = getComputedStyle(button);
+    const matrix = new DOMMatrixReadOnly(style.transform === 'none' ? undefined : style.transform);
+    return !document.documentElement.matches('.theme-transitioning, .theme-sync-transitioning') &&
+      document.activeElement !== button && !button.hasAttribute('data-mouse-hover') &&
+      !button.hasAttribute('data-pressed') && Math.abs(matrix.a - 1) < 0.001 &&
+      Math.abs(matrix.b) < 0.001 && Math.abs(matrix.c) < 0.001 &&
+      Math.abs(matrix.d - 1) < 0.001 && style.backgroundColor === getComputedStyle(header).backgroundColor &&
+      style.borderTopColor === (document.documentElement.dataset.theme === 'dark'
+        ? 'rgb(41, 65, 56)' : 'rgb(194, 209, 199)');
+  })).toBe(true);
+}
+
+async function clickThemeThen(page: Page, action: 'repeat' | 'blur' | 'pointercancel' | 'hide') {
+  const pending = await page.evaluate(({ action, storageKey }) => {
+    const button = document.querySelector<HTMLButtonElement>('[data-site-theme-toggle]');
+    if (!button) throw new Error('Missing theme toggle');
+    const box = button.getBoundingClientRect();
+    const pointer = {
+      bubbles: true, pointerType: 'mouse', pointerId: 1, isPrimary: true,
+      clientX: box.x + box.width / 2, clientY: box.y + box.height / 2,
+    };
+    const click = () => {
+      button.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+      button.dispatchEvent(new PointerEvent('pointerup', pointer));
+      button.dispatchEvent(new PointerEvent('click', { ...pointer, detail: 1 }));
+    };
+    click();
+    const state = { visibility: document.visibilityState, storedTheme: localStorage.getItem(storageKey) };
+    if (action === 'repeat') {
+      click();
+    } else if (action === 'blur') {
+      window.dispatchEvent(new Event('blur'));
+    } else if (action === 'pointercancel') {
+      button.dispatchEvent(new PointerEvent('pointerdown', { ...pointer, buttons: 1 }));
+      button.dispatchEvent(new PointerEvent('pointercancel', pointer));
+    } else {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      try {
+        document.dispatchEvent(new Event('visibilitychange'));
+      } finally {
+        Reflect.deleteProperty(document, 'visibilityState');
+        document.dispatchEvent(new Event('visibilitychange'));
+      }
+    }
+    return state;
+  }, { action, storageKey: SITE_THEME_STORAGE_KEY });
+  expect(pending).toEqual({ visibility: 'visible', storedTheme: 'light' });
+}
+
 test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
   test.skip(!HAS_SITE_WORKTREE, 'site/ worktree is absent in this checkout');
 
@@ -137,6 +196,203 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           await removeTempDir(dir);
         }
       }
+    }
+  });
+
+  test('site theme mouse activation returns to rest and permits fresh hover', async ({ page }) => {
+    const guard = attachPageErrorGuards(page);
+    try {
+      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+      await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
+      const button = page.locator('[data-site-theme-toggle]');
+      await page.evaluate(() => {
+        const probe = window as ThemeButtonProbeWindow;
+        probe.__themeButtonCaptureRotations = [];
+        new MutationObserver((records) => {
+          if (!records.some((record) => record.attributeName === 'class') ||
+              !document.documentElement.classList.contains('theme-transitioning')) return;
+          const toggle = document.querySelector('[data-site-theme-toggle]');
+          if (!toggle) throw new Error('Missing theme toggle during transition');
+          probe.__themeButtonCaptureRotations!.push(
+            new DOMMatrixReadOnly(getComputedStyle(toggle).transform).b);
+        }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+      });
+      for (const [theme, hoverColor, pressedColor] of [
+        ['dark', 'rgb(225, 239, 233)', 'rgb(220, 235, 226)'],
+        ['light', 'rgb(13, 39, 33)', 'rgb(27, 59, 50)'],
+      ] as const) {
+        const box = await button.boundingBox();
+        if (!box) throw new Error('Theme toggle has no bounds');
+        const x = Math.round(box.x + box.width / 2);
+        const y = Math.round(box.y + box.height / 2);
+        await page.mouse.move(x, y);
+        await expect.poll(() => button.evaluate((el) =>
+          Math.abs(new DOMMatrixReadOnly(getComputedStyle(el).transform).b) > 0.2)).toBe(true);
+        await expect(button).toHaveCSS('background-color', hoverColor);
+        await page.mouse.down();
+        await expect(button).toHaveAttribute('data-mouse-hover', '');
+        await expect(button).toHaveAttribute('data-pressed', '');
+        await expect(button).toHaveCSS('background-color', pressedColor);
+        await page.mouse.up();
+        await expectThemeToggleRest(page, theme);
+        if (theme === 'dark') {
+          await page.mouse.move(0, 0);
+          await page.mouse.move(x, y);
+        } else {
+          await page.mouse.move(x, y);
+          await expect(button).not.toHaveAttribute('data-mouse-hover');
+          await page.mouse.move(x + 3, y);
+        }
+        await expect(button).toHaveAttribute('data-mouse-hover', '');
+        await page.mouse.move(0, 0);
+        await expect(button).not.toHaveAttribute('data-mouse-hover');
+      }
+      const captures = await page.evaluate(() =>
+        (window as ThemeButtonProbeWindow).__themeButtonCaptureRotations);
+      expect(captures).toBeDefined();
+      expect(captures!.length).toBeGreaterThanOrEqual(2);
+      for (const rotation of captures!) expect(Math.abs(rotation)).toBeLessThan(0.01);
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  for (const width of [320, 390]) {
+    test(`site touch themes and layout work at ${width}px on both pages`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport: { width, height: 844 }, hasTouch: true, isMobile: true });
+      try {
+        await context.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+        const page = await context.newPage();
+        const guard = attachPageErrorGuards(page);
+        try {
+          for (const route of ['/', '/data-policy']) {
+            await guard.race(page.goto(`${requirePreviewOrigin()}${route}`));
+            const button = page.locator('[data-site-theme-toggle]');
+            for (const theme of ['dark', 'light'] as const) {
+              await button.tap();
+              await expectThemeToggleRest(page, theme);
+            }
+            const layout = await page.evaluate(() => {
+              const toggle = document.querySelector('[data-site-theme-toggle]');
+              const nav = document.querySelector('header nav');
+              const footer = document.querySelector('footer a');
+              if (!toggle || !nav || !footer) throw new Error('Missing site layout controls');
+              const t = toggle.getBoundingClientRect();
+              const n = nav.getBoundingClientRect();
+              return {
+                coarse: matchMedia('(pointer: coarse)').matches,
+                overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+                toggleHeight: t.height,
+                toggleWidth: t.width,
+                navHeights: Array.from(nav.querySelectorAll('a'), (link) => link.getBoundingClientRect().height),
+                footerHeight: footer.getBoundingClientRect().height,
+                overlap: t.right > n.left || n.right > document.documentElement.clientWidth,
+              };
+            });
+            expect(layout).toMatchObject({ coarse: true, overflow: false, overlap: false });
+            expect(layout.toggleHeight).toBeGreaterThanOrEqual(44);
+            expect(layout.toggleWidth).toBeGreaterThanOrEqual(44);
+            expect(layout.navHeights).toHaveLength(2);
+            for (const height of layout.navHeights) expect(height).toBeGreaterThanOrEqual(44);
+            expect(layout.footerHeight).toBeGreaterThanOrEqual(44);
+          }
+          guard.assertNoErrors();
+        } finally {
+          guard.dispose();
+        }
+      } finally {
+        await context.close();
+      }
+    });
+  }
+
+  test('site keyboard theme activation retains visible focus with and without reduced motion', async ({ page }) => {
+    const guard = attachPageErrorGuards(page);
+    try {
+      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+      for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+        await page.emulateMedia({ reducedMotion });
+        await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
+        await page.keyboard.press('Tab');
+        const button = page.locator('[data-site-theme-toggle]');
+        await expect(button).toBeFocused();
+        for (const [key, theme] of [['Enter', 'dark'], ['Space', 'light']]) {
+          await page.keyboard.press(key);
+          await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+          await expect(button).toBeFocused();
+          await expect.poll(() => button.evaluate((el) => el.matches(':focus-visible') &&
+            getComputedStyle(el).outlineStyle === 'solid' && getComputedStyle(el).outlineWidth === '2px')).toBe(true);
+          await expect(button).not.toHaveAttribute('data-mouse-hover');
+          await expect(button).not.toHaveAttribute('data-pressed');
+        }
+      }
+      await page.mouse.move(0, 0);
+      await page.locator('[data-site-theme-toggle]').click();
+      await expectThemeToggleRest(page, 'dark');
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  test('site theme ignores repeated pointer clicks during pending activation', async ({ page }) => {
+    const guard = attachPageErrorGuards(page);
+    try {
+      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+      await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
+      const button = page.locator('[data-site-theme-toggle]');
+      await button.hover();
+      await clickThemeThen(page, 'repeat');
+      await expectThemeToggleRest(page, 'dark');
+      await button.click();
+      await expectThemeToggleRest(page, 'light');
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  for (const event of ['blur', 'pointercancel'] as const) {
+    test(`site theme clears pointer feedback on ${event} and honors a pending click`, async ({ page }) => {
+      const guard = attachPageErrorGuards(page);
+      try {
+        await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+        await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
+        const button = page.locator('[data-site-theme-toggle]');
+        await button.hover();
+        await button.dispatchEvent('pointerdown', { pointerType: 'mouse', button: 0, buttons: 1 });
+        await expect(button).toHaveAttribute('data-mouse-hover', '');
+        await expect(button).toHaveAttribute('data-pressed', '');
+        if (event === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+        else await button.dispatchEvent('pointercancel', { pointerType: 'mouse' });
+        await expect(button).not.toHaveAttribute('data-mouse-hover');
+        await expect(button).not.toHaveAttribute('data-pressed');
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+        await clickThemeThen(page, event);
+        await expectThemeToggleRest(page, 'dark');
+        guard.assertNoErrors();
+      } finally {
+        guard.dispose();
+      }
+    });
+  }
+
+  test('site theme cancels a pending click when the document is hidden and shown again', async ({ page }) => {
+    const guard = attachPageErrorGuards(page);
+    try {
+      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
+      await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
+      await page.clock.install();
+      await clickThemeThen(page, 'hide');
+      await page.clock.runFor(500);
+      expect(await page.evaluate((key) => ({
+        visibility: document.visibilityState, storedTheme: localStorage.getItem(key),
+      }), SITE_THEME_STORAGE_KEY)).toEqual({ visibility: 'visible', storedTheme: 'light' });
+      await expectThemeToggleRest(page, 'light');
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
     }
   });
 

@@ -1,4 +1,4 @@
-import React, { useId, useRef } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
@@ -7,6 +7,7 @@ import { formatBytes } from '../../utils/format.js';
 import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { isDriveSelectable, type EmptyShareAccount } from './useShareWizard.js';
 
 function getDriveStatusBadge(
@@ -104,9 +105,11 @@ const styles = stylex.create({
     outline: 'none',
     transition: motion.transitionFast,
     flexShrink: 0,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.brandAccent,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.brandAccent,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -123,12 +126,12 @@ const styles = stylex.create({
     },
   },
   driveSelectionArea: {
-    height: layout.shareDriveListMaxHeight,
+    height: {
+      default: layout.shareDriveListMaxHeight,
+      '@media (pointer: coarse)': layout.shareDriveListMaxHeightCoarse,
+    },
     display: 'flex',
     flexDirection: 'column',
-    '@media (pointer: coarse)': {
-      height: layout.shareDriveListMaxHeightCoarse,
-    },
   },
   driveListContainer: {
     flex: 1,
@@ -171,8 +174,10 @@ const styles = stylex.create({
     textAlign: 'left',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -186,8 +191,10 @@ const styles = stylex.create({
   },
   driveRowSelected: {
     backgroundColor: colors.selectionBg,
-    ':hover': {
-      backgroundColor: colors.selectionBg,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.selectionBg,
+      },
     },
   },
   rowLast: {
@@ -196,8 +203,10 @@ const styles = stylex.create({
   driveRowDisabled: {
     opacity: 0.55,
     cursor: 'not-allowed',
-    ':hover': {
-      backgroundColor: 'transparent',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: 'transparent',
+      },
     },
   },
   checkbox: {
@@ -248,6 +257,10 @@ const styles = stylex.create({
     alignItems: 'center',
     gap: spacing.space2,
     minWidth: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+      rowGap: '2px',
+    },
   },
   driveEmail: {
     fontFamily: typography.fontFamilyMono,
@@ -385,9 +398,11 @@ export function ShareDrivePicker({
   onAutoSelect,
 }: ShareDrivePickerProps) {
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
+  const isMobileViewport = useMediaQuery('(max-width: 768px)');
+  const tap = useTapActivation(enabled ? 'open' : null);
   const driveOptionIdPrefix = useId();
   const driveListRef = useRef<HTMLDivElement | null>(null);
-  const driveRowHeight = isCoarsePointer ? 58 : 50;
+  const driveRowHeight = isMobileViewport && isCoarsePointer ? 72 : isCoarsePointer ? 58 : 50;
 
   const driveVirtualizer = useVirtualizer({
     count: emptyAccounts.length,
@@ -395,6 +410,10 @@ export function ShareDrivePicker({
     estimateSize: () => driveRowHeight,
     overscan: 5,
   });
+
+  useEffect(() => {
+    driveVirtualizer.measure();
+  }, [driveRowHeight, driveVirtualizer]);
 
   useScrollableKeyboardNav({
     scrollRef: driveListRef,
@@ -460,7 +479,7 @@ export function ShareDrivePicker({
         <button
           type="button"
           {...stylex.props(styles.autoSelectBtn)}
-          onClick={onAutoSelect}
+          {...tap(onAutoSelect)}
           disabled={eligibleCount === 0 || isSubmitting}
         >
           Auto-select
@@ -530,10 +549,13 @@ export function ShareDrivePicker({
                     role="option"
                     aria-selected={isSelected}
                     aria-disabled={!selectable || isSubmitting}
-                    onClick={() => {
-                      setActiveDriveIndex(virtualRow.index);
-                      onToggleAccount(acc);
-                    }}
+                    {...tap<HTMLDivElement>(
+                      () => {
+                        setActiveDriveIndex(virtualRow.index);
+                        onToggleAccount(acc);
+                      },
+                      { pressInOnly: true }
+                    )}
                     {...stylex.props(
                       styles.driveRow,
                       isSelected && styles.driveRowSelected,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MAX_OAUTH_IMPORT_BYTES, type LeaseTier } from '../../../shared/lanAccess.js';
 import { client, authorizeDemoAccount } from '../../api.js';
 import { useCopiedFeedback } from '../../hooks/useCopiedFeedback.js';
 import type { AccountItem, ClientFileRecord, DiscoveredAccount } from '../../types.js';
@@ -46,6 +47,7 @@ export interface DriveActionModalState {
 
 export interface UseAccountLifecycleOptions {
   activePoolIdRef: React.MutableRefObject<number>;
+  clientTier?: LeaseTier;
   accountItems: AccountItem[];
   files: ClientFileRecord[];
   trashedFiles: ClientFileRecord[];
@@ -64,6 +66,7 @@ export interface UseAccountLifecycleOptions {
 
 export function useAccountLifecycle({
   activePoolIdRef,
+  clientTier = 'desktop-web',
   accountItems,
   files,
   trashedFiles,
@@ -94,9 +97,13 @@ export function useAccountLifecycle({
   const [authUrls, setAuthUrls] = useState<Record<string, string>>({});
   const authUrlsRef = useRef(authUrls);
   authUrlsRef.current = authUrls;
+  const authUrlExpiresAtRef = useRef<Record<string, number>>({});
   const [authUrlErrors, setAuthUrlErrors] = useState<Record<string, boolean>>({});
   const authUrlErrorsRef = useRef(authUrlErrors);
   authUrlErrorsRef.current = authUrlErrors;
+  const [desktopOnlyAuthIds, setDesktopOnlyAuthIds] = useState<Record<string, boolean>>({});
+  const desktopOnlyAuthIdsRef = useRef(desktopOnlyAuthIds);
+  desktopOnlyAuthIdsRef.current = desktopOnlyAuthIds;
   const pendingAuthRequestsRef = useRef<Set<string>>(new Set());
   const { copiedKey: copiedAuthUrlId, markCopied: markCopiedAuthUrl } = useCopiedFeedback<string>({
     durationMs: 3000,
@@ -104,26 +111,51 @@ export function useAccountLifecycle({
   const [authorizingAccountId, setAuthorizingAccountId] = useState<string | null>(null);
   const authorizingRef = useRef(false);
 
+  const fetchAccountAuthUrl = useCallback(async (accountId: string): Promise<string | null> => {
+    const res = await client.api.accounts['auth-url'][':id'].$get({
+      param: { id: accountId },
+      query: {},
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if ('url' in data && data.url) {
+        setAuthUrls((prev) => (prev[accountId] === data.url ? prev : { ...prev, [accountId]: data.url }));
+        if ('expiresAt' in data && typeof data.expiresAt === 'number') {
+          authUrlExpiresAtRef.current[accountId] = data.expiresAt;
+        } else {
+          delete authUrlExpiresAtRef.current[accountId];
+        }
+        setAuthUrlErrors((prev) => (prev[accountId] ? { ...prev, [accountId]: false } : prev));
+        setDesktopOnlyAuthIds((prev) => (prev[accountId] ? { ...prev, [accountId]: false } : prev));
+        return data.url;
+      }
+      setAuthUrlErrors((prev) => (prev[accountId] ? prev : { ...prev, [accountId]: true }));
+      return null;
+    }
+    if (res.status === 403) {
+      const body = (await res.json().catch(() => null)) as { code?: unknown } | null;
+      if (body?.code === 'OAUTH_DESKTOP_ONLY') {
+        setDesktopOnlyAuthIds((prev) => (prev[accountId] ? prev : { ...prev, [accountId]: true }));
+        setAuthUrlErrors((prev) => (prev[accountId] ? { ...prev, [accountId]: false } : prev));
+        return null;
+      }
+    }
+    setAuthUrlErrors((prev) => (prev[accountId] ? prev : { ...prev, [accountId]: true }));
+    return null;
+  }, []);
+
   useEffect(() => {
+    if (!__DEMO_MODE__ && clientTier === 'mobile') return;
     for (const acc of accountItems) {
       if (
         !acc.authorized &&
         !authUrlsRef.current[acc.id] &&
         !authUrlErrorsRef.current[acc.id] &&
+        !desktopOnlyAuthIdsRef.current[acc.id] &&
         !pendingAuthRequestsRef.current.has(acc.id)
       ) {
         pendingAuthRequestsRef.current.add(acc.id);
-        client.api.accounts['auth-url'][':id']
-          .$get({ param: { id: acc.id }, query: {} })
-          .then((res) => (res.ok ? res.json() : null))
-          .then((data) => {
-            if (data && 'url' in data && data.url) {
-              setAuthUrls((prev) => (prev[acc.id] === data.url ? prev : { ...prev, [acc.id]: data.url }));
-              setAuthUrlErrors((prev) => (prev[acc.id] ? { ...prev, [acc.id]: false } : prev));
-            } else {
-              setAuthUrlErrors((prev) => (prev[acc.id] ? prev : { ...prev, [acc.id]: true }));
-            }
-          })
+        fetchAccountAuthUrl(acc.id)
           .catch(() => {
             setAuthUrlErrors((prev) => (prev[acc.id] ? prev : { ...prev, [acc.id]: true }));
           })
@@ -132,28 +164,17 @@ export function useAccountLifecycle({
           });
       }
     }
-  }, [accountItems]);
+  }, [accountItems, clientTier, fetchAccountAuthUrl]);
 
   const handleCopyAuthUrl = useCallback(async (accountId: string) => {
-    let url = authUrlsRef.current[accountId];
+    if (!__DEMO_MODE__ && clientTier === 'mobile') return;
+    const expiresAt = authUrlExpiresAtRef.current[accountId];
+    const isExpired = typeof expiresAt === 'number' && Date.now() >= expiresAt - 5_000;
+    let url = !isExpired ? authUrlsRef.current[accountId] : undefined;
     if (!url) {
       setAuthUrlErrors((prev) => (prev[accountId] ? { ...prev, [accountId]: false } : prev));
       try {
-        const res = await client.api.accounts['auth-url'][':id'].$get({
-          param: { id: accountId },
-          query: {},
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if ('url' in data && data.url) {
-            url = data.url;
-            setAuthUrls((prev) => ({ ...prev, [accountId]: data.url }));
-          } else {
-            setAuthUrlErrors((prev) => ({ ...prev, [accountId]: true }));
-          }
-        } else {
-          setAuthUrlErrors((prev) => ({ ...prev, [accountId]: true }));
-        }
+        url = (await fetchAccountAuthUrl(accountId)) ?? undefined;
       } catch (err) {
         setAuthUrlErrors((prev) => ({ ...prev, [accountId]: true }));
         reportDevError('fetch auth URL failed', err);
@@ -165,7 +186,7 @@ export function useAccountLifecycle({
       if (!copied) return;
       markCopiedAuthUrl(accountId);
     }
-  }, [markCopiedAuthUrl]);
+  }, [clientTier, fetchAccountAuthUrl, markCopiedAuthUrl]);
 
   const clearSidebarError = useCallback(() => {
     setSidebarError(null);
@@ -215,7 +236,28 @@ export function useAccountLifecycle({
           return;
         }
 
+        const reportOversizeImport = () => {
+          const msg = 'OAuth credential file exceeds 64 KiB.';
+          if (activePoolIdRef.current === poolId) {
+            surfaceSidebarError('importOAuth', msg, msg);
+          }
+        };
+
+        if (file.size > MAX_OAUTH_IMPORT_BYTES) {
+          reportOversizeImport();
+          return;
+        }
+
         const text = await file.text();
+        const serializedPayload = JSON.stringify({
+          filename: file.name,
+          content: text,
+          poolId,
+        });
+        if (new TextEncoder().encode(serializedPayload).byteLength > MAX_OAUTH_IMPORT_BYTES) {
+          reportOversizeImport();
+          return;
+        }
 
         if (file.name.toLowerCase().endsWith('.json') || text.trim().startsWith('{')) {
           try {
@@ -469,6 +511,7 @@ export function useAccountLifecycle({
     driveTotalBytes,
     authUrls,
     authUrlErrors,
+    desktopOnlyAuthIds,
     copiedAuthUrlId,
     handleCopyAuthUrl,
     authorizingAccountId,

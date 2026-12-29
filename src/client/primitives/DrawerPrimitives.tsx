@@ -1,16 +1,39 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import { useDialogLifecycle } from '../hooks/useDialogLifecycle.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { IconClose } from './Icons.js';
 import { useBeforeUnload } from '../hooks/useBeforeUnload.js';
+
+export const drawerStyles = stylex.create({
+  insetX: {
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
+  },
+});
 
 const styles = stylex.create({
   dialog: {
     position: 'fixed',
     inset: {
       default: '0 0 0 auto',
-      '@media (max-width: 768px)': '0 0 auto 0',
+      '@media (max-width: 768px)': {
+        default: '0 0 auto 0',
+        '@media (pointer: coarse)': '0',
+      },
     },
     margin: 0,
     padding: 0,
@@ -26,11 +49,17 @@ const styles = stylex.create({
     maxWidth: '100vw',
     height: {
       default: '100dvh',
-      '@media (max-width: 768px)': 'auto',
+      '@media (max-width: 768px)': {
+        default: 'auto',
+        '@media (pointer: coarse)': '100dvh',
+      },
     },
     maxHeight: {
       default: '100dvh',
-      '@media (max-width: 768px)': '92dvh',
+      '@media (max-width: 768px)': {
+        default: '92dvh',
+        '@media (pointer: coarse)': '100dvh',
+      },
     },
     '::backdrop': {
       backgroundColor: colors.modalBackdrop,
@@ -48,7 +77,13 @@ const styles = stylex.create({
     position: 'relative',
     width: '100%',
     height: '100%',
-    maxHeight: 'inherit',
+    maxHeight: {
+      default: '100%',
+      '@media (max-width: 768px)': {
+        default: 'inherit',
+        '@media (pointer: coarse)': '100%',
+      },
+    },
     backgroundColor: colors.surface,
     borderLeftWidth: {
       default: '1px',
@@ -56,28 +91,39 @@ const styles = stylex.create({
     },
     borderLeftStyle: 'solid',
     borderLeftColor: colors.borderSubtle,
+    borderBottomWidth: {
+      default: '0px',
+      '@media (max-width: 768px)': {
+        default: '1px',
+        '@media (pointer: coarse)': '0px',
+      },
+    },
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
     display: 'flex',
     flexDirection: 'column',
     boxSizing: 'border-box',
     overflow: 'hidden',
-    '@media (max-width: 768px)': {
-      borderBottomWidth: '1px',
-      borderBottomStyle: 'solid',
-      borderBottomColor: colors.border,
-    },
   },
   drawerHeader: {
-    height: layout.drawerHeaderHeight,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    minHeight: layout.drawerHeaderHeight,
+    paddingTop: {
+      default: '0px',
+      '@media (max-width: 768px)': {
+        default: '0px',
+        '@media (pointer: coarse)': 'env(safe-area-inset-top, 0px)',
+      },
+    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: spacing.space3,
     flexShrink: 0,
     backgroundColor: colors.surface,
+    boxSizing: 'border-box',
   },
   titleGroup: {
     display: 'flex',
@@ -104,9 +150,11 @@ const styles = stylex.create({
     justifyContent: 'center',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -129,8 +177,6 @@ const styles = stylex.create({
     minHeight: '32px',
     paddingTop: spacing.space1,
     paddingBottom: spacing.space1,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     backgroundColor: colors.surfaceAlt,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -189,8 +235,10 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -228,9 +276,11 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      borderColor: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        borderColor: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -271,10 +321,12 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.danger,
-      borderColor: colors.danger,
-      color: colors.dangerText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.danger,
+        borderColor: colors.danger,
+        color: colors.dangerText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -308,7 +360,7 @@ export interface DrawerSectionHeaderProps {
 
 export function DrawerSectionHeader({ icon, title, count }: DrawerSectionHeaderProps) {
   return (
-    <div {...stylex.props(styles.sectionHeaderBand)}>
+    <div {...stylex.props(styles.sectionHeaderBand, drawerStyles.insetX)}>
       <h3 {...stylex.props(styles.sectionTitle)}>
         {icon}
         <span>{title}</span>
@@ -321,20 +373,51 @@ export function DrawerSectionHeader({ icon, title, count }: DrawerSectionHeaderP
 export interface DrawerButtonProps
   extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'style'> {
   variant: 'primary' | 'secondary' | 'danger';
+  immediate?: boolean;
+  pressInOnly?: boolean;
   style?: stylex.StyleXStyles;
 }
 
 export function DrawerButton({
   variant,
+  immediate = false,
+  pressInOnly,
   style,
   type = 'button',
+  onClick,
+  onPointerDown,
+  onPointerCancel,
   children,
   ...rest
 }: DrawerButtonProps) {
+  const tap = useTapActivation();
+  const pendingEventRef = useRef<React.MouseEvent<HTMLButtonElement> | null>(null);
+  const tapHandlers = tap<HTMLButtonElement>(
+    () => {
+      const event = pendingEventRef.current;
+      pendingEventRef.current = null;
+      if (event) onClick?.(event);
+    },
+    { immediate: immediate || type === 'submit', pressInOnly }
+  );
+
   return (
     <button
       type={type}
       {...rest}
+      onPointerDown={(event) => {
+        onPointerDown?.(event);
+        if (!event.defaultPrevented) tapHandlers.onPointerDown(event);
+      }}
+      onPointerCancel={(event) => {
+        onPointerCancel?.(event);
+        tapHandlers.onPointerCancel(event);
+      }}
+      onClick={(event) => {
+        if (!onClick) return;
+        pendingEventRef.current = event;
+        tapHandlers.onClick(event);
+      }}
       {...stylex.props(BUTTON_VARIANT_STYLES[variant], style)}
     >
       {children}
@@ -379,6 +462,7 @@ export function DrawerSheet({
   children,
 }: DrawerSheetProps) {
   useBeforeUnload(isLocked);
+  const tap = useTapActivation(ariaLabel);
 
   const {
     dialogRef,
@@ -420,7 +504,7 @@ export function DrawerSheet({
       {...stylex.props(styles.dialog, hideMobileBackdrop && styles.dialogHideMobileBackdrop)}
     >
       <div {...stylex.props(styles.drawerSurface)}>
-        <div {...stylex.props(styles.drawerHeader)}>
+        <div {...stylex.props(styles.drawerHeader, drawerStyles.insetX)}>
           <div {...stylex.props(styles.titleGroup)}>
             {icon}
             <h2 {...stylex.props(styles.title)}>{title}</h2>
@@ -428,7 +512,7 @@ export function DrawerSheet({
           <button
             type="button"
             {...stylex.props(styles.closeBtn)}
-            onClick={() => requestClose()}
+            {...tap(() => requestClose())}
             disabled={isLocked}
             aria-label={closeAriaLabel}
             title="Close"

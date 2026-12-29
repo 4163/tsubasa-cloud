@@ -17,6 +17,7 @@ import { DitherDivider } from '../primitives/DitherDivider.js';
 import { DemoWorkspaceBackdrop } from '../demo/backdrop.js';
 import { IconAlertTriangle, IconClose } from '../primitives/Icons.js';
 import { WorkspaceOverlays } from './WorkspaceOverlays.js';
+import type { LeaseTier } from '../../shared/lanAccess.js';
 import type {
   ClientFileRecord,
   SelectedAccountGroup,
@@ -33,6 +34,7 @@ import {
 import { maskEmail } from '../utils/format.js';
 import { useThemeChoice } from '../hooks/useResolvedTheme.js';
 import { useBeforeUnload } from '../hooks/useBeforeUnload.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { useAccountOperationJobs } from '../hooks/useAccountOperationJobs.js';
 import { useResizeAnimationStopper } from '../hooks/useResizeAnimationStopper.js';
 import { useWorkspaceData } from './useWorkspaceData.js';
@@ -59,7 +61,7 @@ import { updateDebugWorkspaceState } from '../utils/debugHook.js';
 const styles = stylex.create({
   shell: {
     width: '100vw',
-    height: '100vh',
+    height: '100dvh',
     display: 'flex',
     backgroundColor: colors.canvas,
     overflow: 'hidden',
@@ -158,9 +160,11 @@ const styles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -214,8 +218,17 @@ const styles = stylex.create({
 
 const EMPTY_SELECTED_IDS = new Set<string>();
 
-export function App() {
+export interface AppProps {
+  clientTier?: LeaseTier;
+  suspendedForHidden?: boolean;
+}
+
+export function App({
+  clientTier = 'desktop-web',
+  suspendedForHidden = false,
+}: AppProps = {}) {
   const { themeChoice, effectiveTheme, handleThemeChange } = useThemeChoice();
+  const bindTap = useTapActivation();
 
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [showElevatedWarning, setShowElevatedWarning] = useState(false);
@@ -700,6 +713,7 @@ export function App() {
     currentPath,
     accounts: accountItems,
     onUploadMutated: handleUploadMutated,
+    suspendedForHidden,
   });
 
   const { closeDrawer: closeUploadDrawer, resetSession: resetUploadSession } = uploadSession;
@@ -730,12 +744,14 @@ export function App() {
     driveTotalBytes,
     authUrls,
     authUrlErrors,
+    desktopOnlyAuthIds,
     copiedAuthUrlId,
     handleCopyAuthUrl,
     authorizingAccountId,
     handleAuthorizeDemoAccount,
   } = useAccountLifecycle({
     activePoolIdRef,
+    clientTier,
     accountItems,
     files,
     trashedFiles,
@@ -1303,6 +1319,7 @@ export function App() {
         effectiveTheme === 'dark' && darkColors
       )}
       data-theme={effectiveTheme}
+      inert={suspendedForHidden}
     >
       {__DEMO_MODE__ && (!hasDemoHydrated || isResettingDemo) && (
         <div
@@ -1350,6 +1367,8 @@ export function App() {
         onRemoveAccount={handleRemoveAccountItem}
         authUrls={authUrls}
         authUrlErrors={authUrlErrors}
+        desktopOnlyAuthIds={desktopOnlyAuthIds}
+        clientTier={clientTier}
         copiedAuthUrlId={copiedAuthUrlId}
         onCopyAuthUrl={handleCopyAuthUrl}
         authorizingAccountId={authorizingAccountId}
@@ -1375,6 +1394,7 @@ export function App() {
             onSearchCommit={handleSearchCommit}
             onSearchClear={handleClearSearch}
             theme={themeChoice}
+            effectiveTheme={effectiveTheme}
             onThemeChange={handleThemeChange}
             onToggleMobileMenu={handleToggleMobileMenu}
             isMobileMenuOpen={isMobileOpen}
@@ -1435,7 +1455,7 @@ export function App() {
                   </span>
                   <button
                     type="button"
-                    onClick={showRemovals}
+                    {...bindTap(showRemovals)}
                     {...stylex.props(styles.workspaceErrorDismissBtn, styles.workspaceWarningDismissBtn)}
                   >
                     Show removals
@@ -1456,7 +1476,7 @@ export function App() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setShowElevatedWarning(false)}
+                    {...bindTap(() => setShowElevatedWarning(false))}
                     aria-label="Dismiss warning"
                     {...stylex.props(
                       styles.workspaceErrorDismissBtn,
@@ -1477,7 +1497,7 @@ export function App() {
                   </div>
                   <button
                     type="button"
-                    onClick={() => setWorkspaceError(null)}
+                    {...bindTap(() => setWorkspaceError(null))}
                     aria-label="Dismiss error"
                     {...stylex.props(styles.workspaceErrorDismissBtn)}
                   >
@@ -1522,6 +1542,7 @@ export function App() {
                 onDropFiles={isSharePoolActive ? undefined : uploadSession.stageDroppedFiles}
                 onStageDroppedUpload={isSharePoolActive ? undefined : uploadSession.stageDroppedUpload}
                 onMoveItems={isSharePoolActive ? undefined : handleMoveItems}
+                onDropItemsToTrash={handleTrashItems}
                 onCopyItems={isSharePoolActive ? undefined : handleCopyItems}
                 scrollRequest={scrollRequest}
                 clipboard={isSharePoolActive ? null : clipboard}
@@ -1553,6 +1574,7 @@ export function App() {
             >
               <FileTable
                 files={displayedTrashedFiles}
+                uploadContextKey={currentNav === 'trash' ? activePoolId : null}
                 folders={[]}
                 isLoading={isTableLoading && currentNav === 'trash'}
                 currentPath={currentPath}

@@ -33,6 +33,7 @@ html[data-theme="light"] {
   --primary-text: #111d18;
   --disabled-text: #768d83;
   --accent-gold: #deb76c;
+  --status-active: #116329;
   --surface-grain: url("${LIGHT_GRAIN_URI}");
   --surface-grain-size: 128px 128px;
   --surface-grain-opacity: 0.8;
@@ -46,6 +47,7 @@ html[data-theme="dark"] {
   --primary-text: #e5f2eb;
   --disabled-text: #4c6359;
   --accent-gold: #d4a13c;
+  --status-active: #2dd4bf;
   --surface-grain: url("${DARK_GRAIN_URI}");
   --surface-grain-size: 256px 256px;
   --surface-grain-opacity: 0.35;
@@ -100,7 +102,7 @@ body {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: 28px 1fr;
+  grid-template-columns: 28px 1fr auto;
   align-items: center;
   width: 100%;
   height: 22px;
@@ -163,6 +165,29 @@ body {
   display: inline;
 }
 
+.status {
+  display: none;
+  align-items: center;
+  gap: 4px;
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--status-active);
+  flex-shrink: 0;
+}
+
+.item[data-active="true"] .status {
+  display: inline-flex;
+}
+
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--status-active);
+  flex-shrink: 0;
+}
+
 .separator {
   position: relative;
   z-index: 1;
@@ -184,6 +209,14 @@ body {
       </span>
       <span class="label">Start with Windows</span>
     </button>
+    <button type="button" class="item" role="menuitem" data-action="open-lan" data-active="false" aria-label="Mobile browser access">
+      <span class="gutter" aria-hidden="true"></span>
+      <span class="label">Mobile browser access</span>
+      <span class="status" aria-hidden="true">
+        <span class="status-dot"></span>
+        <span>Active</span>
+      </span>
+    </button>
     <div class="separator" role="separator"></div>
     <button type="button" class="item" role="menuitem" data-action="quit">
       <span class="gutter" aria-hidden="true"></span>
@@ -195,6 +228,7 @@ body {
   const api = window.tsubasaTrayMenu;
   if (!api) return;
 
+  const lanBtn = document.querySelector('[data-action="open-lan"]');
   const autostartBtn = document.querySelector('[data-action="toggle-autostart"]');
   const items = Array.from(document.querySelectorAll('button[data-action]'));
 
@@ -210,6 +244,11 @@ body {
 
   function applyState(state) {
     document.documentElement.dataset.theme = state.isDark ? 'dark' : 'light';
+    if (lanBtn) {
+      const active = Boolean(state.lanEnabled);
+      lanBtn.dataset.active = active ? 'true' : 'false';
+      lanBtn.setAttribute('aria-label', active ? 'Mobile browser access, active' : 'Mobile browser access');
+    }
     if (autostartBtn) {
       const available = Boolean(state.autostartAvailable);
       const checked = available && Boolean(state.autostartEnabled);
@@ -232,7 +271,7 @@ body {
     btn.addEventListener('click', () => {
       if (btn.disabled) return;
       const action = btn.dataset.action;
-      if (action === 'show' || action === 'toggle-autostart' || action === 'quit') {
+      if (action === 'show' || action === 'toggle-autostart' || action === 'open-lan' || action === 'quit') {
         api.invokeAction(action);
       }
     });

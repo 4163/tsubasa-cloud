@@ -80,15 +80,22 @@ function classifyProbeFetchError(err: unknown): 'free' | 'timeout' | 'occupied' 
   return 'occupied';
 }
 
-export async function probeExistingBackend(
+export function probeExistingBackend(
   port: number,
   expectedFingerprint: string,
   timeoutMs: number = DEFAULT_HEALTH_PROBE_TIMEOUT_MS
 ): Promise<BackendProbeResult> {
-  const serverUrl = `http://127.0.0.1:${port}`;
+  return probeBackendUrl(`http://127.0.0.1:${port}`, expectedFingerprint, timeoutMs);
+}
+
+export async function probeBackendUrl(
+  serverUrl: string,
+  expectedFingerprint: string,
+  timeoutMs: number
+): Promise<BackendProbeResult> {
   const effectiveTimeoutMs = resolveProbeTimeoutMs(timeoutMs, DEFAULT_HEALTH_PROBE_TIMEOUT_MS);
   try {
-    const res = await fetch(`${serverUrl}/api/health`, {
+    const res = await fetch(new URL('/api/health', serverUrl), {
       signal: AbortSignal.timeout(effectiveTimeoutMs),
     });
     if (!res.ok) {

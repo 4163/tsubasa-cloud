@@ -4,6 +4,12 @@ export interface DragMoveItem {
   virtualPath?: string;
 }
 
+export interface DragItemPayload extends DragMoveItem {
+  name: string;
+  virtualPath: string;
+  isTrashed?: boolean;
+}
+
 type EventOrSyntheticEvent = Event | { nativeEvent: Event };
 
 interface DragOverEventLike {

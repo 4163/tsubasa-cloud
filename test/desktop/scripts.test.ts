@@ -47,7 +47,7 @@ import {
   type VerifyEnvRunManifest,
 } from '../../scripts/verify-env.mjs';
 import { acquireWriterLock } from '../../src/server/lock.js';
-import { getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
+import { computeDbFingerprint, getPackageRootDir, resolveWriterLockPath } from '../../src/server/paths.js';
 import { createTempHomeDir, removeTempDir } from '../helpers/serverTestEnv.js';
 
 const REPO_ROOT = getPackageRootDir();
@@ -543,6 +543,416 @@ after(async () => {
   }
 });
 
+describe('LAN development scripts', () => {
+  const lanScript = path.join(REPO_ROOT, 'scripts', 'dev-lan.mjs');
+  const devScript = path.join(REPO_ROOT, 'scripts', 'dev.mjs');
+
+  function runLan(args: string[], env: NodeJS.ProcessEnv) {
+    return runNodeScript('--import', ['tsx', lanScript, ...args], { env });
+  }
+
+  it('rejects unknown flags and missing values before discovery or startup', async () => {
+    const home = allocTempDir('tsubasa-lan-usage-');
+    for (const args of [['--wat'], ['--server'], ['--home', '--no-open']]) {
+      const result = await runLan(args, buildIsolatedEnv(home));
+      assert.equal(result.exitCode, 2, result.stderr);
+    }
+    const help = await runLan(['-h'], buildIsolatedEnv(home));
+    assert.equal(help.exitCode, 0, help.stderr);
+    assert.match(help.stdout, /Usage:/);
+    const dev = await runNodeScript('--import', ['tsx', devScript, '--wat'], { env: buildIsolatedEnv(home) });
+    assert.equal(dev.exitCode, 2, dev.stderr);
+    assert.equal(fs.existsSync(path.join(home, 'data', 'tsubasa.db')), false);
+  });
+
+  it('fails closed without a running server and rejects non-loopback targets', async () => {
+    const home = allocTempDir('tsubasa-lan-absent-');
+    const reserved = http.createServer();
+    await new Promise<void>((resolve) => reserved.listen(0, '127.0.0.1', resolve));
+    const address = reserved.address();
+    assert.ok(address && typeof address !== 'string');
+    const port = address.port;
+    await new Promise<void>((resolve, reject) => reserved.close((error) => error ? reject(error) : resolve()));
+    const result = await runLan(['--no-open'], buildIsolatedEnv(home, { PORT: String(port) }));
+    assert.equal(result.exitCode, 1, result.stderr);
+    assert.match(result.stderr, /Start npm run dev, npm start, or the desktop app/);
+    assert.equal(result.stderr.split('Start npm run dev, npm start, or the desktop app').length - 1, 1);
+    for (const target of ['http://192.0.2.1:28300', 'https://127.0.0.1', 'http://user:pass@127.0.0.1']) {
+      const rejected = await runLan(['--server', target], buildIsolatedEnv(home));
+      assert.equal(rejected.exitCode, 1, rejected.stderr);
+      assert.match(rejected.stderr, /loopback HTTP/);
+      assert.doesNotMatch(rejected.stderr, /Start npm run dev/);
+    }
+    assert.equal(fs.existsSync(path.join(home, 'data', 'tsubasa.db')), false);
+    assert.equal(fs.existsSync(path.join(home, 'data', 'tsubasa.writer.lock')), false);
+  });
+
+  it('checks identity, rejects redirects, opens native controls, and leaves repeat enablement active', async () => {
+    const home = allocTempDir('tsubasa-lan-api-');
+    const fingerprint = computeDbFingerprint(path.join(home, 'data', 'tsubasa.db'));
+    let healthMode = 'valid';
+    let opened = true;
+    let enabled = false;
+    let configs = 0;
+    let opens = 0;
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/health') {
+        if (healthMode === 'redirect') {
+          res.writeHead(302, { Location: '/api/health?redirected' });
+          res.end();
+          return;
+        }
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: healthMode === 'wrong' ? 'wrong' : fingerprint, lanFrontend: 'static' }));
+      } else if (req.url === '/api/lan/config') {
+        assert.equal(req.headers.origin, undefined);
+        assert.equal(req.headers['sec-fetch-mode'], undefined);
+        assert.equal(req.method, 'POST');
+        assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { enabled: true });
+        configs++;
+        enabled = true;
+        res.end(JSON.stringify({ enabled, addresses: ['http://192.0.2.1:4321'] }));
+      } else if (req.url === '/api/lan/open-window') {
+        assert.equal(req.headers.origin, undefined);
+        assert.equal(Buffer.concat(chunks).length, 0);
+        opens++;
+        res.end(JSON.stringify({ opened }));
+      } else {
+        res.writeHead(404);
+        res.end('{}');
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      for (const mode of ['wrong', 'redirect']) {
+        healthMode = mode;
+        const rejected = await runLan(['--server', url, '--no-open'], buildIsolatedEnv(home));
+        assert.equal(rejected.exitCode, 1, rejected.stderr);
+        assert.doesNotMatch(rejected.stderr, /Start npm run dev/);
+        assert.equal(configs, 0);
+      }
+      healthMode = 'valid';
+      const native = await runLan(['--server', url], buildIsolatedEnv(home));
+      assert.equal(native.exitCode, 0, native.stderr);
+      assert.match(native.stdout, /Opened in the Tsubasa~ desktop app\./);
+      opened = false;
+      const browser = await runLan(['--server', url, '--no-open'], buildIsolatedEnv(home));
+      assert.equal(browser.exitCode, 0, browser.stderr);
+      assert.match(browser.stdout, new RegExp(`${address.port}/lan`));
+      assert.match(browser.stdout, /LAN controls: http:/);
+      assert.doesNotMatch(browser.stdout, /Mobile browser access: http:/);
+      const envNoOpen = await runLan(['--server', url], buildIsolatedEnv(home, { TSUBASA_NO_OPEN: '1' }));
+      assert.equal(envNoOpen.exitCode, 0, envNoOpen.stderr);
+      assert.equal(configs, 3);
+      assert.equal(opens, 3);
+      assert.equal(enabled, true);
+      assert.equal(fs.existsSync(path.join(home, 'data', 'tsubasa.db')), false);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('builds dev frontend once and rechecks identity before enabling', async () => {
+    const home = allocTempDir('tsubasa-lan-build-');
+    const fingerprint = computeDbFingerprint(path.join(home, 'data', 'tsubasa.db'));
+    let healthReads = 0;
+    let configs = 0;
+    let rejectAfterBuild = false;
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/health') {
+        healthReads++;
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: rejectAfterBuild && healthReads > 1 ? 'changed' : fingerprint, lanFrontend: 'dev' }));
+      } else if (req.url === '/api/lan/config') {
+        configs++;
+        req.resume();
+        res.end(JSON.stringify({ enabled: true, addresses: [] }));
+      } else if (req.url === '/api/lan/open-window') res.end('{"opened":true}');
+      else { res.writeHead(404); res.end('{}'); }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const script = `import { runDevLan } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+      let builds = 0;
+      const code = await runDevLan(['--server', 'http://127.0.0.1:${address.port}', '--no-open'], {build: async () => { builds++; }, open: async () => { throw new Error('Unexpected browser'); }});
+      console.log('builds=' + builds); process.exitCode = code;`;
+    try {
+      const success = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
+      assert.equal(success.exitCode, 0, success.stderr);
+      assert.match(success.stdout, /builds=1/);
+      assert.match(success.stdout, /No network address found\. Connect to Wi-Fi or Ethernet, then run this again\./);
+      assert.equal(healthReads, 2);
+      assert.equal(configs, 1);
+      rejectAfterBuild = true;
+      healthReads = 0;
+      const failure = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
+      assert.equal(failure.exitCode, 1, failure.stderr);
+      assert.doesNotMatch(failure.stderr, /Start npm run dev/);
+      assert.match(failure.stdout, /builds=1/);
+      assert.equal(configs, 1);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('forwards startup opt-in without adding a dependency to copied start scripts', async () => {
+    const root = allocTempDir('tsubasa-start-lan-');
+    writeTree(root, { 'scripts/start.mjs': fs.readFileSync(START_SCRIPT_PATH, 'utf8'), 'dist/index.html': '<!doctype html>',
+      'dist/server/index.js': 'console.log(JSON.stringify(process.argv.slice(2)));' });
+    for (const args of [[], ['--lan']]) {
+      const result = await runNodeScript(path.join(root, 'scripts', 'start.mjs'), args, { env: buildIsolatedEnv(root) });
+      assert.equal(result.exitCode, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.trim()), args);
+    }
+  });
+
+  it('keeps plain dev build-free and forwards LAN only to the backend with isolated output', async () => {
+    const root = allocTempDir('tsubasa-dev-lan-');
+    fs.symlinkSync(path.join(REPO_ROOT, 'src'), path.join(root, 'src'), 'junction');
+    writeTree(root, {
+      'package.json': JSON.stringify({ type: 'module', scripts: { 'dev:web': 'node web.mjs' } }),
+      'scripts/dev.mjs': fs.readFileSync(devScript, 'utf8'),
+      'scripts/dev-lan.mjs': fs.readFileSync(lanScript, 'utf8'),
+      'scripts/lanWebBuild.mjs': fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lanWebBuild.mjs'), 'utf8'),
+      '.env': `TSUBASA_DB_PATH=${path.join(root, 'configured.db').replaceAll('\\', '/')}`,
+      'web.mjs': 'setInterval(() => {}, 1000);',
+      'node_modules/tsx/dist/cli.mjs': `console.log('SERVER=' + JSON.stringify({ args: process.argv.slice(2), frontend: process.env.TSUBASA_LAN_STATIC_DIR, dbPath: process.env.TSUBASA_DB_PATH })); setTimeout(() => process.exit(7), 500);`,
+      'node_modules/vite/bin/vite.js': `console.log('BUILD=' + JSON.stringify(process.argv.slice(2)));`,
+      'dist/keep.txt': 'untouched',
+    });
+    fs.symlinkSync(path.join(REPO_ROOT, 'node_modules', 'dotenv'), path.join(root, 'node_modules', 'dotenv'), 'junction');
+    for (const args of [[], ['--lan'], ['--server']]) {
+      const result = await runNodeScript('--import', ['tsx', path.join(root, 'scripts', 'dev.mjs'), ...args], {
+        env: buildIsolatedEnv(root), timeoutMs: 45_000,
+      });
+      assert.equal(result.exitCode, 7, result.stderr);
+      const serverLine = result.stdout.split('\n').find((line) => line.includes('SERVER='));
+      assert.ok(serverLine, result.stdout);
+      const observation = JSON.parse(serverLine.slice(serverLine.indexOf('SERVER=') + 7)) as { args: string[]; frontend: string; dbPath: string };
+      assert.deepEqual(observation.args, ['watch', 'src/server/index.ts', ...(args.includes('--lan') ? ['--lan'] : [])]);
+      assert.equal(observation.frontend, path.join(root, '.build', 'lan-web'));
+      assert.equal(path.resolve(observation.dbPath), path.join(root, 'configured.db'));
+      const builds = result.stdout.split('\n').filter((line) => line.startsWith('BUILD='));
+      assert.equal(builds.length, args.includes('--lan') ? 1 : 0);
+      if (args.includes('--lan')) {
+        assert.deepEqual(JSON.parse(builds[0].slice(6)), ['build', '--outDir', path.join(root, '.build', 'lan-web'), '--emptyOutDir']);
+      }
+      assert.equal(fs.readFileSync(path.join(root, 'dist', 'keep.txt'), 'utf8'), 'untouched');
+    }
+  });
+
+  it('uses Vite controls only for the default backend port and a matching proxied identity', async () => {
+    const home = allocTempDir('tsubasa-lan-vite-');
+    let fingerprint = 'wrong-home';
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      requests++;
+      if (req.url === '/api/health') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: fingerprint, lanFrontend: 'dev' }));
+      } else {
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<!doctype html>');
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const viteUrl = `http://127.0.0.1:${address.port}`;
+    async function choose(target: string) {
+      const script = `import { controlUrlFor } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+        console.log(await controlUrlFor(${JSON.stringify(target)}, 'dev', 'expected-home', undefined, ${JSON.stringify(viteUrl)}));`;
+      const result = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
+      assert.equal(result.exitCode, 0, result.stderr);
+      return result.stdout.trim();
+    }
+    try {
+      assert.equal(await choose('http://127.0.0.1:43210'), 'http://127.0.0.1:43210/lan');
+      assert.equal(requests, 0);
+      assert.equal(await choose('http://127.0.0.1:28300'), 'http://127.0.0.1:28300/lan');
+      assert.equal(requests, 1);
+      fingerprint = 'expected-home';
+      assert.equal(await choose('http://127.0.0.1:28300'), `${viteUrl}/lan`);
+      assert.equal(requests, 3);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('loads package-root dotenv for discovery while preserving explicit environment and home', async () => {
+    const root = allocTempDir('tsubasa-lan-dotenv-');
+    const configuredHome = path.join(root, 'configured-home');
+    const configuredDb = path.join(root, 'configured.db');
+    const explicitHome = path.join(root, 'explicit-home');
+    const explicitDb = path.join(root, 'explicit.db');
+    const flagHome = path.join(root, 'flag-home');
+    let expectedFingerprint = computeDbFingerprint(configuredDb);
+    let configs = 0;
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/health') {
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: expectedFingerprint, lanFrontend: 'static' }));
+      } else if (req.url === '/api/lan/config') {
+        configs++;
+        req.resume();
+        res.end('{"enabled":true,"addresses":[]}');
+      } else if (req.url === '/api/lan/open-window') res.end('{"opened":true}');
+      else { res.writeHead(404); res.end('{}'); }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    writeTree(root, {
+      'scripts/dev-lan.mjs': fs.readFileSync(lanScript, 'utf8'),
+      'scripts/lanWebBuild.mjs': fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'lanWebBuild.mjs'), 'utf8'),
+      '.env': `TSUBASA_HOME=${configuredHome.replaceAll('\\', '/')}\nTSUBASA_DB_PATH=${configuredDb.replaceAll('\\', '/')}\nPORT=${address.port}\n`,
+    });
+    fs.mkdirSync(path.join(root, 'node_modules'), { recursive: true });
+    fs.symlinkSync(path.join(REPO_ROOT, 'node_modules', 'dotenv'), path.join(root, 'node_modules', 'dotenv'), 'junction');
+    fs.symlinkSync(path.join(REPO_ROOT, 'src'), path.join(root, 'src'), 'junction');
+    const env = buildIsolatedEnv(root);
+    delete env.TSUBASA_HOME;
+    const copiedScript = path.join(root, 'scripts', 'dev-lan.mjs');
+    try {
+      const dotenv = await runNodeScript('--import', ['tsx', copiedScript, '--no-open'], { env });
+      assert.equal(dotenv.exitCode, 0, dotenv.stderr);
+      expectedFingerprint = computeDbFingerprint(explicitDb);
+      const explicit = await runNodeScript('--import', ['tsx', copiedScript, '--no-open'], {
+        env: { ...env, TSUBASA_HOME: explicitHome, TSUBASA_DB_PATH: explicitDb },
+      });
+      assert.equal(explicit.exitCode, 0, explicit.stderr);
+      expectedFingerprint = computeDbFingerprint(path.join(flagHome, 'data', 'tsubasa.db'));
+      const flagged = await runNodeScript('--import', ['tsx', copiedScript, '--no-open', '--home', flagHome], { env });
+      assert.equal(flagged.exitCode, 0, flagged.stderr);
+      assert.equal(configs, 3);
+      assert.equal(fs.existsSync(configuredDb), false);
+      assert.equal(fs.existsSync(explicitDb), false);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('surfaces server error messages on non-200 responses and falls back on malformed bodies', async () => {
+    const home = allocTempDir('tsubasa-lan-http-errors-');
+    let nextStatus = 503;
+    let nextBody = JSON.stringify({ error: 'Build the web frontend before enabling LAN', code: 'LAN_FRONTEND_UNAVAILABLE' });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
+      res.end(nextBody);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    async function callError(status: number, body: string): Promise<string> {
+      nextStatus = status;
+      nextBody = body;
+      const script = `import { requestLanApi } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+        try { await requestLanApi(${JSON.stringify(url)}, '/api/lan/config', { method: 'POST', body: { enabled: true } }); process.exitCode = 2; }
+        catch (error) { console.log(error.message); }`;
+      const result = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
+      assert.equal(result.exitCode, 0, result.stderr);
+      return result.stdout.trim();
+    }
+    try {
+      assert.equal(
+        await callError(503, JSON.stringify({ error: '  Build the web frontend before enabling LAN  ', code: 'LAN_FRONTEND_UNAVAILABLE' })),
+        'LAN request failed with HTTP 503: Build the web frontend before enabling LAN'
+      );
+      assert.equal(
+        await callError(502, JSON.stringify({ error: '   ' })),
+        'LAN request failed with HTTP 502.'
+      );
+      assert.equal(await callError(500, 'null'), 'LAN request failed with HTTP 500.');
+      assert.equal(await callError(500, '<html>oops</html>'), 'LAN request failed with HTTP 500.');
+      assert.equal(await callError(500, '{bad'), 'LAN request failed with HTTP 500.');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('rejects null JSON payloads with operation-specific errors', async () => {
+    const home = allocTempDir('tsubasa-lan-null-json-');
+    const fingerprint = computeDbFingerprint(path.join(home, 'data', 'tsubasa.db'));
+    let mode = 'health-null';
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      req.resume();
+      if (req.url === '/api/health') {
+        res.end(mode === 'health-null' ? 'null' : JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: fingerprint, lanFrontend: 'static' }));
+      } else if (req.url === '/api/lan/config') {
+        res.end(JSON.stringify({ enabled: true, addresses: [] }));
+      } else if (req.url === '/api/lan/open-window') {
+        res.end('null');
+      } else {
+        res.writeHead(404);
+        res.end('{}');
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      const healthScript = `import { verifyLanServer, printLanStatus } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+        try { await verifyLanServer(${JSON.stringify(url)}, ${JSON.stringify(fingerprint)}); process.exitCode = 2; }
+        catch (error) { console.log('HEALTH=' + error.message); }
+        try { printLanStatus(${JSON.stringify(url)}, null); process.exitCode = 2; }
+        catch (error) { console.log('STATUS=' + error.message); }`;
+      const checks = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', healthScript], { env: buildIsolatedEnv(home) });
+      assert.equal(checks.exitCode, 0, checks.stderr);
+      assert.match(checks.stdout, /^HEALTH=Server identity does not match this Tsubasa home\.$/m);
+      assert.match(checks.stdout, /^STATUS=Invalid LAN status\.$/m);
+      mode = 'open-window-null';
+      const openFailure = await runLan(['--server', url, '--no-open'], buildIsolatedEnv(home));
+      assert.equal(openFailure.exitCode, 1, openFailure.stderr);
+      assert.match(openFailure.stdout, /No network address found\. Connect to Wi-Fi or Ethernet, then run this again\./);
+      assert.equal(openFailure.stderr.trim(), 'Invalid desktop window response.');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('runs dev-lan main entrypoint through directory aliases and drive-letter casing', async () => {
+    const home = allocTempDir('tsubasa-lan-entry-alias-');
+    const aliasDir = path.join(home, 'scripts-alias');
+    fs.symlinkSync(path.join(REPO_ROOT, 'scripts'), aliasDir, 'junction');
+    try {
+      const viaAlias = await runNodeScript('--import', ['tsx', path.join(aliasDir, 'dev-lan.mjs'), '-h'], {
+        env: buildIsolatedEnv(home),
+      });
+      assert.equal(viaAlias.exitCode, 0, viaAlias.stderr);
+      assert.match(viaAlias.stdout, /Usage:/);
+      if (process.platform === 'win32' && /^[A-Za-z]:/.test(lanScript)) {
+        const flipped = (lanScript[0] === lanScript[0].toUpperCase()
+          ? lanScript[0].toLowerCase()
+          : lanScript[0].toUpperCase()) + lanScript.slice(1);
+        const viaFlippedDrive = await runNodeScript('--import', ['tsx', flipped, '-h'], {
+          env: buildIsolatedEnv(home),
+        });
+        assert.equal(viaFlippedDrive.exitCode, 0, viaFlippedDrive.stderr);
+        assert.match(viaFlippedDrive.stdout, /Usage:/);
+      }
+    } finally {
+      if (fs.existsSync(aliasDir)) {
+        fs.unlinkSync(aliasDir);
+      }
+    }
+  });
+});
+
 describe('S5-3: scripts/start.mjs contract checks', () => {
   it('exits 1 with missing bundle diagnostics when dist artifacts are absent', async () => {
     const tempProject = allocTempDir('tsubasa-start-missing-');
@@ -597,7 +1007,6 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
         cwd: REPO_ROOT,
         env: buildIsolatedEnv(homeDir, {
           PORT: '0',
-          TSUBASA_HOSTNAME: '127.0.0.1',
         }),
         stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
         windowsHide: true,
@@ -702,7 +1111,6 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
         cwd: REPO_ROOT,
         env: buildIsolatedEnv(lockedHome, {
           PORT: '0',
-          TSUBASA_HOSTNAME: '127.0.0.1',
         }),
         timeoutMs: 15_000,
       });

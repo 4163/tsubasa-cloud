@@ -86,3 +86,11 @@ export {
   resetDemoState,
   runDemoUpload,
 } from './transfers.js';
+export {
+  handleConfigureLan,
+  handleGetLanStatus,
+  handleIssueDemoPairingCode,
+  handleLogoutDemoLan,
+  handlePairDemo,
+  handleRevokeDemoLanSessions,
+} from './lan.js';

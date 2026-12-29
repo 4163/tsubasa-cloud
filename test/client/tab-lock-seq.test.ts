@@ -5,11 +5,22 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const {
   createAuthCompletedCoordinator,
+  createLeaseLifecycle,
+  getActiveInstanceId,
+  leaseResponseStatus,
   getTabLockDebugState,
   resetTabLockForTests,
   shouldTriggerVisibilityHeartbeat,
   subscribeAuthCompleted,
 } = await import('../../src/client/hooks/useTabLock.js');
+
+const {
+  initChunkedUpload,
+  probeChunkedUpload,
+  uploadChunkXhr,
+  uploadSmallFileXhr,
+  pauseServerUploadJob,
+} = await import('../../src/client/features/upload/uploadTransport.js');
 
 type AuthCompletedPayload = Parameters<Parameters<typeof subscribeAuthCompleted>[0]>[0];
 
@@ -284,6 +295,102 @@ describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
     coordinator.handleHeartbeatResponse(completion('A', 1), 'A');
     coordinator.handleHeartbeatResponse(completion('A', 2), 'A');
     assert.deepEqual(emitted, [completion('A', 1), completion('A', 2)]);
+  });
+
+  it('skips hidden startup, releases on hide and rejects stale claims and heartbeats after reclaim', async () => {
+    const events: string[] = [];
+    const lifecycle = createLeaseLifecycle(() => events.push('claim'), () => events.push('hidden'));
+    lifecycle.setVisible(false);
+    assert.equal(lifecycle.hidden, true);
+    assert.deepEqual(events, ['hidden']);
+    lifecycle.setVisible(true);
+    lifecycle.setVisible(true);
+    const old = lifecycle.begin();
+    const staleResponse = Promise.resolve().then(() => lifecycle.isCurrent(old));
+    assert.equal(lifecycle.isCurrent(old), true);
+    lifecycle.setVisible(false);
+    lifecycle.setVisible(false);
+    assert.equal(lifecycle.isCurrent(old), false);
+    lifecycle.setVisible(true);
+    const current = lifecycle.begin();
+    assert.equal(await staleResponse, false);
+    assert.equal(lifecycle.isCurrent(current), true);
+    lifecycle.invalidate();
+    assert.equal(lifecycle.isCurrent(current), false);
+    assert.deepEqual(events, ['hidden', 'claim', 'hidden', 'claim']);
+  });
+
+  it('keeps a persisted page hidden until its fresh claim succeeds', async () => {
+    const statuses: string[] = [];
+    let attempt = 0;
+    const lifecycle = createLeaseLifecycle(
+      () => { attempt = lifecycle.begin(); },
+      (status) => statuses.push(status),
+    );
+    const respond = (request: number, granted: boolean) => {
+      if (lifecycle.isCurrent(request)) statuses.push(leaseResponseStatus(200, granted));
+    };
+
+    lifecycle.setVisible(true);
+    respond(attempt, true);
+    const original = attempt;
+    lifecycle.pageHide();
+    assert.deepEqual(statuses, ['active', 'hidden']);
+    lifecycle.setVisible(true);
+    lifecycle.pageShow(false);
+    assert.equal(attempt, original);
+    lifecycle.pageShow(true);
+    assert.notEqual(attempt, original);
+    respond(original, true);
+    const restored = attempt;
+    const pending = Promise.resolve().then(() => respond(restored, true));
+    assert.deepEqual(statuses, ['active', 'hidden']);
+    await pending;
+    assert.deepEqual(statuses, ['active', 'hidden', 'active']);
+
+    lifecycle.pageHide();
+    lifecycle.pageShow(true);
+    respond(attempt, false);
+    assert.deepEqual(statuses.slice(-2), ['hidden', 'unavailable']);
+  });
+
+  it('refuses upload attempts without a live owner before opening a request', async () => {
+    const file = new File(['data'], 'document.txt');
+    const callbacks = {
+      onProgress: () => assert.fail('Unexpected upload progress'),
+      onRegisterXhr: () => assert.fail('Unexpected XHR registration'),
+    };
+    const expected = { code: 'INSTANCE_NOT_ACTIVE', retryable: false };
+    for (const instanceId of [null, '', 'previous-owner']) {
+      const params = { instanceId, file, virtualPath: '/document.txt', poolId: 1, conflictMode: 'reject' } as const;
+      await assert.rejects(initChunkedUpload(params), expected);
+      const outcomes = [
+        await uploadSmallFileXhr({ ...params, ...callbacks }),
+        await probeChunkedUpload({ instanceId, jobId: 'job', sizeBytes: file.size, mtimeMs: file.lastModified }),
+        await uploadChunkXhr({
+          ...callbacks, instanceId, jobId: 'job', chunkBlob: file,
+          start: 0, end: file.size - 1, total: file.size, mimeType: 'text/plain',
+        }),
+      ];
+      for (const result of outcomes) {
+        assert.equal(result.outcome, 'error');
+        assert.deepEqual({ code: result.code, retryable: result.retryable }, expected);
+      }
+    }
+    assert.deepEqual(await pauseServerUploadJob('job', 'previous-owner'), { outcome: 'not_active' });
+  });
+
+  it('requires an affirmative server lease and distinguishes pairing, conflicts, and outages', () => {
+    assert.equal(getActiveInstanceId(), null);
+    assert.equal(leaseResponseStatus(200, true), 'active');
+    for (const grant of [false, null, undefined, 'true', 1]) {
+      assert.equal(leaseResponseStatus(200, grant), 'unavailable');
+    }
+    assert.equal(leaseResponseStatus(401, true), 'pairing');
+    assert.equal(leaseResponseStatus(409, true), 'blocked');
+    for (const status of [0, 204, 403, 429, 500, 503]) {
+      assert.equal(leaseResponseStatus(status, true), 'unavailable');
+    }
   });
 
   it('exposes clean getTabLockDebugState and resetTabLockForTests behavior', () => {

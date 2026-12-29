@@ -13,6 +13,16 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
       ipcRenderer.send('tsubasa:set-title', title);
     }
   },
+  getUiVisible(): boolean {
+    return ipcRenderer.sendSync('tsubasa:get-ui-visible') === true;
+  },
+  onUiVisibilityChanged(callback: (visible: boolean) => void): () => void {
+    const listener = (_event: IpcRendererEvent, visible: unknown) => {
+      if (typeof visible === 'boolean') callback(visible);
+    };
+    ipcRenderer.on('tsubasa:ui-visible', listener);
+    return () => { ipcRenderer.removeListener('tsubasa:ui-visible', listener); };
+  },
   getThemeChoice(): DesktopThemeChoice {
     const choice: unknown = ipcRenderer.sendSync('tsubasa:get-theme-choice');
     return choice === 'auto' || choice === 'light' || choice === 'dark' ? choice : 'auto';
@@ -21,6 +31,29 @@ contextBridge.exposeInMainWorld('tsubasaDesktop', {
     if (choice === 'auto' || choice === 'light' || choice === 'dark') {
       ipcRenderer.send('tsubasa:set-theme-choice', choice);
     }
+  },
+  onThemeChoiceChanged(callback: (choice: DesktopThemeChoice) => void): () => void {
+    const listener = (_event: IpcRendererEvent, choice: unknown) => {
+      if (choice === 'auto' || choice === 'light' || choice === 'dark') {
+        callback(choice);
+      }
+    };
+    ipcRenderer.on('tsubasa:theme-choice', listener);
+    return () => {
+      ipcRenderer.removeListener('tsubasa:theme-choice', listener);
+    };
+  },
+  onLanStatusChanged(callback: () => void): () => void {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('tsubasa:lan-status', listener);
+    return () => {
+      ipcRenderer.removeListener('tsubasa:lan-status', listener);
+    };
+  },
+  closeWindow(): void {
+    ipcRenderer.send('tsubasa:close-window');
   },
   isElevated(): Promise<boolean> {
     return ipcRenderer.invoke('tsubasa:is-elevated');

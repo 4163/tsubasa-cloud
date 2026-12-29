@@ -5,13 +5,15 @@ import { serve, type ServerType } from '@hono/node-server';
 import { acquireWriterLock, WriterLockError, type WriterLockHandle } from './lock.js';
 import { getPackageRootDir, setTsubasaHomeOverride } from './paths.js';
 import { getDefaultServerPort } from './ports.js';
+import { LanAccess } from './lan.js';
 import type { AuthCompletedEvent } from './routes/accounts.js';
 
 export interface StartTsubasaServerOptions {
   port?: number;
-  hostname?: string;
   fallbackToEphemeralPort?: boolean;
   staticDir?: string;
+  lanStaticDir?: string;
+  enableLan?: boolean;
   homeDir?: string;
   enableHttpLogger?: boolean;
   enableCompress?: boolean;
@@ -48,6 +50,7 @@ function bindHttpServer(
     const server = serve({
       fetch,
       port,
+      serverOptions: { requestTimeout: 3_600_000, headersTimeout: 60_000 },
       ...(hostname ? { hostname } : {}),
     });
 
@@ -123,11 +126,25 @@ export async function startTsubasaServer(
   const [
     { sqlite },
     { initializeDatabase },
-    { createApp },
-    { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup },
+    { createApp, resolveLanFrontend },
+    { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup,
+      startUploadJobSweeper, stopUploadJobSweeper },
   ] = loadedModules;
 
+  const lan: LanAccess = new LanAccess(async () => {
+    const bound = await bindHttpServer(app.fetch, 0, '0.0.0.0');
+    return {
+      port: bound.port,
+      close: () => {
+        bound.server.close();
+        if ('closeAllConnections' in bound.server) bound.server.closeAllConnections();
+      },
+    };
+  }, () => Boolean(resolveLanFrontend(options).dir));
+
   const cleanupResources = () => {
+    lan.stop();
+    stopUploadJobSweeper();
     try {
       authPool.stopWatching();
     } catch {
@@ -171,6 +188,8 @@ export async function startTsubasaServer(
   }
 
   const app = createApp({
+    lan,
+    lanStaticDir: options.lanStaticDir,
     enableHttpLogger: options.enableHttpLogger,
     enableCompress: options.enableCompress,
     staticDir: options.staticDir,
@@ -178,7 +197,7 @@ export async function startTsubasaServer(
   });
 
   const preferredPort = options.port ?? getDefaultServerPort(true);
-  const hostname = options.hostname?.trim() || undefined;
+  const hostname = '127.0.0.1';
   const fallbackToEphemeralPort = options.fallbackToEphemeralPort ?? false;
 
   let bound: BoundServer;
@@ -204,6 +223,15 @@ export async function startTsubasaServer(
   const { server, port: boundPort, hostname: boundHostname } = bound;
   writerLock.updateMetadata({ port: boundPort, hostname: boundHostname });
   const url = formatServerUrl(boundHostname, boundPort);
+  if (options.enableLan) {
+    try {
+      await lan.configure(true, async () => {});
+    } catch (err) {
+      server.close();
+      cleanupResources();
+      throw err;
+    }
+  }
 
   console.log(`Tsubasa server listening on ${url}`);
 
@@ -221,6 +249,8 @@ export async function startTsubasaServer(
     }
 
     closePromise = new Promise<void>((resolve) => {
+      lan.stop();
+      stopUploadJobSweeper();
       for (const { signal, handler } of signalHandlers) {
         process.off(signal, handler);
       }
@@ -289,6 +319,7 @@ export async function startTsubasaServer(
   }
 
   if (!options.skipBackgroundStartup) {
+    startUploadJobSweeper();
     void hydratePool1Startup().catch((err) => {
       console.warn(
         'Startup Pool 1 hydration failed:',
@@ -346,15 +377,15 @@ async function runStandalone(): Promise<void> {
   const staticDir = serveStatic
     ? process.env.TSUBASA_STATIC_DIR?.trim() || path.join(getPackageRootDir(), 'dist')
     : undefined;
-  const hostname = process.env.TSUBASA_HOSTNAME?.trim() || undefined;
   const fallbackToEphemeralPort = process.env.TSUBASA_FALLBACK_EPHEMERAL === '1';
 
   let started: StartedTsubasaServer;
   try {
     started = await startTsubasaServer({
-      hostname,
       fallbackToEphemeralPort,
       staticDir,
+      lanStaticDir: process.env.TSUBASA_LAN_STATIC_DIR?.trim() || undefined,
+      enableLan: process.argv.slice(2).includes('--lan'),
       registerSignalHandlers: true,
       onAuthCompleted: hasIpc
         ? (payload) => {

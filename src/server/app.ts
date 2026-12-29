@@ -4,13 +4,17 @@ import { Hono } from 'hono';
 import { compress } from 'hono/compress';
 import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
+import { isLanControlPath, TSUBASA_INSTANCE_HEADER, type LanFrontend } from '../shared/lanAccess.js';
+import { acceptsOrigin, isBrowserRequest, isRemoteRequest, LanAccess } from './lan.js';
+import { getPackageRootDir } from './paths.js';
+import lanRouter, { DESKTOP_EVENTS_PATH } from './routes/lan.js';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
 import { createAccountsRouter } from './routes/accounts.js';
 import debugRouter from './routes/debug.js';
 import discrepanciesRouter from './routes/discrepancies.js';
 import filesRouter from './routes/files.js';
 import foldersRouter from './routes/folders.js';
-import instanceRouter from './routes/instance.js';
+import instanceRouter, { getUploadInstanceId, hasWorkspaceLease } from './routes/instance.js';
 import itemsRouter from './routes/items.js';
 import jobsRouter from './routes/jobs.js';
 import poolsRouter from './routes/pools.js';
@@ -24,6 +28,8 @@ import trashRouter from './routes/trash.js';
 export type { AuthCompletedEvent };
 
 export interface CreateAppOptions {
+  lan?: LanAccess;
+  lanStaticDir?: string;
   enableHttpLogger?: boolean;
   enableCompress?: boolean;
   staticDir?: string;
@@ -86,18 +92,60 @@ function createStaticResponse(
   return new Response(body, { status: 200, headers });
 }
 
-function attachStaticFrontend(
-  router: { on: Hono['on'] },
-  staticDir: string
-): void {
-  const resolvedStaticDir = path.resolve(staticDir);
-  const indexHtmlPath = path.join(resolvedStaticDir, 'index.html');
+const distDir = path.join(getPackageRootDir(), 'dist');
 
+function hasFrontend(dir: string): boolean {
+  try {
+    return fs.statSync(path.join(dir, 'index.html'), { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveLanFrontend({
+  staticDir,
+  lanStaticDir,
+}: CreateAppOptions): { mode: LanFrontend; dir: string | undefined } {
+  if (staticDir) {
+    return hasFrontend(staticDir)
+      ? { mode: 'static', dir: staticDir }
+      : { mode: 'none', dir: undefined };
+  }
+  if (lanStaticDir) {
+    return {
+      mode: 'dev',
+      dir: hasFrontend(lanStaticDir) ? lanStaticDir : hasFrontend(distDir) ? distDir : undefined,
+    };
+  }
+  return hasFrontend(distDir)
+    ? { mode: 'static', dir: distDir }
+    : { mode: 'none', dir: undefined };
+}
+
+export function resolveLanFrontendDir(options: CreateAppOptions): string | undefined {
+  return resolveLanFrontend(options).dir;
+}
+
+function isFrontendAsset(pathname: string): boolean {
+  return /^\/(?:assets\/[\w./-]+|favicon(?:-\d+x\d+)?\.(?:svg|ico|png)|apple-touch-icon\.png)$/.test(pathname)
+    && !pathname.includes('..');
+}
+
+function attachStaticFrontend(router: { on: Hono['on'] }, options: CreateAppOptions): void {
   router.on(['GET', 'HEAD'], '*', async (c) => {
     const reqPath = c.req.path;
     if (reqPath === '/api' || reqPath.startsWith('/api/')) {
       return c.notFound();
     }
+
+    const remote = isRemoteRequest(c);
+    const control = isLanControlPath(reqPath);
+    const asset = isFrontendAsset(reqPath);
+    if (!options.staticDir && !remote && !control && !asset) return c.notFound();
+    const frontend = resolveLanFrontend(options);
+    if (!frontend.dir) return c.notFound();
+    const resolvedStaticDir = path.resolve(frontend.dir);
+    const indexHtmlPath = path.join(resolvedStaticDir, 'index.html');
 
     let decodedPath: string;
     try {
@@ -113,7 +161,7 @@ function attachStaticFrontend(
     const relativePath = decodedPath.replace(/^\/+/, '');
     const isAssetRequest = decodedPath.startsWith('/assets/');
 
-    if (relativePath.length > 0) {
+    if (!control && relativePath.length > 0) {
       const candidatePath = path.resolve(resolvedStaticDir, relativePath);
       if (!isPathWithinDir(resolvedStaticDir, candidatePath)) {
         return c.notFound();
@@ -121,11 +169,11 @@ function attachStaticFrontend(
 
       const content = await readStaticFileIfExists(candidatePath);
       if (content !== null) {
-        const cacheControl = isAssetRequest ? 'public, max-age=31536000, immutable' : 'no-cache';
+        const cacheControl = isAssetRequest && frontend.mode === 'static' ? 'public, max-age=31536000, immutable' : 'no-cache';
         return createStaticResponse(c.req.method, candidatePath, content, cacheControl);
       }
 
-      if (isAssetRequest) {
+      if (isAssetRequest || asset) {
         return c.notFound();
       }
     }
@@ -140,6 +188,7 @@ function attachStaticFrontend(
 }
 
 function shouldBypassCompression(reqPath: string, formatQuery: string | undefined): boolean {
+  if (reqPath === DESKTOP_EVENTS_PATH) return true;
   if (reqPath === '/api/sync/rebalance/batch/stream') {
     return true;
   }
@@ -177,16 +226,69 @@ export function createApp(options: CreateAppOptions = {}) {
   if (enableHttpLogger) {
     const httpLogger = logger();
     app.use('*', async (c, next) => {
-      if (c.req.path === '/api/instance/heartbeat' || c.req.path === '/api/health') {
+      if (c.req.path === DESKTOP_EVENTS_PATH || c.req.path === '/api/instance/heartbeat' ||
+        c.req.path === '/api/health' || c.req.path === '/api/auth/callback') {
         return next();
       }
       return httpLogger(c, next);
     });
   }
 
-  app.use('*', cors());
+  const lan = options.lan ?? new LanAccess();
+  app.use('*', async (c, next) => {
+    if (!acceptsOrigin(c, !staticDir)) return c.json({ error: 'Untrusted host or origin', code: 'ORIGIN_DENIED' }, 403);
+    c.set('lanAccess', lan);
+    c.set('lanFrontend', resolveLanFrontend(options).mode);
+    return next();
+  });
+  app.use('/api/*', cors({
+    origin: (origin) => origin || null,
+    credentials: true,
+    allowHeaders: [
+      TSUBASA_INSTANCE_HEADER, 'Content-Type', 'Content-Range', 'Range', 'If-None-Match',
+      'X-Tsubasa-Local-Md5', 'X-File-Hash', 'X-Virtual-Path', 'X-File-Size',
+      'X-Account-Id', 'X-Conflict-Mode', 'X-Pool-Id',
+    ],
+  }));
+  app.use('*', async (c, next) => {
+    const path = c.req.path;
+    const remote = isRemoteRequest(c);
+    if (path.startsWith('/api/lan/') || path.startsWith('/api/accounts/auth-url/')) {
+      c.header('Cache-Control', 'no-store');
+    }
+    if (remote) {
+      const read = c.req.method === 'GET' || c.req.method === 'HEAD';
+      if (read && path === '/api/lan/status') return next();
+      if (!lan.enabled) return c.json({ error: 'LAN access disabled', code: 'LAN_ACCESS_DISABLED' }, 403);
+      if (!path.startsWith('/api/')) {
+        return read && (path === '/' || path === '/index.html' || isFrontendAsset(path)) ? next() : c.notFound();
+      }
+      if (path === '/api/lan/pair' && c.req.method === 'POST') return next();
+      if (path.startsWith('/api/accounts/auth-url/') || path === '/api/auth/callback') {
+        return c.json({ error: 'Sign in on the desktop', code: 'OAUTH_DESKTOP_ONLY' }, 403);
+      }
+      if ((path.startsWith('/api/lan/') && path !== '/api/lan/logout') ||
+        path === '/api/health' || path.startsWith('/api/debug/') ||
+        path.startsWith('/api/transfers/import-drive') || path.startsWith('/api/transfers/source-tokens')) {
+        return c.json({ error: 'Desktop access required', code: 'LOOPBACK_ONLY' }, 403);
+      }
+      if (!lan.session(c)) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
+      if (path.startsWith('/api/instance/') || path === '/api/lan/logout') return next();
+      if (!hasWorkspaceLease(c)) return c.json({ error: 'Inactive session', code: 'INSTANCE_NOT_ACTIVE' }, 409);
+    }
+    const upload = /^\/api\/(?:files\/upload|transfers\/(?:upload|[^/]+\/(?:probe|chunk)))$/;
+    if (
+      upload.test(path) &&
+      (remote || Boolean(c.req.header(TSUBASA_INSTANCE_HEADER)) || isBrowserRequest(c)) &&
+      !getUploadInstanceId(c)
+    ) {
+      return c.json({ error: 'Inactive upload owner', code: 'INSTANCE_NOT_ACTIVE' }, 409);
+    }
+    return next();
+  });
 
   const routes = app
+    .route('/', lanRouter)
     .route('/', instanceRouter)
     .route('/', poolsRouter)
     .route('/', storageRouter)
@@ -206,9 +308,7 @@ export function createApp(options: CreateAppOptions = {}) {
     routes.route('/', debugRouter);
   }
 
-  if (staticDir) {
-    attachStaticFrontend(routes, staticDir);
-  }
+  if (staticDir || options.lanStaticDir || options.lan) attachStaticFrontend(routes, options);
 
   return routes;
 }

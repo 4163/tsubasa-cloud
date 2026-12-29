@@ -4,6 +4,7 @@ import { colors, typography } from '../../tokens.stylex.js';
 import { IconFolderPlus } from '../../primitives/Icons.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { getItemNameError } from '../../utils/virtualPath.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 
@@ -39,6 +40,7 @@ export function NewFolderModal({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const tap = useTapActivation(isOpen ? currentPath : null);
   const titleId = useId();
   const inputId = useId();
 
@@ -102,7 +104,7 @@ export function NewFolderModal({
         closeIconSize={14}
       />
 
-      <form onSubmit={handleSubmit}>
+      <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
         <div {...stylex.props(modalChromeStyles.body)}>
           <div
             {...stylex.props(styles.pathHint)}
@@ -144,7 +146,7 @@ export function NewFolderModal({
           <button
             type="button"
             {...stylex.props(modalChromeStyles.cancelBtn)}
-            onClick={onClose}
+            {...tap(onClose)}
             disabled={isSubmitting}
           >
             Cancel

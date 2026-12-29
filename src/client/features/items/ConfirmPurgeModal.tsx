@@ -6,6 +6,7 @@ import { formatBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 
 interface ConfirmPurgeModalProps {
   isOpen: boolean;
@@ -67,6 +68,7 @@ export function ConfirmPurgeModal({
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const confirmBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tap = useTapActivation(isOpen ? `${mode}:${itemCount}` : null);
   const titleId = useId();
   const isSharePool = mode === 'share_pool';
 
@@ -149,7 +151,7 @@ export function ConfirmPurgeModal({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.cancelBtn)}
-          onClick={onClose}
+          {...tap(onClose)}
           disabled={isSubmitting}
         >
           Cancel
@@ -159,7 +161,7 @@ export function ConfirmPurgeModal({
           type="button"
           autoFocus
           {...stylex.props(modalChromeStyles.dangerBtn)}
-          onClick={handleConfirm}
+          {...tap(handleConfirm)}
           disabled={isSubmitting}
         >
           <IconTrash size={14} />

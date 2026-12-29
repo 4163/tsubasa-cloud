@@ -20,10 +20,12 @@ export const CHROME_SOURCE_FILES = [
   'src/client/shell/Header.tsx',
   'src/client/shell/ActionPortal.tsx',
   'src/client/shell/ActionPortalBars.tsx',
+  'src/client/shell/useActionPortalLayout.ts',
   'src/client/features/table/FileTable.tsx',
   'src/client/features/table/FileTableHeader.tsx',
   'src/client/features/table/FolderRow.tsx',
   'src/client/features/table/FileRow.tsx',
+  'src/client/features/table/AccountCell.tsx',
   'src/client/features/table/rowStyles.ts',
 ];
 const MAX_DRIFT_COMMITS_SHOWN = 5;

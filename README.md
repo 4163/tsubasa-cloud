@@ -54,6 +54,7 @@ Requires [Node.js](https://nodejs.org/) with `npm`. Run `npm install` first.
 npm run dev          # API (:28300) + Vite UI (:28301) via dev:server and dev:web
 npm run dev:server   # Watch-mode Hono server on :28300
 npm run dev:web      # Vite frontend dev server on :28301
+npm run dev:lan      # Enable LAN access on a running server and open LAN controls
 npm run dev:electron # Build web, server, and Electron shell, then launch desktop app
 npm run build        # Typecheck src/ and vite.config.ts, build frontend, and compile server into dist/
 npm start            # Serve compiled dist/ on :28300 in browser mode (requires build)
@@ -64,7 +65,19 @@ npm run sync:demo    # Build demo bundle and mirror dist/demo/ into site/public/
 
 Individual build targets: `build:web`, `build:server`, `build:cli`, `build:electron`, and `build:demo`. Drizzle Kit scripts (`db:generate`, `db:migrate`) target `src/server/db/schema.ts`, while runtime DDL and migrations live in `src/server/db/init.ts`.
 
-### Static checks
+### Mobile browser access
+
+LAN access is off by default and resets when the server stops. Controls live under **Mobile browser access** in the Tsubasa taskbar tray, at `http://localhost:28301/lan` under `npm run dev`, and at `http://localhost:28300/lan` under `npm start`. Startup scripts also accept `-- --lan`:
+
+```bash
+npm run dev -- --lan           # Build .build/lan-web and start development with LAN on
+npm start -- --lan             # Serve dist/ with LAN on; requires npm run build
+npm run dev:electron -- --lan  # Build and launch the desktop app with LAN on and the LAN window open
+```
+
+Pairing links and single-use codes authorize mobile browsers over plain HTTP on a separate port, for trusted networks only.
+
+## Static checks
 
 ```bash
 npm run typecheck        # TypeScript check for src/ and vite.config.ts (tsconfig.json)

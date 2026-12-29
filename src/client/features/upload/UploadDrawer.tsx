@@ -15,8 +15,9 @@ import {
 } from '../../primitives/Icons.js';
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { DrawerSectionHeader, DrawerButton, DrawerSheet } from '../../primitives/DrawerPrimitives.js';
+import { DrawerSectionHeader, DrawerButton, DrawerSheet, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { UploadDisplayRow } from '../../utils/uploadQueueModel.js';
 import { useUploadDrawerDrop } from './useUploadDrawerDrop.js';
 import { UploadDropTray } from './UploadDropTray.js';
@@ -55,8 +56,6 @@ const styles = stylex.create({
   summaryBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -71,6 +70,10 @@ const styles = stylex.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: spacing.space3,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+      rowGap: spacing.space1,
+    },
   },
   destinationGroup: {
     display: 'flex',
@@ -92,7 +95,10 @@ const styles = stylex.create({
     fontFamily: typography.fontFamilyMono,
     fontSize: typography.fontSizeMeta,
     color: colors.primaryText,
-    maxWidth: '220px',
+    maxWidth: {
+      default: '220px',
+      '@media (max-width: 768px)': '100%',
+    },
     minWidth: 0,
   },
   destinationIcon: {
@@ -136,8 +142,6 @@ const styles = stylex.create({
   queueContextBanner: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -176,8 +180,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -188,8 +190,10 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   fileCardHeader: {
@@ -252,9 +256,13 @@ const styles = stylex.create({
   },
   footer: {
     paddingTop: spacing.space3,
-    paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
+    paddingBottom: {
+      default: spacing.space3,
+      '@media (max-width: 768px)': {
+        default: spacing.space3,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-bottom, 0px))',
+      },
+    },
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: colors.borderSubtle,
@@ -285,10 +293,12 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
-      borderColor: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+        borderColor: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -321,8 +331,10 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -344,8 +356,6 @@ const styles = stylex.create({
     marginBottom: 0,
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -384,8 +394,6 @@ const styles = stylex.create({
   conflictBanner: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -467,10 +475,12 @@ const styles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.danger,
-      color: colors.dangerText,
-      borderColor: colors.danger,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.danger,
+        color: colors.dangerText,
+        borderColor: colors.danger,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -494,6 +504,7 @@ export function UploadDrawer({
   const lastScrolledDrop = useRef(0);
   const requestCloseRef = useRef<((afterClose?: () => void) => void) | null>(null);
   const fileListRef = useRef<HTMLDivElement | null>(null);
+  const tap = useTapActivation(activePoolId);
 
   const {
     draft,
@@ -567,7 +578,7 @@ export function UploadDrawer({
 
   const transferStats = useMemo(() => {
     let activeCount = 0;
-    let pausedCount = 0;
+    const pausedCount = activity?.pausedCount ?? 0;
     let completedCount = 0;
     let failedCount = 0;
     let cancelledCount = 0;
@@ -589,7 +600,6 @@ export function UploadDrawer({
           loadedBytes += p?.loaded ?? 0;
         }
       } else if (st === 'paused') {
-        pausedCount += 1;
         loadedBytes += p?.loaded ?? 0;
       } else if (st === 'error') {
         failedCount += 1;
@@ -643,7 +653,7 @@ export function UploadDrawer({
       isAllComplete,
       hasMultiplePools: poolIds.size > 1,
     };
-  }, [committedItems, committedEmptyFolders, fileProgress, hasCommittedQueue, isCreatingEmptyFolders]);
+  }, [activity?.pausedCount, committedItems, committedEmptyFolders, fileProgress, hasCommittedQueue, isCreatingEmptyFolders]);
 
   const transferRows = useMemo<TransferDisplayRow[]>(() => {
     const rows: TransferDisplayRow[] = [];
@@ -766,7 +776,7 @@ export function UploadDrawer({
 
     if (row.kind === 'empty_folder') {
       return (
-        <div {...stylex.props(styles.fileCard)}>
+        <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileCardHeader)}>
             <div {...stylex.props(styles.fileInfoGroup)}>
               <span {...stylex.props(styles.poolFolderIcon)}>
@@ -835,7 +845,7 @@ export function UploadDrawer({
           ? `${task.poolName} · ${task.folderPath}`
           : task.folderPath;
       return (
-        <div {...stylex.props(styles.fileCard)}>
+        <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileCardHeader)}>
             <div {...stylex.props(styles.fileInfoGroup)}>
               <span {...stylex.props(styles.poolFolderIcon)}>
@@ -927,7 +937,7 @@ export function UploadDrawer({
       closeAriaLabel="Close upload drawer"
       requestCloseRef={requestCloseRef}
     >
-      <div {...stylex.props(styles.summaryBar)}>
+      <div {...stylex.props(styles.summaryBar, drawerStyles.insetX)}>
         <div {...stylex.props(styles.summaryMainRow)}>
           <div {...stylex.props(styles.destinationGroup)}>
             <span {...stylex.props(styles.destinationLabel)}>Destination:</span>
@@ -979,7 +989,7 @@ export function UploadDrawer({
       </div>
 
       {isStaging && hasCommittedQueue && (
-        <div role="status" {...stylex.props(styles.queueContextBanner)}>
+        <div role="status" {...stylex.props(styles.queueContextBanner, drawerStyles.insetX)}>
           <span>
             {activity?.status === 'uploading'
               ? `${activity.completedCount}/${activity.totalCount} uploading in background. New files will join the queue.`
@@ -991,7 +1001,7 @@ export function UploadDrawer({
       )}
 
       {isStaging && hasEditableConflicts && (
-        <div {...stylex.props(styles.conflictBanner)}>
+        <div {...stylex.props(styles.conflictBanner, drawerStyles.insetX)}>
           <div {...stylex.props(styles.conflictBannerTop)}>
             <IconAlertTriangle size={14} />
             <span>
@@ -1021,6 +1031,7 @@ export function UploadDrawer({
                 <DrawerButton
                   key={opt.value}
                   variant={active ? 'primary' : 'secondary'}
+                  pressInOnly
                   disabled={lacksCapacity}
                   aria-pressed={active}
                   title={lacksCapacity ? 'Insufficient headroom or 24h quota' : undefined}
@@ -1041,7 +1052,7 @@ export function UploadDrawer({
         {...stylex.props(styles.fileList, drop.hoverCount !== undefined && styles.fileListDropActive)}
       >
         {isStaging && planError && (
-          <div {...stylex.props(styles.planErrorBanner)}>
+          <div {...stylex.props(styles.planErrorBanner, drawerStyles.insetX)}>
             <span {...stylex.props(styles.planErrorNotice)}>{planError}</span>
             {!isPlanning && (
               <DrawerButton variant="secondary" onClick={retryPlan}>
@@ -1104,23 +1115,23 @@ export function UploadDrawer({
       )}
       </div>
       {drop.error ? (
-        <div role="alert" {...stylex.props(styles.planErrorBanner)}>
+        <div role="alert" {...stylex.props(styles.planErrorBanner, drawerStyles.insetX)}>
           <span {...stylex.props(styles.planErrorNotice)}>{drop.error}</span>
         </div>
       ) : drop.notice && (
-        <div role="status" {...stylex.props(styles.queueContextBanner)}>
+        <div role="status" {...stylex.props(styles.queueContextBanner, drawerStyles.insetX)}>
           {drop.notice}
         </div>
       )}
       </div>
 
-      <div {...stylex.props(styles.footer)}>
+      <div {...stylex.props(styles.footer, drawerStyles.insetX)}>
         {isStaging ? (
           <>
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleDiscardDraft}
+              {...tap(handleDiscardDraft)}
             >
               {hasCommittedQueue ? 'Discard' : 'Cancel'}
             </button>
@@ -1128,11 +1139,11 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={() => {
+              {...tap(() => {
                 if (drop.isBusy()) return;
                 drop.cancelPending();
                 commitDraft();
-              }}
+              })}
               disabled={startUploadDisabled || isPlanning || drop.isExtracting}
               title={drop.isExtracting ? undefined : startUploadTitle}
             >
@@ -1145,14 +1156,14 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleHideDrawer}
+              {...tap(handleHideDrawer)}
             >
               Close
             </button>
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={pauseAll}
+              {...tap(pauseAll)}
             >
               <IconPause size={14} />
               Pause all
@@ -1160,7 +1171,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.dangerBtn)}
-              onClick={cancelAll}
+              {...tap(cancelAll)}
             >
               <IconClose size={14} />
               {cancelBulkLabel}
@@ -1171,14 +1182,14 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleHideDrawer}
+              {...tap(handleHideDrawer)}
             >
               Close
             </button>
             <button
               type="button"
               {...stylex.props(styles.primaryBtn)}
-              onClick={resumeAll}
+              {...tap(resumeAll)}
             >
               <IconPlay size={14} />
               {resumeBulkLabel}
@@ -1186,7 +1197,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.dangerBtn)}
-              onClick={cancelAll}
+              {...tap(cancelAll)}
             >
               <IconClose size={14} />
               {cancelBulkLabel}
@@ -1197,7 +1208,7 @@ export function UploadDrawer({
             <button
               type="button"
               {...stylex.props(styles.secondaryBtn)}
-              onClick={handleDismissAndClose}
+              {...tap(handleDismissAndClose)}
             >
               {transferStats.isAllComplete ? 'Close' : 'Dismiss'}
             </button>
@@ -1206,7 +1217,7 @@ export function UploadDrawer({
               <button
                 type="button"
                 {...stylex.props(styles.primaryBtn)}
-                onClick={retryFailed}
+                {...tap(retryFailed)}
               >
                 <IconRotateCcw size={14} />
                 {`Retry failed (${totalFailedRetryable})`}
@@ -1217,7 +1228,7 @@ export function UploadDrawer({
               <button
                 type="button"
                 {...stylex.props(styles.primaryBtn)}
-                onClick={retryCancelled}
+                {...tap(retryCancelled)}
               >
                 <IconRotateCcw size={14} />
                 {`Retry cancelled (${totalCancelledRetryable})`}

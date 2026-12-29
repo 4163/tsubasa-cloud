@@ -556,9 +556,10 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       async handleOAuthCallback(
         accountId: string,
         code: string,
-        redirectUri?: string
+        redirectUri: string,
+        state: string
       ): Promise<OAuthCallbackResult> {
-        const callbackRes = await authMod.authPool.handleCallback(accountId, code, redirectUri);
+        const callbackRes = await authMod.authPool.handleCallback(accountId, code, redirectUri, state);
         return { accountId: callbackRes.accountId };
       },
       async backupDatabase(destPath: string): Promise<void> {

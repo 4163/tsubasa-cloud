@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useReducer } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import {
@@ -9,6 +9,7 @@ import {
   IconFolder,
 } from '../primitives/Icons.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../utils/virtualPath.js';
+import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import type {
   ActionPortalClipboard,
   SelectedAccountGroup,
@@ -16,12 +17,18 @@ import type {
 } from '../types.js';
 import {
   SelectionBatchBar,
+  SelectionSummaryContent,
+  SelectionActionsContent,
+  SelectionClearButton,
   ClipboardPasteBar,
+  ClipboardBannerContent,
   SharePoolBar,
   actionButtonStyles,
 } from './ActionPortalBars.js';
 import { useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll.js';
 import { useRafResizeObserver } from '../hooks/useRafResizeObserver.js';
+import { useActionPortalLayout } from './useActionPortalLayout.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 
 interface ActionPortalProps {
   currentPath: string;
@@ -42,7 +49,7 @@ interface ActionPortalProps {
   busyTransferAccountIds?: ReadonlySet<string>;
   hasTransferringSelection?: boolean;
   onClearSelection?: () => void;
-  onDeleteSelected?: () => void;
+  onDeleteSelected: () => void;
   onOpenFileLocation?: () => void;
   onRenamePrompt?: () => void;
   onRestoreSelected?: () => void;
@@ -65,8 +72,28 @@ interface ActionPortalProps {
   onCopyShareBatchLinks?: (batchFolderName: string) => Promise<boolean> | void;
 }
 
+const spinAnimation = stylex.keyframes({
+  '0%': { transform: 'rotate(0deg)' },
+  '100%': { transform: 'rotate(360deg)' },
+});
+
 const styles = stylex.create({
+  portalRegion: {
+    position: 'relative',
+    display: 'flex',
+    flexDirection: 'column',
+    flexShrink: 0,
+    minWidth: 0,
+    zIndex: 15,
+  },
+  primaryBarWrap: {
+    position: 'relative',
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+  },
   portal: {
+    position: 'relative',
     height: layout.actionsPortalHeight,
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
@@ -74,18 +101,30 @@ const styles = stylex.create({
     borderBottomColor: colors.borderSubtle,
     display: 'flex',
     alignItems: 'center',
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
-    boxSizing: 'border-box',
     gap: spacing.space3,
     flexWrap: 'nowrap',
     overflowX: 'hidden',
-    '@media (pointer: coarse)': {
-      height: 'auto',
-      minHeight: layout.actionsPortalHeight,
-      paddingTop: spacing.space1,
-      paddingBottom: spacing.space1,
+    boxSizing: 'border-box',
+  },
+  portalPadding: {
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': spacing.space4,
     },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': spacing.space4,
+    },
+  },
+  portalSplit: {
+    height: 'auto',
+    minHeight: layout.actionsPortalHeight,
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    gap: spacing.space2,
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+    overflowX: 'clip',
   },
   portalCompact: {
     overflowX: 'auto',
@@ -101,6 +140,20 @@ const styles = stylex.create({
     color: colors.secondaryText,
     whiteSpace: 'nowrap',
     flexShrink: 0,
+  },
+  breadcrumbsSplit: {
+    flexWrap: 'wrap',
+    whiteSpace: 'normal',
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: '100%',
+    paddingRight: spacing.space0,
+    gap: spacing.space1,
+  },
+  splitScroll: {
+    maxHeight: 'clamp(44px, calc(20dvh - 36px), 140px)',
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   crumbBtn: {
     display: 'inline-flex',
@@ -118,12 +171,17 @@ const styles = stylex.create({
     paddingLeft: spacing.space2,
     paddingRight: spacing.space2,
     borderRadius: radius.compact,
+    maxWidth: '100%',
+    minWidth: 0,
+    whiteSpace: 'nowrap',
     transitionProperty: 'background-color, color, border-color',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -131,6 +189,13 @@ const styles = stylex.create({
     '@media (pointer: coarse)': {
       minHeight: '44px',
     },
+  },
+  crumbLabel: {
+    display: 'block',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   crumbActive: {
     color: colors.primaryText,
@@ -151,42 +216,131 @@ const styles = stylex.create({
     color: colors.dimText,
     userSelect: 'none',
   },
+  commandSlot: {
+    display: 'contents',
+  },
+  commandSlotSplit: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.space2,
+    minWidth: 0,
+    maxWidth: '100%',
+  },
+  touchDropStrip: {
+    position: 'absolute',
+    top: '100%',
+    left: 0,
+    right: 0,
+    zIndex: 25,
+    minHeight: '56px',
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space4,
+    paddingRight: spacing.space4,
+    backgroundColor: colors.surface,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.space3,
+    boxSizing: 'border-box',
+  },
+  contextBanner: {
+    width: '100%',
+    display: 'flex',
+    alignItems: 'center',
+    rowGap: spacing.space2,
+    columnGap: spacing.space2,
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: colors.borderSubtle,
+    boxSizing: 'border-box',
+    overflowX: 'clip',
+  },
+  selectionSummaryBanner: {
+    backgroundColor: colors.surfaceAlt,
+    display: {
+      default: 'flex',
+      '@media (min-width: 600px)': 'grid',
+    },
+    '@media (min-width: 600px)': {
+      gridTemplateColumns: '64px minmax(0, 1fr) 64px',
+    },
+  },
+  selectionSummaryPills: {
+    flex: 1,
+    minWidth: 0,
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.space2,
+    '@media (min-width: 600px)': {
+      gridColumn: '2',
+    },
+  },
+  selectionActionsBanner: {
+    backgroundColor: colors.surface,
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+  },
+  clipboardBanner: {
+    backgroundColor: colors.brandAccentSurface,
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    columnGap: spacing.space4,
+  },
+  touchDropChip: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.space2,
+    minHeight: '44px',
+    paddingLeft: spacing.space3,
+    paddingRight: spacing.space3,
+    borderRadius: radius.button,
+    borderWidth: '1px',
+    borderStyle: 'dashed',
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeMeta,
+    fontWeight: typography.fontWeightTitle,
+    whiteSpace: 'nowrap',
+    boxSizing: 'border-box',
+    flexShrink: 0,
+  },
+  touchDropRootChip: {
+    backgroundColor: colors.brandAccentSurface,
+    borderColor: colors.brandAccent,
+    color: colors.brandAccent,
+  },
+  touchDropTrashChip: {
+    backgroundColor: colors.dangerSurface,
+    borderColor: colors.dangerBorder,
+    color: colors.dangerTextOnSurface,
+  },
+  spinIcon: {
+    animationName: spinAnimation,
+    animationDuration: '1s',
+    animationTimingFunction: 'linear',
+    animationIterationCount: 'infinite',
+    '@media (prefers-reduced-motion: reduce)': {
+      animationName: 'none',
+    },
+  },
   hiddenInput: {
     display: 'none',
   },
-  emptyTrashBtn: {
-    height: '32px',
-    paddingLeft: spacing.space4,
-    paddingRight: spacing.space4,
-    borderRadius: radius.button,
-    backgroundColor: colors.danger,
-    color: colors.dangerText,
-    borderWidth: '0px',
-    fontFamily: typography.fontFamilyBody,
-    fontSize: typography.fontSizeBody,
-    fontWeight: typography.fontWeightTitle,
-    cursor: 'pointer',
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: spacing.space2,
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
-    transitionProperty: 'background-color, opacity',
-    transitionDuration: motion.durationFast,
-    transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      backgroundColor: colors.dangerHover,
-    },
-    ':disabled': {
-      opacity: 0.5,
-      cursor: 'not-allowed',
-    },
-    '@media (pointer: coarse)': {
-      height: 'auto',
-      minHeight: '44px',
-    },
-  },
 });
+
+function nextCopyVersion(version: number) {
+  return version + 1;
+}
 
 export function ActionPortal({
   currentPath,
@@ -231,16 +385,14 @@ export function ActionPortal({
 }: ActionPortalProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const portalRef = useRef<HTMLDivElement | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const [copyFeedbackVersion, setCopyFeedbackVersion] = useState<number>(0);
-  const handleCopyStateChange = useCallback(() => {
-    setCopyFeedbackVersion((v) => v + 1);
-  }, []);
-  const [compact, setCompact] = useState<boolean>(false);
-  const compactRef = useRef<boolean>(false);
-  compactRef.current = compact;
+  const [primaryCopyVersion, handlePrimaryCopyChange] = useReducer(nextCopyVersion, 0);
+  const [selectionCopyVersion, handleSelectionCopyChange] = useReducer(nextCopyVersion, 0);
+  const [desktopCompact, setDesktopCompact] = useState<boolean>(false);
+  const desktopCompactRef = useRef<boolean>(false);
+  desktopCompactRef.current = desktopCompact;
   const collapseThresholdRef = useRef<number>(0);
+  const bindTap = useTapActivation(`${currentPath}|${isTrashView ? 1 : 0}`);
 
   const accountGroupsKey =
     selectedAccountGroups
@@ -253,47 +405,65 @@ export function ActionPortal({
   const activeMoveSourcesKey = activeMoveSourceAccountIds
     ? Array.from(activeMoveSourceAccountIds).sort().join(',')
     : '';
+  const showFileCommands = !isSharePoolActive && !isTrashView;
+  const showSharePoolCommands = isSharePoolActive && !isTrashView;
+  const primarySignature = [
+    isTrashView ? 1 : 0,
+    showSharePoolCommands ? 1 : 0,
+    showSharePoolCommands && sharePoolItemCount > 0 && onClearSharePool ? 1 : 0,
+    showSharePoolCommands && onCopyActiveShareLinks ? activeShareLinksCount : 0,
+    showFileCommands && isSyncing ? 1 : 0,
+    primaryCopyVersion,
+  ].join('|');
+  const selectionSignature = [
+    isTrashView ? 1 : 0,
+    showSharePoolCommands && onCopyShareBatchLinks ? shareBatchesKey : '',
+    selectionCopyVersion,
+    isTrashView && onRestoreSelected ? 1 : 0,
+    !isTrashView && selectedCount === 1 && onOpenFileLocation ? 1 : 0,
+    showFileCommands && selectedCount === 1 && onRenamePrompt ? 1 : 0,
+    showFileCommands && onCutSelected ? 1 : 0,
+    showFileCommands && onCopySelected ? 1 : 0,
+    showFileCommands && onShareSelected ? 1 : 0,
+    !isTrashView && onDownloadSelected ? 1 : 0,
+    !isTrashView && onDownloadSelected && isPreparingDownload ? 1 : 0,
+  ].join('|');
+
   const layoutSignature = [
+    primarySignature,
+    selectionSignature,
+    selectedCount,
     currentPath,
     isSearching ? 1 : 0,
-    selectedCount,
     selectedTotalBytes,
     accountGroupsKey,
     activeMoveSourcesKey,
-    shareBatchesKey,
     clipboard ? `${clipboard.mode}:${clipboard.items.length}` : '',
-    isTrashView ? 1 : 0,
     isTrashView ? trashedCount : 0,
-    isSharePoolActive ? 1 : 0,
-    isSharePoolActive && (sharePoolItemCount ?? 0) > 0 ? 1 : 0,
-    isSharePoolActive ? activeShareLinksCount : 0,
-    isSyncing ? 1 : 0,
-    copyFeedbackVersion,
-    onRestoreSelected ? 1 : 0,
-    onOpenFileLocation ? 1 : 0,
-    onRenamePrompt ? 1 : 0,
-    onCutSelected ? 1 : 0,
-    onCopySelected ? 1 : 0,
-    onShareSelected ? 1 : 0,
-    onDownloadSelected ? 1 : 0,
-    isPreparingDownload ? 1 : 0,
-    onDeleteSelected ? 1 : 0,
     onClearSelection ? 1 : 0,
     onPaste ? 1 : 0,
-    onClearSharePool ? 1 : 0,
-    onCopyActiveShareLinks ? 1 : 0,
-    onCopyShareBatchLinks ? 1 : 0,
   ].join('|');
+
+  const { splitPortal, primaryCompact, actionsCompact, portalRef, commandSlotRef, actionsRef } =
+    useActionPortalLayout(primarySignature, selectedCount > 0, selectionSignature);
+  const splitPortalRef = useRef(splitPortal);
+  splitPortalRef.current = splitPortal;
+  const compact = splitPortal ? primaryCompact : desktopCompact;
 
   const styledBadgeBtnsRef = useRef<Set<HTMLElement>>(new Set());
 
-  const syncBadgeFloorWidths = useCallback((container: HTMLElement) => {
+  const clearBadgeFloorWidths = useCallback(() => {
     if (styledBadgeBtnsRef.current.size > 0) {
       for (const prevBtn of styledBadgeBtnsRef.current) {
         prevBtn.style.minWidth = '';
       }
       styledBadgeBtnsRef.current.clear();
     }
+  }, []);
+
+  const syncBadgeFloorWidths = useCallback((container: HTMLElement) => {
+    clearBadgeFloorWidths();
+    if (splitPortalRef.current) return;
 
     const badgeButtons = Array.from(
       container.querySelectorAll<HTMLElement>('[data-badge-btn="true"]')
@@ -335,7 +505,7 @@ export function ActionPortal({
       btn.style.minWidth = minWidth;
       styledBadgeBtnsRef.current.add(btn);
     }
-  }, []);
+  }, [clearBadgeFloorWidths]);
 
   const measureExpandedScrollWidth = useCallback((container: HTMLElement): number => {
     const compactBtns = Array.from(
@@ -392,17 +562,21 @@ export function ActionPortal({
   const reconcileOverflow = useCallback(() => {
     const el = portalRef.current;
     if (!el) return;
+    if (splitPortalRef.current) {
+      clearBadgeFloorWidths();
+      return;
+    }
 
     const { scrollWidth, clientWidth } = el;
     if (clientWidth === 0) return;
 
     const applyCompact = (next: boolean) => {
-      if (compactRef.current === next) return;
-      compactRef.current = next;
-      setCompact(next);
+      if (desktopCompactRef.current === next) return;
+      desktopCompactRef.current = next;
+      setDesktopCompact(next);
     };
 
-    if (!compactRef.current) {
+    if (!desktopCompactRef.current) {
       if (scrollWidth > clientWidth) {
         collapseThresholdRef.current = scrollWidth;
         applyCompact(true);
@@ -433,25 +607,43 @@ export function ActionPortal({
         collapseThresholdRef.current = expandedWidth;
       }
     }
-  }, [measureExpandedScrollWidth]);
+  }, [portalRef, clearBadgeFloorWidths, measureExpandedScrollWidth]);
 
   const prevSignatureRef = useRef<string | null>(null);
-  const prevCompactRef = useRef<boolean>(compact);
+  const prevDesktopCompactRef = useRef<boolean>(desktopCompact);
+  const prevSplitRef = useRef<boolean>(splitPortal);
   useLayoutEffect(() => {
     const el = portalRef.current;
     if (!el) return;
+    const splitChanged = prevSplitRef.current !== splitPortal;
+    if (splitChanged) {
+      prevSplitRef.current = splitPortal;
+      collapseThresholdRef.current = 0;
+    }
+    if (splitPortal) {
+      clearBadgeFloorWidths();
+      return;
+    }
     const signatureChanged = prevSignatureRef.current !== layoutSignature;
-    const compactChanged = prevCompactRef.current !== compact;
+    const compactChanged = prevDesktopCompactRef.current !== desktopCompact;
     if (signatureChanged) {
       prevSignatureRef.current = layoutSignature;
       collapseThresholdRef.current = 0;
     }
-    if (signatureChanged || compactChanged) {
-      prevCompactRef.current = compact;
+    if (signatureChanged || compactChanged || splitChanged) {
+      prevDesktopCompactRef.current = desktopCompact;
       syncBadgeFloorWidths(el);
     }
     reconcileOverflow();
-  }, [layoutSignature, compact, syncBadgeFloorWidths, reconcileOverflow]);
+  }, [
+    portalRef,
+    layoutSignature,
+    desktopCompact,
+    splitPortal,
+    clearBadgeFloorWidths,
+    syncBadgeFloorWidths,
+    reconcileOverflow,
+  ]);
 
   const handleFontsReady = useCallback(
     (el: HTMLElement) => {
@@ -463,6 +655,7 @@ export function ActionPortal({
 
   useRafResizeObserver({
     targetRef: portalRef,
+    enabled: !splitPortal,
     onResize: reconcileOverflow,
     onFontsReady: handleFontsReady,
   });
@@ -548,17 +741,32 @@ export function ActionPortal({
   }
 
   return (
-    <div ref={portalRef} {...stylex.props(styles.portal, compact && styles.portalCompact)}>
-      <nav aria-label="Breadcrumb" {...stylex.props(styles.breadcrumbs)}>
+    <div data-action-portal-region="true" {...stylex.props(styles.portalRegion)}>
+      <div {...stylex.props(styles.primaryBarWrap)}>
+        <div
+          ref={portalRef}
+          data-action-portal-bar="true"
+          {...stylex.props(
+            styles.portal,
+            styles.portalPadding,
+            splitPortal && styles.portalSplit,
+            !splitPortal && desktopCompact && styles.portalCompact
+          )}
+        >
+      <nav
+        aria-label="Breadcrumb"
+        {...stylex.props(styles.breadcrumbs, splitPortal && styles.breadcrumbsSplit, splitPortal && styles.splitScroll)}
+      >
         <button
           type="button"
+          data-drop-path={!isSharePoolActive && !isTrashView ? '/' : undefined}
           {...stylex.props(
             styles.crumbBtn,
             actionButtonStyles.focusRing,
             !isTrashView && !isSearching && segments.length === 0 && styles.crumbActive,
             dragOverIndex === -1 && styles.crumbDragOver
           )}
-          onClick={() => handleBreadcrumbClick(-1)}
+          {...bindTap(() => handleBreadcrumbClick(-1))}
           onDragOver={(e) => handleBreadcrumbDragOver(e, -1)}
           onDragLeave={(e) => handleBreadcrumbDragLeave(e, -1)}
           onDrop={(e) => handleBreadcrumbDrop(e, -1)}
@@ -580,24 +788,30 @@ export function ActionPortal({
           segments.map((segment, idx) => {
             const isLast = idx === segments.length - 1;
             const isActiveCrumb = isLast && !isSearching;
+            const targetPath = '/' + segments.slice(0, idx + 1).join('/');
             return (
               <React.Fragment key={segment + idx}>
                 <span {...stylex.props(styles.crumbSeparator)}>›</span>
                 <button
                   type="button"
+                  data-drop-path={!isSharePoolActive ? targetPath : undefined}
                   {...stylex.props(
                     styles.crumbBtn,
                     actionButtonStyles.focusRing,
                     isActiveCrumb && styles.crumbActive,
                     dragOverIndex === idx && styles.crumbDragOver
                   )}
-                  onClick={() => !isActiveCrumb && handleBreadcrumbClick(idx)}
+                  {...bindTap(() => {
+                    if (!isActiveCrumb) handleBreadcrumbClick(idx);
+                  })}
                   onDragOver={(e) => handleBreadcrumbDragOver(e, idx)}
                   onDragLeave={(e) => handleBreadcrumbDragLeave(e, idx)}
                   onDrop={(e) => handleBreadcrumbDrop(e, idx)}
                   aria-current={isActiveCrumb ? 'page' : undefined}
                 >
-                  {segment}
+                  <span {...stylex.props(styles.crumbLabel)} onMouseEnter={syncOverflowTitle}>
+                    {segment}
+                  </span>
                 </button>
               </React.Fragment>
             );
@@ -605,47 +819,55 @@ export function ActionPortal({
         )}
       </nav>
 
-      <SelectionBatchBar
-        selectedCount={selectedCount}
-        selectedTotalBytes={selectedTotalBytes}
-        selectedAccountGroups={selectedAccountGroups}
-        onOpenMoveFilesModal={onOpenMoveFilesModal}
-        activeMoveSourceAccountIds={activeMoveSourceAccountIds}
-        busyTransferAccountIds={busyTransferAccountIds}
-        hasTransferringSelection={hasTransferringSelection}
-        onClearSelection={onClearSelection}
-        onDeleteSelected={onDeleteSelected}
-        onOpenFileLocation={onOpenFileLocation}
-        onRenamePrompt={onRenamePrompt}
-        onRestoreSelected={onRestoreSelected}
-        onCutSelected={onCutSelected}
-        onCopySelected={onCopySelected}
-        onShareSelected={onShareSelected}
-        onDownloadSelected={onDownloadSelected}
-        isPreparingDownload={isPreparingDownload}
-        isTrashView={isTrashView}
-        isSharePoolActive={isSharePoolActive}
-        selectedShareBatches={selectedShareBatches}
-        onCopyShareBatchLinks={onCopyShareBatchLinks}
-        compact={compact}
-        shareResetTrigger={shareResetTrigger}
-        onCopyStateChange={handleCopyStateChange}
-      />
+      <div
+        ref={commandSlotRef}
+        {...stylex.props(splitPortal ? styles.commandSlotSplit : styles.commandSlot)}
+      >
+      {!splitPortal && (
+        <SelectionBatchBar
+          selectedCount={selectedCount}
+          selectedTotalBytes={selectedTotalBytes}
+          selectedAccountGroups={selectedAccountGroups}
+          onOpenMoveFilesModal={onOpenMoveFilesModal}
+          activeMoveSourceAccountIds={activeMoveSourceAccountIds}
+          busyTransferAccountIds={busyTransferAccountIds}
+          hasTransferringSelection={hasTransferringSelection}
+          onClearSelection={onClearSelection}
+          onDeleteSelected={onDeleteSelected}
+          onOpenFileLocation={onOpenFileLocation}
+          onRenamePrompt={onRenamePrompt}
+          onRestoreSelected={onRestoreSelected}
+          onCutSelected={onCutSelected}
+          onCopySelected={onCopySelected}
+          onShareSelected={onShareSelected}
+          onDownloadSelected={onDownloadSelected}
+          isPreparingDownload={isPreparingDownload}
+          isTrashView={isTrashView}
+          isSharePoolActive={isSharePoolActive}
+          selectedShareBatches={selectedShareBatches}
+          onCopyShareBatchLinks={onCopyShareBatchLinks}
+          compact={compact}
+          shareResetTrigger={shareResetTrigger}
+          onCopyStateChange={handleSelectionCopyChange}
+        />
+      )}
 
-      <ClipboardPasteBar
-        clipboard={clipboard}
-        isTrashView={isTrashView}
-        isSharePoolActive={isSharePoolActive}
-        onPaste={onPaste}
-        compact={compact}
-      />
+      {!splitPortal && (
+        <ClipboardPasteBar
+          clipboard={clipboard}
+          isTrashView={isTrashView}
+          isSharePoolActive={isSharePoolActive}
+          onPaste={onPaste}
+          compact={compact}
+        />
+      )}
 
       {isTrashView ? (
         <button
           type="button"
           data-compact-btn="secondary"
-          {...stylex.props(styles.emptyTrashBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-          onClick={onEmptyTrash}
+          {...stylex.props(actionButtonStyles.dangerBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
+          {...bindTap(() => onEmptyTrash?.())}
           disabled={trashedCount === 0}
           aria-label="Empty trash"
           title={compact ? 'Empty trash' : undefined}
@@ -728,7 +950,7 @@ export function ActionPortal({
                 type="button"
                 data-compact-btn="secondary"
                 {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
-                onClick={onCreateFolderPrompt}
+                {...bindTap(onCreateFolderPrompt)}
                 aria-label="New folder"
                 title={compact ? 'New folder' : undefined}
               >
@@ -743,13 +965,25 @@ export function ActionPortal({
 
               <button
                 type="button"
-                {...stylex.props(actionButtonStyles.secondaryBtn, actionButtonStyles.focusRing)}
-                onClick={onSyncAll}
+                data-compact-btn="secondary"
+                {...stylex.props(
+                  actionButtonStyles.secondaryBtn,
+                  actionButtonStyles.focusRing,
+                  compact && actionButtonStyles.iconOnlyBtn
+                )}
+                {...bindTap(onSyncAll)}
                 disabled={isSyncing}
+                aria-busy={isSyncing || undefined}
                 aria-label={isSyncing ? 'Fetching Drive changes' : 'Fetch Drive changes'}
+                title={compact ? (isSyncing ? 'Fetching Drive changes' : 'Fetch Drive changes') : undefined}
               >
-                <IconRefreshCw {...stylex.props(actionButtonStyles.btnIcon)} />
-                {isSyncing ? 'Fetching...' : 'Fetch Drive changes'}
+                <IconRefreshCw {...stylex.props(actionButtonStyles.btnIcon, isSyncing && styles.spinIcon)} />
+                <span
+                  data-compact-label="true"
+                  {...stylex.props(compact && actionButtonStyles.compactHiddenLabel)}
+                >
+                  {isSyncing ? 'Fetching...' : 'Fetch Drive changes'}
+                </span>
               </button>
             </>
           )}
@@ -763,9 +997,97 @@ export function ActionPortal({
             onClearSharePool={onClearSharePool}
             compact={compact}
             shareResetTrigger={shareResetTrigger}
-            onCopyStateChange={handleCopyStateChange}
+            onCopyStateChange={handlePrimaryCopyChange}
           />
         </>
+      )}
+      </div>
+        </div>
+
+        {!isTrashView && (
+          <div data-touch-drop-strip="true" {...stylex.props(styles.touchDropStrip)}>
+            {!isSharePoolActive && (
+              <div
+                data-drop-path="/"
+                {...stylex.props(styles.touchDropChip, styles.touchDropRootChip)}
+              >
+                <IconFolder size={14} />
+                <span>All files</span>
+              </div>
+            )}
+            <div
+              data-drop-trash="true"
+              {...stylex.props(styles.touchDropChip, styles.touchDropTrashChip)}
+            >
+              <IconTrash size={14} />
+              <span>Trash</span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {splitPortal && selectedCount > 0 && (
+        <>
+          <div
+            data-action-portal-banner="selection-summary"
+            {...stylex.props(styles.contextBanner, styles.portalPadding, styles.selectionSummaryBanner)}
+          >
+            <div {...stylex.props(styles.selectionSummaryPills, styles.splitScroll)}>
+              <SelectionSummaryContent
+                selectedCount={selectedCount}
+                selectedTotalBytes={selectedTotalBytes}
+                selectedAccountGroups={selectedAccountGroups}
+                onOpenMoveFilesModal={onOpenMoveFilesModal}
+                activeMoveSourceAccountIds={activeMoveSourceAccountIds}
+                busyTransferAccountIds={busyTransferAccountIds}
+                isSharePoolActive={isSharePoolActive}
+                compact={true}
+                useFullGenericSummary={true}
+                shareResetTrigger={shareResetTrigger}
+              />
+            </div>
+            <SelectionClearButton
+              onClearSelection={onClearSelection}
+              shareResetTrigger={shareResetTrigger}
+            />
+          </div>
+
+          <div
+            ref={actionsRef}
+            data-action-portal-banner="selection-actions"
+            {...stylex.props(styles.contextBanner, styles.portalPadding, styles.selectionActionsBanner)}
+          >
+            <SelectionActionsContent
+              selectedCount={selectedCount}
+              hasTransferringSelection={hasTransferringSelection}
+              onDeleteSelected={onDeleteSelected}
+              onOpenFileLocation={onOpenFileLocation}
+              onRenamePrompt={onRenamePrompt}
+              onRestoreSelected={onRestoreSelected}
+              onCutSelected={onCutSelected}
+              onCopySelected={onCopySelected}
+              onShareSelected={onShareSelected}
+              onDownloadSelected={onDownloadSelected}
+              isPreparingDownload={isPreparingDownload}
+              isTrashView={isTrashView}
+              isSharePoolActive={isSharePoolActive}
+              selectedShareBatches={selectedShareBatches}
+              onCopyShareBatchLinks={onCopyShareBatchLinks}
+              compact={actionsCompact}
+              shareResetTrigger={shareResetTrigger}
+              onCopyStateChange={handleSelectionCopyChange}
+            />
+          </div>
+        </>
+      )}
+
+      {splitPortal && clipboard && !isTrashView && !isSharePoolActive && onPaste && (
+        <div
+          data-action-portal-banner="clipboard"
+          {...stylex.props(styles.contextBanner, styles.portalPadding, styles.clipboardBanner)}
+        >
+          <ClipboardBannerContent clipboard={clipboard} onPaste={onPaste} />
+        </div>
       )}
     </div>
   );

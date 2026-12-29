@@ -26,7 +26,8 @@ export interface CliTransport {
   handleOAuthCallback(
     accountId: string,
     code: string,
-    redirectUri?: string
+    redirectUri: string,
+    state: string
   ): Promise<OAuthCallbackResult>;
   backupDatabase(destPath: string): Promise<void>;
   close(): Promise<void>;

@@ -174,7 +174,7 @@ interface LoopbackResult {
   state: string | null;
 }
 
-function startLoopbackCallbackServer(expectedState: string): Promise<{
+function startLoopbackCallbackServer(expectedState: () => string): Promise<{
   redirectUri: string;
   waitForCode: (timeoutMs?: number) => Promise<LoopbackResult>;
   close: () => void;
@@ -211,7 +211,7 @@ function startLoopbackCallbackServer(expectedState: string): Promise<{
         return;
       }
 
-      if (!code || state !== expectedState) {
+      if (!code || !expectedState() || state !== expectedState()) {
         res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end('<h1>Invalid callback parameters</h1><p>You may close this tab.</p>');
         return;
@@ -404,11 +404,16 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     return;
   }
 
-  const loopback = await startLoopbackCallbackServer(imported.accountId);
+  let expectedState = '';
+  const loopback = await startLoopbackCallbackServer(() => expectedState);
   try {
     const authUrlRes = await ctx.transport.requestJson<{ url: string }>(
       `/api/accounts/auth-url/${encodeURIComponent(imported.accountId)}?redirect_uri=${encodeURIComponent(loopback.redirectUri)}`
     );
+    expectedState = new URL(authUrlRes.url).searchParams.get('state') ?? '';
+    if (!/^[A-Za-z0-9_-]{43}$/.test(expectedState)) {
+      throw new CliError('AUTH_ERROR', 'Authorization URL has invalid state', { exitCode: EXIT_CODES.AUTH_UPSTREAM });
+    }
     if (!ctx.flags.quiet) {
       if (ctx.flags.json) {
         const authEvent = redactPayload(
@@ -454,7 +459,8 @@ async function handleAuthAdd(ctx: CliContext, args: string[]): Promise<void> {
     const callbackRes = await ctx.transport.handleOAuthCallback(
       imported.accountId,
       code,
-      loopback.redirectUri
+      loopback.redirectUri,
+      expectedState
     );
     const hydrated = await ctx.transport.requestJson<{ accountId: string; poolId: number }>(
       `/api/accounts/hydrate/${encodeURIComponent(callbackRes.accountId)}?poolId=${pool.id}`,

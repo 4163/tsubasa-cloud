@@ -3,6 +3,7 @@ import type { ChildProcess, StdioOptions } from 'node:child_process';
 export const SHUTDOWN_TIMEOUT_MS: number;
 
 export interface RunStartOptions {
+  args?: string[];
   projectRoot?: string;
   shutdownTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;

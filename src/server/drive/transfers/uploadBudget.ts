@@ -1,7 +1,7 @@
 import type crypto from 'node:crypto';
 import { MAX_IN_FLIGHT_RAM_BYTES } from '../../../shared/storageLimits.js';
 import type { CapacityRelease } from '../../storage/index.js';
-import { UploadValidationError } from '../core/errors.js';
+import { UploadOwnerMismatchError, UploadValidationError } from '../core/errors.js';
 import {
   getInFlightUploadPathsSnapshot,
   releaseInFlightUploadPath,
@@ -22,6 +22,14 @@ export interface ActiveUploadReservation {
   virtualPath: string;
   inFlightKey: string;
   token: string;
+  readonly ownerInstanceId: string | null;
+  lastActivityAtMs: number;
+}
+
+interface ActiveDirectUploadEntry {
+  controller: AbortController;
+  ownerInstanceId: string | null;
+  settled?: Promise<void>;
 }
 
 export interface ResumableUploadDebugSnapshot {
@@ -35,7 +43,9 @@ export interface ResumableUploadDebugSnapshot {
 const activeUploadHashes = new Map<string, ActiveHashTracker>();
 const activeUploadReservations = new Map<string, ActiveUploadReservation>();
 const activeUploadChunkControllers = new Map<string, AbortController>();
+const activeDirectUploads = new Set<ActiveDirectUploadEntry>();
 const jobChunkChains = new Map<string, Promise<unknown>>();
+let uploadSweeperTimer: ReturnType<typeof setInterval> | null = null;
 
 let inFlightChunkBytesTotal = 0;
 const chunkBudgetWaiters: Array<{
@@ -67,6 +77,128 @@ export function accountForLoggedUploadBytes(jobId: string, loggedBytes: number):
 
 export function setActiveUploadReservation(jobId: string, reservation: ActiveUploadReservation): void {
   activeUploadReservations.set(jobId, reservation);
+}
+
+export interface UploadOwnerOptions {
+  ownerInstanceId?: string | null;
+  isOwnerInstanceActive?: (instanceId: string) => boolean;
+}
+
+export function assertUploadOwner(jobId: string, owner?: UploadOwnerOptions): void {
+  const instanceId = owner?.ownerInstanceId;
+  if (instanceId == null) return;
+  const entry = activeUploadReservations.get(jobId);
+  if ((entry && entry.ownerInstanceId !== instanceId) || owner?.isOwnerInstanceActive?.(instanceId) === false) {
+    throw new UploadOwnerMismatchError();
+  }
+}
+
+export function touchActiveUploadReservation(jobId: string): void {
+  const entry = activeUploadReservations.get(jobId);
+  if (entry) {
+    entry.lastActivityAtMs = Date.now();
+  }
+}
+
+export function hasActiveUploadChunk(jobId: string): boolean {
+  return activeUploadChunkControllers.has(jobId);
+}
+
+export function getActiveUploadJobIdsForInstance(instanceId: string): string[] {
+  const matching: string[] = [];
+  for (const [jobId, entry] of activeUploadReservations) {
+    if (entry.ownerInstanceId === instanceId) {
+      matching.push(jobId);
+    }
+  }
+  return matching;
+}
+
+export function getStaleUploadReservationJobIds(nowMs: number, idleTimeoutMs: number): string[] {
+  const stale: string[] = [];
+  for (const [jobId, entry] of activeUploadReservations) {
+    if (activeUploadChunkControllers.has(jobId)) {
+      continue;
+    }
+    if (nowMs - entry.lastActivityAtMs >= idleTimeoutMs) {
+      stale.push(jobId);
+    }
+  }
+  return stale;
+}
+
+export function registerActiveDirectUpload(
+  ownerInstanceId: string | null | undefined,
+  upstreamSignal?: AbortSignal,
+  settled?: Promise<void>
+): { controller: AbortController; signal: AbortSignal; unregister: () => void } {
+  const controller = new AbortController();
+  const entry: ActiveDirectUploadEntry = {
+    controller,
+    ownerInstanceId: ownerInstanceId ?? null,
+    settled,
+  };
+  activeDirectUploads.add(entry);
+  const signal = upstreamSignal
+    ? AbortSignal.any([upstreamSignal, controller.signal])
+    : controller.signal;
+  return {
+    controller,
+    signal,
+    unregister: () => {
+      activeDirectUploads.delete(entry);
+    },
+  };
+}
+
+export async function abortDirectUploadsForInstance(instanceId: string): Promise<number> {
+  let aborted = 0;
+  const settlements: Promise<void>[] = [];
+  for (const entry of Array.from(activeDirectUploads)) {
+    if (entry.ownerInstanceId !== instanceId) {
+      continue;
+    }
+    if (entry.settled) {
+      settlements.push(entry.settled);
+    } else {
+      activeDirectUploads.delete(entry);
+    }
+    if (!entry.controller.signal.aborted) {
+      aborted += 1;
+      entry.controller.abort();
+    }
+  }
+  await Promise.all(settlements);
+  return aborted;
+}
+
+export function getActiveUploadCountForInstance(instanceId?: string): number {
+  let count = 0;
+  for (const entry of activeUploadReservations.values()) {
+    if (instanceId === undefined || entry.ownerInstanceId === instanceId) {
+      count += 1;
+    }
+  }
+  for (const entry of activeDirectUploads) {
+    if (instanceId === undefined || entry.ownerInstanceId === instanceId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function setUploadJobSweeperTimer(timer: ReturnType<typeof setInterval> | null): void {
+  if (uploadSweeperTimer !== null) {
+    clearInterval(uploadSweeperTimer);
+  }
+  uploadSweeperTimer = timer;
+}
+
+export function stopUploadJobSweeper(): void {
+  if (uploadSweeperTimer !== null) {
+    clearInterval(uploadSweeperTimer);
+    uploadSweeperTimer = null;
+  }
 }
 
 export function registerActiveUploadChunk(jobId: string): AbortController {
@@ -117,6 +249,14 @@ export function getResumableUploadDebugSnapshot(): ResumableUploadDebugSnapshot 
 }
 
 export function resetResumableUploadStateForTests(): void {
+  stopUploadJobSweeper();
+  for (const entry of Array.from(activeDirectUploads)) {
+    try {
+      entry.controller.abort();
+    } catch {
+    }
+  }
+  activeDirectUploads.clear();
   for (const controller of activeUploadChunkControllers.values()) {
     try {
       controller.abort();
@@ -204,6 +344,48 @@ export async function acquireChunkMemoryBudget(chunkBytes: number, signal?: Abor
     inFlightChunkBytesTotal = Math.max(0, inFlightChunkBytesTotal - chunkBytes);
     drainChunkBudgetWaiters();
   };
+}
+
+export async function readSmallUpload(
+  stream: ReadableStream<Uint8Array> | null,
+  sizeBytes: number,
+  virtualPath: string,
+  md5: crypto.Hash,
+  signal: AbortSignal
+): Promise<Buffer> {
+  const payload = Buffer.allocUnsafe(sizeBytes);
+  let offset = 0;
+  const reader = stream?.getReader();
+  const cancel = () => {
+    void reader?.cancel().catch(() => undefined);
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    while (reader) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      if (value.byteLength > sizeBytes - offset) {
+        throw new UploadValidationError(`Upload stream exceeded declared sizeBytes (${sizeBytes})`);
+      }
+      payload.set(value, offset);
+      md5.update(value);
+      offset += value.byteLength;
+    }
+    if (offset !== sizeBytes) {
+      throw new UploadValidationError(
+        `Upload size mismatch for "${virtualPath}": expected ${sizeBytes} bytes, received ${offset}`
+      );
+    }
+    return payload;
+  } catch (err) {
+    cancel();
+    throw err;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    reader?.releaseLock();
+  }
 }
 
 export function serializeJobChunk<T>(jobId: string, fn: () => Promise<T>): Promise<T> {

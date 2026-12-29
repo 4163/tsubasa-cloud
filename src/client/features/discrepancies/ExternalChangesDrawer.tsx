@@ -3,7 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 import { IconAlertTriangle, IconCheck, IconChevronDown } from '../../primitives/Icons.js';
-import { DrawerSheet, DrawerButton } from '../../primitives/DrawerPrimitives.js';
+import { DrawerSheet, DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { useExternalChanges } from './useExternalChanges.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import { DiscrepancyDisplayRow, type ExternalChangesDisplayRow } from './DiscrepancySectionLists.js';
@@ -31,8 +31,6 @@ const styles = stylex.create({
   accountSelectorBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -42,6 +40,9 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: spacing.space3,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   selectWrapper: {
     position: 'relative',
@@ -78,8 +79,10 @@ const styles = stylex.create({
     transitionProperty: 'background-color, border-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+      },
     },
     ':focus-visible': {
       borderColor: colors.focusRing,
@@ -91,6 +94,10 @@ const styles = stylex.create({
     ':disabled': {
       opacity: 0.6,
       cursor: 'not-allowed',
+    },
+    '@media (pointer: coarse)': {
+      minHeight: '44px',
+      fontSize: '16px',
     },
   },
   selectChevron: {
@@ -105,7 +112,10 @@ const styles = stylex.create({
     justifyContent: 'center',
   },
   rescanBtn: {
-    height: layout.tableRowHeightCompact,
+    height: {
+      default: layout.tableRowHeightCompact,
+      '@media (pointer: coarse)': 'auto',
+    },
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
     borderRadius: radius.compact,
@@ -137,8 +147,6 @@ const styles = stylex.create({
     flexShrink: 0,
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -409,7 +417,7 @@ export function ExternalChangesDrawer({
       closeAriaLabel="Close drawer"
       hideMobileBackdrop={isMobileSidebarOpen}
     >
-      <div {...stylex.props(styles.accountSelectorBar)}>
+      <div {...stylex.props(styles.accountSelectorBar, drawerStyles.insetX)}>
         <div {...stylex.props(styles.selectWrapper)}>
           <select
             aria-label="Select connected account"
@@ -448,7 +456,7 @@ export function ExternalChangesDrawer({
       </div>
 
       {statusNotice && (
-        <div {...stylex.props(styles.statusNoticeBanner)}>
+        <div {...stylex.props(styles.statusNoticeBanner, drawerStyles.insetX)}>
           {statusNotice}
         </div>
       )}

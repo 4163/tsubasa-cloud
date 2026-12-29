@@ -837,7 +837,7 @@ export function deriveUploadActivitySummary(params: {
       ? emptyFoldersPendingCount
       : 0
     : activeFiles;
-  const pausedCount = isEmptyFoldersOnly ? 0 : pausedFiles;
+  const pausedCount = pausedFiles + (isCreatingEmptyFolders ? 0 : emptyFoldersPendingCount);
   const failedCount = isEmptyFoldersOnly
     ? emptyFoldersFailedCount > 0
       ? emptyFoldersFailedCount
@@ -862,7 +862,7 @@ export function deriveUploadActivitySummary(params: {
   let status: UploadActivityStatus;
   if (activeFiles > 0 || isCreatingEmptyFolders) {
     status = 'uploading';
-  } else if (pausedFiles > 0) {
+  } else if (pausedCount > 0) {
     status = 'paused';
   } else if (failedFiles > 0 || hasFailedEmptyFolders) {
     status = completedCount > 0 ? 'partial' : 'error';
@@ -898,4 +898,119 @@ export function deriveUploadActivitySummary(params: {
     canRetryCancelled,
     errorMessage: folderError ?? firstFileError,
   };
+}
+
+export const MAX_CHUNK_RETRIES = 4;
+export const MAX_SMALL_UPLOAD_RETRIES = 2;
+const MAX_CONFIRMATION_PROBES = 3;
+export const UPLOAD_RETRY_BASE_DELAY_MS = 1_000;
+export const UPLOAD_RETRY_MAX_DELAY_MS = 15_000;
+
+const FATAL_UPLOAD_ERROR_CODES = new Set([
+  'CHECKSUM_MISMATCH',
+  'ITEM_EXISTS',
+  'LOCAL_FILE_CHANGED',
+  'JOB_NOT_ACTIVE',
+  'INSUFFICIENT_STORAGE',
+  'EXCEEDS_CEILING',
+  'SHARE_POOL_READ_ONLY',
+  'VALIDATION_ERROR',
+  'INSTANCE_NOT_ACTIVE',
+  'INSTANCE_CONFLICT',
+  'PAIRING_REQUIRED',
+  'LAN_ACCESS_DISABLED',
+]);
+
+export interface ChunkErrorClassification {
+  retryable: boolean;
+  ambiguous: boolean;
+}
+
+export function classifyUploadChunkError(
+  status: number | undefined,
+  code?: string | null
+): ChunkErrorClassification {
+  if (code && FATAL_UPLOAD_ERROR_CODES.has(code)) {
+    return { retryable: false, ambiguous: false };
+  }
+  if (status === undefined) {
+    return { retryable: true, ambiguous: true };
+  }
+  if (status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return { retryable: true, ambiguous: true };
+  }
+  return { retryable: false, ambiguous: false };
+}
+
+export function classifySmallUploadError(
+  status: number | undefined,
+  code?: string | null
+): { retryable: boolean } {
+  if (code && FATAL_UPLOAD_ERROR_CODES.has(code)) {
+    return { retryable: false };
+  }
+  if (status === 429) {
+    return { retryable: true };
+  }
+  return { retryable: false };
+}
+
+export function nextUploadConfirmationAttempt(offsetBytes: number, totalBytes: number, attempts: number): number {
+  if (offsetBytes < totalBytes) return attempts;
+  if (attempts >= MAX_CONFIRMATION_PROBES) {
+    throw new Error('Drive did not confirm the upload. Retry to check its status.');
+  }
+  return attempts + 1;
+}
+
+export function evaluateChunkAckOutcome(params: {
+  previousOffset: number;
+  nextOffset: number;
+  completed: boolean;
+  consecutiveRetries: number;
+  maxRetries?: number;
+}): {
+  madeProgress: boolean;
+  nextRetries: number;
+  shouldBackoff: boolean;
+  shouldFail: boolean;
+} {
+  const maxRetries = params.maxRetries ?? MAX_CHUNK_RETRIES;
+  if (params.completed || params.nextOffset > params.previousOffset) {
+    return {
+      madeProgress: true,
+      nextRetries: 0,
+      shouldBackoff: false,
+      shouldFail: false,
+    };
+  }
+  if (params.consecutiveRetries >= maxRetries) {
+    return {
+      madeProgress: false,
+      nextRetries: params.consecutiveRetries,
+      shouldBackoff: false,
+      shouldFail: true,
+    };
+  }
+  return {
+    madeProgress: false,
+    nextRetries: params.consecutiveRetries + 1,
+    shouldBackoff: true,
+    shouldFail: false,
+  };
+}
+
+export function computeUploadRetryDelayMs(attempt: number, jitterFactor = Math.random()): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const rawBase = Math.min(UPLOAD_RETRY_MAX_DELAY_MS, UPLOAD_RETRY_BASE_DELAY_MS * 2 ** safeAttempt);
+  const clampedJitter = Math.min(1, Math.max(0, Number.isFinite(jitterFactor) ? jitterFactor : 0.5));
+  const jittered = Math.round(rawBase * (0.85 + 0.3 * clampedJitter));
+  return Math.min(UPLOAD_RETRY_MAX_DELAY_MS, Math.max(UPLOAD_RETRY_BASE_DELAY_MS, jittered));
+}
+
+export function shouldComputeFinalChunkMd5(params: {
+  isFinal: boolean;
+  needsLocalMd5: boolean;
+}): boolean {
+  return params.isFinal && params.needsLocalMd5;
 }

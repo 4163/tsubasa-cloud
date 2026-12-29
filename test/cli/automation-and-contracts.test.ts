@@ -28,6 +28,7 @@ import {
   parseNdjsonLines,
   REPO_ROOT_DIR,
   runCli,
+  spawnCli,
   SOURCE_CLI_PATH,
 } from '../helpers/cliTestRunner.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
@@ -521,6 +522,45 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     }
   });
 
+  it('validates the issued nonce during standalone CLI OAuth and exchanges with PKCE', async () => {
+    const homeDir = allocTempDir('tsubasa-cli-local-oauth-');
+    const account = fakeDrive.addAccount({ accountId: 'nonce-account', email: 'nonce@example.com' });
+    const credentials = path.join(homeDir, 'desktop.json');
+    fs.writeFileSync(credentials, JSON.stringify({ installed: {
+      client_id: account.clientId, client_secret: account.clientSecret,
+      redirect_uris: ['http://localhost'],
+    } }));
+    const proc = spawnCli(['--local', 'auth', 'add', credentials, '--no-browser', '--json'], {
+      homeDir, driveEndpoint: fakeDrive.url, driveRetryScale: '0.001',
+    });
+    try {
+      await proc.waitForOutput('stderr', /"event"\s*:\s*"auth_url"/, 30_000);
+      const event = parseNdjsonLines<{ event: string; url: string }>(proc.getStderr()).find((entry) => entry.event === 'auth_url');
+      assert.ok(event);
+      const authUrl = new URL(event.url);
+      const nonce = authUrl.searchParams.get('state');
+      assert.match(nonce ?? '', /^[A-Za-z0-9_-]{43}$/);
+      const callback = new URL(authUrl.searchParams.get('redirect_uri')!);
+      const challenge = authUrl.searchParams.get('code_challenge');
+      assert.ok(challenge);
+      fakeDrive.issueAuthCode('local-nonce-code', { email: account.email, clientId: account.clientId, codeChallenge: challenge });
+      callback.searchParams.set('code', 'local-nonce-code');
+      callback.searchParams.set('state', 'nonce-account');
+      const wrong = await fetch(callback);
+      assert.equal(wrong.status, 400);
+      await wrong.body?.cancel();
+      callback.searchParams.set('state', nonce!);
+      const accepted = await fetch(callback);
+      assert.equal(accepted.status, 200);
+      await accepted.body?.cancel();
+      const result = await proc.waitForExit(30_000);
+      const checked = assertJsonCliContract<{ authorized: boolean }>(result, { expectExitCode: 0 });
+      assert.equal(checked.stdoutJson?.authorized, true);
+    } finally {
+      await proc.terminate();
+    }
+  });
+
   it('Bug #16: redacts raw emails across stdout, stderr, human text, error envelopes, outbox drop warnings, and keeps auth add stderr clean', async () => {
     const captureEmit = (showEmails: boolean): string => {
       const chunks: Buffer[] = [];
@@ -607,6 +647,15 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       );
       assert.equal(authJsonCheck.stderrRecords.length, 0);
       assert.ok(typeof authJsonCheck.stdoutJson?.authUrl === 'string' && authJsonCheck.stdoutJson.authUrl.length > 0);
+
+      const issuedUrl = new URL(authJsonCheck.stdoutJson!.authUrl!);
+      assert.match(issuedUrl.searchParams.get('state') ?? '', /^[A-Za-z0-9_-]{43}$/);
+      const invalidCallback = new URL('/api/auth/callback', server.url);
+      invalidCallback.searchParams.set('code', 'unissued-code');
+      invalidCallback.searchParams.set('state', 'new-account');
+      const rejected = await fetch(invalidCallback, { redirect: 'manual' });
+      assert.equal(rejected.status, 400);
+      assert.equal((await rejected.json() as { code: string }).code, 'INVALID_OAUTH_STATE');
 
       const authQuietRes = await runCli(
         ['--server', server.url, 'auth', 'add', credPath, '--no-browser', '--quiet'],

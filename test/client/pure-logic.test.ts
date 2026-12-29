@@ -13,6 +13,10 @@ import {
   splitStorageSize,
 } from '../../src/shared/storageFormat.js';
 import { evaluateAccountTransferCandidate } from '../../src/client/utils/accountTransfer.js';
+import {
+  ACTION_PORTAL_EXPAND_HYSTERESIS_PX,
+  resolvePortalCompact,
+} from '../../src/client/utils/actionPortalLayout.js';
 import { countExternalDragItems } from '../../src/client/utils/dataTransfer.js';
 import { formatBytes, formatSignedBytes } from '../../src/client/utils/format.js';
 import {
@@ -29,13 +33,23 @@ import {
 } from '../../src/client/utils/queryCache.js';
 import {
   buildUploadDisplayModel,
+  classifySmallUploadError,
+  classifyUploadChunkError,
   computeBatchFit,
   computeFolderSummaries,
   computePoolTransferBudgets,
+  computeUploadRetryDelayMs,
   deriveUploadActivitySummary,
+  evaluateChunkAckOutcome,
+  MAX_CHUNK_RETRIES,
+  MAX_SMALL_UPLOAD_RETRIES,
   mergeDroppedUpload,
+  nextUploadConfirmationAttempt,
   normalizeStagedFiles,
+  shouldComputeFinalChunkMd5,
   subtractPendingAccountBytes,
+  UPLOAD_RETRY_BASE_DELAY_MS,
+  UPLOAD_RETRY_MAX_DELAY_MS,
   type NormalizedUploadItem,
 } from '../../src/client/utils/uploadQueueModel.js';
 import {
@@ -43,9 +57,35 @@ import {
   filterMovableItemsToPath,
 } from '../../src/client/utils/virtualPath.js';
 import {
+  dragItem,
+  getDragPayload,
+  type SelectableItem,
+} from '../../src/client/features/table/tableDrag.js';
+import {
   applyMoveResultsToClipboard,
   reportDevError,
 } from '../../src/client/utils/workspaceHelpers.js';
+
+describe('action portal label fit', () => {
+  it('keeps exact fits expanded and collapses a one-pixel overflow', () => {
+    assert.equal(resolvePortalCompact(400, 400, false), false);
+    assert.equal(resolvePortalCompact(401, 400, false), true);
+  });
+
+  it('requires eight pixels of recovery space after collapsing', () => {
+    assert.equal(ACTION_PORTAL_EXPAND_HYSTERESIS_PX, 8);
+    assert.equal(resolvePortalCompact(400, 407, true), true);
+    assert.equal(resolvePortalCompact(400, 408, true), false);
+    assert.equal(resolvePortalCompact(400, 407, false), false);
+  });
+
+  it('preserves the prior state until the available width is positive', () => {
+    for (const availableWidth of [0, -1]) {
+      assert.equal(resolvePortalCompact(400, availableWidth, true), true);
+      assert.equal(resolvePortalCompact(400, availableWidth, false), false);
+    }
+  });
+});
 
 function makeAccount(
   id: string,
@@ -512,6 +552,49 @@ describe('uploadQueueModel pure logic', () => {
     assert.equal(partial?.failedCount, 1);
     assert.equal(partial?.canRetryFailed, true);
     assert.equal(partial?.canRetryCancelled, false);
+
+    const pendingFolders = {
+      ...base,
+      items: [],
+      emptyFoldersTotalCount: 3,
+      emptyFoldersPendingCount: 2,
+    };
+    const foldersPaused = deriveUploadActivitySummary(pendingFolders);
+    assert.equal(foldersPaused?.status, 'paused');
+    assert.equal(foldersPaused?.pausedCount, 2);
+    assert.equal(foldersPaused?.completedCount, 1);
+    assert.equal(foldersPaused?.activeCount, 0);
+    const foldersResumed = deriveUploadActivitySummary({ ...pendingFolders, isCreatingEmptyFolders: true });
+    assert.equal(foldersResumed?.status, 'uploading');
+    assert.equal(foldersResumed?.activeCount, 2);
+    assert.equal(foldersResumed?.pausedCount, 0);
+
+    const mixedQueue = {
+      ...pendingFolders,
+      items,
+      fileProgress: {
+        'tx::1': { loaded: 1000, total: 1000, status: 'complete' },
+        'tx::2': { loaded: 1500, total: 3000, status: 'paused' },
+      },
+    } as const;
+    const mixedPaused = deriveUploadActivitySummary(mixedQueue);
+    assert.equal(mixedPaused?.status, 'paused');
+    assert.equal(mixedPaused?.pausedCount, 3);
+    const mixedResumed = deriveUploadActivitySummary({ ...mixedQueue, isCreatingEmptyFolders: true });
+    assert.equal(mixedResumed?.status, 'uploading');
+    assert.equal(mixedResumed?.pausedCount, 1);
+    const filesResumed = deriveUploadActivitySummary({ ...pendingFolders, items });
+    assert.equal(filesResumed?.status, 'uploading');
+    assert.equal(filesResumed?.pausedCount, 2);
+    const filesFinished = deriveUploadActivitySummary({
+      ...mixedQueue,
+      fileProgress: {
+        ...mixedQueue.fileProgress,
+        'tx::2': { loaded: 3000, total: 3000, status: 'complete' },
+      },
+    });
+    assert.equal(filesFinished?.status, 'paused');
+    assert.equal(filesFinished?.pausedCount, 2);
 
     const emptyFolderClean = deriveUploadActivitySummary({
       ...base,
@@ -1070,5 +1153,155 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
     assert.equal(summary.replacedBytes, 4);
     assert.equal(summary.actionableCount, 1);
     assert.equal(merged.firstAcceptedPath, '/Other/b.txt');
+  });
+
+  it('limits confirmation probes when full chunk acknowledgements alternate with rewinds', () => {
+    const totalBytes = 524_288;
+    const rewindOffset = 262_144;
+    let attempts = 0;
+    for (let expected = 1; expected <= 3; expected++) {
+      attempts = nextUploadConfirmationAttempt(totalBytes, totalBytes, attempts);
+      assert.equal(attempts, expected);
+      attempts = nextUploadConfirmationAttempt(rewindOffset, totalBytes, attempts);
+      assert.equal(attempts, expected);
+    }
+    assert.throws(() => nextUploadConfirmationAttempt(totalBytes, totalBytes, attempts), /did not confirm/);
+  });
+
+  it('classifies retryable/ambiguous upload errors vs fatal errors, bounds backoff, and gates lazy final MD5', () => {
+    assert.equal(MAX_CHUNK_RETRIES, 4);
+    assert.equal(MAX_SMALL_UPLOAD_RETRIES, 2);
+
+    for (const status of [undefined, 408, 429, 500, 502, 503, 504]) {
+      assert.deepEqual(classifyUploadChunkError(status), { retryable: true, ambiguous: true });
+    }
+    for (const status of [400, 401, 403, 404, 409, 413, 507]) {
+      assert.deepEqual(classifyUploadChunkError(status), { retryable: false, ambiguous: false });
+    }
+    for (const code of ['CHECKSUM_MISMATCH', 'LOCAL_FILE_CHANGED', 'JOB_NOT_ACTIVE', 'INSTANCE_NOT_ACTIVE', 'PAIRING_REQUIRED']) {
+      assert.deepEqual(classifyUploadChunkError(502, code), { retryable: false, ambiguous: false });
+    }
+
+    assert.deepEqual(classifySmallUploadError(429), { retryable: true });
+    for (const status of [undefined, 400, 401, 409, 500, 502, 503, 504]) {
+      assert.deepEqual(classifySmallUploadError(status), { retryable: false });
+    }
+    assert.deepEqual(classifySmallUploadError(429, 'INSUFFICIENT_STORAGE'), { retryable: false });
+
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 524_288,
+        completed: false,
+        consecutiveRetries: 3,
+      }),
+      { madeProgress: true, nextRetries: 0, shouldBackoff: false, shouldFail: false }
+    );
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 262_144,
+        completed: false,
+        consecutiveRetries: 0,
+      }),
+      { madeProgress: false, nextRetries: 1, shouldBackoff: true, shouldFail: false }
+    );
+    assert.deepEqual(
+      evaluateChunkAckOutcome({
+        previousOffset: 262_144,
+        nextOffset: 262_144,
+        completed: false,
+        consecutiveRetries: MAX_CHUNK_RETRIES,
+      }),
+      { madeProgress: false, nextRetries: MAX_CHUNK_RETRIES, shouldBackoff: false, shouldFail: true }
+    );
+
+    const d0 = computeUploadRetryDelayMs(0, 0.5);
+    const d1 = computeUploadRetryDelayMs(1, 0.5);
+    const d2 = computeUploadRetryDelayMs(2, 0.5);
+    const d3 = computeUploadRetryDelayMs(3, 0.5);
+    const dHigh = computeUploadRetryDelayMs(10, 1);
+    assert.equal(d0, UPLOAD_RETRY_BASE_DELAY_MS);
+    assert.equal(d1, 2_000);
+    assert.equal(d2, 4_000);
+    assert.equal(d3, 8_000);
+    assert.equal(dHigh, UPLOAD_RETRY_MAX_DELAY_MS);
+    assert.ok(computeUploadRetryDelayMs(0, 0) >= UPLOAD_RETRY_BASE_DELAY_MS);
+    assert.ok(computeUploadRetryDelayMs(3, 1) <= UPLOAD_RETRY_MAX_DELAY_MS);
+
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: false, needsLocalMd5: true }), false);
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: false }), false);
+    assert.equal(shouldComputeFinalChunkMd5({ isFinal: true, needsLocalMd5: true }), true);
+  });
+});
+
+describe('tableDrag pure logic', () => {
+  it('builds single-item and multi-selected table drag payloads without mixing unrelated selections', () => {
+    const folderEntry: SelectableItem = {
+      kind: 'folder',
+      data: {
+        id: 'folder-1',
+        poolId: 1,
+        parentFolderId: null,
+        name: 'Projects',
+        virtualPath: '/Projects',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    };
+    const fileEntry: SelectableItem = {
+      kind: 'file',
+      data: {
+        id: 'file-1',
+        poolId: 1,
+        name: 'notes.txt',
+        virtualPath: '/notes.txt',
+        mimeType: 'text/plain',
+        folderId: null,
+        sizeBytes: 12,
+        accountId: 'acc-1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        isTrashed: false,
+      },
+    };
+    const trashedEntry: SelectableItem = {
+      kind: 'trash',
+      data: {
+        id: 'file-trash',
+        poolId: 1,
+        name: 'old.txt',
+        virtualPath: '/old.txt',
+        mimeType: 'text/plain',
+        folderId: null,
+        sizeBytes: 8,
+        accountId: 'acc-1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        isTrashed: true,
+      },
+    };
+    const items: SelectableItem[] = [folderEntry, fileEntry, trashedEntry];
+
+    const folderPayload = dragItem(folderEntry);
+    const filePayload = dragItem(fileEntry);
+    const trashPayload = dragItem(trashedEntry);
+
+    assert.deepEqual(folderPayload, {
+      kind: 'folder',
+      id: 'folder-1',
+      name: 'Projects',
+      virtualPath: '/Projects',
+    });
+    assert.equal(trashPayload.isTrashed, true);
+    assert.equal(filePayload.isTrashed, undefined);
+
+    assert.deepEqual(getDragPayload(filePayload, new Set(['folder-1']), items), [filePayload]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['file-1']), items), [filePayload]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['folder-1', 'file-1']), items), [
+      folderPayload,
+      filePayload,
+    ]);
+    assert.deepEqual(getDragPayload(filePayload, new Set(['file-1', 'missing-id']), items), [filePayload]);
   });
 });

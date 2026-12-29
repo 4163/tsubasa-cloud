@@ -574,7 +574,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverBody: { instanceId: 'parity-browser', ownerKind: 'browser' },
       exception: {
         reason: 'Demo has no OAuth callback generation or cross-process authentication event delivery',
-        keys: ['acquired', 'ownerKind', 'leaseTtlMs']
+        keys: ['acquired', 'ownerKind', 'ownerTier', 'clientTier', 'leaseTtlMs']
       },
     },
     {
@@ -583,7 +583,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       serverBody: { instanceId: 'parity-browser', ownerKind: 'browser' },
       exception: {
         reason: 'Demo has no OAuth callback generation or cross-process authentication event delivery',
-        keys: ['active', 'ownerKind', 'leaseTtlMs']
+        keys: ['active', 'ownerKind', 'ownerTier', 'clientTier', 'leaseTtlMs']
       },
     },
     {
@@ -638,6 +638,24 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       },
       status: 403
     },
+    {
+      route: 'GET /api/lan/status',
+      serverPath: '/api/lan/status',
+    },
+    {
+      route: 'POST /api/lan/config',
+      serverPath: '/api/lan/config',
+      serverBody: { enabled: false },
+    },
+    {
+      route: 'POST /api/lan/pairing-code',
+      serverPath: '/api/lan/pairing-code',
+      status: 403,
+    },
+    {
+      route: 'POST /api/lan/revoke',
+      serverPath: '/api/lan/revoke',
+    },
   ];
 
   it('requires an explicit paired fixture or demo transfer exception for every discovered client route', () => {
@@ -646,7 +664,7 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.ok(routes.length >= 35);
     const discovered = new Set(routes.map((route) => `${route.method} ${route.pattern}`));
     for (const route of DEMO_SIMULATED_UPLOAD_ROUTES) assert.ok(discovered.has(route), `Stale demo upload exception: ${route}`);
-    const covered = new Set([...pairedScenarioRoutes, ...routeFixtures.map((fixture) => fixture.route), 'POST /api/sync/rebalance/batch/stream', ...DEMO_INTERCEPTED_BINARY_ROUTES, ...DEMO_SIMULATED_UPLOAD_ROUTES]);
+    const covered = new Set([...pairedScenarioRoutes, ...routeFixtures.map((fixture) => fixture.route), 'POST /api/lan/pair', 'POST /api/sync/rebalance/batch/stream', ...DEMO_INTERCEPTED_BINARY_ROUTES, ...DEMO_SIMULATED_UPLOAD_ROUTES]);
     assert.deepEqual(Array.from(discovered).filter((route) => !covered.has(route)), []);
     assert.equal(new Set(routeFixtures.map((fixture) => fixture.route)).size, routeFixtures.length);
     for (const fixture of routeFixtures) assert.equal(pairedScenarioRoutes.has(fixture.route), false, fixture.route);
@@ -715,6 +733,94 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       }
     });
   }
+
+  it('advertises the static LAN frontend in demo health', async () => {
+    const response = await demoFetch('/api/health');
+    assert.equal(response.status, 200);
+    const body = await response.json() as Record<string, unknown>;
+    assert.equal(body.lanFrontend, 'static');
+  });
+
+  it('handles LAN pairing stubs in demo and rejects loopback pairing on server', async () => {
+    async function readDemoLanStatus(): Promise<{ enabled: boolean; sessionCount: number }> {
+      const response = await demoFetch('/api/lan/status');
+      assert.equal(response.status, 200);
+      return response.json();
+    }
+
+    const enableLan = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true }),
+    };
+    const pairRequest = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: '12345678' }),
+    };
+    try {
+      await resetDemoState();
+      const disabledPairRes = await demoFetch('/api/lan/pair', pairRequest);
+      assert.equal(disabledPairRes.status, 403);
+      assert.deepEqual(await disabledPairRes.json(), {
+        error: 'Mobile browser access is off',
+        code: 'LAN_ACCESS_DISABLED',
+      });
+      const enabledRes = await demoFetch('/api/lan/config', enableLan);
+      assert.equal(enabledRes.status, 200);
+      assert.equal((await readDemoLanStatus()).enabled, true);
+      const [serverRes, demoBadRes, demoNonDigitRes, demoGoodRes] = await Promise.all([
+        serverApp.request('/api/lan/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: 'ABCD-1234' }),
+        }),
+        demoFetch('/api/lan/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: '' }),
+        }),
+        demoFetch('/api/lan/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: 'DEMO-1234' }),
+        }),
+        demoFetch('/api/lan/pair', pairRequest),
+      ]);
+      assert.equal(serverRes.status, 400);
+      assert.equal(((await serverRes.json()) as { code?: string }).code, 'VALIDATION_ERROR');
+      assert.equal(demoBadRes.status, 401);
+      assert.equal(((await demoBadRes.json()) as { code?: string }).code, 'INVALID_PAIRING_CODE');
+      assert.equal(demoNonDigitRes.status, 401);
+      assert.equal(((await demoNonDigitRes.json()) as { code?: string }).code, 'INVALID_PAIRING_CODE');
+      assert.equal(demoGoodRes.status, 200);
+      const pairBody = (await demoGoodRes.json()) as Record<string, unknown>;
+      assert.equal(pairBody.paired, true);
+      assert.equal(typeof pairBody.expiresAt, 'number');
+      assert.equal((await readDemoLanStatus()).sessionCount, 1);
+      const secondPairRes = await demoFetch('/api/lan/pair', pairRequest);
+      assert.equal(secondPairRes.status, 200);
+      assert.equal((await readDemoLanStatus()).sessionCount, 2);
+      for (const sessionCount of [1, 0, 0]) {
+        const logoutRes = await demoFetch('/api/lan/logout', { method: 'POST' });
+        assert.equal(logoutRes.status, 200);
+        assert.deepEqual(await logoutRes.json(), { paired: false });
+        assert.equal((await readDemoLanStatus()).sessionCount, sessionCount);
+      }
+      const resetPairRes = await demoFetch('/api/lan/pair', pairRequest);
+      assert.equal(resetPairRes.status, 200);
+      assert.equal((await readDemoLanStatus()).sessionCount, 1);
+      await resetDemoState();
+      const resetStatus = await readDemoLanStatus();
+      assert.equal(resetStatus.enabled, false);
+      assert.equal(resetStatus.sessionCount, 0);
+      const reenabledRes = await demoFetch('/api/lan/config', enableLan);
+      assert.equal(reenabledRes.status, 200);
+      assert.equal((await readDemoLanStatus()).sessionCount, 0);
+    } finally {
+      await resetDemoState();
+    }
+  });
 
   it('matches server SHARE_POOL_SLUG constant', async () => {
     const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(

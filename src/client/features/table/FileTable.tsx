@@ -7,6 +7,7 @@ import { useMediaQuery } from '../../hooks/useBeforeUnload.js';
 import { useCopiedFeedback } from '../../hooks/useCopiedFeedback.js';
 import { useUploadHoverScroll } from '../../hooks/useUploadHoverScroll.js';
 import {
+  type DragItemPayload,
   getParentDir,
   normalizeVirtualPath,
   markDropHandled,
@@ -35,6 +36,8 @@ import { FileTableHeader } from './FileTableHeader.js';
 import { MemoParentRow, MemoFolderRow } from './FolderRow.js';
 import { MemoFileRow } from './FileRow.js';
 import { useMarqueeSelection } from './useMarqueeSelection.js';
+import { useTableTouchGestures } from './useTableTouchGestures.js';
+import { getDragPayload, type TableDropActions, type TableItem } from './tableDrag.js';
 import { useTableKeyboardNav } from './useTableKeyboardNav.js';
 import { useHorizontalWheelScroll } from '../../hooks/useHorizontalWheelScroll.js';
 import type {
@@ -56,7 +59,7 @@ const TABLE_ROW_HEIGHT_COARSE = 44;
 const TABLE_ROW_HEIGHT_MOBILE = 64;
 const DOUBLE_CLICK_MS = 500;
 
-interface FileTableProps {
+export interface FileTableProps extends TableDropActions {
   files: ClientFileRecord[];
   folders: ClientFolder[];
   currentPath: string;
@@ -79,7 +82,6 @@ interface FileTableProps {
     emptyFolders: string[];
     basePath?: string;
   }) => void;
-  onMoveItems?: (items: Array<{ kind: 'file' | 'folder'; id: string }>, targetPath: string) => Promise<void> | void;
   onCopyItems?: (items: Array<{ kind: 'file' | 'folder'; id: string }>, targetPath: string) => Promise<void> | void;
   scrollRequest?: { id: string; seq: number; targetPath?: string; align?: 'auto' | 'center' } | null;
   onOpenFileLocation?: (item: { kind: 'file' | 'folder'; id: string; virtualPath: string }) => void;
@@ -104,12 +106,6 @@ interface FileTableProps {
   shareLinksByBatch?: Record<string, Array<{ webViewLink: string; accountId: string }>>;
   onCopyShareLinks?: (batchFolderName: string) => Promise<boolean> | void;
 }
-
-type TableItem =
-  | { kind: 'parent'; path: string }
-  | { kind: 'folder'; data: ClientFolder }
-  | { kind: 'file'; data: ClientFileRecord }
-  | { kind: 'trash'; data: ClientFileRecord };
 
 type UploadDragTarget = 'gutter' | 'zone' | null;
 
@@ -153,6 +149,24 @@ const styles = stylex.create({
     position: 'relative',
     flexShrink: 0,
     userSelect: 'none',
+  },
+  dragChip: {
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    pointerEvents: 'none',
+    zIndex: 100,
+    maxWidth: 'min(240px, 80vw)',
+    boxSizing: 'border-box',
+    padding: spacing.space4,
+    borderRadius: radius.button,
+    backgroundColor: colors.brandAccent,
+    color: colors.brandAccentText,
+    fontSize: typography.fontSizeBody,
+    fontWeight: typography.fontWeightTitle,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
   },
   marqueeBox: {
     position: 'absolute',
@@ -221,8 +235,10 @@ const styles = stylex.create({
     position: 'relative',
     boxSizing: 'border-box',
     userSelect: 'none',
-    '@media (pointer: coarse)': {
-      minWidth: '899px',
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        minWidth: 0,
+      },
     },
     '@media (max-width: 768px)': {
       minWidth: 0,
@@ -231,8 +247,10 @@ const styles = stylex.create({
   },
   tableBodyContainerSearching: {
     minWidth: '893px',
-    '@media (pointer: coarse)': {
-      minWidth: '939px',
+    '@media (min-width: 769px)': {
+      '@media (pointer: coarse)': {
+        minWidth: 0,
+      },
     },
     '@media (max-width: 768px)': {
       minWidth: 0,
@@ -320,6 +338,7 @@ export function FileTable({
   onDropFiles,
   onStageDroppedUpload,
   onMoveItems,
+  onDropItemsToTrash,
   onCopyItems,
   scrollRequest,
   onOpenFileLocation,
@@ -610,11 +629,7 @@ export function FileTable({
   ]);
 
   const selectableItems = useMemo(
-    () =>
-      items.filter(
-        (item): item is { kind: 'folder'; data: ClientFolder } | { kind: 'file'; data: ClientFileRecord } | { kind: 'trash'; data: ClientFileRecord } =>
-          item.kind !== 'parent'
-      ),
+    () => items.filter(item => item.kind !== 'parent'),
     [items]
   );
   const selectableIds = useMemo(() => selectableItems.map((item) => item.data.id), [selectableItems]);
@@ -642,7 +657,32 @@ export function FileTable({
   const selectedIdsRef = useRef(selectedIds);
   selectedIdsRef.current = selectedIds;
 
+  const selectFromTouch = (id: string, multi: boolean) => {
+    const index = items.findIndex(item => item.kind !== 'parent' && item.data.id === id);
+    anchorIndexRef.current = index;
+    focusIndexRef.current = index;
+    lastSelectedIdRef.current = id;
+    onSelect(id, multi);
+  };
+
+  const { handleTouchPointerDown, armedId, rangeExtractor, chipRef } = useTableTouchGestures({
+    viewportRef: parentRef,
+    poolId: uploadContextKey,
+    path: cleanPath,
+    searchQuery,
+    items,
+    selectableItems,
+    selectedIds,
+    transferringFileIds,
+    transferringFolderIds,
+    onSelect: selectFromTouch,
+    onNavigate,
+    onMoveItems: isTrashView || isSharePoolActive ? undefined : onMoveItems,
+    onDropItemsToTrash: isTrashView ? undefined : onDropItemsToTrash,
+  });
+
   const rowVirtualizer = useVirtualizer({
+    rangeExtractor,
     count: items.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => rowHeight,
@@ -655,7 +695,7 @@ export function FileTable({
 
   const getTotalSize = useCallback(() => rowVirtualizer.getTotalSize(), [rowVirtualizer]);
 
-  const { marqueeBoxRef, justFinishedMarquee, hideMarqueeBox, handleMouseDown } = useMarqueeSelection({
+  const { marqueeBoxRef, justFinishedMarquee, hideMarqueeBox, handleMousePointerDown } = useMarqueeSelection({
     viewportRef: parentRef,
     getTotalSize,
     rowHeight,
@@ -877,42 +917,15 @@ export function FileTable({
   );
 
   const handleRowDragStart = useCallback(
-    (
-      e: React.DragEvent,
-      item: { kind: 'file' | 'folder'; id: string; name: string; virtualPath: string; isTrashed?: boolean }
-    ) => {
+    (e: React.DragEvent, item: DragItemPayload) => {
       if (isTrashView) {
         e.preventDefault();
         return;
       }
       hideMarqueeBox();
       const curSelectedIds = selectedIdsRef.current;
-      const isItemSelected = curSelectedIds.has(item.id);
-      let dragPayload: Array<{
-        kind: 'file' | 'folder';
-        id: string;
-        name: string;
-        virtualPath: string;
-        isTrashed?: boolean;
-      }> = [];
-
-      if (isItemSelected && curSelectedIds.size > 1) {
-        dragPayload = selectableItemsRef.current
-          .filter((it) => curSelectedIds.has(it.data.id))
-          .map((it) => ({
-            kind: it.kind === 'folder' ? 'folder' : 'file',
-            id: it.data.id,
-            name: it.data.name,
-            virtualPath: it.data.virtualPath,
-            ...(it.kind === 'trash' ? { isTrashed: true } : {}),
-          }));
-      } else {
-        dragPayload = [item];
-        if (!isItemSelected) {
-          onSelect(item.id, false);
-        }
-      }
-
+      const dragPayload = getDragPayload(item, curSelectedIds, selectableItemsRef.current);
+      if (!curSelectedIds.has(item.id)) onSelect(item.id, false);
       setActiveInternalDragPayload(dragPayload);
       e.dataTransfer.setData('application/x-tsubasa-items', JSON.stringify(dragPayload));
       e.dataTransfer.effectAllowed = 'copyMove';
@@ -950,6 +963,7 @@ export function FileTable({
     >
       <FileTableHeader
         headerRef={headerRef}
+        isMobile={isMobile}
         isSearchActionsExpanded={isSearchActionsExpanded}
         isTrashView={isTrashView}
         selectableCount={selectableIds.length}
@@ -970,7 +984,14 @@ export function FileTable({
             headerRef.current.scrollLeft = e.currentTarget.scrollLeft;
           }
         }}
-        onMouseDown={handleMouseDown}
+        onPointerDown={(event) => {
+          if (event.pointerType === 'mouse') {
+            handleMousePointerDown(event);
+          } else {
+            lastClickRef.current = null;
+            handleTouchPointerDown(event);
+          }
+        }}
         onDragOver={(e) => {
           if (isTrashView || isSharePoolActive) return;
           if (isInternalItemDrag(e)) {
@@ -1121,7 +1142,7 @@ export function FileTable({
                       rowIndex={virtualRow.index}
                       virtualSize={virtualRow.size}
                       virtualStart={virtualRow.start}
-                      isSelected={selectedIds.has(folder.id)}
+                      isSelected={selectedIds.has(folder.id) || armedId === folder.id}
                       isDragOver={dragOverRowId === folder.id}
                       isCut={clipboardCutIds.has(folder.id)}
                       folderSize={folderMetrics.sizeMap.get(folder.id) || 0}
@@ -1152,7 +1173,6 @@ export function FileTable({
                       onCopyBatchLinks={onCopyShareLinks ? handleCopyBatchLinks : undefined}
                       onDownloadFolder={onDownloadFolder}
                       onDeleteFolder={onDeleteFolder}
-                      onNavigate={onNavigate}
                     />
                   );
                 }
@@ -1172,7 +1192,7 @@ export function FileTable({
                     rowIndex={virtualRow.index}
                     virtualSize={virtualRow.size}
                     virtualStart={virtualRow.start}
-                    isSelected={selectedIds.has(file.id)}
+                    isSelected={selectedIds.has(file.id) || armedId === file.id}
                     isCut={!isTrashItem && clipboardCutIds.has(file.id)}
                     fileAcc={accountById.get(file.accountId)}
                     accounts={accounts}
@@ -1218,6 +1238,7 @@ export function FileTable({
           </div>
         )}
       </div>
+      <div ref={chipRef} hidden aria-hidden="true" data-touch-drag-chip="true" {...stylex.props(styles.dragChip)} />
     </div>
   );
 }

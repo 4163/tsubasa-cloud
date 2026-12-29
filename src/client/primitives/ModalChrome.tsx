@@ -1,11 +1,21 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, layout, spacing, radius, typography, motion } from '../tokens.stylex.js';
+import { useTapActivation } from '../hooks/useTapActivation.js';
 import { IconClose } from './Icons.js';
 
 export const modalChromeStyles = stylex.create({
+  gateBackdropRoot: {
+    position: 'fixed',
+    inset: 0,
+    backgroundColor: colors.canvas,
+    color: colors.primaryText,
+    fontFamily: typography.fontFamilyBody,
+    overflow: 'hidden',
+  },
   header: {
-    height: layout.drawerHeaderHeight,
+    minHeight: layout.drawerHeaderHeight,
+    paddingTop: '0px',
     paddingLeft: spacing.space5,
     paddingRight: spacing.space5,
     borderBottomWidth: '1px',
@@ -14,8 +24,10 @@ export const modalChromeStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: spacing.space3,
     backgroundColor: colors.surface,
     flexShrink: 0,
+    boxSizing: 'border-box',
   },
   titleGroup: {
     display: 'flex',
@@ -47,9 +59,11 @@ export const modalChromeStyles = stylex.create({
     justifyContent: 'center',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -68,12 +82,23 @@ export const modalChromeStyles = stylex.create({
       minHeight: '44px',
     },
   },
+  form: {
+    display: 'flex',
+    flexDirection: 'column',
+    flex: 1,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
   body: {
     padding: spacing.space5,
     display: 'flex',
     flexDirection: 'column',
     gap: spacing.space3,
     backgroundColor: colors.surface,
+    flex: 1,
+    minHeight: 0,
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
   },
   bodySpaced: {
     gap: spacing.space4,
@@ -92,6 +117,9 @@ export const modalChromeStyles = stylex.create({
     justifyContent: 'flex-end',
     gap: spacing.space2,
     flexShrink: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   footerWrap: {
     flexWrap: 'wrap',
@@ -140,12 +168,27 @@ export const modalChromeStyles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '44px',
+      fontSize: '16px',
     },
   },
   errorMessage: {
     fontSize: typography.fontSizeMeta,
     color: colors.dangerTextOnSurface,
     fontFamily: typography.fontFamilyMono,
+  },
+  errorBanner: {
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space3,
+    paddingRight: spacing.space3,
+    borderRadius: radius.compact,
+    backgroundColor: colors.dangerSurface,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.dangerBorder,
+    color: colors.dangerTextOnSurface,
+    fontSize: typography.fontSizeMeta,
+    lineHeight: typography.lineHeightMeta,
   },
   cancelBtn: {
     height: '32px',
@@ -163,10 +206,12 @@ export const modalChromeStyles = stylex.create({
     cursor: 'pointer',
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
-      color: colors.primaryText,
-      borderColor: colors.primaryText,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+        color: colors.primaryText,
+        borderColor: colors.primaryText,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -208,8 +253,10 @@ export const modalChromeStyles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.brandAccentHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.brandAccentHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -242,8 +289,10 @@ export const modalChromeStyles = stylex.create({
     gap: spacing.space2,
     outline: 'none',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.dangerHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.dangerHover,
+      },
     },
     ':focus-visible': {
       outlineWidth: '2px',
@@ -289,6 +338,7 @@ export function ModalHeader({
   titleEllipsis = false,
   headerStyle,
 }: ModalHeaderProps) {
+  const tap = useTapActivation(titleId);
   return (
     <div {...stylex.props(modalChromeStyles.header, headerStyle)}>
       <div {...stylex.props(modalChromeStyles.titleGroup)}>
@@ -307,7 +357,7 @@ export function ModalHeader({
         <button
           type="button"
           {...stylex.props(modalChromeStyles.closeBtn)}
-          onClick={onClose}
+          {...tap(onClose)}
           disabled={isBusy}
           aria-label={closeAriaLabel}
           title="Close"

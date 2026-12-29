@@ -9,6 +9,15 @@ export class UploadConflictError extends Error {}
 export class SharePoolReadOnlyError extends Error {}
 export class UploadValidationError extends Error {}
 
+export class UploadOwnerMismatchError extends Error {
+  readonly code = 'INSTANCE_NOT_ACTIVE';
+
+  constructor() {
+    super('This instance is not the active owner of the upload.');
+    this.name = 'UploadOwnerMismatchError';
+  }
+}
+
 export class UploadAbortedError extends Error {
   readonly code = 'UPLOAD_ABORTED' as const;
 
@@ -16,6 +25,55 @@ export class UploadAbortedError extends Error {
     super(message);
     this.name = 'AbortError';
   }
+}
+
+export function toUploadAbortError(signal: AbortSignal): UploadAbortedError {
+  const reason = signal.reason;
+  const message = reason instanceof Error
+    ? reason.message
+    : typeof reason === 'string' && reason.length > 0
+      ? reason
+      : 'The operation was aborted';
+  return new UploadAbortedError(message);
+}
+
+export function isUploadAbortReason(err: unknown, signal?: AbortSignal): signal is AbortSignal {
+  return signal?.aborted === true && signal.reason !== undefined &&
+    (err === signal.reason || (err instanceof Error && err.cause === signal.reason));
+}
+
+export function awaitWithUploadAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(toUploadAbortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(toUploadAbortError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) {
+          reject(toUploadAbortError(signal));
+          return;
+        }
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (isUploadAbortReason(err, signal)) {
+          reject(toUploadAbortError(signal));
+          return;
+        }
+        reject(err);
+      }
+    );
+  });
 }
 
 export class AccountAuthUnavailableError extends Error {

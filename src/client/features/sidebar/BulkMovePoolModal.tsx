@@ -5,6 +5,7 @@ import { IconFolder, IconTrash } from '../../primitives/Icons.js';
 import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { SelectField } from '../../primitives/SelectField.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { formatBytes } from '../../utils/format.js';
 import type { BulkAccountDialog } from './useBulkAccountActions.js';
 
@@ -103,6 +104,7 @@ export function BulkAccountModal({
   initialFocusRef?: React.RefObject<HTMLElement | null>;
 }) {
   const titleId = useId();
+  const tap = useTapActivation(dialog.action);
   const { rows, running, started, stopping, close, submit, runnable } = dialog;
   const operationAnnouncement = dialog.operationAnnouncement ?? null;
   const acknowledgeOperationAnnouncement = dialog.acknowledgeOperationAnnouncement;
@@ -161,20 +163,20 @@ export function BulkAccountModal({
       </div>
       <div {...stylex.props(modalChromeStyles.footer, modalChromeStyles.footerWrap)}>
         {!locked && (
-          <button type="button" {...stylex.props(modalChromeStyles.cancelBtn)} onClick={close}>
+          <button type="button" {...stylex.props(modalChromeStyles.cancelBtn)} {...tap(close)}>
             {running ? 'Hide progress' : started ? 'Close' : 'Cancel'}
           </button>
         )}
         {running ? (
           <button type="button" {...stylex.props(modalChromeStyles.cancelBtn)}
-            onClick={dialog.stopAfterCurrent} disabled={stopping}>
+            {...tap(dialog.stopAfterCurrent)} disabled={stopping}>
             {stopping ? 'Stopping after current' : 'Stop after current'}
           </button>
         ) : !started ? (
           <button
             type="button"
             {...stylex.props(move ? modalChromeStyles.primaryBtn : modalChromeStyles.dangerBtn)}
-            onClick={() => submit()}
+            {...tap(() => submit())}
             disabled={dialog.planning || !runnable}
           >
             {dialog.planning
@@ -184,12 +186,12 @@ export function BulkAccountModal({
         ) : !move && (
           <>
             {hasFailures && (
-              <button type="button" {...stylex.props(modalChromeStyles.dangerBtn)} onClick={() => submit(true)}>
+              <button type="button" {...stylex.props(modalChromeStyles.dangerBtn)} {...tap(() => submit(true))}>
                 Retry failed
               </button>
             )}
             {hasRemaining && (
-              <button type="button" {...stylex.props(modalChromeStyles.dangerBtn)} onClick={() => submit()}>
+              <button type="button" {...stylex.props(modalChromeStyles.dangerBtn)} {...tap(() => submit())}>
                 Continue remaining
               </button>
             )}

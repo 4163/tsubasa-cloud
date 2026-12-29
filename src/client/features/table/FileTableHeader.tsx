@@ -3,6 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 import { IconChevronUp, IconChevronDown, IconCheck, IconMinus } from '../../primitives/Icons.js';
 import { getNextSortDirection } from '../../utils/fileTableSort.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { SortColumn, SortDirection } from '../../types.js';
 import { rowStyles } from './rowStyles.js';
 
@@ -48,7 +49,6 @@ const styles = stylex.create({
     borderLeftColor: 'transparent',
     backgroundColor: colors.surfaceAlt,
     display: 'grid',
-    gridTemplateColumns: layout.tableGridColumns,
     alignItems: 'stretch',
     marginLeft: layout.ditherStripHeight,
     paddingLeft: '0px',
@@ -60,23 +60,53 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     overflow: 'hidden',
     flexShrink: 0,
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: layout.tableGridColumnsCoarse,
-    },
-    '@media (max-width: 768px)': {
-      display: 'none',
+  },
+  mobileHeaderRow: {
+    marginLeft: 0,
+    borderLeftWidth: 0,
+    paddingLeft: spacing.space4,
+    paddingRight: spacing.space4,
+    columnGap: spacing.space1,
+    rowGap: spacing.space2,
+    alignContent: 'center',
+    gridAutoRows: layout.tableRowActionSizeCoarse,
+    height: layout.mobileTableHeaderHeight,
+    '@media (max-width: 379px)': {
+      height: layout.mobileTableHeaderWrappedHeight,
     },
   },
   headerRowSearching: {
     gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 154px',
-    '@media (pointer: coarse)': {
-      gridTemplateColumns: '16px 40px minmax(240px, 3fr) 160px 110px 156px 200px',
+    '@media (min-width: 1080px)': {
+      '@media (pointer: coarse)': {
+        gridTemplateColumns: layout.tableGridColumnsCoarseSearching,
+      },
+    },
+    '@media (min-width: 900px)': {
+      '@media (max-width: 1079px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableGridColumnsCoarseCompactSearching,
+        },
+      },
+    },
+    '@media (min-width: 769px)': {
+      '@media (max-width: 899px)': {
+        '@media (pointer: coarse)': {
+          gridTemplateColumns: layout.tableHeaderColumnsCoarseNarrow,
+        },
+      },
     },
   },
-  headerGutter: {
-    width: '16px',
-    height: '100%',
-    boxSizing: 'border-box',
+  selectAllCell: {
+    '@media (max-width: 379px)': {
+      gridRow: 'span 2',
+    },
+  },
+  selectAllButton: {
+    '@media (max-width: 768px)': {
+      width: layout.tableRowActionSizeCoarse,
+      height: layout.tableRowActionSizeCoarse,
+    },
   },
   headerCell: {
     height: '100%',
@@ -104,9 +134,17 @@ const styles = stylex.create({
     borderRadius: radius.compact,
     boxSizing: 'border-box',
     transition: motion.transitionFast,
-    ':hover': {
-      color: colors.primaryText,
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        color: colors.primaryText,
+        backgroundColor: colors.rowHover,
+      },
+    },
+    '@media (max-width: 768px)': {
+      width: '100%',
+      paddingLeft: 0,
+      paddingRight: 0,
+      justifyContent: 'center',
     },
     ':active': {
       backgroundColor: colors.selectionBg,
@@ -118,9 +156,6 @@ const styles = stylex.create({
       outlineColor: colors.focusRing,
       outlineOffset: '-2px',
     },
-  },
-  headerBtnLeft: {
-    marginLeft: '-4px',
   },
   headerBtnActive: {
     color: colors.primaryText,
@@ -150,6 +185,7 @@ const styles = stylex.create({
 
 export interface FileTableHeaderProps {
   headerRef: React.RefObject<HTMLDivElement | null>;
+  isMobile: boolean;
   isSearchActionsExpanded: boolean;
   isTrashView: boolean;
   selectableCount: number;
@@ -163,6 +199,7 @@ export interface FileTableHeaderProps {
 
 export function FileTableHeader({
   headerRef,
+  isMobile,
   isSearchActionsExpanded,
   isTrashView,
   selectableCount,
@@ -173,15 +210,20 @@ export function FileTableHeader({
   onToggleSelectAll,
   onSort,
 }: FileTableHeaderProps) {
+  const bindTap = useTapActivation(isTrashView ? 'trash' : 'files');
   return (
     <div
       ref={headerRef}
       role="row"
       aria-rowindex={1}
-      {...stylex.props(styles.headerRow, isSearchActionsExpanded && styles.headerRowSearching)}
+      {...stylex.props(
+        styles.headerRow,
+        !isMobile && isSearchActionsExpanded ? styles.headerRowSearching : rowStyles.headerGrid,
+        isMobile && styles.mobileHeaderRow
+      )}
     >
-      <div {...stylex.props(styles.headerGutter)} data-marquee-gutter="true" aria-hidden="true" />
-      <div role="columnheader" {...stylex.props(rowStyles.checkboxCell)}>
+      <div {...stylex.props(rowStyles.gutterCell)} data-marquee-gutter="true" aria-hidden="true" />
+      <div role="columnheader" {...stylex.props(rowStyles.checkboxCell, styles.selectAllCell)}>
         <button
           type="button"
           role="checkbox"
@@ -190,6 +232,7 @@ export function FileTableHeader({
           disabled={selectableCount === 0}
           {...stylex.props(
             rowStyles.checkbox,
+            styles.selectAllButton,
             selectableCount === 0 && styles.checkboxDisabled
           )}
           onClick={(e) => {
@@ -224,8 +267,8 @@ export function FileTableHeader({
           >
             <button
               type="button"
-              {...stylex.props(styles.headerBtn, styles.headerBtnLeft, isActive && styles.headerBtnActive)}
-              onClick={() => onSort(col.column)}
+              {...stylex.props(styles.headerBtn, rowStyles.headerLabel, isActive && styles.headerBtnActive)}
+              {...bindTap(() => onSort(col.column), !isActive ? { pressInOnly: true } : undefined)}
               aria-label={`Sort by ${subject} in ${nextDirection === 'asc' ? 'ascending' : 'descending'} order`}
             >
               <span>{label}</span>
@@ -249,7 +292,7 @@ export function FileTableHeader({
           </div>
         );
       })}
-      <div role="columnheader" {...stylex.props(styles.headerCell)}>Actions</div>
+      <div role="columnheader" {...stylex.props(styles.headerCell, rowStyles.headerActions)}>Actions</div>
     </div>
   );
 }

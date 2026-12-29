@@ -33,6 +33,79 @@ const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const DESKTOP_VIEWPORT = { width: 1366, height: 768 } as const;
 const MOBILE_VIEWPORT = { width: 390, height: 844 } as const;
 
+function nativeJsonRequest(
+  baseUrl: string,
+  method: 'POST' | 'DELETE',
+  pathname: string,
+  headers: Record<string, string>,
+  body?: Record<string, unknown>
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const url = new URL(pathname, baseUrl);
+  const payload = body ? JSON.stringify(body) : '';
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: url.pathname + url.search,
+        method,
+        headers: {
+          ...headers,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(payload)) } : {}),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const status = res.statusCode ?? 0;
+          if (!text) {
+            resolve({ status, body: {} });
+            return;
+          }
+          try {
+            resolve({ status, body: JSON.parse(text) as Record<string, unknown> });
+          } catch (error) {
+            const snippet = text.slice(0, 200);
+            const reason = error instanceof Error ? error.message : String(error);
+            reject(
+              new Error(
+                `Invalid JSON response for ${method} ${pathname} (status ${status}): ${reason}. Body: ${JSON.stringify(snippet)}`
+              )
+            );
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    if (payload) {
+      req.write(payload);
+    }
+    req.end();
+  });
+}
+
+async function createDesktopSessionProof(baseUrl: string): Promise<string> {
+  const res = await nativeJsonRequest(
+    baseUrl,
+    'POST',
+    '/api/lan/desktop-session',
+    { 'Sec-Tsubasa-Electron': '1' },
+    { visible: true }
+  );
+  expect(res.status).toBe(200);
+  const proof = res.body.proof;
+  expect(typeof proof).toBe('string');
+  return proof as string;
+}
+
+async function deleteDesktopSessionProof(baseUrl: string, proof: string): Promise<void> {
+  await nativeJsonRequest(baseUrl, 'DELETE', '/api/lan/desktop-session', {
+    'x-tsubasa-electron-proof': proof,
+  });
+}
+
 interface SeededAccount {
   id: string;
   handle: FakeDriveAccountHandle;
@@ -388,7 +461,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
 
       server = await env.startServer({
         port: 0,
-        hostname: '127.0.0.1',
         skipBackgroundStartup: true,
         enableCompress: true,
         staticDir,
@@ -430,6 +502,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     { name: 'fine desktop', viewport: DESKTOP_VIEWPORT, hasTouch: false, rowHeight: 36, actionSize: 26 },
     { name: 'coarse desktop', viewport: DESKTOP_VIEWPORT, hasTouch: true, rowHeight: 44, actionSize: 36 },
     { name: 'coarse mobile', viewport: MOBILE_VIEWPORT, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 768px boundary', viewport: { width: 768, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 570px portal', viewport: { width: 570, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
+    { name: 'coarse 769px narrow', viewport: { width: 769, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse 915px compact', viewport: { width: 915, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse 1024px compact', viewport: { width: 1024, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
+    { name: 'coarse wide', viewport: { width: 1198, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
   ]) {
     test(`two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry (${scenario.name})`, async ({
       browser,
@@ -461,6 +539,18 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         expect(liveAction).toMatchObject({ width: scenario.actionSize, height: scenario.actionSize });
 
         const liveGeometry = await measureShellGeometry(page1, 'live');
+        if (scenario.hasTouch) {
+          const width = scenario.viewport.width;
+          expect(liveGeometry.tableHeaderTracksPx).toHaveLength(width >= 900 ? 6 : 5);
+          expect(liveGeometry.firstRowMainTracksPx).toHaveLength(width > 768 ? width >= 900 ? 6 : 4 : 3);
+          expect(liveGeometry.breadcrumbHeight).toBe(44);
+          const table = await page1.locator('[data-file-table-viewport="true"]').evaluate(element => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
+          expect(table.scrollWidth).toBeLessThanOrEqual(table.clientWidth);
+        }
+        if (scenario.viewport.width === 570) {
+          expect(liveGeometry.portalLabelsVisible).toEqual([true, true, true, true]);
+          expect(liveGeometry.actionPortalHeight).toBe(101);
+        }
 
         const page2 = await context.newPage();
         guard2 = attachPageErrorGuards(page2);
@@ -524,33 +614,40 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       const beforeDebug = await fetchDebugState();
       expect(beforeDebug.serverCore.activeInstanceLease?.ownerKind).toBe('browser');
 
-      const preemptRes = await fetch(`${rt.server.url}/api/instance/claim`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          instanceId: 'electron-preempt-e2e',
-          ownerKind: 'electron',
-        }),
-      });
-      expect(preemptRes.status).toBe(200);
+      const desktopProof = await createDesktopSessionProof(rt.server.url);
+      try {
+        const preemptRes = await nativeJsonRequest(
+          rt.server.url,
+          'POST',
+          '/api/instance/claim',
+          { 'x-tsubasa-electron-proof': desktopProof },
+          {
+            instanceId: 'electron-preempt-e2e',
+            ownerKind: 'electron',
+          }
+        );
+        expect(preemptRes.status).toBe(200);
 
-      const afterPreempt = await fetchDebugState();
-      expect(afterPreempt.serverCore.activeInstanceLease?.ownerKind).toBe('electron');
+        const afterPreempt = await fetchDebugState();
+        expect(afterPreempt.serverCore.activeInstanceLease?.ownerKind).toBe('electron');
 
-      const heartbeat409Promise = watchResponse(
-        page,
-        (res) => res.url().includes('/api/instance/heartbeat') && res.status() === 409
-      );
-      await page.evaluate(() => {
-        document.dispatchEvent(new Event('visibilitychange'));
-      });
-      const heartbeatRes = await guard.race(heartbeat409Promise);
-      expect(heartbeatRes.status()).toBe(409);
+        const heartbeat409Promise = watchResponse(
+          page,
+          (res) => res.url().includes('/api/instance/heartbeat') && res.status() === 409
+        );
+        await page.evaluate(() => {
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        const heartbeatRes = await guard.race(heartbeat409Promise);
+        expect(heartbeatRes.status()).toBe(409);
 
-      const blockedDialog = page.locator('dialog[open]');
-      await expect(blockedDialog).toBeVisible();
-      await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
-      await expect(blockedDialog).toContainText('The Tsubasa~ Cloud desktop app is already running.');
+        const blockedDialog = page.locator('dialog[open]');
+        await expect(blockedDialog).toBeVisible();
+        await expect(blockedDialog).toContainText('Tsubasa~ Cloud is already open');
+        await expect(blockedDialog).toContainText('The Tsubasa~ Cloud desktop app is already running.');
+      } finally {
+        await deleteDesktopSessionProof(rt.server.url, desktopProof);
+      }
 
       guard.assertNoErrors();
     } finally {
@@ -1680,8 +1777,19 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
 
     const electronContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let electronDesktopProof: string | null = null;
     let electronGuard: PageErrorGuard | undefined;
     try {
+      const proof = await createDesktopSessionProof(rt.server.url);
+      electronDesktopProof = proof;
+      await electronContext.route('**/api/instance/*', async (route) => {
+        await route.continue({
+          headers: {
+            ...route.request().headers(),
+            'x-tsubasa-electron-proof': proof,
+          },
+        });
+      });
       await electronContext.addInitScript(() => {
         const recorder: MockDesktopRecorder = {
           titles: [],
@@ -1705,6 +1813,12 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           },
           getThemeChoice(): DesktopThemeChoice {
             return recorder.currentTheme;
+          },
+          getUiVisible(): boolean {
+            return true;
+          },
+          onUiVisibilityChanged() {
+            return () => {};
           },
           setThemeChoice(choice: DesktopThemeChoice) {
             recorder.currentTheme = choice;
@@ -1802,7 +1916,904 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       electronGuard.assertNoErrors();
     } finally {
       electronGuard?.dispose();
-      await electronContext.close();
+      try {
+        await electronContext.close();
+      } finally {
+        if (electronDesktopProof) {
+          await deleteDesktopSessionProof(rt.server.url, electronDesktopProof);
+        }
+      }
+    }
+  });
+
+  test('renders standalone /lan control view over GhostWorkspaceBackdrop without acquiring a lease or header button', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    seedAuthorizedAccount('acc-lan-view', 'lan-view@example.com', 'LAN View Account');
+
+    const workspaceContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let workspaceGuard: PageErrorGuard | undefined;
+    let workspaceLeaseId: string | null = null;
+    try {
+      const workspacePage = await workspaceContext.newPage();
+      workspaceGuard = attachPageErrorGuards(workspacePage);
+      await workspaceGuard.race(workspacePage.goto(rt.server.url));
+      await waitForWorkspaceIdle(workspacePage, { errorGuard: workspaceGuard });
+      await expect(
+        workspacePage.locator('header').getByRole('button', { name: /LAN access|Mobile browser access/i })
+      ).toHaveCount(0);
+      workspaceLeaseId = (await fetchDebugState()).serverCore.activeInstanceLease?.instanceId ?? null;
+      expect(workspaceLeaseId).not.toBeNull();
+      workspaceGuard.assertNoErrors();
+    } finally {
+      workspaceGuard?.dispose();
+      await workspaceContext.close();
+      if (workspaceLeaseId) {
+        await nativeJsonRequest(
+          rt.server.url,
+          'POST',
+          '/api/instance/release',
+          {},
+          { instanceId: workspaceLeaseId }
+        ).catch(() => {});
+      }
+    }
+
+    await expect.poll(async () => (await fetchDebugState()).serverCore.activeInstanceLease).toBeNull();
+
+    const preClaim = await nativeJsonRequest(
+      rt.server.url,
+      'POST',
+      '/api/instance/claim',
+      {},
+      { instanceId: 'existing-lease-holder', ownerKind: 'browser' }
+    );
+    expect(preClaim.status).toBe(200);
+
+    const lanContext = await browser.newContext({
+      viewport: DESKTOP_VIEWPORT,
+      hasTouch: true,
+      permissions: ['clipboard-read', 'clipboard-write'],
+    });
+    let lanGuard: PageErrorGuard | undefined;
+    const instanceRequests: string[] = [];
+    try {
+      const lanPage = await lanContext.newPage();
+      lanGuard = attachPageErrorGuards(lanPage);
+      lanPage.on('request', (req) => {
+        if (req.url().includes('/api/instance/')) {
+          instanceRequests.push(req.url());
+        }
+      });
+
+      await lanGuard.race(lanPage.goto(`${rt.server.url}/lan#pair=11223344&keep=1`));
+      const dialog = lanPage.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole('heading', { name: 'Mobile browser access' })).toBeVisible();
+      await expect.poll(() => lanPage.evaluate(() => window.location.hash)).toBe('#keep=1');
+
+      await lanPage.evaluate(() => {
+        window.location.hash = '#pair=55667788&keep=2';
+      });
+      await expect.poll(() => lanPage.evaluate(() => window.location.hash)).toBe('#keep=2');
+
+      const preservedStateResult = await lanPage.evaluate(() => {
+        const nextHref = `${window.location.pathname}${window.location.search}#pair=99887766&keep=3`;
+        window.history.replaceState({ lanState: 'preserved' }, '', nextHref);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        return {
+          hash: window.location.hash,
+          state: window.history.state as { lanState?: string } | null,
+        };
+      });
+      expect(preservedStateResult.hash).toBe('#keep=3');
+      expect(preservedStateResult.state).toEqual({ lanState: 'preserved' });
+      for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
+        await lanPage.setViewportSize(viewport);
+        await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
+        const geometry = await dialog.evaluate(element => {
+          const rect = element.getBoundingClientRect();
+          const surface = element.firstElementChild;
+          if (!(surface instanceof HTMLElement)) throw new Error('Missing LAN modal surface');
+          const style = getComputedStyle(surface);
+          return {
+            width: rect.width, height: rect.height, borderRadius: style.borderRadius, borderWidth: style.borderWidth,
+            centerX: rect.left + rect.width / 2, centerY: rect.top + rect.height / 2,
+          };
+        });
+        expect(geometry.width).toBeLessThanOrEqual(viewport.width - 24 + 1);
+        expect(geometry.height).toBeLessThanOrEqual(viewport.height - 24 + 1);
+        expect(geometry.borderRadius).toBe('8px');
+        expect(geometry.borderWidth).toBe('1px');
+        expect(geometry.centerX).toBeCloseTo(viewport.width / 2, 0);
+        expect(geometry.centerY).toBeCloseTo(viewport.height / 2, 0);
+      }
+      await lanPage.setViewportSize(DESKTOP_VIEWPORT);
+      await expect(lanPage).toHaveTitle('Mobile browser access · Tsubasa~ Cloud');
+
+      const backdrop = lanPage.locator('[data-theme] > div[aria-hidden="true"]');
+      await expect(backdrop).toBeVisible();
+      const backdropStyle = await backdrop.evaluate((el) => {
+        const computed = getComputedStyle(el);
+        return { pointerEvents: computed.pointerEvents, filter: computed.filter };
+      });
+      expect(backdropStyle.pointerEvents).toBe('none');
+      expect(backdropStyle.filter).toContain('blur(');
+
+      await expect(dialog.getByRole('button', { name: 'Close', exact: true })).toHaveCount(0);
+      await expect(dialog.getByText('You can close this tab.')).toHaveCount(0);
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.')
+      ).toHaveCount(0);
+      await lanPage.keyboard.press('Escape');
+      await expect(dialog).toBeVisible();
+
+      expect(instanceRequests).toEqual([]);
+      expect((await fetchDebugState()).serverCore.activeInstanceLease?.instanceId).toBe(
+        'existing-lease-holder'
+      );
+
+      await dialog.getByRole('button', { name: 'Turn on', exact: true }).click();
+      await expect(dialog.getByText('Mobile browser access is on', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.', {
+          exact: true,
+        })
+      ).toBeVisible();
+      await expect(dialog.getByText('You can close this tab.')).toHaveCount(0);
+
+      await dialog.getByRole('button', { name: 'Generate code', exact: true }).click();
+      const copyCodeBtn = dialog.getByRole('button', { name: 'Copy pairing code' });
+      await expect(copyCodeBtn).toBeVisible();
+      await expect(copyCodeBtn).toHaveAttribute('aria-label', /^Copy pairing code \d{8}$/);
+      await copyCodeBtn.click();
+      await expect(dialog.getByRole('status')).toHaveText('Copied');
+      const lanStatus = (await (await fetch(`${rt.server.url}/api/lan/status`)).json()) as {
+        addresses: string[];
+      };
+      expect(lanStatus.addresses.length).toBeGreaterThanOrEqual(1);
+      const copyLinkButtons = dialog.getByRole('button', { name: /Copy pairing link .*#pair=\d{8}/ });
+      await expect(copyLinkButtons).toHaveCount(lanStatus.addresses.length);
+      await expect(copyLinkButtons.first()).toBeVisible();
+
+      await dialog.getByRole('button', { name: 'Turn off', exact: true }).click();
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByText('Mobile browser access stays on until you turn it off or stop Tsubasa~.')
+      ).toHaveCount(0);
+
+      lanGuard.assertNoErrors();
+    } finally {
+      await nativeJsonRequest(
+        rt.server.url,
+        'POST',
+        '/api/lan/config',
+        {},
+        { enabled: false }
+      ).catch(() => {});
+      await nativeJsonRequest(
+        rt.server.url,
+        'POST',
+        '/api/instance/release',
+        {},
+        { instanceId: 'existing-lease-holder' }
+      ).catch(() => {});
+      lanGuard?.dispose();
+      await lanContext.close();
+    }
+  });
+
+  test('overlapping silent /api/lan/status refresh clears loading state and drops stale initial response', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    let releaseStale!: () => void;
+    const staleGate = new Promise<void>((resolve) => {
+      releaseStale = resolve;
+    });
+    let firstSeenResolve!: () => void;
+    const firstSeen = new Promise<void>((resolve) => {
+      firstSeenResolve = resolve;
+    });
+    let statusCalls = 0;
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await page.route('**/api/lan/status', async (route) => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstSeenResolve();
+          await staleGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              enabled: true,
+              lanAvailable: true,
+              port: 49999,
+              isLoopback: true,
+              paired: true,
+              addresses: ['http://192.0.2.1:49999'],
+              sessionCount: 1,
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            enabled: false,
+            lanAvailable: true,
+            port: null,
+            isLoopback: true,
+            paired: true,
+            addresses: [],
+            sessionCount: 0,
+          }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/lan`));
+      await guard.race(firstSeen);
+
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      const secondResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await guard.race(secondResponse);
+
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+
+      const staleResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+      );
+      releaseStale();
+      await guard.race(staleResponse);
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+
+      guard.assertNoErrors();
+    } finally {
+      releaseStale();
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('failed overlapping silent /api/lan/status refresh still hydrates from initial response', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let firstSeenResolve!: () => void;
+    const firstSeen = new Promise<void>((resolve) => {
+      firstSeenResolve = resolve;
+    });
+    let statusCalls = 0;
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page, {
+        allowedConsoleErrors: [/status of 500/i],
+        allowedServerErrorUrls: [/\/api\/lan\/status$/],
+      });
+      await page.route('**/api/lan/status', async (route) => {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          firstSeenResolve();
+          await initialGate;
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              enabled: false,
+              lanAvailable: true,
+              port: null,
+              isLoopback: true,
+              paired: true,
+              addresses: [],
+              sessionCount: 0,
+            }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Temporary failure' }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/lan`));
+      await guard.race(firstSeen);
+
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog).toBeVisible();
+      const failedRefresh = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 500
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await guard.race(failedRefresh);
+      await expect(dialog.getByText('Checking status...', { exact: true })).toBeVisible();
+
+      const initialResponse = watchResponse(
+        page,
+        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 200
+      );
+      releaseInitial();
+      await guard.race(initialResponse);
+
+      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+      await expect(dialog.getByRole('alert')).toHaveCount(0);
+
+      guard.assertNoErrors();
+    } finally {
+      releaseInitial();
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('LAN pairing gate handles formatted paste, short-code validation, focus restoration, #pair= hashchange, and non-replay on remount', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+    let claimMode: 'pairing' | 'unavailable' = 'pairing';
+    const postedCodes: string[] = [];
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page, {
+        allowedConsoleErrors: [/status of 401/i, /status of 503/i],
+        allowedServerErrorUrls: [/\/api\/lan\/pair$/, /\/api\/instance\/claim$/],
+      });
+
+      await page.route('**/api/instance/claim', async (route) => {
+        if (claimMode === 'unavailable') {
+          await route.fulfill({
+            status: 503,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'Temporarily unavailable' }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Pairing required' }),
+        });
+      });
+
+      await page.route('**/api/lan/pair', async (route) => {
+        const body = route.request().postDataJSON() as { code?: string };
+        postedCodes.push(String(body.code ?? ''));
+        if (body.code === '87654321') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ paired: true, expiresAt: Date.now() + 60_000 }),
+          });
+          return;
+        }
+        await route.fulfill({
+          status: 401,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Invalid or expired pairing code.' }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/#pair=11111111&stay=1`));
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog.getByRole('heading', { name: 'Pair this device' })).toBeVisible();
+      await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#stay=1');
+      await expect(dialog.getByRole('alert')).toHaveText('Invalid or expired pairing code.');
+      expect(postedCodes).toEqual(['11111111']);
+
+      const codeInput = dialog.getByLabel('Pairing code');
+      await expect(codeInput).toBeFocused();
+      await expect(codeInput).not.toHaveAttribute('maxlength');
+
+      await codeInput.fill('1234');
+      await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
+      await expect(dialog.getByRole('alert')).toHaveText('Enter the 8-digit pairing code shown on desktop.');
+      await expect(codeInput).toBeFocused();
+      expect(postedCodes).toEqual(['11111111']);
+
+      await codeInput.fill('');
+      await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
+      await expect(dialog.getByRole('alert')).toHaveText('Enter the 8-digit pairing code shown on desktop.');
+      expect(postedCodes).toEqual(['11111111']);
+
+      await codeInput.focus();
+      await page.keyboard.insertText('1234 5678');
+      await expect(codeInput).toHaveValue('12345678');
+      await codeInput.fill('');
+      await codeInput.focus();
+      await page.keyboard.insertText(' 1234-5678 ');
+      await expect(codeInput).toHaveValue('12345678');
+
+      const hashChangeState = await page.evaluate(() => {
+        const nextHref = `${window.location.pathname}${window.location.search}#pair=22222222&stay=2`;
+        window.history.replaceState({ tab: 'pairing' }, '', nextHref);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        return {
+          hash: window.location.hash,
+          state: window.history.state as { tab?: string } | null,
+        };
+      });
+      expect(hashChangeState.hash).toBe('#stay=2');
+      expect(hashChangeState.state).toEqual({ tab: 'pairing' });
+      await expect.poll(() => postedCodes.length).toBe(2);
+      expect(postedCodes).toEqual(['11111111', '22222222']);
+      await expect(dialog.getByRole('alert')).toHaveText('Invalid or expired pairing code.');
+      await expect(codeInput).toBeFocused();
+
+      claimMode = 'unavailable';
+      await codeInput.fill('87654321');
+      await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
+      await expect(dialog.getByRole('heading', { name: 'Cannot reach Tsubasa~ Cloud' })).toBeVisible();
+      expect(postedCodes).toEqual(['11111111', '22222222', '87654321']);
+
+      claimMode = 'pairing';
+      await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+      await expect(dialog.getByRole('heading', { name: 'Pair this device' })).toBeVisible();
+      await expect(dialog.getByLabel('Pairing code')).toHaveValue('');
+      await expect(dialog.getByRole('alert')).toHaveCount(0);
+      expect(postedCodes).toEqual(['11111111', '22222222', '87654321']);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('LAN access modal clears expired pairing code and restores network addresses', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let guard: PageErrorGuard | undefined;
+
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+
+      await page.route('**/api/lan/status', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            enabled: true,
+            lanAvailable: true,
+            port: 49999,
+            isLoopback: true,
+            paired: true,
+            addresses: ['http://192.0.2.10:49999'],
+            sessionCount: 0,
+          }),
+        });
+      });
+
+      await page.route('**/api/lan/pairing-code', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            code: '98765432',
+            expiresAt: Date.now() + 1_200,
+            links: ['http://192.0.2.10:49999/#pair=98765432'],
+          }),
+        });
+      });
+
+      await guard.race(page.goto(`${rt.server.url}/lan`));
+      const dialog = page.locator('dialog[open]');
+      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByRole('button', { name: 'Copy network address http://192.0.2.10:49999' })
+      ).toBeVisible();
+
+      await dialog.getByRole('button', { name: 'Generate code', exact: true }).click();
+      await expect(dialog.getByRole('button', { name: 'Copy pairing code 98765432' })).toBeVisible();
+      await expect(dialog.getByText('Network addresses', { exact: true })).toHaveCount(0);
+
+      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible({ timeout: 5_000 });
+      await expect(dialog.getByRole('button', { name: 'Copy pairing code 98765432' })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: 'Generate code', exact: true })).toBeVisible();
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
+    }
+  });
+
+  test('dark-mode restoring workspace dialog inherits darkColors surface and readable primary text', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    seedAuthorizedAccount('acc-lan-restore', 'lan-restore@example.com', 'LAN Restore');
+
+    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+    let desktopProof: string | null = null;
+    let guard: PageErrorGuard | undefined;
+    try {
+      const proof = await createDesktopSessionProof(rt.server.url);
+      desktopProof = proof;
+      await context.route('**/api/instance/*', async (route) => {
+        await route.continue({
+          headers: {
+            ...route.request().headers(),
+            'x-tsubasa-electron-proof': proof,
+          },
+        });
+      });
+      await context.addInitScript(() => {
+        const listeners: Array<(visible: boolean) => void> = [];
+        let visible = true;
+        const bridge: TsubasaDesktopBridge = {
+          isElectron: true,
+          setTitle() {},
+          getThemeChoice(): DesktopThemeChoice {
+            return 'dark';
+          },
+          getUiVisible(): boolean {
+            return visible;
+          },
+          onUiVisibilityChanged(callback: (nextVisible: boolean) => void) {
+            listeners.push(callback);
+            return () => {
+              const idx = listeners.indexOf(callback);
+              if (idx >= 0) listeners.splice(idx, 1);
+            };
+          },
+          setThemeChoice() {},
+          async isElevated(): Promise<boolean> {
+            return false;
+          },
+          onAuthCompleted() {
+            return () => {};
+          },
+          async startDownload(): Promise<boolean> {
+            return true;
+          },
+          async pauseDownload(): Promise<boolean> {
+            return true;
+          },
+          async resumeDownload(): Promise<boolean> {
+            return true;
+          },
+          async cancelDownload(): Promise<boolean> {
+            return true;
+          },
+          async revealDownload(): Promise<boolean> {
+            return true;
+          },
+          async dismissDownload(): Promise<boolean> {
+            return true;
+          },
+          onDownloadUpdated() {
+            return () => {};
+          },
+        };
+        window.tsubasaDesktop = bridge;
+        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible = (
+          nextVisible: boolean
+        ) => {
+          visible = nextVisible;
+          for (const listener of [...listeners]) {
+            listener(nextVisible);
+          }
+        };
+      });
+
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+      await page.evaluate(() => {
+        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible?.(false);
+      });
+
+      const restoringDialog = page.locator('dialog[open][aria-label="Restoring workspace access"]');
+      await expect(restoringDialog).toBeVisible();
+      await expect(page.locator('#root > [inert]')).toHaveCount(1);
+
+      const restoringMetrics = await restoringDialog.evaluate((dialogEl) => {
+        const wrapper = dialogEl.parentElement;
+        const surface = dialogEl.firstElementChild;
+        const textEl = dialogEl.querySelector('p');
+        if (!(wrapper instanceof HTMLElement) || !(surface instanceof HTMLElement) || !(textEl instanceof HTMLElement)) {
+          throw new Error('Missing restoring dialog elements');
+        }
+        const surfaceStyle = getComputedStyle(surface);
+        const textStyle = getComputedStyle(textEl);
+        return {
+          wrapperTheme: wrapper.getAttribute('data-theme'),
+          insideInert: wrapper.closest('[inert]') !== null,
+          surfaceBg: surfaceStyle.backgroundColor,
+          textColor: textStyle.color,
+          fontSize: textStyle.fontSize,
+          fontFamily: textStyle.fontFamily,
+          textContent: textEl.textContent,
+        };
+      });
+      expect(restoringMetrics.wrapperTheme).toBe('dark');
+      expect(restoringMetrics.insideInert).toBe(false);
+      expect(restoringMetrics.surfaceBg).toBe('rgb(18, 33, 29)');
+      expect(restoringMetrics.textColor).toBe('rgb(229, 242, 235)');
+      expect(restoringMetrics.fontSize).toBe('13px');
+      expect(restoringMetrics.fontFamily).toContain('Montserrat');
+      expect(restoringMetrics.textContent).toBe('Restoring workspace access…');
+
+      await page.evaluate(() => {
+        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible?.(true);
+      });
+      await expect(restoringDialog).toHaveCount(0);
+      await expect(page.locator('#root > [inert]')).toHaveCount(0);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      try {
+        await context.close();
+      } finally {
+        if (desktopProof) {
+          await deleteDesktopSessionProof(rt.server.url, desktopProof);
+        }
+      }
+    }
+  });
+
+  test('mobile touch short-tap on file does not download or select, explicit Download button downloads, and touch drag to ActionPortal drop strip trashes file against live server', async ({
+    browser,
+  }) => {
+    const rt = requireRuntime();
+    const acc = seedAuthorizedAccount('acc-touch-live', 'touch-live@example.com', 'Touch Live');
+    const payload = Buffer.from('live touch gesture payload');
+    seedSyncedFile({
+      id: 'file-touch-live-1',
+      account: acc,
+      driveFileId: 'drv-touch-live-1',
+      virtualPath: '/touch-check.txt',
+      content: payload,
+      mimeType: 'text/plain',
+    });
+
+    const context = await browser.newContext({
+      viewport: MOBILE_VIEWPORT,
+      hasTouch: true,
+      isMobile: true,
+      acceptDownloads: true,
+    });
+    let guard: PageErrorGuard | undefined;
+    try {
+      const page = await context.newPage();
+      guard = attachPageErrorGuards(page);
+      await guard.race(page.goto(rt.server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+
+      const row = page
+        .locator('[data-file-table-viewport="true"] [role="row"]', { hasText: 'touch-check.txt' })
+        .locator('[data-row="true"]');
+      await expect(row).toBeVisible();
+
+      let shortTapDownloadEvents = 0;
+      let shortTapDownloadRequests = 0;
+      const onDownload = () => {
+        shortTapDownloadEvents += 1;
+      };
+      const onRequest = (req: { url: () => string }) => {
+        if (req.url().includes('/api/items/download')) {
+          shortTapDownloadRequests += 1;
+        }
+      };
+      page.on('download', onDownload);
+      page.on('request', onRequest);
+      try {
+        const shortTapFeedback = await row.evaluate(
+          (el) =>
+            new Promise<{ pressedOnDown: string | null; releasedAfterTap: boolean }>((resolve, reject) => {
+              const timeout = window.setTimeout(() => {
+                observer.disconnect();
+                reject(new Error('Timed out waiting for file row press release'));
+              }, 2000);
+              const observer = new MutationObserver(() => {
+                if (el.getAttribute('data-pressed') === null) {
+                  window.clearTimeout(timeout);
+                  observer.disconnect();
+                  resolve({ pressedOnDown, releasedAfterTap: true });
+                }
+              });
+              observer.observe(el, { attributes: true, attributeFilter: ['data-pressed'] });
+              const rect = el.getBoundingClientRect();
+              const x = rect.left + Math.min(rect.width, 200) / 2;
+              const y = rect.top + rect.height / 2;
+              el.dispatchEvent(
+                new PointerEvent('pointerdown', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+              const pressedOnDown = el.getAttribute('data-pressed');
+              window.dispatchEvent(
+                new PointerEvent('pointerup', {
+                  bubbles: true,
+                  cancelable: true,
+                  isPrimary: true,
+                  button: 0,
+                  pointerId: 1,
+                  pointerType: 'touch',
+                  clientX: x,
+                  clientY: y,
+                })
+              );
+            })
+        );
+        expect(shortTapFeedback.pressedOnDown).toBe('true');
+        expect(shortTapFeedback.releasedAfterTap).toBe(true);
+        await page.waitForTimeout(300);
+        expect(shortTapDownloadEvents).toBe(0);
+        expect(shortTapDownloadRequests).toBe(0);
+        await expect(row.locator('..')).toHaveAttribute('aria-selected', 'false');
+      } finally {
+        page.off('download', onDownload);
+        page.off('request', onRequest);
+      }
+
+      const download = await captureNativeDownload(page, guard, async () => {
+        await row.getByRole('button', { name: 'Download file' }).click();
+      });
+      expect(await readDownloadBuffer(download)).toEqual(payload);
+
+      const viewportTopBeforeDrag = await page
+        .locator('[data-file-table-viewport="true"]')
+        .evaluate((el) => el.getBoundingClientRect().top);
+      const startBox = await row.boundingBox();
+      expect(startBox).not.toBeNull();
+      const startX = startBox!.x + startBox!.width / 2;
+      const startY = startBox!.y + startBox!.height / 2;
+      await row.evaluate(
+        (el, { x, y }) => {
+          el.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+        },
+        { x: startX, y: startY }
+      );
+      await page.waitForTimeout(450);
+      await page.evaluate(
+        ({ x, y }) => {
+          window.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x + 12,
+              clientY: y,
+            })
+          );
+        },
+        { x: startX, y: startY }
+      );
+
+      const trashTarget = page.locator('[data-touch-drop-strip="true"] [data-drop-trash="true"]');
+      await expect(trashTarget).toBeVisible();
+      const stripMetrics = await page.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-action-portal-bar="true"]');
+        const strip = document.querySelector<HTMLElement>('[data-touch-drop-strip="true"]');
+        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
+        if (!bar || !strip || !viewport) throw new Error('Missing touch drop strip or table viewport');
+        const chips = Array.from(
+          strip.querySelectorAll<HTMLElement>('[data-drop-path], [data-drop-trash="true"]')
+        ).map((el) => el.getBoundingClientRect());
+        const chipsLeft = Math.min(...chips.map((r) => r.left));
+        const chipsRight = Math.max(...chips.map((r) => r.right));
+        const stripRect = strip.getBoundingClientRect();
+        return {
+          barBottom: bar.getBoundingClientRect().bottom,
+          stripLeft: stripRect.left,
+          stripRight: stripRect.right,
+          stripTop: stripRect.top,
+          chipsCenter: (chipsLeft + chipsRight) / 2,
+          viewportTop: viewport.getBoundingClientRect().top,
+        };
+      });
+      expect(stripMetrics.stripLeft).toBeLessThanOrEqual(1);
+      expect(stripMetrics.stripRight).toBeGreaterThanOrEqual(MOBILE_VIEWPORT.width - 1);
+      expect(Math.abs(stripMetrics.stripTop - stripMetrics.barBottom)).toBeLessThanOrEqual(1);
+      expect(Math.abs(stripMetrics.chipsCenter - MOBILE_VIEWPORT.width / 2)).toBeLessThanOrEqual(2);
+      expect(Math.abs(stripMetrics.viewportTop - viewportTopBeforeDrag)).toBeLessThanOrEqual(1);
+      const trashBox = await trashTarget.boundingBox();
+      expect(trashBox).not.toBeNull();
+      const trashX = trashBox!.x + trashBox!.width / 2;
+      const trashY = trashBox!.y + trashBox!.height / 2;
+
+      const trashResponse = watchResponse(
+        page,
+        (res) => res.url().includes('/api/files/file-touch-live-1/trash') && res.request().method() === 'POST'
+      );
+      await page.evaluate(
+        ({ x, y }) => {
+          window.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              cancelable: true,
+              isPrimary: true,
+              button: 0,
+              pointerId: 2,
+              pointerType: 'touch',
+              clientX: x,
+              clientY: y,
+            })
+          );
+        },
+        { x: trashX, y: trashY }
+      );
+      expect((await guard.race(trashResponse)).status()).toBe(200);
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await expect(row).toHaveCount(0);
+
+      guard.assertNoErrors();
+    } finally {
+      guard?.dispose();
+      await context.close();
     }
   });
 });

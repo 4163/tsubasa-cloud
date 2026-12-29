@@ -7,6 +7,11 @@ import {
   type ServerTestEnv,
 } from '../helpers/serverTestEnv.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
+import { LanAccess } from '../../src/server/lan.js';
+import {
+  buildLanControlUrl, INSTANCE_LEASE_TTL_MS, isLanControlUrl, LAN_SESSION_TTL_MS,
+  MAX_OAUTH_IMPORT_BYTES, PAIRING_CODE_TTL_MS,
+} from '../../src/shared/lanAccess.js';
 
 const SHARE_POOL_ID = 1_000_000;
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
@@ -635,6 +640,475 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
     });
   });
 
+  describe('LAN pairing and desktop ownership', () => {
+    function post(body: unknown = {}, headers: Record<string, string> = {}): RequestInit {
+      return { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) };
+    }
+
+    function pairedApp() {
+      const lan = new LanAccess(async () => ({ port: 8000, close: () => {} }));
+      const app = env.createApp({ enableHttpLogger: false, lan });
+      const remote = (route: string, init?: RequestInit, remoteAddress = '192.0.2.5') =>
+        app.request('http://192.0.2.1:8000' + route, init, {
+          incoming: { socket: { remoteAddress, localAddress: '192.0.2.1', localPort: 8000 } },
+        });
+      const issue = async () => {
+        const res = await app.request('/api/lan/pairing-code', post());
+        assert.equal(res.status, 200);
+        const data = await res.json() as { code: string; links: string[] };
+        assert.match(data.code, /^\d{8}$/);
+        for (const link of data.links) assert.equal(new URL(link).hash, '#pair=' + data.code);
+        return data.code;
+      };
+      return { app, remote, issue };
+    }
+
+    it('resolves the control view without carrying workspace query parameters or fragments', () => {
+      const url = buildLanControlUrl('http://127.0.0.1:9000/folder?auth=success#pair=12345678');
+      assert.equal(url, 'http://127.0.0.1:9000/lan');
+      assert.equal(isLanControlUrl(url), true);
+      assert.equal(isLanControlUrl(url + '/?foo=bar'), true);
+      assert.equal(isLanControlUrl(url + '/extra'), false);
+      assert.equal(isLanControlUrl('/lan'), false);
+    });
+
+    it('drops broken desktop streams without skipping later subscribers or claiming failed delivery', () => {
+      const lan = new LanAccess();
+      let attempts = 0;
+      let received = 0;
+      const subscribeBroken = () => lan.subscribeDesktop({
+        key: 'broken',
+        send(event) {
+          if (event.type !== 'open-lan-window') return;
+          attempts++;
+          throw new Error('Disconnected');
+        },
+        close() { throw new Error('Already closed'); },
+      });
+      try {
+        subscribeBroken();
+        const unsubscribe = lan.subscribeDesktop({
+          key: 'healthy',
+          send(event) { if (event.type === 'open-lan-window') received++; },
+          close() {},
+        });
+        assert.equal(lan.openWindow(), true);
+        assert.equal(received, 1);
+        unsubscribe();
+        assert.equal(lan.openWindow(), false);
+        assert.equal(attempts, 1);
+        subscribeBroken();
+        assert.equal(lan.openWindow(), false);
+        assert.equal(attempts, 2);
+      } finally {
+        lan.stop();
+      }
+    });
+
+    it('closes a listener that finishes binding during shutdown', async () => {
+      let closed = false;
+      const lan = new LanAccess(async () => {
+        lan.stop();
+        return { port: 8000, close: () => { closed = true; } };
+      });
+      await assert.rejects(lan.configure(true, async () => {}), /Server closing/);
+      assert.equal(closed, true);
+      assert.equal(lan.enabled, false);
+    });
+
+    it('enables LAN explicitly without creating a settings file', async () => {
+      const staticDir = path.join(env.homeDir, 'opt-in-web');
+      fs.mkdirSync(staticDir);
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const config = path.join(env.homeDir, 'data', 'lan-access.json');
+      const server = await env.startServer({ staticDir, enableLan: true });
+      try {
+        const status = await fetch(server.url + '/api/lan/status');
+        assert.equal((await status.json()).enabled, true);
+        assert.equal((await (await fetch(server.url + '/api/health')).json()).lanFrontend, 'static');
+        assert.equal((await fetch(server.url + '/api/lan/config', post({ enabled: false }))).status, 200);
+        assert.equal(fs.existsSync(config), false);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('ignores a legacy enabled preference and resets LAN on restart', async () => {
+      const staticDir = path.join(env.homeDir, 'web');
+      fs.mkdirSync(staticDir, { recursive: true });
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const config = path.join(env.homeDir, 'data', 'lan-access.json');
+      const legacy = '{"enabled":true,"legacy":true}';
+      fs.writeFileSync(config, legacy);
+      let server = await env.startServer({ staticDir });
+      try {
+        assert.equal(server.hostname, '127.0.0.1');
+        const status = async () => (await fetch(server.url + '/api/lan/status')).json() as Promise<{enabled: boolean; port: number | null}>;
+        assert.equal((await status()).enabled, false);
+        const toggle = (enabled: boolean) => fetch(server.url + '/api/lan/config', post({ enabled }));
+        assert.equal((await toggle(true)).status, 200);
+        const { port } = await status();
+        assert.ok(port && port !== server.port);
+        assert.equal((await fetch('http://127.0.0.1:' + port + '/')).status, 200);
+        assert.equal(fs.readFileSync(config, 'utf8'), legacy);
+        await server.close();
+        server = await env.startServer({ staticDir });
+        assert.equal((await status()).enabled, false);
+        assert.equal((await status()).port, null);
+        assert.equal((await toggle(true)).status, 200);
+        assert.equal((await toggle(false)).status, 200);
+        assert.equal(fs.readFileSync(config, 'utf8'), legacy);
+        assert.equal((await status()).port, null);
+        assert.equal((await fetch(server.url + '/api/health')).status, 200);
+      } finally {
+        await server.close();
+        fs.rmSync(config, { force: true });
+      }
+    });
+
+    it('serves only compiled assets and the pairing entry remotely and keeps native controls local', async () => {
+      const lanStaticDir = path.join(env.homeDir, 'lan-only');
+      fs.mkdirSync(path.join(lanStaticDir, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(lanStaticDir, 'index.html'), 'pairing');
+      fs.writeFileSync(path.join(lanStaticDir, 'assets', 'stylex.css'), 'body {}');
+      const lan = new LanAccess(async () => ({ port: 8000, close() {} }));
+      const app = env.createApp({ enableHttpLogger: false, lan, lanStaticDir });
+      const remote = (route: string, method = 'GET') => app.request('http://192.0.2.1:8000' + route, { method }, {
+        incoming: { socket: { remoteAddress: '192.0.2.5', localAddress: '192.0.2.1', localPort: 8000 } },
+      });
+      try {
+        await lan.configure(true, async () => {});
+        assert.equal(await (await remote('/')).text(), 'pairing');
+        const css = await remote('/assets/stylex.css');
+        assert.equal(css.headers.get('cache-control'), 'no-cache');
+        assert.equal(await css.text(), 'body {}');
+        for (const route of ['/lan', '/lan/', '/@vite/client', '/src/client/main.tsx', '/server/index.js']) {
+          assert.equal((await remote(route)).status, 404);
+        }
+        for (const res of [
+          await remote('/api/lan/desktop-session/events'),
+          await remote('/api/lan/open-window', 'POST'),
+        ]) {
+          assert.equal(res.status, 403);
+          assert.equal((await res.json()).code, 'LOOPBACK_ONLY');
+        }
+      } finally {
+        lan.stop();
+      }
+    });
+
+    it('binds mobile leases to the cookie and accepts only visible native desktop proofs', async () => {
+      const { app, remote, issue } = pairedApp();
+      const claim = '/api/instance/claim';
+      const session = '/api/lan/desktop-session';
+      assert.equal((await remote('/api/accounts')).status, 403);
+      assert.equal((await app.request('/api/lan/config', post({ enabled: true }))).status, 200);
+      assert.equal((await remote('/api/accounts', { headers: { 'X-Forwarded-For': '127.0.0.1' } })).status, 401);
+      assert.equal((await remote('/api/lan/config', post({ enabled: false }))).status, 403);
+      assert.equal((await remote('/api/health')).status, 403);
+      assert.equal((await remote('/api/debug/state')).status, 403);
+      for (const route of ['/api/accounts/auth-url/a', '/api/auth/callback']) {
+        const blocked = await remote(route);
+        assert.equal(blocked.status, 403);
+        assert.equal((await blocked.json() as { code: string }).code, 'OAUTH_DESKTOP_ONLY');
+      }
+      assert.equal((await remote('/api/transfers/source-tokens')).status, 403);
+      assert.equal((await remote('/api/transfers/source-tokens', { method: 'DELETE' })).status, 403);
+      assert.equal((await remote('/api/transfers/import-drive/plan', post())).status, 403);
+      assert.equal((await remote('/api/transfers/import-drive', post())).status, 403);
+      assert.equal((await remote('/api/lan/status', undefined, '')).status, 403);
+      const code = await issue();
+      const pair = await remote('/api/lan/pair', post({ code }));
+      assert.equal(pair.status, 200);
+      const cookie = pair.headers.get('set-cookie')!;
+      assert.match(cookie, /HttpOnly/);
+      assert.match(cookie, /SameSite=Lax/);
+      assert.match(cookie, /Max-Age=86400/);
+      assert.equal((await remote('/api/lan/pair', post({ code }))).status, 401);
+      const headers = { Cookie: cookie.split(';')[0] };
+      const status = await remote('/api/lan/status', { headers });
+      assert.deepEqual(await status.json(), {
+        paired: true, enabled: true, lanAvailable: true, port: null, isLoopback: false, addresses: [], sessionCount: 0,
+      });
+      assert.equal((await remote('/api/accounts', { headers })).status, 409);
+      const mobile = post({ instanceId: 'phone', ownerKind: 'browser' }, headers);
+      const granted = await remote(claim, mobile);
+      assert.equal((await granted.json() as { ownerTier: string }).ownerTier, 'mobile');
+      const filename = 'mobile.json';
+      const content = JSON.stringify({ installed: { client_id: 'mobile', client_secret: 'test' } });
+      const imported = await remote('/api/accounts/oauth/import', post({ filename, content }, headers));
+      assert.equal(imported.status, 201);
+      const { accountId } = await imported.json() as { accountId: string };
+      const sourceFile = async (response: Response) => {
+        assert.equal(response.status, 200);
+        const { accounts } = await response.json() as { accounts: { accountId: string; sourceFile: string }[] };
+        return accounts.find((account) => account.accountId === accountId)?.sourceFile;
+      };
+      for (const route of ['/api/accounts', '/api/accounts/pool?poolId=1']) {
+        assert.equal(await sourceFile(await remote(route, { headers })), '');
+        assert.equal(await sourceFile(await app.request(route)), path.join(env.homeDir, '.oauths', filename));
+      }
+      assert.equal((await remote('/api/transfers/upload', post({}, headers))).status, 409);
+      assert.equal((await remote('/api/transfers/upload', post({}, { ...headers, 'x-tsubasa-instance-id': 'phone' }))).status, 400);
+      assert.equal((await app.request(claim, post({ instanceId: 'local' }))).status, 200);
+      assert.equal((await remote(claim, post({ instanceId: 'local', replaceInstanceId: 'local' }, headers))).status, 409);
+      const native = { 'sec-tsubasa-electron': '1' };
+      assert.equal((await app.request(session, post({ visible: true }, { ...native, 'sec-fetch-mode': 'cors' }))).status, 403);
+      const issued = await app.request(session, post({ visible: true }, native));
+      const { proof } = await issued.json() as { proof: string };
+      const proofHeader = { 'x-tsubasa-electron-proof': proof };
+      const desktop = { instanceId: 'desktop', ownerKind: 'electron' };
+      assert.equal((await remote(claim, post(desktop, { ...headers, ...proofHeader }))).status, 403);
+      assert.equal((await app.request(claim, post(desktop))).status, 403);
+      assert.equal((await app.request(claim, post(desktop, proofHeader))).status, 200);
+      assert.equal((await remote(claim, mobile)).status, 409);
+      const setVisible = (visible: boolean) => app.request(session, { ...post({ visible }, proofHeader), method: 'PATCH' });
+      assert.equal((await setVisible(false)).status, 200);
+      assert.equal((await app.request(claim, post(desktop, proofHeader))).status, 403);
+      assert.equal((await remote(claim, mobile)).status, 200);
+      assert.equal((await setVisible(true)).status, 200);
+      assert.equal((await app.request(claim, post(desktop, proofHeader))).status, 200);
+      const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
+      const desktopUpload = registerActiveDirectUpload('desktop');
+      desktopUpload.signal.addEventListener('abort', () => desktopUpload.unregister(), { once: true });
+      try {
+        assert.equal((await app.request('/api/lan/revoke', post())).status, 200);
+        assert.equal(desktopUpload.signal.aborted, false);
+      } finally {
+        desktopUpload.unregister();
+      }
+      assert.equal((await remote(claim, mobile)).status, 401);
+      assert.equal(env.buildDebugState().serverCore.activeInstanceLease?.instanceId, 'desktop');
+      assert.equal((await app.request(session, { method: 'DELETE', headers: proofHeader })).status, 200);
+      assert.equal(env.buildDebugState().serverCore.activeInstanceLease, null);
+      assert.equal((await app.request(claim, post(desktop, proofHeader))).status, 403);
+    });
+
+    it('restricts replacements to the same paired browser and releases uploads on logout and disable', async () => {
+      const { app, remote, issue } = pairedApp();
+      const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
+      const toggle = (enabled: boolean) => app.request('/api/lan/config', post({ enabled }));
+      assert.equal((await toggle(true)).status, 200);
+      const pair = async () => {
+        const res = await remote('/api/lan/pair', post({ code: await issue() }));
+        assert.equal(res.status, 200);
+        return { Cookie: res.headers.get('set-cookie')!.split(';')[0] };
+      };
+      const first = await pair();
+      const second = await pair();
+      const claim = (headers: typeof first, instanceId: string, replaceInstanceId?: string) =>
+        remote('/api/instance/claim', post({ instanceId, replaceInstanceId }, headers));
+      assert.equal((await claim(first, 'phone-a')).status, 200);
+      assert.equal((await claim(second, 'phone-b', 'phone-a')).status, 409);
+      assert.equal((await claim(first, 'phone-c', 'phone-a')).status, 200);
+      const firstUpload = registerActiveDirectUpload('phone-c');
+      const secondUpload = registerActiveDirectUpload('phone-b');
+      const cliUpload = registerActiveDirectUpload(null);
+      for (const upload of [firstUpload, secondUpload, cliUpload]) {
+        upload.signal.addEventListener('abort', () => upload.unregister(), { once: true });
+      }
+      try {
+        const logout = await remote('/api/lan/logout', post({}, first));
+        assert.equal(logout.status, 200);
+        assert.match(logout.headers.get('set-cookie') ?? '', /Max-Age=0/);
+        assert.equal(firstUpload.signal.aborted, true);
+        assert.equal((await claim(first, 'phone-c')).status, 401);
+        assert.equal((await claim(second, 'phone-b')).status, 200);
+        assert.equal(secondUpload.signal.aborted, false);
+        const oldCode = await issue();
+        assert.equal((await toggle(false)).status, 200);
+        assert.equal(secondUpload.signal.aborted, true);
+        assert.equal(cliUpload.signal.aborted, false);
+        assert.equal((await toggle(true)).status, 200);
+        assert.equal((await claim(second, 'phone-b')).status, 401);
+        assert.equal((await remote('/api/lan/pair', post({ code: oldCode }))).status, 401);
+      } finally {
+        firstUpload.unregister();
+        secondUpload.unregister();
+        cliUpload.unregister();
+      }
+    });
+
+    it('expires a renewed lease and aborts owned transfers without another HTTP request', async (t) => {
+      const { app } = pairedApp();
+      const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
+      const upload = registerActiveDirectUpload('expiry');
+      upload.signal.addEventListener('abort', () => upload.unregister(), { once: true });
+      const payload = post({ instanceId: 'expiry' });
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      try {
+        assert.equal((await app.request('/api/instance/claim', payload)).status, 200);
+        t.mock.timers.tick(1000);
+        assert.equal((await app.request('/api/instance/heartbeat', payload)).status, 200);
+        t.mock.timers.tick(INSTANCE_LEASE_TTL_MS - 1);
+        await Promise.resolve();
+        assert.equal(upload.signal.aborted, false);
+        t.mock.timers.tick(1);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(upload.signal.aborted, true);
+      } finally {
+        t.mock.timers.reset();
+        upload.unregister();
+      }
+    });
+
+    it('limits pairing attempts and expires both codes and sessions', async () => {
+      const { app, remote, issue } = pairedApp();
+      await app.request('/api/lan/config', post({ enabled: true }));
+      const now = Date.now();
+      const clock = Date.now;
+      try {
+        const expired = await issue();
+        Date.now = () => now + PAIRING_CODE_TTL_MS + 1000;
+        const pair = (code: string, ip?: string) => remote('/api/lan/pair', post({ code }), ip);
+        assert.equal((await pair(expired)).status, 401);
+        for (let i = 0; i < 4; i++) assert.equal((await pair('bad')).status, 401);
+        const valid = await issue();
+        const limited = await pair(valid);
+        assert.equal(limited.status, 429);
+        assert.equal(limited.headers.get('retry-after'), '300');
+        const success = await pair(valid, '192.0.2.7');
+        assert.equal(success.status, 200);
+        for (let i = 0; i < 25; i++) {
+          assert.equal((await pair('bad', '192.0.2.' + (10 + i))).status, 401);
+        }
+        assert.equal((await pair(await issue(), '192.0.2.90')).status, 429);
+        Date.now = () => now + PAIRING_CODE_TTL_MS + LAN_SESSION_TTL_MS + 1001;
+        const headers = { Cookie: success.headers.get('set-cookie')!.split(';')[0] };
+        assert.equal((await remote('/api/accounts', { headers })).status, 401);
+      } finally {
+        Date.now = clock;
+      }
+    });
+
+    it('enforces trusted origins for mutations, dev preflight and actual socket addresses', async () => {
+      const { app } = pairedApp();
+      for (const Origin of ['null', 'https://example.org', 'http://localhost:28302']) {
+        assert.equal((await app.request('/api/lan/config', post({ enabled: true }, { Origin }))).status, 403);
+      }
+      const origin = 'http://localhost:28301';
+      const preflight = await app.request('/api/files/upload', { method: 'OPTIONS', headers: { Origin: origin } });
+      assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+      assert.match(preflight.headers.get('access-control-allow-headers') ?? '', /x-tsubasa-instance-id/i);
+      const devAllowed = await app.request('/api/health', { headers: { Origin: origin } });
+      assert.equal(devAllowed.status, 200);
+      const socketEnv = { incoming: { socket: { remoteAddress: '::ffff:127.0.0.1', localPort: 28300 } } };
+      assert.equal((await app.request('http://localhost:28300/api/health', {}, socketEnv)).status, 200);
+      assert.equal((await app.request('http://untrusted.example:28300/api/health', {}, socketEnv)).status, 403);
+
+      const staticDir = path.join(env.homeDir, 'origin-static');
+      fs.mkdirSync(staticDir, { recursive: true });
+      fs.writeFileSync(path.join(staticDir, 'index.html'), '<!doctype html>');
+      const staticApp = env.createApp({ enableHttpLogger: false, staticDir });
+      for (const devOrigin of ['http://localhost:28301', 'http://127.0.0.1:28301']) {
+        const blocked = await staticApp.request('/api/health', { headers: { Origin: devOrigin } });
+        assert.equal(blocked.status, 403);
+        assert.equal((await blocked.json() as { code: string }).code, 'ORIGIN_DENIED');
+        const blockedPreflight = await staticApp.request('/api/files/upload', {
+          method: 'OPTIONS',
+          headers: { Origin: devOrigin },
+        });
+        assert.equal(blockedPreflight.status, 403);
+      }
+      const sameOrigin = await staticApp.request('http://localhost:28300/api/health', {
+        headers: { Origin: 'http://localhost:28300' },
+      });
+      assert.equal(sameOrigin.status, 200);
+    });
+
+    it('rejects loopback browser upload requests without an active instance lease while allowing CLI fetch', async () => {
+      const { app } = pairedApp();
+      const browserHeadersList: Record<string, string>[] = [
+        { Origin: 'http://localhost' },
+        { 'Sec-Fetch-Site': 'same-origin' },
+        { 'Sec-Fetch-Dest': 'empty' },
+      ];
+      for (const headers of browserHeadersList) {
+        for (const route of ['/api/files/upload', '/api/transfers/upload', '/api/transfers/job-1/probe', '/api/transfers/job-1/chunk']) {
+          const res = await app.request(route, post({}, headers));
+          assert.equal(res.status, 409, `Expected 409 for ${route} with ${JSON.stringify(headers)}`);
+          assert.equal((await res.json() as { code: string }).code, 'INSTANCE_NOT_ACTIVE');
+        }
+      }
+
+      assert.equal((await app.request('/api/instance/claim', post({ instanceId: 'browser-owner' }))).status, 200);
+      const activeBrowserUpload = await app.request('/api/transfers/upload', post({}, {
+        Origin: 'http://localhost',
+        'x-tsubasa-instance-id': 'browser-owner',
+      }));
+      assert.equal(activeBrowserUpload.status, 400);
+
+      const server = await env.startServer();
+      try {
+        const cliRes = await fetch(`${server.url}/api/transfers/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert.equal(cliRes.status, 400);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('limits raw OAuth JSON bytes and verifies a single-use PKCE exchange with concurrent links', async () => {
+      const { app } = pairedApp();
+      const account = fakeDrive.addAccount({ email: 'pkce@example.com' });
+      const input = {
+        filename: 'pkce@example.com.json',
+        content: JSON.stringify({ installed: { client_id: account.clientId, client_secret: account.clientSecret } }),
+      };
+      const text = JSON.stringify(input);
+      const exact = text.padEnd(MAX_OAUTH_IMPORT_BYTES);
+      const upload = (body: string, headers = {}) =>
+        app.request('/api/accounts/oauth/import', { ...post({}, headers), body });
+      const imported = await upload(exact);
+      assert.equal(imported.status, 201);
+      const { accountId } = await imported.json() as { accountId: string };
+      assert.equal((await upload(exact + 'é')).status, 413);
+      assert.equal((await upload(text, { 'Content-Length': String(MAX_OAUTH_IMPORT_BYTES + 1) })).status, 413);
+      const getLink = async () => {
+        const res = await app.request('/api/accounts/auth-url/' + encodeURIComponent(accountId));
+        assert.equal(res.status, 200);
+        const data = await res.json() as { url: string; expiresAt: number };
+        const query = new URL(data.url).searchParams;
+        assert.equal(query.get('code_challenge_method'), 'S256');
+        const state = query.get('state')!;
+        const challenge = query.get('code_challenge')!;
+        assert.match(state, /^[A-Za-z0-9_-]{43}$/);
+        assert.match(challenge, /^[A-Za-z0-9_-]{43}$/);
+        return { state, challenge, expiresAt: data.expiresAt };
+      };
+      const evicted = await getLink();
+      for (let i = 0; i < 8; i++) await getLink();
+      assert.equal(authPool.getPendingAccountId(evicted.state), undefined);
+      const mismatch = await getLink();
+      await assert.rejects(authPool.handleCallback(accountId, 'wrong', 'http://localhost:1234/api/auth/callback', mismatch.state),
+        /Invalid or expired OAuth state/);
+      assert.equal(authPool.getPendingAccountId(mismatch.state), undefined);
+      const wrongAccount = await getLink();
+      await assert.rejects(authPool.handleCallback('different-account', 'wrong', 'http://localhost/api/auth/callback', wrongAccount.state),
+        /Invalid or expired OAuth state/);
+      const first = await getLink();
+      const second = await getLink();
+      assert.notEqual(first.state, second.state);
+      assert.notEqual(first.challenge, second.challenge);
+      fakeDrive.issueAuthCode('pkce-code', { email: account.email, clientId: account.clientId, codeChallenge: first.challenge });
+      const callback = (state: string) => app.request('/api/auth/callback?code=pkce-code&state=' + state);
+      assert.equal((await callback(account.email)).status, 400);
+      const clock = Date.now;
+      try {
+        Date.now = () => second.expiresAt;
+        assert.equal((await callback(second.state)).status, 400);
+      } finally {
+        Date.now = clock;
+      }
+      const result = await authPool.handleCallback(accountId, 'pkce-code', 'http://localhost/api/auth/callback', first.state);
+      assert.equal(result.accountId, account.email);
+      assert.equal((await callback(first.state)).status, 400);
+    });
+  });
+
   describe('/api/instance lease and lastAuthCompleted monotonic seq', () => {
     it('enforces 409 conflicts, electron preemption, replaceInstanceId, TTL expiry, release ownership, and lastAuthCompleted seq', async () => {
       const app = env.createApp({ enableHttpLogger: false });
@@ -695,9 +1169,17 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(firstHeartbeat.authGeneration, claim1Body.authGeneration);
       assert.deepEqual(firstHeartbeat.lastAuthCompleted, ev1);
 
+      const native = await app.request('/api/lan/desktop-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'sec-tsubasa-electron': '1' },
+        body: JSON.stringify({ visible: true }),
+      });
+      assert.equal(native.status, 200);
+      const { proof } = await native.json() as { proof: string };
+      const desktopHeaders = { 'Content-Type': 'application/json', 'x-tsubasa-electron-proof': proof };
       const electronClaim = await app.request('/api/instance/claim', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: desktopHeaders,
         body: JSON.stringify({ instanceId: 'desktop-1', ownerKind: 'electron' }),
       });
       assert.equal(electronClaim.status, 200);
@@ -725,7 +1207,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const rightRelease = await app.request('/api/instance/release', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: desktopHeaders,
         body: JSON.stringify({ instanceId: 'desktop-1' }),
       });
       assert.equal(((await rightRelease.json()) as { released: boolean }).released, true);
@@ -742,7 +1224,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const electronHbPreempt = await app.request('/api/instance/heartbeat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: desktopHeaders,
         body: JSON.stringify({ instanceId: 'desktop-2', ownerKind: 'electron' }),
       });
       assert.equal(electronHbPreempt.status, 200);

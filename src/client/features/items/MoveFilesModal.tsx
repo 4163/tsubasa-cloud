@@ -11,6 +11,7 @@ import { ModalDialog } from '../../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../../primitives/ModalChrome.js';
 import { SelectField } from '../../primitives/SelectField.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
+import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { AccountItem, AccountMoveJob, MoveFileItem } from '../../types.js';
 
 export interface MoveFilesModalProps {
@@ -69,6 +70,9 @@ const styles = stylex.create({
     justifyContent: 'space-between',
     gap: spacing.space2,
     minWidth: 0,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   poolContextRow: {
     display: 'flex',
@@ -113,6 +117,10 @@ const styles = stylex.create({
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+    '@media (max-width: 768px)': {
+      whiteSpace: 'normal',
+      overflowWrap: 'anywhere',
+    },
   },
   accountFilesInfo: {
     fontSize: typography.fontSizeMeta,
@@ -127,6 +135,9 @@ const styles = stylex.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: spacing.space2,
+    '@media (max-width: 768px)': {
+      flexWrap: 'wrap',
+    },
   },
   progressHeadline: {
     fontFamily: typography.fontFamilyBody,
@@ -274,8 +285,10 @@ const styles = stylex.create({
     borderRadius: radius.compact,
     boxSizing: 'border-box',
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   fileRowMain: {
@@ -418,6 +431,7 @@ export function MoveFilesModal({
   const prevSourceAccountIdRef = useRef<string | undefined>(sourceAccount?.id);
   const selectRef = useRef<HTMLSelectElement | null>(null);
   const fileListRef = useRef<HTMLDivElement | null>(null);
+  const tap = useTapActivation(isOpen ? (activeJob?.jobId ?? sourceAccount?.id ?? 'open') : null);
   const titleId = useId();
   const selectId = useId();
 
@@ -696,7 +710,7 @@ export function MoveFilesModal({
             <button
               type="button"
               {...stylex.props(modalChromeStyles.primaryBtn)}
-              onClick={onClose}
+              {...tap(onClose)}
             >
               Close
             </button>
@@ -704,7 +718,7 @@ export function MoveFilesModal({
             <button
               type="button"
               {...stylex.props(modalChromeStyles.primaryBtn)}
-              onClick={handleDismiss}
+              {...tap(handleDismiss)}
             >
               Done
             </button>
@@ -713,7 +727,7 @@ export function MoveFilesModal({
               <button
                 type="button"
                 {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface)}
-                onClick={handleDismiss}
+                {...tap(handleDismiss)}
               >
                 Dismiss
               </button>
@@ -721,7 +735,7 @@ export function MoveFilesModal({
                 <button
                   type="button"
                   {...stylex.props(modalChromeStyles.primaryBtn)}
-                  onClick={() => onRetryFailedJob(job.jobId)}
+                  {...tap(() => onRetryFailedJob(job.jobId))}
                 >
                   {`Retry failed (${job.failedFiles})`}
                 </button>
@@ -759,7 +773,7 @@ export function MoveFilesModal({
       {isJobView ? (
         renderJobView(activeJob)
       ) : (
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} {...stylex.props(modalChromeStyles.form)}>
           <div {...stylex.props(modalChromeStyles.body, modalChromeStyles.bodySpaced)}>
             <div {...stylex.props(styles.accountCard)}>
               <span {...stylex.props(styles.accountName)}>
@@ -868,7 +882,7 @@ export function MoveFilesModal({
             <button
               type="button"
               {...stylex.props(modalChromeStyles.cancelBtn, modalChromeStyles.cancelBtnSurface)}
-              onClick={onClose}
+              {...tap(onClose)}
               disabled={isLoading}
             >
               Cancel

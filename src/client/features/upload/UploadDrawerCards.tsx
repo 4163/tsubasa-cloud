@@ -15,7 +15,7 @@ import {
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { evaluateAccountTransferCandidate } from '../../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { DrawerButton } from '../../primitives/DrawerPrimitives.js';
+import { DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import {
   MAX_SINGLE_FILE_BYTES,
   MAX_SINGLE_FILE_LABEL,
@@ -47,8 +47,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -59,8 +57,10 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
     transition: motion.transitionFast,
-    ':hover': {
-      backgroundColor: colors.rowHover,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        backgroundColor: colors.rowHover,
+      },
     },
   },
   fileCardRejected: {
@@ -152,9 +152,11 @@ const styles = stylex.create({
     transitionProperty: 'background-color, opacity',
     transitionDuration: motion.durationFast,
     transitionTimingFunction: motion.easingOut,
-    ':hover': {
-      borderColor: colors.accentGold,
-      backgroundColor: colors.surfaceAlt,
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        borderColor: colors.accentGold,
+        backgroundColor: colors.surfaceAlt,
+      },
     },
     ':focus': {
       borderColor: colors.focusRing,
@@ -176,6 +178,7 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
+      fontSize: '16px',
     },
   },
   selectChevron: {
@@ -408,6 +411,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
     <div
       {...stylex.props(
         styles.fileCard,
+        drawerStyles.insetX,
         isRejected && styles.fileCardRejected,
         isSkipped && !isComplete && styles.fileCardSkipped
       )}
@@ -508,6 +512,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
                 <DrawerButton
                   key={opt.value}
                   variant={active ? 'primary' : 'secondary'}
+                  pressInOnly
                   aria-pressed={active}
                   disabled={conflictControlsDisabled || lacksCapacity}
                   title={disabledReason}
@@ -642,6 +647,7 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
     <div
       {...stylex.props(
         styles.fileCard,
+        drawerStyles.insetX,
         allRejected && styles.fileCardRejected,
         allSkipped && !allComplete && styles.fileCardSkipped
       )}
@@ -767,6 +773,7 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
               <DrawerButton
                 key={opt.value}
                 variant={active ? 'primary' : 'secondary'}
+                pressInOnly
                 aria-pressed={active}
                 disabled={isUploading || lacksCapacity}
                 title={
@@ -837,7 +844,7 @@ export const UploadTransferFileCard = React.memo(function UploadTransferFileCard
   const driveLabel = targetAcc?.displayName || item.targetAccountId || null;
 
   return (
-    <div {...stylex.props(styles.fileCard)}>
+    <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
       <div {...stylex.props(styles.fileCardHeader)}>
         <div {...stylex.props(styles.fileInfoGroup)}>
           <FileTypeIcon

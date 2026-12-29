@@ -18,6 +18,8 @@ import {
   type ExportPreset,
   type ExportTrashedMode,
 } from '../storage/export.js';
+import { isRemoteRequest } from '../lan.js';
+import { redactLocalPathsInError } from '../storage/transferJobs.js';
 import {
   INVALID_POOL_ID_ERROR,
   mapDomainErrorToResponse,
@@ -43,7 +45,11 @@ const router = new Hono()
       const stats = await getAccountTransferStats(accountId);
       return c.json(stats);
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      return c.json(
+        { error: isRemoteRequest(c) ? (redactLocalPathsInError(rawMessage) ?? rawMessage) : rawMessage },
+        500
+      );
     }
   })
   .post(
@@ -183,6 +189,7 @@ const router = new Hono()
     const rawShowEmails = c.req.query('showEmails')?.trim().toLowerCase();
     const showEmails = rawShowEmails === 'true' || rawShowEmails === '1';
 
+    const redactLocalPaths = isRemoteRequest(c);
     const options: ExportOptions = {
       preset: (rawPreset as ExportPreset | undefined) ?? 'standard',
       include,
@@ -191,6 +198,7 @@ const router = new Hono()
       path: c.req.query('path')?.trim() || undefined,
       trashed: (rawTrashed as ExportTrashedMode | undefined) ?? 'exclude',
       showEmails,
+      redactLocalPaths,
     };
 
     try {
@@ -247,7 +255,11 @@ const router = new Hono()
           err.status === 404 ? 404 : 400
         );
       }
-      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      return c.json(
+        { error: redactLocalPaths ? (redactLocalPathsInError(rawMessage) ?? rawMessage) : rawMessage },
+        500
+      );
     }
   });
 

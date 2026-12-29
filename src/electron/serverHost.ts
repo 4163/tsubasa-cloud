@@ -7,11 +7,17 @@ import {
   resolveWriterLockPath,
   setTsubasaHomeOverride,
 } from '../server/paths.js';
-import { getDefaultServerPort, getDefaultWebDevUrl, isValidPort } from '../server/ports.js';
+import {
+  DEFAULT_SERVER_PORT,
+  getDefaultServerPort,
+  getDefaultWebDevUrl,
+  isValidPort,
+} from '../server/ports.js';
 import {
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
   DEFAULT_HTML_PROBE_TIMEOUT_MS,
   isHtmlEndpointAvailable,
+  probeBackendUrl,
   probeExistingBackend,
   resolveProbeTimeoutMs,
   type BackendProbeResult,
@@ -19,15 +25,18 @@ import {
 import {
   startSpawnedDevServer,
   type ServerHostExitEvent,
-  type ServerHostHandle,
+  type ServerHostHandle as BaseServerHostHandle,
 } from './spawnedServer.js';
 
 export {
   probeExistingBackend,
   type BackendProbeResult,
   type ServerHostExitEvent,
-  type ServerHostHandle,
 };
+
+export interface ServerHostHandle extends BaseServerHostHandle {
+  revalidate?(): Promise<void>;
+}
 
 export interface StartServerHostOptions {
   isPackaged: boolean;
@@ -48,10 +57,34 @@ export function resolveHostDbPath(homeDir: string): string {
   return resolveDbPath(homeDir);
 }
 
+function parseUrlPort(rawUrl: string): number | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.port) {
+      const port = Number(parsed.port);
+      return isValidPort(port) ? port : null;
+    }
+    if (parsed.protocol === 'http:') return 80;
+    if (parsed.protocol === 'https:') return 443;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isDefaultWebDevOrigin(candidateUrl: string): boolean {
+  try {
+    return new URL(candidateUrl).origin === new URL(getDefaultWebDevUrl()).origin;
+  } catch {
+    return false;
+  }
+}
+
 export async function resolveAttachedRendererUrl(
   serverUrl: string,
   options: {
     viteDevUrl?: string;
+    expectedFingerprint?: string;
     probeTimeoutMs?: number;
   } = {}
 ): Promise<string> {
@@ -67,21 +100,34 @@ export async function resolveAttachedRendererUrl(
   }
 
   const viteDevUrl = options.viteDevUrl?.trim() || `${getDefaultWebDevUrl()}/`;
-  if (await isHtmlEndpointAvailable(viteDevUrl, timeoutMs)) {
-    return viteDevUrl;
+  if (isDefaultWebDevOrigin(viteDevUrl) && parseUrlPort(serverUrl) !== DEFAULT_SERVER_PORT) {
+    return staticRootUrl;
   }
 
-  return staticRootUrl;
+  if (!(await isHtmlEndpointAvailable(viteDevUrl, timeoutMs))) {
+    return staticRootUrl;
+  }
+
+  if (options.expectedFingerprint) {
+    const probe = await probeBackendUrl(viteDevUrl, options.expectedFingerprint, timeoutMs);
+    if (probe.status !== 'attach') {
+      return staticRootUrl;
+    }
+  }
+
+  return viteDevUrl;
 }
 
 async function createAttachedHandle(
   port: number,
   serverUrl: string,
+  expectedFingerprint: string,
   options: StartServerHostOptions,
   probeTimeoutMs: number
 ): Promise<ServerHostHandle> {
   const rendererUrl = await resolveAttachedRendererUrl(serverUrl, {
     viteDevUrl: options.viteDevUrl,
+    expectedFingerprint,
     probeTimeoutMs,
   });
   return {
@@ -89,6 +135,12 @@ async function createAttachedHandle(
     port,
     serverUrl,
     rendererUrl,
+    async revalidate() {
+      const probe = await probeBackendUrl(serverUrl, expectedFingerprint, probeTimeoutMs);
+      if (probe.status !== 'attach') {
+        throw new Error(`Cannot verify the original Tsubasa database at ${serverUrl} (${probe.status})`);
+      }
+    },
     close: async () => {},
   };
 }
@@ -103,7 +155,13 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
 
   const probe = await probeExistingBackend(preferredPort, expectedFingerprint, probeTimeoutMs);
   if (probe.status === 'attach') {
-    return createAttachedHandle(preferredPort, probe.serverUrl, options, probeTimeoutMs);
+    return createAttachedHandle(
+      preferredPort,
+      probe.serverUrl,
+      expectedFingerprint,
+      options,
+      probeTimeoutMs
+    );
   }
 
   const lock = readWriterLock(resolveWriterLockPath(options.homeDir));
@@ -119,7 +177,13 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
   if (isValidPort(lockPort) && lockPort !== preferredPort) {
     const lockProbe = await probeExistingBackend(lockPort, expectedFingerprint, probeTimeoutMs);
     if (lockProbe.status === 'attach') {
-      return createAttachedHandle(lockPort, lockProbe.serverUrl, options, probeTimeoutMs);
+      return createAttachedHandle(
+        lockPort,
+        lockProbe.serverUrl,
+        expectedFingerprint,
+        options,
+        probeTimeoutMs
+      );
     }
     if (lockProbe.status === 'timeout' && lock && lockHolderAlive) {
       throw new Error(
@@ -139,7 +203,6 @@ export async function startServerHost(options: StartServerHostOptions): Promise<
     }
     const { startTsubasaServer } = await import('../server/index.js');
     const started = await startTsubasaServer({
-      hostname: '127.0.0.1',
       port: bindPort,
       fallbackToEphemeralPort: true,
       staticDir,
