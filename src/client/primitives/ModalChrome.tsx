@@ -5,6 +5,14 @@ import { useTapActivation } from '../hooks/useTapActivation.js';
 import { IconClose } from './Icons.js';
 
 export const modalChromeStyles = stylex.create({
+  gateBackdropRoot: {
+    position: 'fixed',
+    inset: 0,
+    backgroundColor: colors.canvas,
+    color: colors.primaryText,
+    fontFamily: typography.fontFamilyBody,
+    overflow: 'hidden',
+  },
   header: {
     minHeight: layout.drawerHeaderHeight,
     paddingTop: '0px',
@@ -167,6 +175,20 @@ export const modalChromeStyles = stylex.create({
     fontSize: typography.fontSizeMeta,
     color: colors.dangerTextOnSurface,
     fontFamily: typography.fontFamilyMono,
+  },
+  errorBanner: {
+    paddingTop: spacing.space2,
+    paddingBottom: spacing.space2,
+    paddingLeft: spacing.space3,
+    paddingRight: spacing.space3,
+    borderRadius: radius.compact,
+    backgroundColor: colors.dangerSurface,
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: colors.dangerBorder,
+    color: colors.dangerTextOnSurface,
+    fontSize: typography.fontSizeMeta,
+    lineHeight: typography.lineHeightMeta,
   },
   cancelBtn: {
     height: '32px',

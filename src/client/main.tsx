@@ -1,9 +1,10 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import * as stylex from '@stylexjs/stylex';
 import { colors, darkColors, typography } from './tokens.stylex.js';
 import { useResolvedTheme } from './hooks/useResolvedTheme.js';
 import { useDemoReadySignal } from './hooks/useDemoReadySignal.js';
+import { useTapActivation } from './hooks/useTapActivation.js';
 import { ErrorBoundary } from './primitives/ErrorBoundary.js';
 import { ModalDialog } from './primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from './primitives/ModalChrome.js';
@@ -59,14 +60,6 @@ const gateStyles = stylex.create({
     inset: 0,
     backgroundColor: colors.canvas,
   },
-  unavailableRoot: {
-    position: 'fixed',
-    inset: 0,
-    backgroundColor: colors.canvas,
-    color: colors.primaryText,
-    fontFamily: typography.fontFamilyBody,
-    overflow: 'hidden',
-  },
   unavailableSurface: {
     width: '420px',
   },
@@ -81,6 +74,13 @@ const gateStyles = stylex.create({
     fontSize: typography.fontSizeBody,
     lineHeight: typography.lineHeightBody,
     color: colors.secondaryText,
+    margin: 0,
+  },
+  restoringBody: {
+    fontFamily: typography.fontFamilyBody,
+    fontSize: typography.fontSizeBody,
+    lineHeight: typography.lineHeightBody,
+    color: colors.primaryText,
     margin: 0,
   },
 });
@@ -103,6 +103,7 @@ function CheckingShell() {
 function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
   const effectiveTheme = useResolvedTheme();
   const titleId = useId();
+  const tap = useTapActivation(titleId);
 
   React.useEffect(() => {
     applyWindowTitle(BASE_WINDOW_TITLE);
@@ -110,7 +111,7 @@ function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
 
   return (
     <div
-      {...stylex.props(gateStyles.unavailableRoot, effectiveTheme === 'dark' && darkColors)}
+      {...stylex.props(modalChromeStyles.gateBackdropRoot, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
     >
       <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={readThemeChoice()} />
@@ -137,9 +138,32 @@ function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
           </p>
         </div>
         <div {...stylex.props(modalChromeStyles.footer)}>
-          <button type="button" onClick={onRetry} {...stylex.props(modalChromeStyles.primaryBtn)}>
+          <button type="button" {...tap(onRetry)} {...stylex.props(modalChromeStyles.primaryBtn)}>
             Retry
           </button>
+        </div>
+      </ModalDialog>
+    </div>
+  );
+}
+
+function RestoringWorkspaceDialog() {
+  const effectiveTheme = useResolvedTheme();
+
+  return (
+    <div
+      {...stylex.props(effectiveTheme === 'dark' && darkColors)}
+      data-theme={effectiveTheme}
+    >
+      <ModalDialog
+        isOpen
+        isBusy
+        preventUnloadWhileBusy={false}
+        onClose={() => {}}
+        ariaLabel="Restoring workspace access"
+      >
+        <div {...stylex.props(modalChromeStyles.body)}>
+          <p {...stylex.props(gateStyles.restoringBody)}>Restoring workspace access…</p>
         </div>
       </ModalDialog>
     </div>
@@ -156,7 +180,7 @@ function consumePairingFragment(): string | null {
   params.delete('pair');
   const rest = params.toString();
   const nextUrl = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ''}`;
-  window.history.replaceState(null, '', nextUrl);
+  window.history.replaceState(window.history.state, '', nextUrl);
   const trimmed = rawCode.trim();
   return trimmed.length > 0 ? trimmed : null;
 }
@@ -164,13 +188,32 @@ function consumePairingFragment(): string | null {
 function TabLockGate() {
   const { status, ownerKind, ownerTier, clientTier, authCompleted, onPaired, retry } = useTabLock();
   const hasMountedAppRef = useRef(false);
-  const [initialPairCode, setInitialPairCode] = useState<string | null>(null);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const pairSeqRef = useRef(0);
+  const [initialPair, setInitialPair] = useState<{ code: string; seq: number } | null>(null);
 
   useEffect(() => {
-    const fromHash = consumePairingFragment();
-    if (fromHash) {
-      setInitialPairCode(fromHash);
+    const readFromHash = () => {
+      const fromHash = consumePairingFragment();
+      if (fromHash && (statusRef.current === 'checking' || statusRef.current === 'pairing')) {
+        pairSeqRef.current += 1;
+        setInitialPair({ code: fromHash, seq: pairSeqRef.current });
+      }
+    };
+    readFromHash();
+    window.addEventListener('hashchange', readFromHash);
+    return () => window.removeEventListener('hashchange', readFromHash);
+  }, []);
+
+  useEffect(() => {
+    if (status !== 'checking' && status !== 'pairing') {
+      setInitialPair(null);
     }
+  }, [status]);
+
+  const handleInitialCodeConsumed = useCallback((seq: number) => {
+    setInitialPair((current) => (current?.seq === seq ? null : current));
   }, []);
 
   if (status !== 'hidden') {
@@ -188,7 +231,12 @@ function TabLockGate() {
   if (status === 'pairing' && PairingGateModal) {
     return (
       <React.Suspense fallback={<CheckingShell />}>
-        <PairingGateModal initialCode={initialPairCode} onPaired={onPaired} />
+        <PairingGateModal
+          initialCode={initialPair?.code ?? null}
+          initialCodeSeq={initialPair?.seq ?? null}
+          onInitialCodeConsumed={handleInitialCodeConsumed}
+          onPaired={onPaired}
+        />
       </React.Suspense>
     );
   }
@@ -210,17 +258,7 @@ function TabLockGate() {
       ) : (
         <>
           <App clientTier={clientTier} suspendedForHidden={status === 'hidden'} />
-          {status === 'hidden' && (
-            <ModalDialog
-              isOpen
-              isBusy
-              preventUnloadWhileBusy={false}
-              onClose={() => {}}
-              ariaLabel="Restoring workspace access"
-            >
-              <div {...stylex.props(modalChromeStyles.body)}>Restoring workspace access…</div>
-            </ModalDialog>
-          )}
+          {status === 'hidden' && <RestoringWorkspaceDialog />}
         </>
       )}
     </React.Suspense>
@@ -230,11 +268,20 @@ function TabLockGate() {
 function StandaloneLanView() {
   const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() => readThemeChoice());
   const [effectiveTheme, setEffectiveTheme] = useState<EffectiveTheme>(() =>
-    resolveEffectiveTheme(readThemeChoice())
+    resolveEffectiveTheme(themeChoice)
   );
 
   useEffect(() => {
     applyWindowTitle(LAN_VIEW_WINDOW_TITLE);
+  }, []);
+
+  useEffect(() => {
+    const stripPairingFragment = () => {
+      consumePairingFragment();
+    };
+    stripPairingFragment();
+    window.addEventListener('hashchange', stripPairingFragment);
+    return () => window.removeEventListener('hashchange', stripPairingFragment);
   }, []);
 
   useEffect(() => {
@@ -269,7 +316,7 @@ function StandaloneLanView() {
 
   return (
     <div
-      {...stylex.props(gateStyles.unavailableRoot, effectiveTheme === 'dark' && darkColors)}
+      {...stylex.props(modalChromeStyles.gateBackdropRoot, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
     >
       <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={themeChoice} />

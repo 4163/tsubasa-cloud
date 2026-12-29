@@ -7,6 +7,7 @@ import { IconCheck, IconCopy, IconLink } from '../primitives/Icons.js';
 import { ModalDialog } from '../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
 import { useCopiedFeedback } from '../hooks/useCopiedFeedback.js';
+import { useRollingWindowExpiry } from '../hooks/useRollingWindowExpiry.js';
 import { useTapActivation } from '../hooks/useTapActivation.js';
 import { copyTextToClipboard } from '../utils/format.js';
 import { readResponseError } from '../utils/workspaceHelpers.js';
@@ -148,19 +149,14 @@ const styles = stylex.create({
     flexDirection: 'column',
     gap: spacing.space2,
   },
-  errorBanner: {
-    paddingTop: spacing.space2,
-    paddingBottom: spacing.space2,
-    paddingLeft: spacing.space3,
-    paddingRight: spacing.space3,
-    borderRadius: radius.compact,
-    backgroundColor: colors.dangerSurface,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.dangerBorder,
-    color: colors.dangerTextOnSurface,
-    fontSize: typography.fontSizeMeta,
-    lineHeight: typography.lineHeightMeta,
+  srOnly: {
+    position: 'absolute',
+    width: '1px',
+    height: '1px',
+    padding: 0,
+    overflow: 'hidden',
+    clipPath: 'inset(50%)',
+    whiteSpace: 'nowrap',
   },
   noteText: {
     fontSize: typography.fontSizeMeta,
@@ -251,10 +247,10 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
   const tap = useTapActivation(isOpen ? 'open' : null);
   const [status, setStatus] = useState<LanStatus | null>(null);
   const [pairing, setPairing] = useState<LanPairingCode | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
+  const [isLoading, setIsLoading] = useState(isOpen);
   const [isMutating, setIsMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { isCopied, markCopied, clearCopied } = useCopiedFeedback<string>();
+  const { copiedKey, isCopied, markCopied, clearCopied } = useCopiedFeedback<string>();
   const statusRef = useRef<LanStatus | null>(null);
   const statusRequestSeqRef = useRef(0);
   const mutationSeqRef = useRef(0);
@@ -314,6 +310,8 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       setIsLoading(false);
       if (!next.enabled) {
         setPairing(null);
+      } else {
+        setPairing((current) => (current && Date.now() >= current.expiresAt ? null : current));
       }
     } catch {
       finishInitial();
@@ -336,6 +334,13 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
     setPairing(null);
     void loadStatus(false);
   }, [isOpen, loadStatus, clearCopied]);
+
+  useRollingWindowExpiry(
+    pairing?.expiresAt ?? null,
+    isOpen && pairing !== null,
+    () => setPairing(null),
+    0
+  );
 
   useEffect(() => {
     if (!isOpen) return;
@@ -368,6 +373,8 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
       commitStatus(next);
       if (!next.enabled) {
         setPairing(null);
+      } else {
+        setPairing((current) => (current && Date.now() >= current.expiresAt ? null : current));
       }
     } catch {
       setError('Failed to reach the desktop host.');
@@ -533,7 +540,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                       <button
                         type="button"
                         onClick={() => void handleCopy('code', pairing.code)}
-                        aria-label="Copy pairing code"
+                        aria-label={`Copy pairing code ${pairing.code}`}
                         {...stylex.props(
                           styles.copyBox,
                           isCopied('code') && styles.copyBoxCopied
@@ -630,10 +637,13 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
         )}
 
         {error && (
-          <div role="alert" {...stylex.props(styles.errorBanner)}>
+          <div role="alert" {...stylex.props(modalChromeStyles.errorBanner)}>
             {error}
           </div>
         )}
+        <span role="status" aria-live="polite" {...stylex.props(styles.srOnly)}>
+          {copiedKey !== null ? 'Copied' : ''}
+        </span>
       </div>
 
       {(footerNote !== null || hasFooterActions) && (

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { client } from '../api.js';
-import { colors, darkColors, radius, spacing, typography } from '../tokens.stylex.js';
+import { colors, darkColors, typography } from '../tokens.stylex.js';
 import { IconLink } from '../primitives/Icons.js';
 import { ModalDialog } from '../primitives/ModalDialog.js';
 import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
@@ -12,14 +12,6 @@ import { readResponseError } from '../utils/workspaceHelpers.js';
 import { GhostWorkspaceBackdrop } from './GhostWorkspaceBackdrop.js';
 
 const styles = stylex.create({
-  root: {
-    position: 'fixed',
-    inset: 0,
-    backgroundColor: colors.canvas,
-    color: colors.primaryText,
-    fontFamily: typography.fontFamilyBody,
-    overflow: 'hidden',
-  },
   surface: {
     width: '420px',
   },
@@ -45,20 +37,6 @@ const styles = stylex.create({
       fontSize: '16px',
     },
   },
-  errorBanner: {
-    paddingTop: spacing.space2,
-    paddingBottom: spacing.space2,
-    paddingLeft: spacing.space3,
-    paddingRight: spacing.space3,
-    borderRadius: radius.compact,
-    backgroundColor: colors.dangerSurface,
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: colors.dangerBorder,
-    color: colors.dangerTextOnSurface,
-    fontSize: typography.fontSizeMeta,
-    lineHeight: typography.lineHeightMeta,
-  },
 });
 
 const PAIRING_CODE_LENGTH = 8;
@@ -69,15 +47,22 @@ function normalizePairingCode(raw: string): string {
 
 export interface PairingGateModalProps {
   initialCode?: string | null;
+  initialCodeSeq?: number | null;
+  onInitialCodeConsumed?: (seq: number) => void;
   onPaired: () => void;
 }
 
-export function PairingGateModal({ initialCode = null, onPaired }: PairingGateModalProps) {
+export function PairingGateModal({
+  initialCode = null,
+  initialCodeSeq = null,
+  onInitialCodeConsumed,
+  onPaired,
+}: PairingGateModalProps) {
   const effectiveTheme = useResolvedTheme();
   const titleId = useId();
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
-  const autoSubmittedRef = useRef(false);
+  const lastAutoSubmittedKeyRef = useRef<string | null>(null);
   const [code, setCode] = useState(() => normalizePairingCode(initialCode ?? ''));
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,11 +71,18 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
     applyWindowTitle(BASE_WINDOW_TITLE);
   }, []);
 
+  useEffect(() => {
+    if (error && !isSubmitting) {
+      inputRef.current?.focus();
+    }
+  }, [error, isSubmitting]);
+
   const submitCode = useCallback(
     async (rawCode: string) => {
       const normalized = normalizePairingCode(rawCode);
-      if (!normalized) {
-        setError('Enter the pairing code shown on desktop.');
+      if (normalized.length !== PAIRING_CODE_LENGTH) {
+        setError('Enter the 8-digit pairing code shown on desktop.');
+        inputRef.current?.focus();
         return;
       }
       setIsSubmitting(true);
@@ -112,12 +104,17 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
   );
 
   useEffect(() => {
-    if (autoSubmittedRef.current || !initialCode) return;
-    autoSubmittedRef.current = true;
+    if (!initialCode || isSubmitting) return;
+    const key = initialCodeSeq !== null ? String(initialCodeSeq) : initialCode;
+    if (lastAutoSubmittedKeyRef.current === key) return;
+    lastAutoSubmittedKeyRef.current = key;
+    if (initialCodeSeq !== null) {
+      onInitialCodeConsumed?.(initialCodeSeq);
+    }
     const normalized = normalizePairingCode(initialCode);
     setCode(normalized);
     void submitCode(normalized);
-  }, [initialCode, submitCode]);
+  }, [initialCode, initialCodeSeq, isSubmitting, onInitialCodeConsumed, submitCode]);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -127,7 +124,7 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
 
   return (
     <div
-      {...stylex.props(styles.root, effectiveTheme === 'dark' && darkColors)}
+      {...stylex.props(modalChromeStyles.gateBackdropRoot, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
     >
       <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={readThemeChoice()} />
@@ -167,7 +164,6 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
                 type="text"
                 inputMode="numeric"
                 pattern="[0-9]*"
-                maxLength={PAIRING_CODE_LENGTH}
                 autoComplete="one-time-code"
                 spellCheck={false}
                 placeholder="12345678"
@@ -179,7 +175,7 @@ export function PairingGateModal({ initialCode = null, onPaired }: PairingGateMo
             </div>
 
             {error && (
-              <div role="alert" {...stylex.props(styles.errorBanner)}>
+              <div role="alert" {...stylex.props(modalChromeStyles.errorBanner)}>
                 {error}
               </div>
             )}

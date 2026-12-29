@@ -13,14 +13,6 @@ import { ModalHeader, modalChromeStyles } from '../primitives/ModalChrome.js';
 import { useTapActivation } from '../hooks/useTapActivation.js';
 
 const styles = stylex.create({
-  root: {
-    position: 'fixed',
-    inset: 0,
-    backgroundColor: colors.canvas,
-    color: colors.primaryText,
-    fontFamily: typography.fontFamilyBody,
-    overflow: 'hidden',
-  },
   surface: {
     width: '440px',
   },
@@ -132,16 +124,16 @@ export function TabBlockedModal({
     : isElectronOwner
       ? isRemoteViewer
         ? 'Close or hide the desktop app to the tray, then retry to continue here.'
-        : 'Switch to the desktop app or close this tab. If you quit the desktop app, reload this page to continue.'
+        : 'Switch to the desktop app or close this tab. If you quit the desktop app, retry to continue here.'
       : isMobileOwner
         ? 'Close the other remote browser session, then retry to continue here.'
         : isRemoteViewer
           ? 'Desktop sessions take priority. Close the desktop browser tab, then retry to continue here.'
-          : 'Switch to the active tab or close this tab. If you closed the other tab, reload this page to continue.';
+          : 'Switch to the active tab or close this tab. If you closed the other tab, retry to continue here.';
 
   return (
     <div
-      {...stylex.props(styles.root, effectiveTheme === 'dark' && darkColors)}
+      {...stylex.props(modalChromeStyles.gateBackdropRoot, effectiveTheme === 'dark' && darkColors)}
       data-theme={effectiveTheme}
     >
       <GhostWorkspaceBackdrop effectiveTheme={effectiveTheme} themeChoice={readThemeChoice()} />
