@@ -2,6 +2,10 @@ import { useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 
 import { flushSync } from 'react-dom';
 import { getTransitionOrigin, type TransitionOrigin } from './themeTransition';
 
+function isThemeTransitioning(): boolean {
+  return document.documentElement.matches('.theme-transitioning, .theme-sync-transitioning');
+}
+
 function returnDuration(button: HTMLButtonElement): number {
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
   const style = getComputedStyle(button);
@@ -31,27 +35,29 @@ export function useThemeToggleInteraction(activate: (origin: TransitionOrigin) =
     timer.current = null;
   };
 
+  const resetPointer = () => {
+    setHovered(false);
+    setPressed(false);
+  };
+
   useEffect(() => {
-    const reset = () => {
-      cancel();
-      setHovered(false);
-      setPressed(false);
-    };
     const visibility = () => {
-      if (document.visibilityState !== 'visible') reset();
+      if (document.visibilityState === 'visible') return;
+      cancel();
+      resetPointer();
     };
-    window.addEventListener('blur', reset);
+    window.addEventListener('blur', resetPointer);
     document.addEventListener('visibilitychange', visibility);
     return () => {
       cancel();
-      window.removeEventListener('blur', reset);
+      window.removeEventListener('blur', resetPointer);
       document.removeEventListener('visibilitychange', visibility);
     };
   }, []);
 
   const canHover = (event: PointerEvent<HTMLButtonElement>) =>
     event.pointerType === 'mouse' && event.buttons === 0 && timer.current === null &&
-    !document.documentElement.matches('.theme-transitioning, .theme-sync-transitioning') &&
+    !isThemeTransitioning() &&
     window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 
   return {
@@ -62,43 +68,40 @@ export function useThemeToggleInteraction(activate: (origin: TransitionOrigin) =
     },
     onPointerMove: (event: PointerEvent<HTMLButtonElement>) => {
       const point = lastPoint.current;
-      if (canHover(event) && (!point || point.x !== event.clientX || point.y !== event.clientY)) {
+      const moved = event.movementX !== 0 || event.movementY !== 0 ||
+        !point || point.x !== event.clientX || point.y !== event.clientY;
+      if (canHover(event) && moved) {
         hoverBlocked.current = false;
         setHovered(true);
       }
       lastPoint.current = { x: event.clientX, y: event.clientY };
     },
-    onPointerLeave: () => {
-      setHovered(false);
-      setPressed(false);
+    onPointerLeave: (event: PointerEvent<HTMLButtonElement>) => {
+      resetPointer();
+      if (event.pointerType === 'mouse' && !isThemeTransitioning()) {
+        hoverBlocked.current = false;
+        lastPoint.current = null;
+      }
     },
     onPointerDown: (event: PointerEvent<HTMLButtonElement>) => {
       if (event.button === 0 && timer.current === null) setPressed(true);
     },
     onPointerUp: () => setPressed(false),
-    onPointerCancel: () => {
-      cancel();
-      setHovered(false);
-      setPressed(false);
-    },
+    onPointerCancel: resetPointer,
     onClick: (event: MouseEvent<HTMLButtonElement>) => {
       const button = event.currentTarget;
       const origin = getTransitionOrigin(event);
       if (event.detail === 0) {
         cancel();
         hoverBlocked.current = true;
-        setHovered(false);
-        setPressed(false);
+        resetPointer();
         activateRef.current(origin);
         return;
       }
       button.blur();
       if (timer.current !== null) return;
       hoverBlocked.current = true;
-      flushSync(() => {
-        setHovered(false);
-        setPressed(false);
-      });
+      flushSync(resetPointer);
       lastPoint.current = { x: event.clientX, y: event.clientY };
       const delay = returnDuration(button);
       if (delay <= 0) {

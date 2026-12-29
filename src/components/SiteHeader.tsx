@@ -132,8 +132,10 @@ const styles = stylex.create({
     '@media (hover: hover) and (pointer: fine)': {
       ':is([data-mouse-hover])': {
         borderColor: colors.brandAccent,
-        backgroundColor: colors.brandAccentSurface,
         transform: 'rotate(15deg)',
+      },
+      ':is([data-mouse-hover]:not([data-pressed]))': {
+        backgroundColor: colors.brandAccentSurface,
       },
     },
     ':is([data-pressed])': {

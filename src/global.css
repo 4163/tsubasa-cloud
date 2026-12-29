@@ -205,8 +205,9 @@ a[href] {
   z-index: 2;
 }
 
+.theme-transitioning [data-site-theme-toggle],
 .theme-sync-transitioning,
-.theme-sync-transitioning *:not([data-site-theme-toggle]),
+.theme-sync-transitioning *,
 .theme-sync-transitioning *::before,
 .theme-sync-transitioning *::after {
   transition: none !important;
@@ -243,11 +244,6 @@ a[href] {
   body {
     overscroll-behavior: none;
     -webkit-tap-highlight-color: transparent;
-  }
-
-  /* Tactile active transitions (100ms) */
-  button:active {
-    transition: background-color 0.1s ease, transform 0.1s ease;
   }
 
   img:active {
