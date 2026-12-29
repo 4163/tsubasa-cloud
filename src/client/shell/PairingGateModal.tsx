@@ -46,24 +46,15 @@ function normalizePairingCode(raw: string): string {
 }
 
 export interface PairingGateModalProps {
-  initialCode?: string | null;
-  initialCodeSeq?: number | null;
-  onInitialCodeConsumed?: (seq: number) => void;
   onPaired: () => void;
 }
 
-export function PairingGateModal({
-  initialCode = null,
-  initialCodeSeq = null,
-  onInitialCodeConsumed,
-  onPaired,
-}: PairingGateModalProps) {
+export function PairingGateModal({ onPaired }: PairingGateModalProps) {
   const effectiveTheme = useResolvedTheme();
   const titleId = useId();
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
-  const lastAutoSubmittedKeyRef = useRef<string | null>(null);
-  const [code, setCode] = useState(() => normalizePairingCode(initialCode ?? ''));
+  const [code, setCode] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -102,19 +93,6 @@ export function PairingGateModal({
     },
     [onPaired]
   );
-
-  useEffect(() => {
-    if (!initialCode || isSubmitting) return;
-    const key = initialCodeSeq !== null ? String(initialCodeSeq) : initialCode;
-    if (lastAutoSubmittedKeyRef.current === key) return;
-    lastAutoSubmittedKeyRef.current = key;
-    if (initialCodeSeq !== null) {
-      onInitialCodeConsumed?.(initialCodeSeq);
-    }
-    const normalized = normalizePairingCode(initialCode);
-    setCode(normalized);
-    void submitCode(normalized);
-  }, [initialCode, initialCodeSeq, isSubmitting, onInitialCodeConsumed, submitCode]);
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();

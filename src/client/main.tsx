@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import ReactDOM from 'react-dom/client';
 import * as stylex from '@stylexjs/stylex';
 import { colors, darkColors, typography } from './tokens.stylex.js';
@@ -170,51 +170,9 @@ function RestoringWorkspaceDialog() {
   );
 }
 
-function consumePairingFragment(): string | null {
-  if (typeof window === 'undefined') return null;
-  const rawHash = window.location.hash;
-  if (!rawHash || rawHash.length <= 1) return null;
-  const params = new URLSearchParams(rawHash.slice(1));
-  const rawCode = params.get('pair');
-  if (rawCode === null) return null;
-  params.delete('pair');
-  const rest = params.toString();
-  const nextUrl = `${window.location.pathname}${window.location.search}${rest ? `#${rest}` : ''}`;
-  window.history.replaceState(window.history.state, '', nextUrl);
-  const trimmed = rawCode.trim();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
 function TabLockGate() {
   const { status, ownerKind, ownerTier, clientTier, authCompleted, onPaired, retry } = useTabLock();
   const hasMountedAppRef = useRef(false);
-  const statusRef = useRef(status);
-  statusRef.current = status;
-  const pairSeqRef = useRef(0);
-  const [initialPair, setInitialPair] = useState<{ code: string; seq: number } | null>(null);
-
-  useEffect(() => {
-    const readFromHash = () => {
-      const fromHash = consumePairingFragment();
-      if (fromHash && (statusRef.current === 'checking' || statusRef.current === 'pairing')) {
-        pairSeqRef.current += 1;
-        setInitialPair({ code: fromHash, seq: pairSeqRef.current });
-      }
-    };
-    readFromHash();
-    window.addEventListener('hashchange', readFromHash);
-    return () => window.removeEventListener('hashchange', readFromHash);
-  }, []);
-
-  useEffect(() => {
-    if (status !== 'checking' && status !== 'pairing') {
-      setInitialPair(null);
-    }
-  }, [status]);
-
-  const handleInitialCodeConsumed = useCallback((seq: number) => {
-    setInitialPair((current) => (current?.seq === seq ? null : current));
-  }, []);
 
   if (status !== 'hidden') {
     hasMountedAppRef.current = status === 'active';
@@ -231,12 +189,7 @@ function TabLockGate() {
   if (status === 'pairing' && PairingGateModal) {
     return (
       <React.Suspense fallback={<CheckingShell />}>
-        <PairingGateModal
-          initialCode={initialPair?.code ?? null}
-          initialCodeSeq={initialPair?.seq ?? null}
-          onInitialCodeConsumed={handleInitialCodeConsumed}
-          onPaired={onPaired}
-        />
+        <PairingGateModal onPaired={onPaired} />
       </React.Suspense>
     );
   }
@@ -273,15 +226,6 @@ function StandaloneLanView() {
 
   useEffect(() => {
     applyWindowTitle(LAN_VIEW_WINDOW_TITLE);
-  }, []);
-
-  useEffect(() => {
-    const stripPairingFragment = () => {
-      consumePairingFragment();
-    };
-    stripPairingFragment();
-    window.addEventListener('hashchange', stripPairingFragment);
-    return () => window.removeEventListener('hashchange', stripPairingFragment);
   }, []);
 
   useEffect(() => {

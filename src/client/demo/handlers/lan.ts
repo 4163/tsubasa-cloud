@@ -48,7 +48,6 @@ export function handleIssueDemoPairingCode(): LanPairingCode {
   return {
     code,
     expiresAt: Date.now() + PAIRING_CODE_TTL_MS,
-    links: [`http://192.168.1.10:28300/#pair=${code}`],
   };
 }
 

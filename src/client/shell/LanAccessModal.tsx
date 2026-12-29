@@ -242,6 +242,10 @@ function formatExpiry(timestampMs: number): string {
   });
 }
 
+function formatPairingCode(code: string): string {
+  return code.replace(/(\d{4})(?=\d)/g, '$1-');
+}
+
 export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
   const titleId = useId();
   const tap = useTapActivation(isOpen ? 'open' : null);
@@ -450,6 +454,7 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
     : isLoading
       ? 'Control access from phones and other devices on your network.'
       : 'Check that Tsubasa~ Cloud is running and try again.';
+  const formattedPairingCode = pairing ? formatPairingCode(pairing.code) : null;
   const footerNote = status?.enabled
     ? 'Mobile browser access stays on until you turn it off or stop Tsubasa~.'
     : null;
@@ -535,18 +540,18 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                     </button>
                   </div>
 
-                  {pairing && (
+                  {pairing && formattedPairingCode && (
                     <>
                       <button
                         type="button"
                         onClick={() => void handleCopy('code', pairing.code)}
-                        aria-label={`Copy pairing code ${pairing.code}`}
+                        aria-label={`Copy pairing code ${formattedPairingCode}`}
                         {...stylex.props(
                           styles.copyBox,
                           isCopied('code') && styles.copyBoxCopied
                         )}
                       >
-                        <span {...stylex.props(styles.codeValue)}>{pairing.code}</span>
+                        <span {...stylex.props(styles.codeValue)}>{formattedPairingCode}</span>
                         <span
                           {...stylex.props(
                             styles.copyTag,
@@ -560,41 +565,11 @@ export function LanAccessModal({ isOpen, onClose }: LanAccessModalProps) {
                       <p {...stylex.props(styles.metaText)}>
                         Single-use code expires at {formatExpiry(pairing.expiresAt)}.
                       </p>
-                      {pairing.links.length > 0 && (
-                        <div {...stylex.props(styles.linkList)}>
-                          {pairing.links.map((link) => {
-                            const key = `link:${link}`;
-                            return (
-                              <button
-                                key={link}
-                                type="button"
-                                onClick={() => void handleCopy(key, link)}
-                                aria-label={`Copy pairing link ${link}`}
-                                {...stylex.props(
-                                  styles.copyBox,
-                                  isCopied(key) && styles.copyBoxCopied
-                                )}
-                              >
-                                <span {...stylex.props(styles.monoText)}>{link}</span>
-                                <span
-                                  {...stylex.props(
-                                    styles.copyTag,
-                                    isCopied(key) && styles.copyTagSuccess
-                                  )}
-                                >
-                                  {isCopied(key) ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                                  {isCopied(key) ? 'Copied' : 'Copy'}
-                                </span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
                     </>
                   )}
                 </div>
 
-                {!pairing && status.addresses.length > 0 && (
+                {status.addresses.length > 0 && (
                   <div {...stylex.props(styles.section)}>
                     <span {...stylex.props(styles.sectionLabel)}>Network addresses</span>
                     <div {...stylex.props(styles.linkList)}>

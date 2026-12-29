@@ -1987,28 +1987,10 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         }
       });
 
-      await lanGuard.race(lanPage.goto(`${rt.server.url}/lan#pair=11223344&keep=1`));
+      await lanGuard.race(lanPage.goto(`${rt.server.url}/lan`));
       const dialog = lanPage.locator('dialog[open]');
       await expect(dialog).toBeVisible();
       await expect(dialog.getByRole('heading', { name: 'Mobile browser access' })).toBeVisible();
-      await expect.poll(() => lanPage.evaluate(() => window.location.hash)).toBe('#keep=1');
-
-      await lanPage.evaluate(() => {
-        window.location.hash = '#pair=55667788&keep=2';
-      });
-      await expect.poll(() => lanPage.evaluate(() => window.location.hash)).toBe('#keep=2');
-
-      const preservedStateResult = await lanPage.evaluate(() => {
-        const nextHref = `${window.location.pathname}${window.location.search}#pair=99887766&keep=3`;
-        window.history.replaceState({ lanState: 'preserved' }, '', nextHref);
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
-        return {
-          hash: window.location.hash,
-          state: window.history.state as { lanState?: string } | null,
-        };
-      });
-      expect(preservedStateResult.hash).toBe('#keep=3');
-      expect(preservedStateResult.state).toEqual({ lanState: 'preserved' });
       for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
         await lanPage.setViewportSize(viewport);
         await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
@@ -2066,16 +2048,19 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await dialog.getByRole('button', { name: 'Generate code', exact: true }).click();
       const copyCodeBtn = dialog.getByRole('button', { name: 'Copy pairing code' });
       await expect(copyCodeBtn).toBeVisible();
-      await expect(copyCodeBtn).toHaveAttribute('aria-label', /^Copy pairing code \d{8}$/);
+      await expect(copyCodeBtn).toHaveAttribute('aria-label', /^Copy pairing code \d{4}-\d{4}$/);
+      await expect(copyCodeBtn).toContainText(/^\d{4}-\d{4}/);
       await copyCodeBtn.click();
       await expect(dialog.getByRole('status')).toHaveText('Copied');
       const lanStatus = (await (await fetch(`${rt.server.url}/api/lan/status`)).json()) as {
         addresses: string[];
       };
       expect(lanStatus.addresses.length).toBeGreaterThanOrEqual(1);
-      const copyLinkButtons = dialog.getByRole('button', { name: /Copy pairing link .*#pair=\d{8}/ });
-      await expect(copyLinkButtons).toHaveCount(lanStatus.addresses.length);
-      await expect(copyLinkButtons.first()).toBeVisible();
+      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible();
+      const copyAddressButtons = dialog.getByRole('button', { name: /^Copy network address / });
+      await expect(copyAddressButtons).toHaveCount(lanStatus.addresses.length);
+      await expect(copyAddressButtons.first()).toBeVisible();
+      await expect(dialog.getByText(/#pair=/)).toHaveCount(0);
 
       await dialog.getByRole('button', { name: 'Turn off', exact: true }).click();
       await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
@@ -2275,7 +2260,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
-  test('LAN pairing gate handles formatted paste, short-code validation, focus restoration, #pair= hashchange, and non-replay on remount', async ({
+  test('LAN pairing gate handles formatted paste, short-code validation, focus restoration, and clean remount', async ({
     browser,
   }) => {
     const rt = requireRuntime();
@@ -2325,16 +2310,19 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
         });
       });
 
-      await guard.race(page.goto(`${rt.server.url}/#pair=11111111&stay=1`));
+      await guard.race(page.goto(rt.server.url));
       const dialog = page.locator('dialog[open]');
       await expect(dialog.getByRole('heading', { name: 'Pair this device' })).toBeVisible();
-      await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#stay=1');
-      await expect(dialog.getByRole('alert')).toHaveText('Invalid or expired pairing code.');
-      expect(postedCodes).toEqual(['11111111']);
 
       const codeInput = dialog.getByLabel('Pairing code');
       await expect(codeInput).toBeFocused();
       await expect(codeInput).not.toHaveAttribute('maxlength');
+
+      await codeInput.fill('11111111');
+      await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
+      await expect(dialog.getByRole('alert')).toHaveText('Invalid or expired pairing code.');
+      await expect(codeInput).toBeFocused();
+      expect(postedCodes).toEqual(['11111111']);
 
       await codeInput.fill('1234');
       await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
@@ -2355,34 +2343,18 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await page.keyboard.insertText(' 1234-5678 ');
       await expect(codeInput).toHaveValue('12345678');
 
-      const hashChangeState = await page.evaluate(() => {
-        const nextHref = `${window.location.pathname}${window.location.search}#pair=22222222&stay=2`;
-        window.history.replaceState({ tab: 'pairing' }, '', nextHref);
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
-        return {
-          hash: window.location.hash,
-          state: window.history.state as { tab?: string } | null,
-        };
-      });
-      expect(hashChangeState.hash).toBe('#stay=2');
-      expect(hashChangeState.state).toEqual({ tab: 'pairing' });
-      await expect.poll(() => postedCodes.length).toBe(2);
-      expect(postedCodes).toEqual(['11111111', '22222222']);
-      await expect(dialog.getByRole('alert')).toHaveText('Invalid or expired pairing code.');
-      await expect(codeInput).toBeFocused();
-
       claimMode = 'unavailable';
-      await codeInput.fill('87654321');
+      await codeInput.fill('8765-4321');
       await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
       await expect(dialog.getByRole('heading', { name: 'Cannot reach Tsubasa~ Cloud' })).toBeVisible();
-      expect(postedCodes).toEqual(['11111111', '22222222', '87654321']);
+      expect(postedCodes).toEqual(['11111111', '87654321']);
 
       claimMode = 'pairing';
       await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
       await expect(dialog.getByRole('heading', { name: 'Pair this device' })).toBeVisible();
       await expect(dialog.getByLabel('Pairing code')).toHaveValue('');
       await expect(dialog.getByRole('alert')).toHaveCount(0);
-      expect(postedCodes).toEqual(['11111111', '22222222', '87654321']);
+      expect(postedCodes).toEqual(['11111111', '87654321']);
 
       guard.assertNoErrors();
     } finally {
@@ -2391,7 +2363,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
-  test('LAN access modal clears expired pairing code and restores network addresses', async ({
+  test('LAN access modal keeps network addresses visible and clears expired pairing code', async ({
     browser,
   }) => {
     const rt = requireRuntime();
@@ -2425,7 +2397,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           body: JSON.stringify({
             code: '98765432',
             expiresAt: Date.now() + 1_200,
-            links: ['http://192.0.2.10:49999/#pair=98765432'],
           }),
         });
       });
@@ -2438,11 +2409,17 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       ).toBeVisible();
 
       await dialog.getByRole('button', { name: 'Generate code', exact: true }).click();
-      await expect(dialog.getByRole('button', { name: 'Copy pairing code 98765432' })).toBeVisible();
-      await expect(dialog.getByText('Network addresses', { exact: true })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: 'Copy pairing code 9876-5432' })).toBeVisible();
+      await expect(dialog.getByText('9876-5432', { exact: true })).toBeVisible();
+      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByRole('button', { name: 'Copy network address http://192.0.2.10:49999' })
+      ).toBeVisible();
 
-      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible({ timeout: 5_000 });
-      await expect(dialog.getByRole('button', { name: 'Copy pairing code 98765432' })).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: 'Copy pairing code 9876-5432' })).toHaveCount(0, {
+        timeout: 5_000,
+      });
+      await expect(dialog.getByText('Network addresses', { exact: true })).toBeVisible();
       await expect(dialog.getByRole('button', { name: 'Generate code', exact: true })).toBeVisible();
 
       guard.assertNoErrors();

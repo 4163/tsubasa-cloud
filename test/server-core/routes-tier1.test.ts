@@ -655,16 +655,17 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const issue = async () => {
         const res = await app.request('/api/lan/pairing-code', post());
         assert.equal(res.status, 200);
-        const data = await res.json() as { code: string; links: string[] };
+        const data = await res.json() as { code: string; expiresAt: number };
         assert.match(data.code, /^\d{8}$/);
-        for (const link of data.links) assert.equal(new URL(link).hash, '#pair=' + data.code);
+        assert.equal(typeof data.expiresAt, 'number');
+        assert.equal('links' in data, false);
         return data.code;
       };
       return { app, remote, issue };
     }
 
     it('resolves the control view without carrying workspace query parameters or fragments', () => {
-      const url = buildLanControlUrl('http://127.0.0.1:9000/folder?auth=success#pair=12345678');
+      const url = buildLanControlUrl('http://127.0.0.1:9000/folder?auth=success#section');
       assert.equal(url, 'http://127.0.0.1:9000/lan');
       assert.equal(isLanControlUrl(url), true);
       assert.equal(isLanControlUrl(url + '/?foo=bar'), true);

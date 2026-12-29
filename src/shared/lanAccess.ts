@@ -50,7 +50,6 @@ export interface LanStatus {
 export interface LanPairingCode {
   code: string;
   expiresAt: number;
-  links: string[];
 }
 
 const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);

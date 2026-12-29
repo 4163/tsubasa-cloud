@@ -156,7 +156,7 @@ export class LanAccess {
     const code = randomInt(100_000_000).toString().padStart(8, '0');
     const expiresAt = Date.now() + PAIRING_CODE_TTL_MS;
     this.pairing = { code, expiresAt };
-    return { code, expiresAt, links: this.addresses().map((url) => url + '/#pair=' + code) };
+    return { code, expiresAt };
   }
 
   pair(c: Context, code: unknown) {
