@@ -236,11 +236,15 @@ export function useAccountLifecycle({
           return;
         }
 
-        if (file.size > MAX_OAUTH_IMPORT_BYTES) {
+        const reportOversizeImport = () => {
           const msg = 'OAuth credential file exceeds 64 KiB.';
           if (activePoolIdRef.current === poolId) {
             surfaceSidebarError('importOAuth', msg, msg);
           }
+        };
+
+        if (file.size > MAX_OAUTH_IMPORT_BYTES) {
+          reportOversizeImport();
           return;
         }
 
@@ -251,10 +255,7 @@ export function useAccountLifecycle({
           poolId,
         });
         if (new TextEncoder().encode(serializedPayload).byteLength > MAX_OAUTH_IMPORT_BYTES) {
-          const msg = 'OAuth credential file exceeds 64 KiB.';
-          if (activePoolIdRef.current === poolId) {
-            surfaceSidebarError('importOAuth', msg, msg);
-          }
+          reportOversizeImport();
           return;
         }
 

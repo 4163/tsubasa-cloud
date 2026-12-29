@@ -13,11 +13,8 @@ import { getShareAccountLabel } from './ShareDrivePicker.js';
 
 const styles = stylex.create({
   bodyScroll: {
-    overflowY: 'auto',
     scrollPaddingTop: spacing.space2,
     scrollPaddingBottom: spacing.space2,
-    flex: 1,
-    minHeight: 0,
   },
   successStrip: {
     padding: spacing.space3,
