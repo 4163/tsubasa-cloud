@@ -218,6 +218,12 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: '3px',
+    '@media (pointer: coarse)': {
+      boxSizing: 'border-box',
+      minHeight: '36px',
+      paddingLeft: spacing.space3,
+      paddingRight: spacing.space3,
+    },
   },
   poolSelectMock: {
     width: '100%',
@@ -234,6 +240,11 @@ const styles = stylex.create({
     alignItems: 'center',
     boxSizing: 'border-box',
     color: colors.secondaryText,
+    '@media (pointer: coarse)': {
+      height: 'auto',
+      minHeight: '44px',
+      fontSize: '16px',
+    },
   },
   poolSelectValueBar: {
     height: '11px',
