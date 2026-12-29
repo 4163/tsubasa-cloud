@@ -1,4 +1,4 @@
-import React, { useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useLayoutEffect, useCallback, useReducer } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../tokens.stylex.js';
 import {
@@ -9,6 +9,7 @@ import {
   IconFolder,
 } from '../primitives/Icons.js';
 import { rejectInvalidInternalDragOver, parseInternalDropItems, markDropHandled } from '../utils/virtualPath.js';
+import { syncOverflowTitle } from '../utils/workspaceHelpers.js';
 import type {
   ActionPortalClipboard,
   SelectedAccountGroup,
@@ -48,7 +49,7 @@ interface ActionPortalProps {
   busyTransferAccountIds?: ReadonlySet<string>;
   hasTransferringSelection?: boolean;
   onClearSelection?: () => void;
-  onDeleteSelected?: () => void;
+  onDeleteSelected: () => void;
   onOpenFileLocation?: () => void;
   onRenamePrompt?: () => void;
   onRestoreSelected?: () => void;
@@ -149,6 +150,11 @@ const styles = stylex.create({
     paddingRight: spacing.space0,
     gap: spacing.space1,
   },
+  splitScroll: {
+    maxHeight: 'clamp(44px, calc(20dvh - 36px), 140px)',
+    overflowY: 'auto',
+    overscrollBehavior: 'contain',
+  },
   crumbBtn: {
     display: 'inline-flex',
     alignItems: 'center',
@@ -166,8 +172,7 @@ const styles = stylex.create({
     paddingRight: spacing.space2,
     borderRadius: radius.compact,
     maxWidth: '100%',
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
+    minWidth: 0,
     whiteSpace: 'nowrap',
     transitionProperty: 'background-color, color, border-color',
     transitionDuration: motion.durationFast,
@@ -184,6 +189,13 @@ const styles = stylex.create({
     '@media (pointer: coarse)': {
       minHeight: '44px',
     },
+  },
+  crumbLabel: {
+    display: 'block',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
   },
   crumbActive: {
     color: colors.primaryText,
@@ -324,41 +336,11 @@ const styles = stylex.create({
   hiddenInput: {
     display: 'none',
   },
-  emptyTrashBtn: {
-    height: '32px',
-    paddingLeft: spacing.space4,
-    paddingRight: spacing.space4,
-    borderRadius: radius.button,
-    backgroundColor: colors.danger,
-    color: colors.dangerText,
-    borderWidth: '0px',
-    fontFamily: typography.fontFamilyBody,
-    fontSize: typography.fontSizeBody,
-    fontWeight: typography.fontWeightTitle,
-    cursor: 'pointer',
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: spacing.space2,
-    whiteSpace: 'nowrap',
-    flexShrink: 0,
-    transitionProperty: 'background-color, opacity',
-    transitionDuration: motion.durationFast,
-    transitionTimingFunction: motion.easingOut,
-    '@media (hover: hover) and (pointer: fine)': {
-      ':hover': {
-        backgroundColor: colors.dangerHover,
-      },
-    },
-    ':disabled': {
-      opacity: 0.5,
-      cursor: 'not-allowed',
-    },
-    '@media (pointer: coarse)': {
-      height: 'auto',
-      minHeight: '44px',
-    },
-  },
 });
+
+function nextCopyVersion(version: number) {
+  return version + 1;
+}
 
 export function ActionPortal({
   currentPath,
@@ -404,10 +386,8 @@ export function ActionPortal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
-  const [copyFeedbackVersion, setCopyFeedbackVersion] = useState<number>(0);
-  const handleCopyStateChange = useCallback(() => {
-    setCopyFeedbackVersion((v) => v + 1);
-  }, []);
+  const [primaryCopyVersion, handlePrimaryCopyChange] = useReducer(nextCopyVersion, 0);
+  const [selectionCopyVersion, handleSelectionCopyChange] = useReducer(nextCopyVersion, 0);
   const [desktopCompact, setDesktopCompact] = useState<boolean>(false);
   const desktopCompactRef = useRef<boolean>(false);
   desktopCompactRef.current = desktopCompact;
@@ -425,31 +405,34 @@ export function ActionPortal({
   const activeMoveSourcesKey = activeMoveSourceAccountIds
     ? Array.from(activeMoveSourceAccountIds).sort().join(',')
     : '';
-  const commandSignature = [
-    selectedCount,
-    shareBatchesKey,
+  const showFileCommands = !isSharePoolActive && !isTrashView;
+  const showSharePoolCommands = isSharePoolActive && !isTrashView;
+  const primarySignature = [
     isTrashView ? 1 : 0,
-    isSharePoolActive ? 1 : 0,
-    isSharePoolActive && (sharePoolItemCount ?? 0) > 0 ? 1 : 0,
-    isSharePoolActive ? activeShareLinksCount : 0,
-    isSyncing ? 1 : 0,
-    copyFeedbackVersion,
-    onRestoreSelected ? 1 : 0,
-    onOpenFileLocation ? 1 : 0,
-    onRenamePrompt ? 1 : 0,
-    onCutSelected ? 1 : 0,
-    onCopySelected ? 1 : 0,
-    onShareSelected ? 1 : 0,
-    onDownloadSelected ? 1 : 0,
-    isPreparingDownload ? 1 : 0,
-    onDeleteSelected ? 1 : 0,
-    onClearSharePool ? 1 : 0,
-    onCopyActiveShareLinks ? 1 : 0,
-    onCopyShareBatchLinks ? 1 : 0,
+    showSharePoolCommands ? 1 : 0,
+    showSharePoolCommands && sharePoolItemCount > 0 && onClearSharePool ? 1 : 0,
+    showSharePoolCommands && onCopyActiveShareLinks ? activeShareLinksCount : 0,
+    showFileCommands && isSyncing ? 1 : 0,
+    primaryCopyVersion,
+  ].join('|');
+  const selectionSignature = [
+    isTrashView ? 1 : 0,
+    showSharePoolCommands && onCopyShareBatchLinks ? shareBatchesKey : '',
+    selectionCopyVersion,
+    isTrashView && onRestoreSelected ? 1 : 0,
+    !isTrashView && selectedCount === 1 && onOpenFileLocation ? 1 : 0,
+    showFileCommands && selectedCount === 1 && onRenamePrompt ? 1 : 0,
+    showFileCommands && onCutSelected ? 1 : 0,
+    showFileCommands && onCopySelected ? 1 : 0,
+    showFileCommands && onShareSelected ? 1 : 0,
+    !isTrashView && onDownloadSelected ? 1 : 0,
+    !isTrashView && onDownloadSelected && isPreparingDownload ? 1 : 0,
   ].join('|');
 
   const layoutSignature = [
-    commandSignature,
+    primarySignature,
+    selectionSignature,
+    selectedCount,
     currentPath,
     isSearching ? 1 : 0,
     selectedTotalBytes,
@@ -461,24 +444,8 @@ export function ActionPortal({
     onPaste ? 1 : 0,
   ].join('|');
 
-  const hasSelectionActions = Boolean(
-    (isTrashView && onRestoreSelected) ||
-      (!isTrashView && selectedCount === 1 && onOpenFileLocation) ||
-      (!isTrashView && !isSharePoolActive && selectedCount === 1 && onRenamePrompt) ||
-      (!isTrashView && !isSharePoolActive && onCutSelected) ||
-      (!isTrashView && !isSharePoolActive && onCopySelected) ||
-      (!isTrashView && !isSharePoolActive && onShareSelected) ||
-      (isSharePoolActive &&
-        !isTrashView &&
-        selectedShareBatches &&
-        selectedShareBatches.length > 0 &&
-        onCopyShareBatchLinks) ||
-      (!isTrashView && onDownloadSelected) ||
-      onDeleteSelected
-  );
-
   const { splitPortal, primaryCompact, actionsCompact, portalRef, commandSlotRef, actionsRef } =
-    useActionPortalLayout(commandSignature, selectedCount > 0 && hasSelectionActions);
+    useActionPortalLayout(primarySignature, selectedCount > 0, selectionSignature);
   const splitPortalRef = useRef(splitPortal);
   splitPortalRef.current = splitPortal;
   const compact = splitPortal ? primaryCompact : desktopCompact;
@@ -786,7 +753,10 @@ export function ActionPortal({
             !splitPortal && desktopCompact && styles.portalCompact
           )}
         >
-      <nav aria-label="Breadcrumb" {...stylex.props(styles.breadcrumbs, splitPortal && styles.breadcrumbsSplit)}>
+      <nav
+        aria-label="Breadcrumb"
+        {...stylex.props(styles.breadcrumbs, splitPortal && styles.breadcrumbsSplit, splitPortal && styles.splitScroll)}
+      >
         <button
           type="button"
           data-drop-path={!isSharePoolActive && !isTrashView ? '/' : undefined}
@@ -839,7 +809,9 @@ export function ActionPortal({
                   onDrop={(e) => handleBreadcrumbDrop(e, idx)}
                   aria-current={isActiveCrumb ? 'page' : undefined}
                 >
-                  {segment}
+                  <span {...stylex.props(styles.crumbLabel)} onMouseEnter={syncOverflowTitle}>
+                    {segment}
+                  </span>
                 </button>
               </React.Fragment>
             );
@@ -876,7 +848,7 @@ export function ActionPortal({
           onCopyShareBatchLinks={onCopyShareBatchLinks}
           compact={compact}
           shareResetTrigger={shareResetTrigger}
-          onCopyStateChange={handleCopyStateChange}
+          onCopyStateChange={handleSelectionCopyChange}
         />
       )}
 
@@ -894,7 +866,7 @@ export function ActionPortal({
         <button
           type="button"
           data-compact-btn="secondary"
-          {...stylex.props(styles.emptyTrashBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
+          {...stylex.props(actionButtonStyles.dangerBtn, actionButtonStyles.focusRing, compact && actionButtonStyles.iconOnlyBtn)}
           {...bindTap(() => onEmptyTrash?.())}
           disabled={trashedCount === 0}
           aria-label="Empty trash"
@@ -1025,7 +997,7 @@ export function ActionPortal({
             onClearSharePool={onClearSharePool}
             compact={compact}
             shareResetTrigger={shareResetTrigger}
-            onCopyStateChange={handleCopyStateChange}
+            onCopyStateChange={handlePrimaryCopyChange}
           />
         </>
       )}
@@ -1060,7 +1032,7 @@ export function ActionPortal({
             data-action-portal-banner="selection-summary"
             {...stylex.props(styles.contextBanner, styles.portalPadding, styles.selectionSummaryBanner)}
           >
-            <div {...stylex.props(styles.selectionSummaryPills)}>
+            <div {...stylex.props(styles.selectionSummaryPills, styles.splitScroll)}>
               <SelectionSummaryContent
                 selectedCount={selectedCount}
                 selectedTotalBytes={selectedTotalBytes}
@@ -1080,34 +1052,32 @@ export function ActionPortal({
             />
           </div>
 
-          {hasSelectionActions && (
-            <div
-              ref={actionsRef}
-              data-action-portal-banner="selection-actions"
-              {...stylex.props(styles.contextBanner, styles.portalPadding, styles.selectionActionsBanner)}
-            >
-              <SelectionActionsContent
-                selectedCount={selectedCount}
-                hasTransferringSelection={hasTransferringSelection}
-                onDeleteSelected={onDeleteSelected}
-                onOpenFileLocation={onOpenFileLocation}
-                onRenamePrompt={onRenamePrompt}
-                onRestoreSelected={onRestoreSelected}
-                onCutSelected={onCutSelected}
-                onCopySelected={onCopySelected}
-                onShareSelected={onShareSelected}
-                onDownloadSelected={onDownloadSelected}
-                isPreparingDownload={isPreparingDownload}
-                isTrashView={isTrashView}
-                isSharePoolActive={isSharePoolActive}
-                selectedShareBatches={selectedShareBatches}
-                onCopyShareBatchLinks={onCopyShareBatchLinks}
-                compact={actionsCompact}
-                shareResetTrigger={shareResetTrigger}
-                onCopyStateChange={handleCopyStateChange}
-              />
-            </div>
-          )}
+          <div
+            ref={actionsRef}
+            data-action-portal-banner="selection-actions"
+            {...stylex.props(styles.contextBanner, styles.portalPadding, styles.selectionActionsBanner)}
+          >
+            <SelectionActionsContent
+              selectedCount={selectedCount}
+              hasTransferringSelection={hasTransferringSelection}
+              onDeleteSelected={onDeleteSelected}
+              onOpenFileLocation={onOpenFileLocation}
+              onRenamePrompt={onRenamePrompt}
+              onRestoreSelected={onRestoreSelected}
+              onCutSelected={onCutSelected}
+              onCopySelected={onCopySelected}
+              onShareSelected={onShareSelected}
+              onDownloadSelected={onDownloadSelected}
+              isPreparingDownload={isPreparingDownload}
+              isTrashView={isTrashView}
+              isSharePoolActive={isSharePoolActive}
+              selectedShareBatches={selectedShareBatches}
+              onCopyShareBatchLinks={onCopyShareBatchLinks}
+              compact={actionsCompact}
+              shareResetTrigger={shareResetTrigger}
+              onCopyStateChange={handleSelectionCopyChange}
+            />
+          </div>
         </>
       )}
 

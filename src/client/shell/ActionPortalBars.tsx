@@ -129,10 +129,7 @@ export const actionButtonStyles = stylex.create({
   compactHiddenLabel: {
     display: 'none',
   },
-});
-
-const styles = stylex.create({
-  emptyTrashBtn: {
+  dangerBtn: {
     height: '32px',
     paddingLeft: spacing.space4,
     paddingRight: spacing.space4,
@@ -166,6 +163,9 @@ const styles = stylex.create({
       minHeight: '44px',
     },
   },
+});
+
+const styles = stylex.create({
   selectionBadgeSize: {
     color: colors.secondaryText,
     fontVariantNumeric: 'tabular-nums',
@@ -348,9 +348,6 @@ const styles = stylex.create({
     marginLeft: spacing.space2,
     marginRight: spacing.space2,
     flexShrink: 0,
-    '@media (max-width: 768px)': {
-      display: 'none',
-    },
   },
 });
 
@@ -1122,7 +1119,7 @@ export function SharePoolBar({
           type="button"
           data-compact-btn="secondary"
           {...stylex.props(
-            styles.emptyTrashBtn,
+            actionButtonStyles.dangerBtn,
             actionButtonStyles.focusRing,
             compact && actionButtonStyles.iconOnlyBtn
           )}

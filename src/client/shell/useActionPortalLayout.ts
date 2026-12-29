@@ -57,8 +57,9 @@ function expandedWidth(group: HTMLElement): number {
 }
 
 export function useActionPortalLayout(
-  layoutSignature: string,
+  primarySignature: string,
   hasSelectionActions = false,
+  selectionSignature = primarySignature,
 ): SplitPortalLayoutResult {
   const isNarrowViewport = useMediaQuery('(max-width: 768px)');
   const isCoarsePointer = useMediaQuery('(pointer: coarse)');
@@ -67,9 +68,11 @@ export function useActionPortalLayout(
   const commandSlotRef = useRef<HTMLDivElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
   const lastWidthRef = useRef(0);
+  const lastPrimarySignature = useRef<string | null>(null);
+  const lastSelectionSignature = useRef<string | null>(null);
   const [compact, setCompact] = useState({ primaryCompact: false, actionsCompact: false });
 
-  const measure = useCallback((reset: boolean) => {
+  const measure = useCallback(() => {
     const portal = portalRef.current;
     const commands = commandSlotRef.current;
     if (!splitPortal || !portal || !commands) return;
@@ -80,29 +83,31 @@ export function useActionPortalLayout(
     const actionsWidth = actions ? innerWidth(actions) : 0;
     const fullPrimary = expandedWidth(commands);
     const fullActions = actions ? expandedWidth(actions) : 0;
+    const samePrimary = lastPrimarySignature.current === primarySignature;
+    const sameSelection = lastSelectionSignature.current === selectionSignature;
+    lastPrimarySignature.current = primarySignature;
+    lastSelectionSignature.current = actions ? selectionSignature : null;
     setCompact(previous => {
-      const primaryCompact = resolvePortalCompact(fullPrimary, width, !reset && previous.primaryCompact);
+      const primaryCompact = resolvePortalCompact(fullPrimary, width, samePrimary && previous.primaryCompact);
       const actionsCompact = actions !== null &&
-        resolvePortalCompact(fullActions, actionsWidth, !reset && previous.actionsCompact);
+        resolvePortalCompact(fullActions, actionsWidth, sameSelection && previous.actionsCompact);
       if (primaryCompact === previous.primaryCompact && actionsCompact === previous.actionsCompact) {
         return previous;
       }
       return { primaryCompact, actionsCompact };
     });
-  }, [splitPortal, hasSelectionActions]);
+  }, [splitPortal, hasSelectionActions, primarySignature, selectionSignature]);
 
-  useLayoutEffect(() => {
-    measure(true);
-  }, [measure, isCoarsePointer, layoutSignature]);
+  useLayoutEffect(measure, [measure, isCoarsePointer]);
 
   useRafResizeObserver({
     targetRef: portalRef,
     enabled: splitPortal,
     onResize: () => {
       const portal = portalRef.current;
-      if (portal && innerWidth(portal) !== lastWidthRef.current) measure(false);
+      if (portal && innerWidth(portal) !== lastWidthRef.current) measure();
     },
-    onFontsReady: () => measure(false),
+    onFontsReady: measure,
   });
 
   return { splitPortal, ...compact, portalRef, commandSlotRef, actionsRef };
