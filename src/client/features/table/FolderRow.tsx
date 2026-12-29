@@ -45,6 +45,7 @@ function renderFolderMoveChip(
       : `Moved ${done} of ${total} files to ${targetName}`;
   return (
     <AccountMoveProgressChip
+      jobId={job.jobId}
       label={label}
       count={`${done}/${total}`}
       tone={tone}

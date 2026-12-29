@@ -106,6 +106,7 @@ export function AccountTransferSelect({
 }
 
 interface AccountMoveProgressChipProps {
+  jobId: string;
   label: string;
   count?: string;
   tone?: 'brand' | 'queued' | 'warning' | 'danger';
@@ -122,6 +123,7 @@ const moveIcons = {
 };
 
 export function AccountMoveProgressChip({
+  jobId,
   label,
   count,
   tone = 'brand',
@@ -129,8 +131,8 @@ export function AccountMoveProgressChip({
   ariaLabel,
   onClick,
 }: AccountMoveProgressChipProps) {
-  const bindTap = useTapActivation(ariaLabel);
-  const showCompactCount = count && count.length <= 4;
+  const bindTap = useTapActivation(jobId);
+  const showCompactCount = Boolean(count && count.length <= 4 && tone !== 'warning' && tone !== 'danger');
   const StatusIcon = moveIcons[tone];
   return (
     <button

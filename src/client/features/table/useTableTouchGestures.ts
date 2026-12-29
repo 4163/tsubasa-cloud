@@ -61,6 +61,10 @@ function isEligible(item: DragItemPayload, options: GestureOptions): boolean {
   return !item.isTrashed && !busy?.has(item.id);
 }
 
+function hasSelectableSelection(selectedIds: ReadonlySet<string>): boolean {
+  return selectedIds.size > (selectedIds.has('__parent__') ? 1 : 0);
+}
+
 function scrollSpeed(viewport: HTMLElement, x: number, y: number): number {
   const { left, right, top, bottom } = viewport.getBoundingClientRect();
   if (x < left || x > right || y < top || y > bottom) return 0;
@@ -147,7 +151,6 @@ export function useTableTouchGestures(options: GestureOptions) {
     let frame = 0;
     let lastFrame = 0;
     let checkedItems = options.selectableItems;
-    const wasSelected = options.selectedIds.has(id);
     const wasDraggable = row.draggable;
     row.draggable = false;
 
@@ -163,7 +166,7 @@ export function useTableTouchGestures(options: GestureOptions) {
           row.dataset.itemId !== id || row.dataset.itemKind !== item.kind ||
           state.poolId !== poolId || state.path !== path || state.searchQuery !== searchQuery ||
           viewport.scrollTop !== expectedTop || viewport.scrollLeft !== initialLeft ||
-          (item.kind !== 'parent' && state.selectedIds.size > 0)) return;
+          (item.kind !== 'parent' && hasSelectableSelection(state.selectedIds))) return;
       return state.items === options.items ? item : state.items.find(matchesItem);
     };
 
@@ -254,8 +257,9 @@ export function useTableTouchGestures(options: GestureOptions) {
       const current = latest.current;
       if (payload || !armed || item.kind === 'parent' || item.kind === 'trash' ||
           (!current.onMoveItems && !current.onDropItemsToTrash) || row.dataset.dragDisabled) return;
-      const group = getDragPayload(dragItem(item), options.selectedIds, current.selectableItems);
-      if (!group.length || (wasSelected && group.length !== options.selectedIds.size) ||
+      const isSelected = current.selectedIds.has(id);
+      const group = getDragPayload(dragItem(item), current.selectedIds, current.selectableItems);
+      if (!group.length || (isSelected && group.length !== current.selectedIds.size) ||
           !group.every(entry => isEligible(entry, current))) return;
       payload = group;
       setPinnedIndex(index);
@@ -277,7 +281,8 @@ export function useTableTouchGestures(options: GestureOptions) {
       if (item.kind === 'parent') return;
       setArmedId(id);
       navigator.vibrate?.(10);
-      if (active.current && !row.dataset.dragDisabled && (options.onMoveItems || options.onDropItemsToTrash)) {
+      if (active.current && !row.dataset.dragDisabled &&
+          (latest.current.onMoveItems || latest.current.onDropItemsToTrash)) {
         active.current.blockPan = true;
       }
     }, HOLD_MS);
@@ -321,7 +326,7 @@ export function useTableTouchGestures(options: GestureOptions) {
         }
         return;
       }
-      if (armed || item.kind === 'trash' || (item.kind !== 'parent' && current.selectedIds.size > 0)) {
+      if (armed || item.kind === 'trash' || (item.kind !== 'parent' && hasSelectableSelection(current.selectedIds))) {
         cancel();
         if (item.kind !== 'parent') current.onSelect(id, true);
         return;

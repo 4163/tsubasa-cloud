@@ -31,6 +31,7 @@ function renderFileMoveChip(
     const title = `Moving ${file.name} to ${targetName}`;
     return (
       <AccountMoveProgressChip
+        jobId={job.jobId}
         label="Moving..."
         tone="brand"
         title={title}
@@ -43,6 +44,7 @@ function renderFileMoveChip(
     const title = `Queued for move to ${targetName}`;
     return (
       <AccountMoveProgressChip
+        jobId={job.jobId}
         label="Queued"
         tone="queued"
         title={title}
@@ -54,6 +56,7 @@ function renderFileMoveChip(
   const title = item.error || `Failed to move ${file.name}`;
   return (
     <AccountMoveProgressChip
+      jobId={job.jobId}
       label="Failed"
       tone="danger"
       title={title}

@@ -122,6 +122,10 @@ export function schedulePressRelease(
   else timer = window.setTimeout(release, remainingMs);
 }
 
+function isTapDisabled(element: HTMLElement): boolean {
+  return Boolean(element.closest('[inert], :disabled, [aria-disabled="true"]'));
+}
+
 export function useTapActivation(
   contextKey?: string | number | null
 ): <T extends HTMLElement = HTMLButtonElement>(
@@ -140,6 +144,11 @@ export function useTapActivation(
     onPointerDown(event) {
       if (!event.isPrimary || event.button !== 0) return;
       const element = event.currentTarget;
+      if (isTapDisabled(element)) {
+        press.current = null;
+        pending.current?.cancel();
+        return;
+      }
       press.current = {
         element,
         pointerType: event.pointerType,
@@ -153,6 +162,11 @@ export function useTapActivation(
     onClick(event) {
       if (options?.stopPropagation) event.stopPropagation();
       const element = event.currentTarget;
+      if (isTapDisabled(element)) {
+        press.current = null;
+        pending.current?.cancel();
+        return;
+      }
       const start = press.current?.element === element ? press.current : null;
       press.current = null;
       const delay = event.detail !== 0 && !options?.immediate &&
@@ -190,7 +204,7 @@ export function useTapActivation(
         signal,
       }, () => {
         cancel();
-        if (!element.isConnected || element.closest('[inert], :disabled, [aria-disabled="true"]')) return;
+        if (!element.isConnected || isTapDisabled(element)) return;
         if (dialog && (!dialog.open || dialog.hasAttribute('data-closing'))) return;
         if (!dialog && document.querySelector('dialog[open]')) return;
         action();
