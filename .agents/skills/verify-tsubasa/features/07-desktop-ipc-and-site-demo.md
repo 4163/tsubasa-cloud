@@ -18,7 +18,7 @@
    - Theme controls in `Header`: desktop `[role="group"][aria-label="Theme mode"]` (`Auto mode`, `Light mode`, `Dark mode`), and mobile (`<= 768px`) single toggle `button[aria-label="Switch to light theme"]` / `button[aria-label="Switch to dark theme"]` (`src/client/shell/Header.tsx`).
    - Demo reset trigger: `button[aria-label="Reset demo"]` (switches to `Resetting demo`, `src/client/shell/Header.tsx`).
    - Electron tray LAN entry: `[role="menuitem"][data-action="open-lan"]`, with `aria-label` set to `Mobile browser access` or `Mobile browser access, active`. While LAN is on, the `224x99` `data:text/html` tray popup sets `[data-active="true"]` and displays right-aligned `Active` text.
-   - Loopback `/lan` dialog in `src/client/shell/LanAccessModal.tsx`: `dialog[open]` named `Mobile browser access`, status headings `Mobile browser access is on` and `Mobile browser access is off`, action buttons `Turn on`, `Turn off`, `Retry`, `Generate code`, `New code`, `Revoke devices`, Electron-only `Close` and `Close dialog`, plus copy buttons `button[aria-label="Copy pairing code"]`, `button[aria-label^="Copy pairing link "]` for multi-NIC hosts, and `button[aria-label^="Copy network address "]`.
+   - Loopback `/lan` dialog in `src/client/shell/LanAccessModal.tsx`: `dialog[open]` named `Mobile browser access`, status headings `Mobile browser access is on` and `Mobile browser access is off`, action buttons `Turn on`, `Turn off`, `Retry`, `Generate code`, `New code`, `Revoke devices`, Electron-only `Close` and `Close dialog`, plus copy buttons `button[aria-label^="Copy pairing code "]`, `button[aria-label^="Copy pairing link "]` for multi-NIC hosts, and `button[aria-label^="Copy network address "]`.
    - Site demo iframe and cover: `iframe[title="Tsubasa~ Cloud interactive demo"]` and `[data-demo-cover]` (`site/src/components/DemoWindow.tsx`).
 
 ## Driving it with Playwright and CDP
@@ -54,7 +54,8 @@
    - Restart the server without `--lan` and confirm `GET /api/lan/status` returns `enabled === false`.
 4. Site preview and demo sync (when `site/package.json` exists):
    - Run `npm run sync:demo` and confirm `node scripts/sync-demo.mjs --check` exits `0`.
-   - Serve `site/dist` via Vite preview, verify `GET /data-policy` returns HTTP `200`, open `/`, confirm `tsubasa:demo-ready` unmounts `[data-demo-cover]` before the `250 ms` fallback, toggle site theme to verify `tsubasa:site-theme-sync` updates the iframe `data-theme`, and click `button[aria-label="Reset demo"]` inside the demo frame.
+   - Serve `site/dist` via Vite preview, verify `GET /data-policy` returns HTTP `200`, open `/`, and confirm `tsubasa:demo-ready` unmounts `[data-demo-cover]` before the `250 ms` fallback. Activate `[data-site-theme-toggle]` and poll for the expected site and iframe `data-theme` and settled toggle state, without a fixed sleep. Confirm `tsubasa:site-theme-sync` reaches the iframe, then click `button[aria-label="Reset demo"]` inside it.
+   - Check `[data-site-theme-toggle]` on `/` and `/data-policy`. Mouse clicks release focus and keep hover off until pointer movement or mouse leave and re-entry. `Enter` and `Space` toggle immediately and keep focus. Touch taps leave no hover state behind.
 5. Concrete side-effect proof:
    - `data/desktop-prefs.json` inside `TSUBASA_HOME` matches the selected theme choice.
    - `GET /api/debug/state` reports `serverCore.activeInstanceLease.ownerKind === "electron"` after Electron claim.
