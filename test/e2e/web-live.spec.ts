@@ -59,15 +59,22 @@ function nativeJsonRequest(
         res.on('data', (chunk: Buffer) => chunks.push(chunk));
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
-          let parsed: Record<string, unknown> = {};
-          if (text) {
-            try {
-              parsed = JSON.parse(text) as Record<string, unknown>;
-            } catch {
-              parsed = {};
-            }
+          const status = res.statusCode ?? 0;
+          if (!text) {
+            resolve({ status, body: {} });
+            return;
           }
-          resolve({ status: res.statusCode ?? 0, body: parsed });
+          try {
+            resolve({ status, body: JSON.parse(text) as Record<string, unknown> });
+          } catch (error) {
+            const snippet = text.slice(0, 200);
+            const reason = error instanceof Error ? error.message : String(error);
+            reject(
+              new Error(
+                `Invalid JSON response for ${method} ${pathname} (status ${status}): ${reason}. Body: ${JSON.stringify(snippet)}`
+              )
+            );
+          }
         });
       }
     );
@@ -1770,14 +1777,16 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
 
     const electronContext = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
-    const electronDesktopProof = await createDesktopSessionProof(rt.server.url);
+    let electronDesktopProof: string | null = null;
     let electronGuard: PageErrorGuard | undefined;
     try {
+      const proof = await createDesktopSessionProof(rt.server.url);
+      electronDesktopProof = proof;
       await electronContext.route('**/api/instance/*', async (route) => {
         await route.continue({
           headers: {
             ...route.request().headers(),
-            'x-tsubasa-electron-proof': electronDesktopProof,
+            'x-tsubasa-electron-proof': proof,
           },
         });
       });
@@ -1907,8 +1916,13 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       electronGuard.assertNoErrors();
     } finally {
       electronGuard?.dispose();
-      await electronContext.close();
-      await deleteDesktopSessionProof(rt.server.url, electronDesktopProof);
+      try {
+        await electronContext.close();
+      } finally {
+        if (electronDesktopProof) {
+          await deleteDesktopSessionProof(rt.server.url, electronDesktopProof);
+        }
+      }
     }
   });
 
@@ -2445,14 +2459,16 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     seedAuthorizedAccount('acc-lan-restore', 'lan-restore@example.com', 'LAN Restore');
 
     const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
-    const desktopProof = await createDesktopSessionProof(rt.server.url);
+    let desktopProof: string | null = null;
     let guard: PageErrorGuard | undefined;
     try {
+      const proof = await createDesktopSessionProof(rt.server.url);
+      desktopProof = proof;
       await context.route('**/api/instance/*', async (route) => {
         await route.continue({
           headers: {
             ...route.request().headers(),
-            'x-tsubasa-electron-proof': desktopProof,
+            'x-tsubasa-electron-proof': proof,
           },
         });
       });
@@ -2565,8 +2581,13 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       guard.assertNoErrors();
     } finally {
       guard?.dispose();
-      await context.close();
-      await deleteDesktopSessionProof(rt.server.url, desktopProof);
+      try {
+        await context.close();
+      } finally {
+        if (desktopProof) {
+          await deleteDesktopSessionProof(rt.server.url, desktopProof);
+        }
+      }
     }
   });
 

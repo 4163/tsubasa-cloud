@@ -202,6 +202,11 @@ export async function measureShellGeometry(
       }
       const firstRowMain = firstRow.children[1] instanceof HTMLElement ? firstRow.children[1] : null;
 
+      const breadcrumb = portal.querySelector<HTMLElement>(':scope > div > span');
+      if (!breadcrumb) {
+        throw new Error('GhostWorkspaceBackdrop breadcrumb element not found.');
+      }
+
       return {
         target: 'ghost',
         viewport,
@@ -219,7 +224,7 @@ export async function measureShellGeometry(
         headerWidth: headerRect.width,
         actionPortalHeight: portalRect.height,
         actionPortalWidth: portalRect.width,
-        breadcrumbHeight: portal.querySelector<HTMLElement>(':scope > div > span')?.getBoundingClientRect().height ?? 0,
+        breadcrumbHeight: breadcrumb.getBoundingClientRect().height,
         portalLabelsVisible: Array.from(portal.querySelectorAll<HTMLElement>('[data-compact-label="true"]')).map(label => label.getBoundingClientRect().width > 0),
         tableHeaderVisible,
         tableHeaderHeight: tableHeaderVisible && tableHeaderRect ? tableHeaderRect.height : 0,
@@ -297,6 +302,13 @@ export async function measureShellGeometry(
     );
     const firstRowMain = firstRow?.querySelector<HTMLElement>('[data-row="true"]') ?? null;
 
+    const breadcrumb = portal.querySelector<HTMLElement>(
+      'nav[aria-label="Breadcrumb"] > :last-child'
+    );
+    if (!breadcrumb) {
+      throw new Error('Live workspace breadcrumb element not found.');
+    }
+
     return {
       target: 'live',
       viewport,
@@ -314,7 +326,7 @@ export async function measureShellGeometry(
       headerWidth: headerRect.width,
       actionPortalHeight: portalRect.height,
       actionPortalWidth: portalRect.width,
-      breadcrumbHeight: portal.querySelector<HTMLElement>('nav[aria-label="Breadcrumb"] > :last-child')?.getBoundingClientRect().height ?? 0,
+      breadcrumbHeight: breadcrumb.getBoundingClientRect().height,
       portalLabelsVisible: Array.from(portal.querySelectorAll<HTMLElement>('[data-compact-label="true"]')).map(label => label.getBoundingClientRect().width > 0),
       tableHeaderVisible,
       tableHeaderHeight: tableHeaderVisible && tableHeaderRect ? tableHeaderRect.height : 0,
@@ -388,8 +400,24 @@ export function assertGeometryParity(
   checkClose('headerWidth', ghost.headerWidth, live.headerWidth);
   checkClose('actionPortalHeight', ghost.actionPortalHeight, live.actionPortalHeight);
   checkClose('actionPortalWidth', ghost.actionPortalWidth, live.actionPortalWidth);
-  checkClose('breadcrumbHeight', ghost.breadcrumbHeight, live.breadcrumbHeight);
-  checkEqual('portalLabelsVisible', ghost.portalLabelsVisible.join(','), live.portalLabelsVisible.join(','));
+  if (ghost.breadcrumbHeight <= 0) {
+    failures.push(`ghost.breadcrumbHeight must be > 0, got ${ghost.breadcrumbHeight.toFixed(2)}px`);
+  }
+  if (live.breadcrumbHeight <= 0) {
+    failures.push(`live.breadcrumbHeight must be > 0, got ${live.breadcrumbHeight.toFixed(2)}px`);
+  }
+  if (ghost.breadcrumbHeight > 0 && live.breadcrumbHeight > 0) {
+    checkClose('breadcrumbHeight', ghost.breadcrumbHeight, live.breadcrumbHeight);
+  }
+  if (ghost.portalLabelsVisible.length === 0) {
+    failures.push('ghost.portalLabelsVisible must not be empty (no [data-compact-label="true"] elements found)');
+  }
+  if (live.portalLabelsVisible.length === 0) {
+    failures.push('live.portalLabelsVisible must not be empty (no [data-compact-label="true"] elements found)');
+  }
+  if (ghost.portalLabelsVisible.length > 0 && live.portalLabelsVisible.length > 0) {
+    checkEqual('portalLabelsVisible', ghost.portalLabelsVisible.join(','), live.portalLabelsVisible.join(','));
+  }
   checkEqual('tableHeaderVisible', ghost.tableHeaderVisible, live.tableHeaderVisible);
   checkClose('tableHeaderHeight', ghost.tableHeaderHeight, live.tableHeaderHeight);
 
