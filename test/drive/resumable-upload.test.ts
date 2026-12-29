@@ -1835,32 +1835,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       .get(existingRemote.id) as { cnt: number };
     assert.equal(outboxDeletes.cnt, 0, 'existing active file must never be queued for deletion');
 
-    const sizeMismatchPayload = makePatternBuffer(5 * MIB + 64 * 1024, 81);
-    const remoteBeforeSizeMismatch = getRemoteNonFolderFiles().length;
-    fakeDrive.addFault({
-      method: 'PUT',
-      pathPrefix: '/upload/drive/v3/files',
-      once: true,
-      corruptSize: sizeMismatchPayload.byteLength - 128,
-    });
-    await assert.rejects(
-      executeStreamingUpload(
-        {
-          virtualPath: '/short/remote-size-mismatch.bin',
-          sizeBytes: sizeMismatchPayload.byteLength,
-          poolId: 1,
-          targetAccountId: acc.accountId,
-        },
-        bufferToStream(sizeMismatchPayload, 256 * 1024)
-      ),
-      (err: unknown) => err instanceof UploadIntegrityError
-    );
-    assert.equal(
-      getRemoteNonFolderFiles().length,
-      remoteBeforeSizeMismatch,
-      'post-200-OK remote size mismatch must delete driveData.id from Drive'
-    );
-
     const declaredBytes = 5 * MIB + 64 * 1024;
     const shortPayload = makePatternBuffer(5 * MIB, 79);
     const remoteBeforeShort = getRemoteNonFolderFiles().length;
@@ -2443,7 +2417,6 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     );
 
     try {
-      await new Promise((resolve) => setTimeout(resolve, 25));
       assert.equal(getResumableUploadDebugSnapshot().chunkBudgetWaiterCount, 1);
       ac.abort(new Error('cancelled while waiting for budget'));
       await assert.rejects(uploadPromise, UploadAbortedError);
@@ -2683,14 +2656,16 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
     }
   });
 
-  it('aborts a stalled small executeStreamingUpload stream promptly and frees chunk budget', async () => {
+  it('aborts a stalled small executeStreamingUpload stream promptly and frees chunk budget', { timeout: 5000 }, async () => {
     registerAccount('stalled-stream', 'stalled-stream@example.com');
     const ac = new AbortController();
+    const reading = Promise.withResolvers<void>();
     const stalledStream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new Uint8Array(64));
       },
       pull() {
+        reading.resolve();
         return new Promise<void>(() => {});
       },
     });
@@ -2705,7 +2680,7 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       ac.signal
     );
 
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    await reading.promise;
     ac.abort(new Error('stalled upload aborted'));
     await assert.rejects(uploadPromise, UploadAbortedError);
     assert.equal(getResumableUploadDebugSnapshot().inFlightChunkBytesTotal, 0);

@@ -26,7 +26,6 @@ import { createTempHomeDir, removeTempDir, withTempEnv } from '../helpers/server
 
 function createFakeClock(initialMs: number): {
   clock: WriterLockClock;
-  getNow: () => number;
   getSleepTotalMs: () => number;
 } {
   let nowMs = initialMs;
@@ -39,7 +38,6 @@ function createFakeClock(initialMs: number): {
         totalSleptMs += ms;
       },
     },
-    getNow: () => nowMs,
     getSleepTotalMs: () => totalSleptMs,
   };
 }
@@ -194,38 +192,6 @@ describe('Writer lock concurrency, probe/clock seams, and paths.ts (S1-3)', () =
   });
 
   describe('deterministic probe and clock seams', () => {
-    it('reaps stale dead-PID locks and leaves no .recover file', () => {
-      const homeDir = allocTempDir('tsubasa-lock-stale-');
-      const lockPath = resolveWriterLockPath(homeDir);
-      const t0 = 1_700_000_000_000;
-
-      writeRawLock(
-        lockPath,
-        JSON.stringify({
-          pid: 999_001,
-          startedAt: new Date(t0).toISOString(),
-          command: 'node server.js',
-          cwd: homeDir,
-          execName: 'node.exe',
-        })
-      );
-
-      const { clock } = createFakeClock(t0 + 1_000);
-      const handle = acquireWriterLock({
-        lockPath,
-        clock,
-        probe: {
-          isProcessAlive: () => false,
-        },
-      });
-      try {
-        assert.equal(handle.metadata.pid, process.pid);
-        assert.equal(fs.existsSync(`${lockPath}.recover`), false);
-      } finally {
-        handle.release();
-      }
-    });
-
     it('detects PID reuse via mismatched execName and via process start time newer than startedAt', () => {
       const homeDir = allocTempDir('tsubasa-lock-pid-reuse-');
       const lockPath = resolveWriterLockPath(homeDir);

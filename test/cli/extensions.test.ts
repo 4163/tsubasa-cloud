@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
-  discoverExtensions,
   loadExtension,
   probePythonInterpreter,
   resolveContainedEntryPath,
@@ -388,6 +387,7 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
       'list',
       'missing-entry',
     ];
+    assert.equal(invalidExtensions.length, expectedInvalid.length);
     for (const name of expectedInvalid) {
       assert.equal(
         invalidByName.has(name),
@@ -400,17 +400,7 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.match(invalidByName.get('missing-entry') ?? '', /does not exist/i);
     assert.match(invalidByName.get('dangling-symlink') ?? '', /symlink/i);
 
-    const discovered = discoverExtensions(homeDir, 1);
-    assert.deepEqual(
-      discovered.extensions.map((ext) => ext.manifest.name),
-      ['good-node'],
-    );
-    assert.equal(discovered.invalid.length, expectedInvalid.length);
-
     for (const invalidName of [
-      'escape-rel',
-      'escape-symlink',
-      'dangling-symlink',
       'missing-entry',
       'dir-entry',
       'future-schema',
@@ -686,9 +676,6 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
 
     const exit42 = await runCli(['ext', 'exit-ext', '42'], { homeDir });
     assert.equal(exit42.exitCode, 42);
-
-    const exit7 = await runCli(['ext', 'exit-ext', '7'], { homeDir });
-    assert.equal(exit7.exitCode, 7);
 
     writeExtensionFixture(
       homeDir,

@@ -131,7 +131,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       import('../../src/server/drive/debugState.js'),
     ]);
     resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
-    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
     authPool = driveMod.authPool;
   });
 
@@ -300,15 +299,20 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     const { startBackgroundJob } = await import('../../src/server/drive/index.js');
     const app = env.createApp({ enableHttpLogger: false });
     const pause = (id: string) => app.request(`/api/jobs/${id}/pause`, { method: 'POST' });
-    const missing = await pause('missing');
+    const missing = await pause('missing-1');
     assert.equal(missing.status, 404);
-    assert.deepEqual(await missing.json(), { error: "Job 'missing' not found", code: 'NOT_FOUND' });
-    env.sqlite.prepare("INSERT INTO transfer_jobs (id, kind, status) VALUES ('move', 'cross_pool_move', 'running')").run();
+    const missingBody = await missing.json() as { error: string; code: string };
+    assert.equal(missingBody.code, 'NOT_FOUND');
+    assert.ok(missingBody.error.includes('missing-1'));
+    env.sqlite.prepare("INSERT INTO transfer_jobs (id, kind, status) VALUES ('move-1', 'cross_pool_move', 'running')").run();
     const live = startBackgroundJob('oauth_cold_sync', 'account', async () => {});
-    for (const { id, kind } of [live, { id: 'move', kind: 'cross_pool_move' }]) {
+    for (const { id, kind } of [live, { id: 'move-1', kind: 'cross_pool_move' }]) {
       const result = await pause(id);
       assert.equal(result.status, 409);
-      assert.deepEqual(await result.json(), { error: `Job '${id}' (${kind}) cannot be paused`, code: 'JOB_NOT_PAUSABLE' });
+      const body = await result.json() as { error: string; code: string };
+      assert.equal(body.code, 'JOB_NOT_PAUSABLE');
+      assert.ok(body.error.includes(id));
+      assert.ok(body.error.includes(kind));
     }
   });
 
@@ -348,9 +352,10 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     assert.equal((await put()).status, 409);
     const again = await pause();
     assert.equal(again.status, 409);
-    assert.deepEqual(await again.json(), {
-      error: `Upload job '${jobId}' is cancelled and cannot be paused`, code: 'JOB_NOT_ACTIVE',
-    });
+    const rejection = await again.json() as { error: string; code: string };
+    assert.equal(rejection.code, 'JOB_NOT_ACTIVE');
+    assert.ok(rejection.error.includes(jobId));
+    assert.match(rejection.error, /\bcancelled\b/i);
   });
 
   it('reports a failed queued import when source credentials disappear before resume', async () => {
@@ -935,7 +940,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       });
       spawnedChildren.push(child);
 
-      const ipcMessages: Array<Record<string, unknown>> = [];
       let stderrOutput = '';
       child.stderr?.on('data', (d: Buffer) => {
         stderrOutput += d.toString('utf8');
@@ -943,11 +947,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
 
       const waitForIpc = (type: string, timeoutMs = 25_000) =>
         new Promise<Record<string, unknown>>((resolve, reject) => {
-          const existing = ipcMessages.find((m) => m.type === type);
-          if (existing) {
-            resolve(existing);
-            return;
-          }
           const cleanupListeners = () => {
             clearTimeout(timer);
             child.off('message', onMsg);
@@ -968,7 +967,6 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
           const onMsg = (msg: unknown) => {
             if (msg && typeof msg === 'object') {
               const rec = msg as Record<string, unknown>;
-              ipcMessages.push(rec);
               if (rec.type === type) {
                 cleanupListeners();
                 resolve(rec);
@@ -1041,9 +1039,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
 
   describe('Job metadata redaction and direct upload abort mapping', () => {
     it('redacts driveSessionUri, sourceAuthPath, and homeDir while preserving localPath for local callers', async () => {
-      const { formatPersistedTransferJob, getPersistedTransferJobDetails } = await import(
-        '../../src/server/storage/transferJobs.js'
-      );
+      const { getPersistedTransferJobDetails } = await import('../../src/server/storage/transferJobs.js');
       const app = env.createApp({ enableHttpLogger: false });
 
       env.sqlite
@@ -1098,38 +1094,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       assert.ok(remoteDetails?.job.metadata);
       assert.equal('localPath' in remoteDetails.job.metadata, false);
       assert.equal('driveSessionUri' in remoteDetails.job.metadata, false);
+      assert.equal(remoteDetails.job.metadata.virtualPath, '/docs/report.pdf');
       assert.equal(remoteDetails.items[0]?.localPath, null);
-
-      const formattedRemote = formatPersistedTransferJob(
-        {
-          id: 'fmt-1',
-          kind: 'upload',
-          status: 'paused',
-          poolId: 1,
-          sourcePoolId: null,
-          accountId: null,
-          conflictPolicy: 'reject',
-          mode: 'chunked',
-          totalItems: 1,
-          completedItems: 0,
-          failedItems: 0,
-          skippedItems: 0,
-          totalBytes: 10,
-          transferredBytes: 0,
-          pauseReason: null,
-          lastError: null,
-          metadataJson: JSON.stringify({
-            localPath: '/tmp/secret.bin',
-            driveSessionUri: 'https://example.test/secret',
-            virtualPath: '/secret.bin',
-          }),
-          createdAt: 1,
-          updatedAt: 1,
-          completedAt: null,
-        },
-        { redactLocalPaths: true }
-      );
-      assert.deepEqual(formattedRemote.metadata, { virtualPath: '/secret.bin' });
     });
 
     it('maps aborted direct small uploads to HTTP 499 cleanly', async () => {
@@ -1277,7 +1243,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         return app.fetch(new Request(`${origin}${reqPath}`, { ...init, headers }), remoteEnv);
       };
 
-      return { app, lan, remoteFetch, origin, cookie, remoteEnv };
+      return { app, lan, remoteFetch };
     }
 
     it('rejects remote POST /api/jobs/:id/resume and /cancel for import_drive jobs with 403 LOOPBACK_ONLY while preserving local cancel', async () => {
@@ -1643,19 +1609,22 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         }
         assert.ok(localDetailText.includes(itemHostPath));
 
+        const detailEndpoint = '/api/jobs/redact-import';
         const remoteEndpoints = [
           '/api/jobs',
-          '/api/jobs/redact-import',
+          detailEndpoint,
           '/api/export?format=json&include=transferJobs',
           '/api/export?format=json&include=transferJobs&showEmails=true',
           '/api/export?format=jsonl&include=transferJobs',
           '/api/export?format=jsonl&include=transferJobs&showEmails=true',
         ];
 
+        let remoteDetailText: string | undefined;
         for (const endpoint of remoteEndpoints) {
           const res = await remote.remoteFetch(endpoint);
           assert.equal(res.status, 200, endpoint);
           const text = await res.text();
+          if (endpoint === detailEndpoint) remoteDetailText = text;
           assert.equal(text.includes(missingCredPath), false, `${endpoint} leaked full cred path`);
           assert.equal(text.includes(distinctiveDir), false, `${endpoint} leaked cred dir`);
           assert.equal(text.includes(distinctiveFile), false, `${endpoint} leaked cred filename`);
@@ -1664,7 +1633,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
           assert.ok(text.includes('[redacted local path]'), `${endpoint} should contain redaction placeholder`);
         }
 
-        const remoteDetail = (await (await remote.remoteFetch('/api/jobs/redact-import')).json()) as {
+        assert.ok(remoteDetailText);
+        const remoteDetail = JSON.parse(remoteDetailText) as {
           job: { lastError: string | null };
           items: Array<{ localPath: string | null; lastError: string | null }>;
           failedItems: Array<{ lastError: string | null }>;

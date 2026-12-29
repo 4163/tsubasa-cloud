@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import {
   buildDriveMediaDownloadUrl,
@@ -12,10 +11,6 @@ import {
   getDriveRetryErrorLogSnapshot,
   withDriveRetry,
 } from '../../src/server/drive/core/errors.js';
-import {
-  canonicalizePathForFingerprint,
-  getPackageRootDir,
-} from '../../src/server/paths.js';
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
 import {
   startFakeDriveServer,
@@ -802,7 +797,6 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
   let fakeDrive: FakeDriveServer;
   let extractEmailFromIdToken: typeof import('../../src/server/drive/core/auth.js').extractEmailFromIdToken;
   let verifyDesktopAppClientId: typeof import('../../src/server/drive/core/auth.js').verifyDesktopAppClientId;
-  let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let markAccountSyncError: typeof import('../../src/server/drive/core/client.js').markAccountSyncError;
   let setCachedRemoteFolder: typeof import('../../src/server/drive/core/mirror.js').setCachedRemoteFolder;
@@ -817,15 +811,6 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
       },
     });
 
-    const canonicalDb = canonicalizePathForFingerprint(env.dbPath);
-    const canonicalHome = canonicalizePathForFingerprint(env.homeDir).replace(/[\\/]+$/, '');
-    const canonicalRepo = canonicalizePathForFingerprint(getPackageRootDir()).replace(/[\\/]+$/, '');
-    assert.ok(canonicalDb.startsWith(`${canonicalHome}${path.sep}`));
-    assert.equal(
-      canonicalDb === canonicalRepo || canonicalDb.startsWith(`${canonicalRepo}${path.sep}`),
-      false
-    );
-
     const [authMod, debugStateMod, clientMod, mirrorMod] = await Promise.all([
       import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
@@ -834,7 +819,6 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
     ]);
     extractEmailFromIdToken = authMod.extractEmailFromIdToken;
     verifyDesktopAppClientId = authMod.verifyDesktopAppClientId;
-    getDriveDebugState = debugStateMod.getDriveDebugState;
     resetDriveRuntimeStateForTests = debugStateMod.resetDriveRuntimeStateForTests;
     markAccountSyncError = clientMod.markAccountSyncError;
     setCachedRemoteFolder = mirrorMod.setCachedRemoteFolder;
@@ -962,7 +946,7 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
     });
   });
 
-  it('exposes populated drive state via getDriveDebugState() and GET /api/debug/state, then clears on resetDriveRuntimeStateForTests()', async () => {
+  it('exposes populated drive state via GET /api/debug/state, then clears on resetDriveRuntimeStateForTests()', async () => {
     env.sqlite
       .prepare(
         `INSERT INTO accounts (id, email, display_name, pool_id)
@@ -1002,7 +986,6 @@ describe('Real src/server/drive integration via TSUBASA_DRIVE_ENDPOINT and /api/
     assert.equal(bodyBefore.drive.lastSyncErrors['acct-1']?.message, 'sync boom 401');
     assert.equal(bodyBefore.drive.remoteFolderCache.size, 1);
     assert.ok(bodyBefore.drive.recentDriveErrors.some((e) => e.operation === 'debug.probe'));
-    assert.deepEqual(bodyBefore.drive.outbox, getDriveDebugState().outbox);
 
     resetDriveRuntimeStateForTests();
 

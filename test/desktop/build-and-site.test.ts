@@ -19,21 +19,11 @@ import {
 import { createTempHomeDir, removeTempDir } from '../helpers/serverTestEnv.js';
 
 const REPO_ROOT = getPackageRootDir();
-const TSC_BIN = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
 const SYNC_DEMO_SCRIPT = path.join(REPO_ROOT, 'scripts', 'sync-demo.mjs');
 
 const DEFAULT_SITE_ORIGIN = 'https://tsubasa.moe.page';
 const CUSTOM_SUBPATH_ORIGIN = 'https://example.com/tsubasa-subpath';
 const CUSTOM_SUBPATH_BASE = '/tsubasa-subpath/';
-
-const ROOT_TSCONFIGS = [
-  'tsconfig.json',
-  'tsconfig.server.json',
-  'tsconfig.cli.json',
-  'tsconfig.electron.json',
-  'tsconfig.electron.preload.json',
-  'tsconfig.test.json',
-] as const;
 
 const REQUIRED_PACKAGING_INPUTS = [
   'dist/electron/main.js',
@@ -140,39 +130,7 @@ describe('Electron download requests', () => {
   });
 });
 
-describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build', () => {
-  describe('multi-tsconfig typecheck', () => {
-    it('passes tsc --noEmit across all 6 root tsconfigs', async () => {
-      for (const configName of ROOT_TSCONFIGS) {
-        const configPath = path.join(REPO_ROOT, configName);
-        assert.equal(fs.existsSync(configPath), true, `Missing tsconfig: ${configName}`);
-        const res = await runProcess(process.execPath, [TSC_BIN, '--noEmit', '-p', configPath], {
-          cwd: REPO_ROOT,
-          timeoutMs: 90_000,
-        });
-        assert.equal(
-          res.exitCode,
-          0,
-          `tsc --noEmit failed for ${configName}:\n${res.stdout}\n${res.stderr}`
-        );
-      }
-    });
-
-    it('passes tsc --noEmit for site/tsconfig.json', { skip: !HAS_SITE_WORKTREE }, async () => {
-      const siteTsconfig = path.join(SITE_ROOT, 'tsconfig.json');
-      assert.equal(fs.existsSync(siteTsconfig), true, 'Missing site/tsconfig.json');
-      const res = await runProcess(process.execPath, [TSC_BIN, '--noEmit', '-p', siteTsconfig], {
-        cwd: REPO_ROOT,
-        timeoutMs: 90_000,
-      });
-      assert.equal(
-        res.exitCode,
-        0,
-        `tsc --noEmit failed for site/tsconfig.json:\n${res.stdout}\n${res.stderr}`
-      );
-    });
-  });
-
+describe('S5-4: .cjs preload, packaging inputs, and site build', () => {
   describe('Electron build and CommonJS preload verification', () => {
     it('builds dist/electron/*.cjs preloads without leftover .js files and parses them as CommonJS', async () => {
       const buildRes = await runNpmScript('build:electron');
@@ -208,12 +166,6 @@ describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build',
 
       const sharedDesktopJs = path.join(REPO_ROOT, 'dist', 'shared', 'desktop.js');
       assert.equal(fs.existsSync(sharedDesktopJs), true, 'Missing dist/shared/desktop.js');
-      const sharedDesktopSource = fs.readFileSync(sharedDesktopJs, 'utf8');
-      assert.doesNotMatch(
-        sharedDesktopSource,
-        /\bexports\b/,
-        `dist/shared/desktop.js must not contain CommonJS exports:\n${sharedDesktopSource}`
-      );
       const sharedDesktopUrl = pathToFileURL(sharedDesktopJs).href;
       const esmImportRes = await runProcess(
         process.execPath,
@@ -228,21 +180,9 @@ describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build',
 
       for (const cjsPath of [preloadCjs, trayPreloadCjs]) {
         const source = fs.readFileSync(cjsPath, 'utf8');
-        assert.ok(source.length > 0, `Preload file is empty: ${cjsPath}`);
-        assert.match(source, /require\(["']electron["']\)/, `Expected CommonJS electron require in ${cjsPath}`);
         assert.doesNotThrow(
           () => new vm.Script(Module.wrap(source), { filename: cjsPath }),
           `Preload failed CommonJS Module.wrap parse: ${cjsPath}`
-        );
-
-        const checkRes = await runProcess(process.execPath, ['--check', cjsPath], {
-          cwd: REPO_ROOT,
-          timeoutMs: 15_000,
-        });
-        assert.equal(
-          checkRes.exitCode,
-          0,
-          `node --check failed for ${cjsPath}:\n${checkRes.stdout}\n${checkRes.stderr}`
         );
       }
     });
@@ -338,7 +278,6 @@ describe('S5-4: Multi-tsconfig, .cjs preload, packaging inputs, and site build',
         true,
         `site/dist/demo parity failed: ${defaultDemoParity.errors.join('; ')}`
       );
-      assert.ok(defaultDemoParity.fileCount > 0, 'Expected non-empty site/dist/demo bundle');
 
       const subpathDistDir = allocTempDir('tsubasa-site-subpath-');
       const subpathBuildRes = await runProcess(

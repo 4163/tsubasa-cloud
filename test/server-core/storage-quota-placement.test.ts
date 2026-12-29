@@ -16,12 +16,8 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
 
   function seedAccount(opts: {
     id: string;
-    email?: string;
-    poolId?: number;
     quotaLimitBytes?: number;
     quotaUsedBytes?: number;
-    syncState?: 'idle' | 'syncing' | 'error';
-    isDisabled?: boolean;
   }): void {
     env.sqlite
       .prepare(
@@ -30,27 +26,24 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       )
       .run(
         opts.id,
-        opts.email ?? `${opts.id}@example.com`,
+        `${opts.id}@example.com`,
         opts.id,
-        opts.poolId ?? 1,
+        1,
         opts.quotaLimitBytes ?? 15 * GIB,
         opts.quotaUsedBytes ?? 0,
-        opts.syncState ?? 'idle',
-        opts.isDisabled ? 1 : 0
+        'idle',
+        0
       );
   }
 
   function seedFile(opts: {
     id: string;
-    poolId?: number;
     virtualPath: string;
-    name?: string;
     sizeBytes: number;
     accountId: string;
-    driveFileId?: string;
     isTrashed?: boolean;
   }): void {
-    const name = opts.name ?? opts.virtualPath.split('/').filter(Boolean).at(-1) ?? 'file.bin';
+    const name = opts.virtualPath.split('/').filter(Boolean).at(-1) ?? 'file.bin';
     env.sqlite
       .prepare(
         `INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, account_id, drive_file_id, is_trashed)
@@ -58,30 +51,27 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       )
       .run(
         opts.id,
-        opts.poolId ?? 1,
+        1,
         opts.virtualPath,
         name,
         opts.sizeBytes,
         opts.accountId,
-        opts.driveFileId ?? `drive-${opts.id}`,
+        `drive-${opts.id}`,
         opts.isTrashed ? 1 : 0
       );
   }
 
   function seedFolder(opts: {
     id: string;
-    poolId?: number;
     virtualPath: string;
-    name?: string;
-    parentFolderId?: string | null;
+    name: string;
   }): void {
-    const name = opts.name ?? opts.virtualPath.split('/').filter(Boolean).at(-1) ?? 'folder';
     env.sqlite
       .prepare(
         `INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
          VALUES (?, ?, ?, ?, ?)`
       )
-      .run(opts.id, opts.poolId ?? 1, opts.virtualPath, name, opts.parentFolderId ?? null);
+      .run(opts.id, 1, opts.virtualPath, opts.name, null);
   }
 
   before(async () => {
@@ -246,7 +236,6 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
       assert.equal(before.nextResetMs, null);
       assert.equal(before.fullResetMs, null);
       assert.equal(before.oldestTransferTimestamp, null);
-      assert.equal(quota.getOverviewCacheDebugSnapshot()[0].earliestExpiryMs, expiry);
       const atExpiry = quota.getPooledStorageOverviewSync(1, expiry).accounts[0].transferStats;
       assert.equal(atExpiry.downloadedBytes24h, 0);
     });

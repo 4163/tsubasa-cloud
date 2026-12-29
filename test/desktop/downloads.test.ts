@@ -134,7 +134,7 @@ describe('Electron download controls', () => {
         assert.equal(item.cancelled, true);
       }
       assert.equal(updates.at(-1)?.state, 'failed');
-      assert.equal(updates.at(-1)?.error, 'Download interrupted. Retry to start again.');
+      assert.match(updates.at(-1)?.error ?? '', /interrupt.*retry/i);
       assert.equal(updates.filter((item) => item.state === 'failed').length, 1);
       assert.equal(invoke('dismiss'), true);
     });

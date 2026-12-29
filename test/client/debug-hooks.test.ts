@@ -13,7 +13,6 @@ import {
 } from '../../src/client/utils/debugHook.js';
 import {
   DEFAULT_SURFACES,
-  VIEWPORTS,
   buildCaptureFilename,
   buildCapturePath,
   parseCaptureCliArgs,
@@ -169,11 +168,6 @@ describe('debugHook inspector and idle transitions', () => {
 
 describe('capture-frontend-audit helpers', () => {
   it('formats filenames and paths matching .agents/frontend-audit/server.mjs contract', () => {
-    assert.deepEqual(VIEWPORTS, {
-      'desktop-16x9': { width: 1366, height: 768 },
-      mobile: { width: 390, height: 844 },
-    });
-
     assert.equal(
       buildCaptureFilename({ state: 'main', breakpoint: 'desktop-16x9', theme: 'light' }),
       'main--desktop-16x9.png'

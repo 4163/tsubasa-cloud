@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
-import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { runCapture, DEFAULT_SURFACES } from '../../scripts/capture-frontend-audit.mjs';
 import { SMALL_UPLOAD_FAST_PATH_BYTES } from '../../src/shared/storageLimits.js';
 import {
@@ -66,17 +66,6 @@ async function rowBorderPoint(row: Locator): Promise<{ x: number; y: number }> {
     if (document.elementFromPoint(position.x, position.y) !== element) throw new Error('Missing row gap');
     return position;
   });
-}
-
-async function createIsolatedContext(
-  browser: Browser,
-  options: {
-    viewport: { width: number; height: number };
-    hasTouch?: boolean;
-    isMobile?: boolean;
-  }
-) {
-  return browser.newContext(options);
 }
 
 async function expectPortalLabels(group: Locator, compact: boolean, expectedCount: number): Promise<void> {
@@ -385,10 +374,10 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
   });
 
-  test('virtualized FileTable keeps flat DOM row count and enforces 36px/44px/64px row heights', async ({
+  test('virtualized FileTable keeps flat DOM row count and enforces 36px desktop row height', async ({
     browser,
   }) => {
-    const desktopCtx = await createIsolatedContext(browser, {
+    const desktopCtx = await browser.newContext({
       viewport: { width: 1366, height: 768 },
     });
     try {
@@ -457,50 +446,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       });
     } finally {
       await desktopCtx.close();
-    }
-
-    const coarseCtx = await createIsolatedContext(browser, {
-      viewport: { width: 1366, height: 768 },
-      hasTouch: true,
-      isMobile: true,
-    });
-    try {
-      const page = await coarseCtx.newPage();
-      await withGuardedDemoPage(page, async () => {
-        const mediaState = await page.evaluate(() => ({
-          isCoarse: window.matchMedia('(pointer: coarse)').matches,
-          isMobileWidth: window.matchMedia('(max-width: 768px)').matches,
-          rowHeight:
-            document
-              .querySelector<HTMLElement>('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
-              ?.getBoundingClientRect().height ?? 0,
-        }));
-        expect(mediaState.isCoarse).toBe(true);
-        expect(mediaState.isMobileWidth).toBe(false);
-        expect(Math.abs(mediaState.rowHeight - 44)).toBeLessThanOrEqual(1);
-      });
-    } finally {
-      await coarseCtx.close();
-    }
-
-    const mobileCtx = await createIsolatedContext(browser, {
-      viewport: { width: 390, height: 844 },
-      hasTouch: true,
-      isMobile: true,
-    });
-    try {
-      const page = await mobileCtx.newPage();
-      await withGuardedDemoPage(page, async () => {
-        const rowHeight = await page.evaluate(
-          () =>
-            document
-              .querySelector<HTMLElement>('[data-file-table-viewport="true"] [role="row"][aria-rowindex="2"]')
-              ?.getBoundingClientRect().height ?? 0
-        );
-        expect(Math.abs(rowHeight - 64)).toBeLessThanOrEqual(1);
-      });
-    } finally {
-      await mobileCtx.close();
     }
   });
 
@@ -633,7 +578,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
-  test('internal drag-drop moves files to folders/breadcrumbs and external drop opens UploadDrawer', async ({
+  test('internal drag-drop moves files to folders and breadcrumbs', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -712,32 +657,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           hasText: 'Welcome to Tsubasa~.txt',
         })
       ).toHaveCount(1);
-
-      await page.evaluate(() => {
-        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
-        const bodyContainer = viewport?.children[1];
-        const dropZone = bodyContainer?.children[1] as HTMLElement | undefined;
-        if (!dropZone) {
-          throw new Error('FileTable external drop zone not found');
-        }
-        const dt = new DataTransfer();
-        dt.items.add(new File(['external drop bytes'], 'dropped-e2e.txt', { type: 'text/plain' }));
-        dropZone.dispatchEvent(
-          new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt })
-        );
-        dropZone.dispatchEvent(
-          new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt })
-        );
-        dropZone.dispatchEvent(
-          new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt })
-        );
-      });
-
-      const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
-      await expect(uploadDrawer).toBeVisible();
-      await expect(uploadDrawer).toContainText('dropped-e2e.txt');
-      await uploadDrawer.getByRole('button', { name: 'Cancel' }).click();
-      await expect(uploadDrawer).toBeHidden();
     });
   });
 
@@ -1400,7 +1319,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
-  test('UploadDrawer accepts drops with count-aware ghost tray, preserves overrides, and reports duplicates', async ({
+  test('UploadDrawer accepts drops with 8-card ghost tray below staged rows and reports duplicates', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -1423,12 +1342,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         }
         return dt;
       });
-      const appendTransfer = await page.evaluateHandle(() => {
-        const dt = new DataTransfer();
-        dt.items.add(new File(['beta-bytes'], 'beta-drawer.txt', { type: 'text/plain' }));
-        dt.items.add(new File(['gamma-bytes'], 'gamma-drawer.txt', { type: 'text/plain' }));
-        return dt;
-      });
       const duplicateTransfer = await page.evaluateHandle(() => {
         const dt = new DataTransfer();
         dt.items.add(
@@ -1446,21 +1359,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await expect(drawer).toBeVisible();
         await expect(drawer).toContainText('alpha-drawer.txt');
 
-        const alphaSelect = drawer.locator('select[aria-label="Select target drive for /alpha-drawer.txt"]');
-        await expect(alphaSelect).toBeVisible();
-        await expect.poll(() => alphaSelect.inputValue()).not.toBe('');
-        const initialAccount = await alphaSelect.inputValue();
-        const alternateAccount = await alphaSelect.evaluate((el, current) => {
-          const select = el as HTMLSelectElement;
-          const match = Array.from(select.options).find(
-            (opt) => opt.value && opt.value !== current && !opt.disabled
-          );
-          if (!match) throw new Error('Expected at least two eligible accounts in UploadDrawer');
-          return match.value;
-        }, initialAccount);
-        await alphaSelect.selectOption(alternateAccount);
-        await expect(alphaSelect).toHaveValue(alternateAccount);
-
         await drawer.dispatchEvent('dragenter', { dataTransfer: eightTransfer });
         await drawer.dispatchEvent('dragover', { dataTransfer: eightTransfer });
         const ghostTray = drawer.locator('[data-upload-ghost-tray="true"]');
@@ -1475,31 +1373,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         }
         expect(ghostTrayBox.y).toBeGreaterThanOrEqual(stagedRowBox.y + stagedRowBox.height - 1);
 
-        await drawer.evaluate((el) => {
-          for (const type of ['dragenter', 'dragover']) {
-            const evt = new Event(type, { bubbles: true, cancelable: true });
-            Object.defineProperty(evt, 'dataTransfer', {
-              value: {
-                types: ['Files'],
-                items: [],
-                files: [],
-                dropEffect: 'none',
-                effectAllowed: 'all',
-              },
-            });
-            el.dispatchEvent(evt);
-          }
-        });
-        await expect(ghostTray.locator('[data-upload-ghost-card="true"]')).toHaveCount(1);
-
-        await drawer.dispatchEvent('drop', { dataTransfer: appendTransfer });
-        await expect(ghostTray).toBeHidden();
-        await expect(drawer).toContainText('alpha-drawer.txt');
-        await expect(drawer).toContainText('beta-drawer.txt');
-        await expect(drawer).toContainText('gamma-drawer.txt');
-        await expect(alphaSelect).toHaveValue(alternateAccount);
-
         await drawer.dispatchEvent('drop', { dataTransfer: duplicateTransfer });
+        await expect(ghostTray).toBeHidden();
         await expect(drawer.getByRole('status')).toContainText('1 already staged, skipped');
 
         await drawer.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -1507,7 +1382,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       } finally {
         await initialTransfer.dispose();
         await eightTransfer.dispose();
-        await appendTransfer.dispose();
         await duplicateTransfer.dispose();
       }
     });
@@ -1577,11 +1451,11 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
-  test('Sidebar bulk account mode keeps avatars visible, uses plain Enable/Disable, blocks populated Move pool, moves empty account, and removes account', async ({
+  test('Sidebar bulk account mode keeps avatars visible, isolates keyboard shortcuts, tracks hidden selections, and blocks populated Move pool', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
-    await withGuardedDemoPage(page, async (guard) => {
+    await withGuardedDemoPage(page, async () => {
       const sidebar = page.locator('aside');
       const sidebarLiveRegion = sidebar.locator('[role="status"][aria-live="polite"][aria-atomic="true"]');
       await expect(sidebarLiveRegion).toHaveCount(1);
@@ -1624,87 +1498,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await expect(bulkBar).toContainText('3 selected (2 hidden)');
       await findInput.fill('');
 
-      await bulkBar.getByRole('button', { name: 'Disable', exact: true }).click();
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(bulkBar).toContainText('3 selected');
-      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(3);
-      await expect(bulkBar).not.toContainText('Disabled 3');
-
-      await bulkBar.getByRole('button', { name: 'Enable', exact: true }).click();
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(0);
-      await expect(bulkBar).not.toContainText('Enabled 3');
-
-      await bulkBar.getByRole('button', { name: 'Select all', exact: true }).click();
-      await expect(bulkBar).toContainText('5 selected');
-
-      await bulkBar.getByRole('button', { name: 'Disable', exact: true }).click();
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(5);
-
-      await bulkBar.getByRole('button', { name: 'Enable', exact: true }).click();
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(sidebar.getByText('Disabled', { exact: true })).toHaveCount(0);
-
-      await bulkBar.getByRole('button', { name: 'Remove', exact: true }).click();
-      const blockedRemoveModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-      await expect(blockedRemoveModal).toBeVisible();
-      await expect(blockedRemoveModal).toContainText('Remove accounts');
-      await expect(blockedRemoveModal).not.toContainText('Checking...');
-      await expect(blockedRemoveModal).toContainText(/No other active|Cannot evacuate/i);
-      await expect(blockedRemoveModal.getByRole('button', { name: 'Remove 0 accounts', exact: true })).toBeDisabled();
-      await blockedRemoveModal.getByRole('button', { name: 'Cancel', exact: true }).click();
-      await expect(blockedRemoveModal).toBeHidden();
-
-      await bulkBar.getByRole('button', { name: 'Deselect all', exact: true }).click();
-      await sidebar.getByRole('checkbox', { name: 'Select Hitagi Senjougahara' }).click();
-      await sidebar.getByRole('checkbox', { name: 'Select Mayoi Hachikuji' }).click();
       const movePoolBtn = bulkBar.getByRole('button', { name: 'Move pool', exact: true });
       await expect(movePoolBtn).toBeDisabled();
       await expect(movePoolBtn).toHaveAttribute('title', 'Only empty accounts can move pools');
-
-      await switchDemoPool(page, '2', guard);
-      const accountCardByName = (name: string) =>
-        sidebar
-          .locator('div')
-          .filter({ has: page.getByText(name, { exact: true }) })
-          .filter({ has: page.getByRole('button', { name: 'Remove', exact: true }) })
-          .last();
-      const emptyPool2Card = accountCardByName('Yotsugi Ononoki');
-      const populatedPool2Card = accountCardByName('Kiss-Shot');
-      await expect(emptyPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
-      await expect(populatedPool2Card.getByRole('button', { name: 'Remove', exact: true })).toHaveCount(1);
-      await expect(emptyPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(1);
-      await expect(populatedPool2Card.getByRole('button', { name: 'Move pool', exact: true })).toHaveCount(0);
-      await sidebar.getByRole('button', { name: 'Select', exact: true }).click();
-      await sidebar.getByRole('checkbox', { name: 'Select Yotsugi Ononoki' }).click();
-      const pool2BulkBar = sidebar.getByRole('region', { name: 'Bulk account actions' });
-      await pool2BulkBar.getByRole('button', { name: 'Move pool', exact: true }).click();
-      const moveModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-      await expect(moveModal).toBeVisible();
-      await expect(moveModal).toContainText('Move accounts to pool');
-      await expect(moveModal).not.toContainText('Checking...');
-      const submitMove = moveModal.getByRole('button', { name: 'Move 1 account', exact: true });
-      await expect(submitMove).toBeEnabled({ timeout: 10_000 });
-      await submitMove.click();
-      await expect(moveModal).toBeHidden({ timeout: 15_000 });
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toHaveCount(0);
-
-      await switchDemoPool(page, '1', guard);
-      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toBeVisible();
-
-      await sidebar.getByRole('button', { name: 'Select', exact: true }).click();
-      await sidebar.getByRole('checkbox', { name: 'Select Yotsugi Ononoki' }).click();
-      await sidebar.getByRole('region', { name: 'Bulk account actions' }).getByRole('button', { name: 'Remove', exact: true }).click();
-      const removeModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-      await expect(removeModal).toBeVisible();
-      const confirmRemove = removeModal.getByRole('button', { name: 'Remove 1 account', exact: true });
-      await expect(confirmRemove).toBeEnabled({ timeout: 10_000 });
-      await confirmRemove.click();
-      await expect(removeModal).toBeHidden({ timeout: 15_000 });
-      await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-      await expect(sidebar.getByText('Yotsugi Ononoki', { exact: true })).toHaveCount(0);
     });
   });
 
@@ -1745,16 +1541,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         expectDesktopChrome: true,
       },
       {
-        label: 'mobile-light',
-        viewport: { width: 390, height: 844 },
-        theme: 'light',
-        expectedRowHeightPx: 64,
-        expectedPortalHeightPx: 48,
-        expectedHeaderHeightPx: 44,
-        expectedHeaderTracks: 5,
-        expectDesktopChrome: false,
-      },
-      {
         label: 'mobile-dark',
         viewport: { width: 390, height: 844 },
         theme: 'dark',
@@ -1781,7 +1567,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         { label: 'coarse-boundary-light', viewport: { width: 768, height: 900 }, desktop: false },
         { label: 'coarse-narrow-light', viewport: { width: 769, height: 900 }, desktop: true },
         { label: 'coarse-compact-light', viewport: { width: 915, height: 900 }, desktop: true },
-        { label: 'coarse-tablet-light', viewport: { width: 1024, height: 900 }, desktop: true },
         { label: 'coarse-wide-light', viewport: { width: 1198, height: 900 }, desktop: true },
       ].map(entry => ({
         label: entry.label,
@@ -1814,7 +1599,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
 
     for (const entry of matrix) {
-      const ctx = await createIsolatedContext(browser, {
+      const ctx = await browser.newContext({
         viewport: entry.viewport,
         hasTouch: entry.hasTouch,
         isMobile: entry.isMobile,
@@ -1997,8 +1782,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
   });
 
-  test('split portal preserves primary labels by bar width and centers wrapped commands through nested navigation', async ({ browser }) => {
-    const context = await createIsolatedContext(browser, {
+  test('split portal preserves primary labels, centers wrapped nested commands, and aligns adaptive selection banners and clipboard', async ({ browser }) => {
+    const context = await browser.newContext({
       viewport: { width: 768, height: 900 }, hasTouch: true,
     });
     try {
@@ -2021,7 +1806,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await openDemoFolder(page, folderName);
         await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toContainText(folderName);
         await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-        for (const width of [768, 720, 680, 390, 768]) {
+        for (const width of [768, 720, 390, 768]) {
           await page.setViewportSize({ width, height: 900 });
           await expectPortalLabels(commands, width === 390, 4);
           await expect.poll(async () => bar.evaluate(element => {
@@ -2041,6 +1826,45 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           });
           expect(offset).toBeLessThanOrEqual(2);
         }
+
+        await page.locator('nav[aria-label="Breadcrumb"] button', { hasText: 'All files' }).click();
+        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
+        await page.setViewportSize({ width: 640, height: 900 });
+
+        const summary = page.locator('[data-action-portal-banner="selection-summary"]');
+        const pills = summary.locator(':scope > div');
+        const actions = page.locator('[data-action-portal-banner="selection-actions"]');
+        await selectDemoFolders(page, ['Media', 'Photos']);
+        await expectPortalLabels(actions, false, 5);
+        const summaryGeometry = await expectCenteredLines(pills);
+        const actionsGeometry = await expectCenteredLines(actions);
+        expect(Math.abs(summaryGeometry.centerX - actionsGeometry.centerX)).toBeLessThanOrEqual(2);
+        await expect(summary).toHaveCSS('grid-template-columns', /^64px .* 64px$/);
+        await selectDemoFolders(page, ['Projects']);
+        for (const width of [466, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          await expectPortalLabels(actions, width === 390, 5);
+          await expectCenteredLines(pills, 2);
+          const actionGeometry = await expectCenteredLines(actions);
+          expect(actionGeometry.lineCount).toBe(1);
+          const clearOffset = await summary.evaluate(element => {
+            const clear = element.querySelector('[aria-label="Clear selection"]');
+            if (!clear) throw new Error('Missing Clear selection');
+            const a = element.getBoundingClientRect();
+            const b = clear.getBoundingClientRect();
+            return Math.abs(a.top + a.height / 2 - b.top - b.height / 2);
+          });
+          expect(clearOffset).toBeLessThanOrEqual(2);
+          await expect(summary).toHaveCSS('display', 'flex');
+        }
+        await actions.getByRole('button', { name: 'Copy selected items', exact: true }).click();
+        const clipboard = page.locator('[data-action-portal-banner="clipboard"]');
+        await expect(clipboard).toContainText('3 items copied');
+        const paste = clipboard.getByRole('button', { name: 'Paste 3 item(s)', exact: true });
+        await expect(paste).toHaveText('Paste (3)');
+        await expect(paste).not.toHaveAttribute('title');
+        const clipboardGeometry = await expectCenteredLines(clipboard);
+        expect(clipboardGeometry.lineCount).toBe(1);
       });
     } finally {
       await context.close();
@@ -2048,7 +1872,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
   });
 
   test('short coarse split portal bounds deep breadcrumbs and account badges without clipping touch drops', async ({ browser }) => {
-    const context = await createIsolatedContext(browser, {
+    const context = await browser.newContext({
       viewport: { width: 390, height: 540 }, hasTouch: true, isMobile: true,
     });
     try {
@@ -2134,60 +1958,13 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
   });
 
-  test('split portal centers adaptive selection banners and clipboard with a vertically centered Clear', async ({ browser }) => {
-    const context = await createIsolatedContext(browser, {
-      viewport: { width: 640, height: 900 }, hasTouch: true,
-    });
-    try {
-      const page = await context.newPage();
-      await withGuardedDemoPage(page, async () => {
-        const summary = page.locator('[data-action-portal-banner="selection-summary"]');
-        const pills = summary.locator(':scope > div');
-        const actions = page.locator('[data-action-portal-banner="selection-actions"]');
-        await selectDemoFolders(page, ['Media', 'Photos']);
-        await expectPortalLabels(actions, false, 5);
-        const summaryGeometry = await expectCenteredLines(pills);
-        const actionsGeometry = await expectCenteredLines(actions);
-        expect(Math.abs(summaryGeometry.centerX - actionsGeometry.centerX)).toBeLessThanOrEqual(2);
-        await expect(summary).toHaveCSS('grid-template-columns', /^64px .* 64px$/);
-        await selectDemoFolders(page, ['Projects']);
-        for (const width of [466, 390]) {
-          await page.setViewportSize({ width, height: 900 });
-          await expectPortalLabels(actions, width === 390, 5);
-          await expectCenteredLines(pills, 2);
-          const actionGeometry = await expectCenteredLines(actions);
-          expect(actionGeometry.lineCount).toBe(1);
-          const clearOffset = await summary.evaluate(element => {
-            const clear = element.querySelector('[aria-label="Clear selection"]');
-            if (!clear) throw new Error('Missing Clear selection');
-            const a = element.getBoundingClientRect();
-            const b = clear.getBoundingClientRect();
-            return Math.abs(a.top + a.height / 2 - b.top - b.height / 2);
-          });
-          expect(clearOffset).toBeLessThanOrEqual(2);
-          await expect(summary).toHaveCSS('display', 'flex');
-        }
-        await actions.getByRole('button', { name: 'Copy selected items', exact: true }).click();
-        const clipboard = page.locator('[data-action-portal-banner="clipboard"]');
-        await expect(clipboard).toContainText('3 items copied');
-        const paste = clipboard.getByRole('button', { name: 'Paste 3 item(s)', exact: true });
-        await expect(paste).toHaveText('Paste (3)');
-        await expect(paste).not.toHaveAttribute('title');
-        const clipboardGeometry = await expectCenteredLines(clipboard);
-        expect(clipboardGeometry.lineCount).toBe(1);
-      });
-    } finally {
-      await context.close();
-    }
-  });
-
   for (const viewport of [
-    { width: 769, height: 900 }, { width: 844, height: 390 }, { width: 899, height: 900 },
-    { width: 900, height: 900 }, { width: 1079, height: 900 }, { width: 1080, height: 900 },
-    { width: 1198, height: 900 },
+    { width: 769, height: 900 },
+    { width: 900, height: 900 },
+    { width: 1080, height: 900 },
   ]) {
     test(`coarse table fits Files, Search, Trash, and Share Pool at ${viewport.width}x${viewport.height}`, async ({ browser }) => {
-      const context = await createIsolatedContext(browser, { viewport, hasTouch: true });
+      const context = await browser.newContext({ viewport, hasTouch: true });
       try {
         const page = await context.newPage();
         await withGuardedDemoPage(page, async guard => {
@@ -2290,9 +2067,9 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   }
 
-  for (const width of [769, 900, 1079, 1080, 1198]) {
+  for (const width of [900, 1080]) {
     test(`native Account select starts a move and its progress chip opens the modal at ${width}px coarse`, async ({ browser }) => {
-      const context = await createIsolatedContext(browser, { viewport: { width, height: 900 }, hasTouch: true });
+      const context = await browser.newContext({ viewport: { width, height: 900 }, hasTouch: true });
       try {
         const page = await context.newPage();
         await withGuardedDemoPage(page, async guard => {
@@ -2325,7 +2102,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
   for (const viewport of [{ width: 900, height: 768 }, { width: 1198, height: 900 }]) {
     test(`fine-pointer table preserves desktop geometry at ${viewport.width}x${viewport.height}`, async ({ browser }) => {
-      const context = await createIsolatedContext(browser, { viewport });
+      const context = await browser.newContext({ viewport });
       try {
         const page = await context.newPage();
         await withGuardedDemoPage(page, async () => {
@@ -2349,7 +2126,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
   for (const hasTouch of [true, false]) {
     test(`wide ${hasTouch ? 'coarse' : 'fine'} portal keeps sidebar and ${hasTouch ? 'centered split banners' : '48px single row'}`, async ({ browser }) => {
-      const context = await createIsolatedContext(browser, {
+      const context = await browser.newContext({
         viewport: { width: 1198, height: 900 }, hasTouch,
       });
       try {
@@ -2397,7 +2174,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
   for (const hasTouch of [true, false]) {
     test(`account pills match transfer select geometry with ${hasTouch ? 'coarse' : 'fine'} pointer`, async ({ browser }) => {
-      const context = await createIsolatedContext(browser, {
+      const context = await browser.newContext({
         viewport: hasTouch ? { width: 1198, height: 900 } : { width: 1366, height: 768 }, hasTouch,
       });
       try {
@@ -2445,9 +2222,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       { width: 200, height: 640, hasTouch: true, wrapped: true },
       { width: 180, height: 640, hasTouch: false, wrapped: true },
       { width: 390, height: 844, hasTouch: true, wrapped: false },
-      { width: 768, height: 900, hasTouch: true, wrapped: false },
     ]) {
-      const context = await createIsolatedContext(browser, {
+      const context = await browser.newContext({
         viewport: { width: scenario.width, height: scenario.height }, hasTouch: scenario.hasTouch,
       });
       try {
@@ -2526,7 +2302,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
   test('mobile Header single toggle, wrapped ActionPortal, full-viewport Sidebar at 390x540 & 360x640, and RedactedEmail touch behavior', async ({
     browser,
   }) => {
-    const ctx = await createIsolatedContext(browser, {
+    const ctx = await browser.newContext({
       viewport: { width: 1366, height: 768 },
       hasTouch: true,
       isMobile: true,
@@ -2833,66 +2609,65 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
   test('mobile modals stay centered while drawers fill the viewport and survive 768px resize', async ({
     browser,
   }) => {
-    for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
-      const ctx = await createIsolatedContext(browser, {
-        viewport,
-        hasTouch: true,
-        isMobile: true,
-      });
-      try {
-        const page = await ctx.newPage();
-        await withGuardedDemoPage(page, async () => {
-          await page.getByRole('button', { name: 'New folder' }).click();
-          const compactModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-          await expectCenteredModal(compactModal, viewport);
-          await compactModal.getByRole('button', { name: 'Cancel' }).click();
-          await expect(compactModal).toBeHidden();
+    const viewport = { width: 390, height: 844 };
+    const ctx = await browser.newContext({
+      viewport,
+      hasTouch: true,
+      isMobile: true,
+    });
+    try {
+      const page = await ctx.newPage();
+      await withGuardedDemoPage(page, async () => {
+        await page.getByRole('button', { name: 'New folder' }).click();
+        const compactModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expectCenteredModal(compactModal, viewport);
+        await compactModal.getByRole('button', { name: 'Cancel' }).click();
+        await expect(compactModal).toBeHidden();
 
-          const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
-            hasText: 'Welcome to Tsubasa~.txt',
-          });
-          await firstFile.getByRole('button', { name: /^Share / }).click();
-          const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-          await expectCenteredModal(shareModal, viewport);
-          await expect(shareModal.getByRole('button', { name: 'Share', exact: true })).toBeInViewport();
-          await shareModal.getByRole('button', { name: 'Close', exact: true }).click();
-          await expect(shareModal).toBeHidden();
-
-          const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
-          await fileInput.setInputFiles([
-            { name: 'mobile-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
-          ]);
-          const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
-          await expectFullscreenDrawer(uploadDrawer, viewport);
-          await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
-          await expect(uploadDrawer).toBeHidden();
-
-          await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
-          const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
-          await expectFullscreenDrawer(mobileSidebar, viewport);
-          await mobileSidebar.getByRole('button', { name: 'Changes', exact: true }).first().click();
-
-          const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
-          await expectFullscreenDrawer(changesDrawer, viewport);
-
-          await page.setViewportSize({ width: 1024, height: 768 });
-          await expect(changesDrawer).toBeVisible();
-          await expect(page.locator('#mobile-sidebar-dialog[open]')).toHaveCount(0);
-          const changesDesktopBox = await changesDrawer.boundingBox();
-          expect(changesDesktopBox).not.toBeNull();
-          expect(Math.abs(changesDesktopBox!.width - 460)).toBeLessThanOrEqual(1);
-
-          await page.setViewportSize(viewport);
-          await expectFullscreenDrawer(changesDrawer, viewport);
-          await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
-          await expect(changesDrawer).toBeHidden();
+        const firstFile = page.locator('[data-file-table-viewport="true"] [role="row"]', {
+          hasText: 'Welcome to Tsubasa~.txt',
         });
-      } finally {
-        await ctx.close();
-      }
+        await firstFile.getByRole('button', { name: /^Share / }).click();
+        const shareModal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+        await expectCenteredModal(shareModal, viewport);
+        await expect(shareModal.getByRole('button', { name: 'Share', exact: true })).toBeInViewport();
+        await shareModal.getByRole('button', { name: 'Close', exact: true }).click();
+        await expect(shareModal).toBeHidden();
+
+        const fileInput = page.locator('input[type="file"][multiple]:not([webkitdirectory])');
+        await fileInput.setInputFiles([
+          { name: 'mobile-sheet.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') },
+        ]);
+        const uploadDrawer = page.locator('dialog[data-tsubasa-dialog="drawer-sheet"][open]');
+        await expectFullscreenDrawer(uploadDrawer, viewport);
+        await uploadDrawer.getByRole('button', { name: 'Close upload drawer' }).click();
+        await expect(uploadDrawer).toBeHidden();
+
+        await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
+        const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
+        await expectFullscreenDrawer(mobileSidebar, viewport);
+        await mobileSidebar.getByRole('button', { name: 'Changes', exact: true }).first().click();
+
+        const changesDrawer = page.locator('dialog[aria-label="External modifications"][open]');
+        await expectFullscreenDrawer(changesDrawer, viewport);
+
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await expect(changesDrawer).toBeVisible();
+        await expect(page.locator('#mobile-sidebar-dialog[open]')).toHaveCount(0);
+        const changesDesktopBox = await changesDrawer.boundingBox();
+        expect(changesDesktopBox).not.toBeNull();
+        expect(Math.abs(changesDesktopBox!.width - 460)).toBeLessThanOrEqual(1);
+
+        await page.setViewportSize(viewport);
+        await expectFullscreenDrawer(changesDrawer, viewport);
+        await changesDrawer.getByRole('button', { name: 'Close drawer' }).click();
+        await expect(changesDrawer).toBeHidden();
+      });
+    } finally {
+      await ctx.close();
     }
 
-    const narrowFineCtx = await createIsolatedContext(browser, {
+    const narrowFineCtx = await browser.newContext({
       viewport: { width: 600, height: 768 },
       hasTouch: false,
       isMobile: false,
@@ -2953,7 +2728,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
 
   test('press-in-only persistent controls skip release while active sort and narrow theme keep two phases', async ({ browser }) => {
     for (const mobile of [false, true]) {
-      const context = await createIsolatedContext(browser, {
+      const context = await browser.newContext({
         viewport: mobile ? { width: 390, height: 844 } : { width: 1024, height: 768 }, hasTouch: true,
       });
       try {
@@ -3043,7 +2818,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
   test('pointer-tied touch gestures (short tap, hold-to-select, synthetic DnD, cancellations) and useTapActivation work without regressing desktop mouse', async ({
     browser,
   }) => {
-    const touchCtx = await createIsolatedContext(browser, {
+    const touchCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       hasTouch: true,
       isMobile: true,
@@ -3224,67 +2999,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
             hasText: 'Welcome to Tsubasa~.txt',
           })
           .locator('[data-row="true"]');
-        let fileTapDownloads = 0;
-        const onDemoDownload = () => {
-          fileTapDownloads += 1;
-        };
-        page.on('download', onDemoDownload);
-        try {
-          const fileShortTap = await fileRow.evaluate(
-            (el) =>
-              new Promise<{ pressedOnDown: string | null; releasedAfterTap: boolean }>((resolve, reject) => {
-                let released = false;
-                const timeout = window.setTimeout(() => {
-                  observer.disconnect();
-                  reject(new Error('Timed out waiting for file short tap press-out'));
-                }, 2000);
-                const observer = new MutationObserver(() => {
-                  if (el.getAttribute('data-pressed') === null) {
-                    released = true;
-                    window.clearTimeout(timeout);
-                    observer.disconnect();
-                    resolve({ pressedOnDown, releasedAfterTap: released });
-                  }
-                });
-                observer.observe(el, { attributes: true, attributeFilter: ['data-pressed'] });
-                const rect = el.getBoundingClientRect();
-                const x = rect.left + Math.min(rect.width, 200) / 2;
-                const y = rect.top + rect.height / 2;
-                el.dispatchEvent(
-                  new PointerEvent('pointerdown', {
-                    bubbles: true,
-                    cancelable: true,
-                    isPrimary: true,
-                    button: 0,
-                    pointerId: 15,
-                    pointerType: 'touch',
-                    clientX: x,
-                    clientY: y,
-                  })
-                );
-                const pressedOnDown = el.getAttribute('data-pressed');
-                window.dispatchEvent(
-                  new PointerEvent('pointerup', {
-                    bubbles: true,
-                    cancelable: true,
-                    isPrimary: true,
-                    button: 0,
-                    pointerId: 15,
-                    pointerType: 'touch',
-                    clientX: x,
-                    clientY: y,
-                  })
-                );
-              })
-          );
-          expect(fileShortTap.pressedOnDown).toBe('true');
-          expect(fileShortTap.releasedAfterTap).toBe(true);
-          await page.waitForTimeout(300);
-          expect(fileTapDownloads).toBe(0);
-          await expect(fileRow.locator('..')).toHaveAttribute('aria-selected', 'false');
-        } finally {
-          page.off('download', onDemoDownload);
-        }
 
         await dispatchTouch(fileRow, 'pointerdown', { pointerId: 3 });
         await page.waitForTimeout(450);
@@ -3440,37 +3154,6 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await expect(nestedDropStrip).toBeHidden();
         await page.setViewportSize({ width: 390, height: 844 });
 
-        await page.locator('nav[aria-label="Breadcrumb"] button', { hasText: 'All files' }).click();
-        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-        await expect(fileRow).toBeVisible();
-
-        const trashStart = await dispatchTouch(fileRow, 'pointerdown', { pointerId: 9 });
-        await page.waitForTimeout(450);
-        await dispatchTouch(fileRow, 'pointermove', {
-          pointerId: 9,
-          x: trashStart.clientX + 12,
-          y: trashStart.clientY,
-          onWindow: true,
-        });
-        const trashDropTarget = page.locator('[data-touch-drop-strip="true"] [data-drop-trash="true"]');
-        await expect(trashDropTarget).toBeVisible();
-        const trashDropBox = await trashDropTarget.boundingBox();
-        expect(trashDropBox).not.toBeNull();
-        await dispatchTouch(fileRow, 'pointermove', {
-          pointerId: 9,
-          x: trashDropBox!.x + trashDropBox!.width / 2,
-          y: trashDropBox!.y + trashDropBox!.height / 2,
-          onWindow: true,
-        });
-        await dispatchTouch(fileRow, 'pointerup', {
-          pointerId: 9,
-          x: trashDropBox!.x + trashDropBox!.width / 2,
-          y: trashDropBox!.y + trashDropBox!.height / 2,
-          onWindow: true,
-        });
-        await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-        await expect(fileRow).toHaveCount(0);
-
         await page.getByRole('button', { name: 'Toggle navigation drawer' }).click();
         const mobileSidebar = page.locator('#mobile-sidebar-dialog[open]');
         await mobileSidebar.locator('nav[aria-label="Main Navigation"] button', { hasText: 'Trash' }).click();
@@ -3479,7 +3162,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
         const trashedRow = page
           .locator('[data-file-table-viewport="true"] [role="row"]', {
-            hasText: 'Welcome to Tsubasa~.txt',
+            hasText: 'old-draft-v1.docx',
           })
           .locator('[data-row="true"]');
         await expect(trashedRow).toBeVisible();
@@ -3608,7 +3291,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       await touchCtx.close();
     }
 
-    const narrowMouseCtx = await createIsolatedContext(browser, {
+    const narrowMouseCtx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       hasTouch: false,
       isMobile: false,

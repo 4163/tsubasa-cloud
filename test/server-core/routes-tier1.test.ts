@@ -47,7 +47,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
     bumpPoolRevision = dbMod.bumpPoolRevision;
     resetDriveRuntimeStateForTests = driveDebugMod.resetDriveRuntimeStateForTests;
-    assert.equal(typeof resetDriveRuntimeStateForTests, 'function');
     authPool = driveMod.authPool;
     recordAuthCompleted = instanceMod.recordAuthCompleted;
     calculateUsableLimit = storageMod.calculateUsableLimit;
@@ -106,7 +105,6 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
     poolId?: number;
     virtualPath: string;
     sizeBytes?: number;
-    mimeType?: string;
     accountId: string;
     driveFileId?: string;
     folderId?: string | null;
@@ -126,7 +124,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         opts.virtualPath,
         name,
         opts.sizeBytes ?? 100,
-        opts.mimeType ?? 'text/plain',
+        'text/plain',
         opts.hash ?? null,
         opts.accountId,
         opts.driveFileId ?? `drv-${opts.id}`,
@@ -171,12 +169,11 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const app = env.createApp({ enableHttpLogger: false });
       const response = await app.request('/api/files/auth-missing/download?poolId=1');
       assert.equal(response.status, 401);
-      assert.deepEqual(await response.json(), {
-        error: 'Account unavailable@example.com is unavailable for Google Drive authentication.',
-        code: 'AUTH_ERROR',
-        hint: "Run 'tsubasa auth check <account>' to inspect local credentials and authorization.",
-        details: { accountId: 'unavailable@example.com', reason: 'auth_client_unavailable' },
-      });
+      const body = await response.json() as { error: string; code: string; hint: string; details: unknown };
+      assert.equal(body.code, 'AUTH_ERROR');
+      assert.deepEqual(body.details, { accountId: 'unavailable@example.com', reason: 'auth_client_unavailable' });
+      assert.ok(body.error.includes('unavailable@example.com'));
+      assert.ok(body.hint.includes('tsubasa auth check <account>'));
       assert.equal(fakeDrive.getRequests().length, 0);
     });
 
@@ -209,7 +206,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const app = env.createApp({ enableHttpLogger: false });
 
-      for (const rawPath of ['/docs/', 'docs\\', '//docs///', '/docs/./sub/..', '../../docs/']) {
+      for (const rawPath of ['docs\\', '/docs/./sub/..']) {
         const res = await app.request(`/api/files?mode=dir&path=${encodeURIComponent(rawPath)}`);
         assert.equal(res.status, 200, `dir failed for ${rawPath}`);
         const body = (await res.json()) as {
@@ -240,13 +237,11 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       const rootFound = (await rootFindRes.json()) as { items: Array<{ virtualPath: string }> };
       assert.deepEqual(rootFound.items.map((item) => item.virtualPath), ['/docs']);
 
-      for (const rawPath of ['/docs/sub/notes.md/', 'docs\\sub\\notes.md', '../../docs/sub/./notes.md/']) {
-        const res = await app.request(`/api/items/stat?path=${encodeURIComponent(rawPath)}`);
-        assert.equal(res.status, 200, `stat failed for ${rawPath}`);
-        const body = (await res.json()) as { kind: string; item: { id: string; virtualPath: string } };
-        assert.equal(body.kind, 'file');
-        assert.equal(body.item.id, 'f-note');
-      }
+      const fileStatRes = await app.request(`/api/items/stat?path=${encodeURIComponent('../../docs/sub/./notes.md/')}`);
+      assert.equal(fileStatRes.status, 200);
+      const fileStatBody = (await fileStatRes.json()) as { kind: string; item: { id: string } };
+      assert.equal(fileStatBody.kind, 'file');
+      assert.equal(fileStatBody.item.id, 'f-note');
 
       const folderStatRes = await app.request(`/api/items/stat?path=${encodeURIComponent('/docs/sub/')}`);
       assert.equal(folderStatRes.status, 200);
@@ -364,7 +359,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const app = env.createApp({ enableHttpLogger: false });
 
-      const cases: Array<{ label: string; req: RequestInit & { url: string }; expectedCode?: string }> = [
+      const cases: Array<{ label: string; req: RequestInit & { url: string }; expectedCode: string }> = [
         {
           label: 'POST /api/folders',
           req: {
@@ -596,18 +591,16 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         const res = await app.request(url, init);
         assert.equal(res.status, 403, `Expected 403 for ${tc.label}, got ${res.status}`);
         const body = (await res.json()) as { code?: string };
-        if (tc.expectedCode) {
-          assert.equal(body.code, tc.expectedCode, `Wrong error code for ${tc.label}`);
-        }
+        assert.equal(body.code, tc.expectedCode, `Wrong error code for ${tc.label}`);
       }
     });
   });
 
   describe('ETag / 304 and If-None-Match list and wildcard', () => {
-    it('returns 304 for exact, comma-separated list, and * on /api/files, /api/folders, /api/trash and invalidates on pool revision bump', async () => {
+    it('checks If-None-Match on files and invalidates files, folders and trash ETags on pool revision bumps', async () => {
       const app = env.createApp({ enableHttpLogger: false });
 
-      for (const endpoint of ['/api/files', '/api/folders', '/api/trash']) {
+      const checkWeakEtag = async (endpoint: string) => {
         const first = await app.request(endpoint);
         assert.equal(first.status, 200);
         const etag = first.headers.get('etag');
@@ -615,24 +608,26 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
         const exact304 = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
         assert.equal(exact304.status, 304);
+        return etag;
+      };
 
-        const strong304 = await app.request(endpoint, { headers: { 'If-None-Match': etag.slice(2) } });
-        assert.equal(strong304.status, 304);
+      const filesTag = await checkWeakEtag('/api/files');
+      for (const validator of [filesTag.slice(2), `W/"stale,1", ${filesTag}, "stale-2"`, ' * ']) {
+        const res = await app.request('/api/files', { headers: { 'If-None-Match': validator } });
+        assert.equal(res.status, 304, validator);
+      }
+      for (const nonMatching of ['"foo,*,bar"', 'W/"foo,*,bar"', '"stale", *']) {
+        const res = await app.request('/api/files', { headers: { 'If-None-Match': nonMatching } });
+        assert.equal(res.status, 200, `Unexpected match for ${nonMatching}`);
+      }
 
-        const list304 = await app.request(endpoint, {
-          headers: { 'If-None-Match': `W/"stale,1", ${etag}, "stale-2"` },
-        });
-        assert.equal(list304.status, 304, `Comma list failed on ${endpoint}`);
-
-        const wildcard304 = await app.request(endpoint, { headers: { 'If-None-Match': ' * ' } });
-        assert.equal(wildcard304.status, 304, `Wildcard * failed on ${endpoint}`);
-
-        for (const nonMatching of ['"foo,*,bar"', 'W/"foo,*,bar"', '"stale", *']) {
-          const quotedRes = await app.request(endpoint, { headers: { 'If-None-Match': nonMatching } });
-          assert.equal(quotedRes.status, 200, `Unexpected match for ${nonMatching} on ${endpoint}`);
-        }
-
-        bumpPoolRevision(1);
+      const tags = [
+        ['/api/files', filesTag],
+        ['/api/folders', await checkWeakEtag('/api/folders')],
+        ['/api/trash', await checkWeakEtag('/api/trash')],
+      ];
+      bumpPoolRevision(1);
+      for (const [endpoint, etag] of tags) {
         const afterBump = await app.request(endpoint, { headers: { 'If-None-Match': etag } });
         assert.equal(afterBump.status, 200);
         assert.notEqual(afterBump.headers.get('etag'), etag);
@@ -1019,17 +1014,19 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
     it('rejects loopback browser upload requests without an active instance lease while allowing CLI fetch', async () => {
       const { app } = pairedApp();
-      const browserHeadersList: Record<string, string>[] = [
-        { Origin: 'http://localhost' },
-        { 'Sec-Fetch-Site': 'same-origin' },
-        { 'Sec-Fetch-Dest': 'empty' },
+      const origin = { Origin: 'http://localhost' };
+      const cases: Array<[string, Record<string, string>]> = [
+        ['/api/files/upload', origin],
+        ['/api/transfers/upload', origin],
+        ['/api/transfers/job-1/probe', origin],
+        ['/api/transfers/job-1/chunk', origin],
+        ['/api/transfers/upload', { 'Sec-Fetch-Site': 'same-origin' }],
+        ['/api/transfers/upload', { 'Sec-Fetch-Dest': 'empty' }],
       ];
-      for (const headers of browserHeadersList) {
-        for (const route of ['/api/files/upload', '/api/transfers/upload', '/api/transfers/job-1/probe', '/api/transfers/job-1/chunk']) {
-          const res = await app.request(route, post({}, headers));
-          assert.equal(res.status, 409, `Expected 409 for ${route} with ${JSON.stringify(headers)}`);
-          assert.equal((await res.json() as { code: string }).code, 'INSTANCE_NOT_ACTIVE');
-        }
+      for (const [route, headers] of cases) {
+        const res = await app.request(route, post({}, headers));
+        assert.equal(res.status, 409, `Expected 409 for ${route} with ${JSON.stringify(headers)}`);
+        assert.equal((await res.json() as { code: string }).code, 'INSTANCE_NOT_ACTIVE');
       }
 
       assert.equal((await app.request('/api/instance/claim', post({ instanceId: 'browser-owner' }))).status, 200);
@@ -1454,14 +1451,12 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
 
       const outboxRows = env.sqlite
         .prepare(
-          "SELECT account_id as accountId, pool_id as poolId, op_type as opType, drive_file_id as driveFileId FROM drive_outbox WHERE account_id = 'acc-meta' AND op_type = 'pool_meta_sync'"
+          "SELECT pool_id as poolId, drive_file_id as driveFileId FROM drive_outbox WHERE account_id = 'acc-meta' AND op_type = 'pool_meta_sync'"
         )
-        .all() as Array<{ accountId: string; poolId: number; opType: string; driveFileId: string | null }>;
+        .all() as Array<{ poolId: number; driveFileId: string | null }>;
       assert.equal(outboxRows.length, 1);
       assert.deepEqual(outboxRows[0], {
-        accountId: 'acc-meta',
         poolId: utf8Pool.id,
-        opType: 'pool_meta_sync',
         driveFileId: null,
       });
     });

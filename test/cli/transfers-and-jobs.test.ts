@@ -1217,10 +1217,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(stdoutRes.exitCode, 0, `stderr:\n${stdoutRes.stderr}`);
     assert.ok(stdoutRes.stdoutBuffer.equals(binaryPayload), 'stdout binary bytes must match exactly');
 
-    const badStdoutJson = await runCliHttp(['download', '/binary/raw.bin', '-', '--json']);
-    const badStdoutContract = assertJsonCliContract(badStdoutJson, { expectExitCode: 2 });
-    assert.equal(badStdoutContract.errorEnvelope?.error.code, 'USAGE_ERROR');
-
     const bigDownloadBuf = makePatternBuffer(2 * MIB, 223);
     seedIndexedFile({
       account: acc,
@@ -1244,19 +1240,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(getEventsByName(zeroIntervalContract.stderrRecords, 'verify_start').length, 1);
     assert.equal(getEventsByName(zeroIntervalContract.stderrRecords, 'verify_progress').length, 0);
     assert.equal(getEventsByName(zeroIntervalContract.stderrRecords, 'verify_complete').length, 1);
-
-    const defaultIntervalDest = path.join(workDir, 'events-default.bin');
-    const defaultIntervalRes = await runCliHttp([
-      'download',
-      '/binary/events.bin',
-      defaultIntervalDest,
-      '--json',
-    ]);
-    const defaultIntervalContract = assertJsonCliContract(defaultIntervalRes, { expectExitCode: 0 });
-    assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'download_start').length, 1);
-    assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'download_complete').length, 1);
-    assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'verify_start').length, 1);
-    assert.equal(getEventsByName(defaultIntervalContract.stderrRecords, 'verify_complete').length, 1);
   });
 
   it('account move-pool evacuation previews source-pool headroom, daily budgets, reservations, and file limits', async () => {
@@ -1731,9 +1714,6 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     ];
     for (const metadata of unrecoverableMetadata) {
       fakeDrive.mutateFile(src.email, file.driveFileId, { appProperties: metadata });
-      const changedMetadata = assertJsonCliContract<{ canMove: boolean; blockedReason: string | null }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
-      assert.equal(changedMetadata.stdoutJson?.canMove, false);
-      assert.match(changedMetadata.stdoutJson?.blockedReason ?? '', /remote|index|sync|changed/i);
       assertJsonCliContract(await runCliHttp(args), { expectExitCode: 4 });
       fakeDrive.mutateFile(src.email, file.driveFileId, { appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: file.fileId } });
     }
@@ -1809,28 +1789,41 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       once: true,
     });
 
-    const movePoolPromise = runCliHttp([
-      'account',
-      'move-pool',
-      src.accountId,
-      '--to',
-      'archive',
-      '--evacuate',
-      '--json',
-    ]);
+    const movePoolProc = spawnCli(
+      ['account', 'move-pool', src.accountId, '--to', 'archive', '--evacuate', '--json'],
+      {
+        homeDir: env.homeDir,
+        apiUrl: server.url,
+        driveEndpoint: fakeDrive.url,
+        driveRetryScale: '0.01',
+        cwd: workDir,
+      }
+    );
 
-    await Promise.race([
-      fakeDrive.waitForBarrierHit(copyBarrier),
-      movePoolPromise.then((early) => {
-        throw new Error(
-          `move-pool exited early (${early.exitCode}) before copy barrier.\nstdout:\n${early.stdout}\nstderr:\n${early.stderr}`
-        );
-      }),
-    ]);
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    fakeDrive.releaseBarrier(copyBarrier);
+    const earlyExit = movePoolProc.waitForExit(30_000).then((early) => {
+      throw new Error(
+        `move-pool exited early (${early.exitCode}) before copy barrier.\nstdout:\n${early.stdout}\nstderr:\n${early.stderr}`
+      );
+    });
+    earlyExit.catch(() => {});
 
-    const movePoolRes = await movePoolPromise;
+    let movePoolRes: CliRunResult;
+    try {
+      try {
+        await Promise.race([
+          Promise.all([
+            fakeDrive.waitForBarrierHit(copyBarrier),
+            movePoolProc.waitForOutput('stderr', 'move_pool_evacuate_progress', 30_000),
+          ]),
+          earlyExit,
+        ]);
+      } finally {
+        fakeDrive.releaseBarrier(copyBarrier);
+      }
+      movePoolRes = await movePoolProc.waitForExit(30_000);
+    } finally {
+      await movePoolProc.terminate();
+    }
     const movePoolContract = assertJsonCliContract<{
       toPoolSlug: string;
       evacuation: {

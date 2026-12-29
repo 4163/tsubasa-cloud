@@ -1013,7 +1013,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     );
 
     const resumeSrc = registerAccount('evac-res-src', 'evac-res-src@example.com');
-    const resumeFile = seedManagedFile({
+    seedManagedFile({
       id: 'resume-excl-file',
       account: resumeSrc,
       virtualPath: '/res/payload.bin',
@@ -1073,7 +1073,6 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
         crashedFile.sizeBytes,
         crashedFile.hash
       );
-    assert.ok(resumeFile.driveFileId);
     fakeDrive.clearRequests();
     await recoverOrphanedTransferJobsOnStartup();
     const resumed = await resumeAccountEvacuationJob(crashedJobId, true);

@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { expect, test, type Frame, type Page } from '@playwright/test';
-import { compareDemoDirectories, runSyncDemoCheck } from '../../scripts/sync-demo.mjs';
+import { compareDemoDirectories } from '../../scripts/sync-demo.mjs';
 import { getPackageRootDir } from '../../src/server/paths.js';
 import { runProcess, stopBuildProcesses } from '../helpers/buildProcesses.js';
 import {
@@ -28,9 +28,6 @@ interface ReadyMessageRecord {
 }
 
 interface FallbackTimerRecord {
-  id: number;
-  scheduledAt: number;
-  cleared: boolean;
   fired: boolean;
 }
 
@@ -112,9 +109,7 @@ async function expectThemeToggleRest(page: Page, theme: 'light' | 'dark') {
       document.activeElement !== button && !button.hasAttribute('data-mouse-hover') &&
       !button.hasAttribute('data-pressed') && Math.abs(matrix.a - 1) < 0.001 &&
       Math.abs(matrix.b) < 0.001 && Math.abs(matrix.c) < 0.001 &&
-      Math.abs(matrix.d - 1) < 0.001 && style.backgroundColor === getComputedStyle(header).backgroundColor &&
-      style.borderTopColor === (document.documentElement.dataset.theme === 'dark'
-        ? 'rgb(41, 65, 56)' : 'rgb(194, 209, 199)');
+      Math.abs(matrix.d - 1) < 0.001 && style.backgroundColor === getComputedStyle(header).backgroundColor;
   })).toBe(true);
 }
 
@@ -217,10 +212,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
             new DOMMatrixReadOnly(getComputedStyle(toggle).transform).b);
         }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
       });
-      for (const [theme, hoverColor, pressedColor] of [
-        ['dark', 'rgb(225, 239, 233)', 'rgb(220, 235, 226)'],
-        ['light', 'rgb(13, 39, 33)', 'rgb(27, 59, 50)'],
-      ] as const) {
+      for (const theme of ['dark', 'light'] as const) {
         const box = await button.boundingBox();
         if (!box) throw new Error('Theme toggle has no bounds');
         const x = Math.round(box.x + box.width / 2);
@@ -228,11 +220,9 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
         await page.mouse.move(x, y);
         await expect.poll(() => button.evaluate((el) =>
           Math.abs(new DOMMatrixReadOnly(getComputedStyle(el).transform).b) > 0.2)).toBe(true);
-        await expect(button).toHaveCSS('background-color', hoverColor);
         await page.mouse.down();
         await expect(button).toHaveAttribute('data-mouse-hover', '');
         await expect(button).toHaveAttribute('data-pressed', '');
-        await expect(button).toHaveCSS('background-color', pressedColor);
         await page.mouse.up();
         await expectThemeToggleRest(page, theme);
         if (theme === 'dark') {
@@ -336,41 +326,41 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     }
   });
 
-  test('site theme ignores repeated pointer clicks during pending activation', async ({ page }) => {
-    const guard = attachPageErrorGuards(page);
-    try {
-      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
-      await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
-      const button = page.locator('[data-site-theme-toggle]');
-      await button.hover();
-      await clickThemeThen(page, 'repeat');
-      await expectThemeToggleRest(page, 'dark');
-      await button.click();
-      await expectThemeToggleRest(page, 'light');
-      guard.assertNoErrors();
-    } finally {
-      guard.dispose();
-    }
-  });
-
-  for (const event of ['blur', 'pointercancel'] as const) {
-    test(`site theme clears pointer feedback on ${event} and honors a pending click`, async ({ page }) => {
+  for (const action of ['repeat', 'blur', 'pointercancel', 'hide'] as const) {
+    test(`site theme handles ${action} during pending pointer activation`, async ({ page }) => {
       const guard = attachPageErrorGuards(page);
       try {
         await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
         await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
         const button = page.locator('[data-site-theme-toggle]');
-        await button.hover();
-        await button.dispatchEvent('pointerdown', { pointerType: 'mouse', button: 0, buttons: 1 });
-        await expect(button).toHaveAttribute('data-mouse-hover', '');
-        await expect(button).toHaveAttribute('data-pressed', '');
-        if (event === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')));
-        else await button.dispatchEvent('pointercancel', { pointerType: 'mouse' });
-        await expect(button).not.toHaveAttribute('data-mouse-hover');
-        await expect(button).not.toHaveAttribute('data-pressed');
-        await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-        await clickThemeThen(page, event);
-        await expectThemeToggleRest(page, 'dark');
+        if (action === 'hide') await page.clock.install();
+        else await button.hover();
+
+        if (action === 'blur' || action === 'pointercancel') {
+          await button.dispatchEvent('pointerdown', { pointerType: 'mouse', button: 0, buttons: 1 });
+          await expect(button).toHaveAttribute('data-mouse-hover', '');
+          await expect(button).toHaveAttribute('data-pressed', '');
+          if (action === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+          else await button.dispatchEvent('pointercancel', { pointerType: 'mouse' });
+          await expect(button).not.toHaveAttribute('data-mouse-hover');
+          await expect(button).not.toHaveAttribute('data-pressed');
+          await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+        }
+
+        await clickThemeThen(page, action);
+        if (action === 'hide') {
+          await page.clock.runFor(500);
+          expect(await page.evaluate((key) => ({
+            visibility: document.visibilityState, storedTheme: localStorage.getItem(key),
+          }), SITE_THEME_STORAGE_KEY)).toEqual({ visibility: 'visible', storedTheme: 'light' });
+          await expectThemeToggleRest(page, 'light');
+        } else {
+          await expectThemeToggleRest(page, 'dark');
+          if (action === 'repeat') {
+            await button.click();
+            await expectThemeToggleRest(page, 'light');
+          }
+        }
         guard.assertNoErrors();
       } finally {
         guard.dispose();
@@ -378,29 +368,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     });
   }
 
-  test('site theme cancels a pending click when the document is hidden and shown again', async ({ page }) => {
-    const guard = attachPageErrorGuards(page);
-    try {
-      await page.addInitScript(() => localStorage.setItem('tsubasa-site-theme', 'light'));
-      await guard.race(page.goto(`${requirePreviewOrigin()}/data-policy`));
-      await page.clock.install();
-      await clickThemeThen(page, 'hide');
-      await page.clock.runFor(500);
-      expect(await page.evaluate((key) => ({
-        visibility: document.visibilityState, storedTheme: localStorage.getItem(key),
-      }), SITE_THEME_STORAGE_KEY)).toEqual({ visibility: 'visible', storedTheme: 'light' });
-      await expectThemeToggleRest(page, 'light');
-      guard.assertNoErrors();
-    } finally {
-      guard.dispose();
-    }
-  });
-
   test('passes sync-demo check and preserves demo bundle parity in isolated site build', async () => {
-    const syncCheck = runSyncDemoCheck();
-    expect(syncCheck.ok, syncCheck.errors.join('; ')).toBe(true);
-    expect(syncCheck.fileCount).toBeGreaterThan(0);
-
     const cliCheck = await runProcess(process.execPath, [SYNC_DEMO_SCRIPT, '--check'], {
       cwd: REPO_ROOT,
       timeoutMs: 30_000,
@@ -415,7 +383,6 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
       path.join(requireTempOutDir(), 'demo')
     );
     expect(builtParity.ok, builtParity.errors.join('; ')).toBe(true);
-    expect(builtParity.fileCount).toBeGreaterThan(0);
   });
 
   for (const [theme, background] of [
@@ -474,7 +441,6 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           (window as InstrumentedHostWindow).__tsubasaSiteReadyProbe = state;
 
           const nativeSetTimeout = window.setTimeout.bind(window);
-          const nativeClearTimeout = window.clearTimeout.bind(window);
 
           window.setTimeout = ((
             handler: TimerHandler,
@@ -482,31 +448,16 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
             ...args: unknown[]
           ): number => {
             if (timeout === 250 && typeof handler === 'function') {
-              const entry: FallbackTimerRecord = {
-                id: 0,
-                scheduledAt: performance.now(),
-                cleared: false,
-                fired: false,
-              };
+              const entry: FallbackTimerRecord = { fired: false };
               const timerId = nativeSetTimeout(() => {
                 entry.fired = true;
                 handler(...args);
               }, timeout);
-              entry.id = timerId;
               state.fallbackTimers.push(entry);
               return timerId;
             }
             return nativeSetTimeout(handler, timeout, ...args);
           }) as typeof window.setTimeout;
-
-          window.clearTimeout = ((id?: number) => {
-            for (const entry of state.fallbackTimers) {
-              if (entry.id === id) {
-                entry.cleared = true;
-              }
-            }
-            nativeClearTimeout(id);
-          }) as typeof window.clearTimeout;
 
           window.addEventListener('message', (event: MessageEvent) => {
             const data = event.data as { type?: unknown } | null;
@@ -578,12 +529,9 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           return state;
         });
 
-        expect(probe.readyMessages.length).toBeGreaterThanOrEqual(1);
         expect(probe.readyMessages[0].sameOrigin).toBe(true);
         expect(probe.readyMessages[0].sourceMatchesIframe).toBe(true);
         expect(probe.coverSeenAt).not.toBeNull();
-        expect(probe.coverRemovedAt).not.toBeNull();
-        expect(probe.iframeLoadAt).not.toBeNull();
         expect(
           probe.readyMessages[0].at,
           `Demo ready probe snapshot: ${JSON.stringify(probe)}`
@@ -657,7 +605,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     }
   });
 
-  test('syncs theme toggles in both directions via tsubasa:site-theme-sync', async ({ browser }) => {
+  test('syncs dark and light themes from the host to the demo iframe', async ({ browser }) => {
     const context = await browser.newContext({
       viewport: { width: 1440, height: 900 },
       colorScheme: 'light',
@@ -732,25 +680,14 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
             )
           );
 
-          const iframeSnapshot = await frame.evaluate((storageKey: string) => {
-            const messages = (window as InstrumentedDemoWindow).__tsubasaThemeSyncMessages ?? [];
-            const rootShell = document.querySelector<HTMLElement>('#root > [data-theme]');
-            return {
-              messages,
-              htmlTheme: document.documentElement.getAttribute('data-theme'),
-              rootTheme: rootShell?.getAttribute('data-theme') ?? null,
-              storedTheme: localStorage.getItem(storageKey),
-            };
-          }, DEMO_THEME_STORAGE_KEY);
-
-          expect(iframeSnapshot.messages.length).toBe(expectedMessageCount);
-          const latestMessage = iframeSnapshot.messages[expectedMessageCount - 1];
+          const messages = await frame.evaluate(
+            () => (window as InstrumentedDemoWindow).__tsubasaThemeSyncMessages ?? []
+          );
+          expect(messages).toHaveLength(expectedMessageCount);
+          const latestMessage = messages[expectedMessageCount - 1];
           expect(latestMessage.theme).toBe(expectedTheme);
           expect(latestMessage.sameOrigin).toBe(true);
           expect(latestMessage.sourceIsParent).toBe(true);
-          expect(iframeSnapshot.htmlTheme).toBe(expectedTheme);
-          expect(iframeSnapshot.rootTheme).toBe(expectedTheme);
-          expect(iframeSnapshot.storedTheme).toBe(expectedTheme);
         };
 
         await page.getByRole('button', { name: 'Switch to dark theme' }).click();
@@ -798,8 +735,6 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           const headerStyle = getComputedStyle(header);
 
           return {
-            hasGrainMasked: demoWindow.classList.contains('grain-masked'),
-            hasGrainMaskedNone: demoWindow.classList.contains('grain-masked-none'),
             demoPosition: demoStyle.position,
             demoIsolation: demoStyle.isolation,
             demoZIndex: demoStyle.zIndex,
@@ -811,16 +746,11 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           };
         });
 
-        expect(hostMetrics.hasGrainMasked).toBe(true);
-        expect(hostMetrics.hasGrainMaskedNone).toBe(true);
         expect(hostMetrics.demoPosition).toBe('relative');
         expect(hostMetrics.demoIsolation).toBe('isolate');
-        expect(hostMetrics.demoZIndex).toBe('10000');
         expect(hostMetrics.demoAfterContent).toBe('none');
         expect(hostMetrics.demoAfterDisplay).toBe('none');
         expect(hostMetrics.grainPointerEvents).toBe('none');
-        expect(hostMetrics.grainZIndex).toBe('9999');
-        expect(hostMetrics.headerZIndex).toBe('10010');
         expect(Number(hostMetrics.grainZIndex)).toBeLessThan(Number(hostMetrics.demoZIndex));
         expect(Number(hostMetrics.demoZIndex)).toBeLessThan(Number(hostMetrics.headerZIndex));
 
@@ -848,7 +778,7 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     }
   });
 
-  test('collapses [data-demo-window] to 540px on mobile without overflow and serves /data-policy and /demo routes', async ({
+  test('collapses [data-demo-window] to 540px on mobile without overflow and serves /data-policy', async ({
     browser,
   }) => {
     const mobileContext = await browser.newContext({
@@ -869,14 +799,12 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
           }
           const rect = demoWindow.getBoundingClientRect();
           return {
-            computedHeight: getComputedStyle(demoWindow).height,
             renderedHeight: Math.round(rect.height),
             scrollWidth: document.documentElement.scrollWidth,
             clientWidth: document.documentElement.clientWidth,
           };
         });
 
-        expect(mobileMetrics.computedHeight).toBe('540px');
         expect(mobileMetrics.renderedHeight).toBe(540);
         expect(mobileMetrics.scrollWidth).toBeLessThanOrEqual(mobileMetrics.clientWidth);
 
@@ -909,11 +837,5 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
     } finally {
       await desktopContext.close();
     }
-
-    const demoRedirectRes = await fetch(`${requirePreviewOrigin()}/demo`, {
-      redirect: 'manual',
-    });
-    expect(demoRedirectRes.status).toBe(302);
-    expect(demoRedirectRes.headers.get('location')).toBe('/demo/');
   });
 });

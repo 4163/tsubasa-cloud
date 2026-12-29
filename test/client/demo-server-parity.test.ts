@@ -6,7 +6,6 @@ import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { createDemoFetch, resetDemoState, runDemoUpload } from '../../src/client/demo/index.js';
-import { SHARE_POOL_SLUG as DEMO_SHARE_POOL_SLUG } from '../../src/client/demo/handlers/index.js';
 import { loadDemoState, runStoreMutation } from '../../src/client/demo/db.js';
 import {
   computeLowestCommonParentDir,
@@ -820,13 +819,6 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     } finally {
       await resetDemoState();
     }
-  });
-
-  it('matches server SHARE_POOL_SLUG constant', async () => {
-    const { SHARE_POOL_SLUG: SERVER_SHARE_POOL_SLUG } = await import(
-      '../../src/shared/poolSlug.js'
-    );
-    assert.equal(DEMO_SHARE_POOL_SLUG, SERVER_SHARE_POOL_SLUG);
   });
 
   it('matches status codes and top-level payload shapes for pools, storage, placement, folders, files, move 409, trash, and external changes', async () => {
@@ -1658,14 +1650,23 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.equal(followUpRes.status, 200, 'Account lock must be released after stream abort/cancel');
 
     await resetDemoState();
+    const uploadProgress = Promise.withResolvers<void>();
+    const progressTimeout = setTimeout(() => {
+      uploadProgress.reject(new Error('Demo upload did not report progress within 5 seconds'));
+    }, 5_000);
     const uploadPromise = runDemoUpload({
       poolId: 1,
       virtualPath: '/Documents/stale-after-reset.bin',
       sizeBytes: 512 * 1024,
       mimeType: 'application/octet-stream',
       conflictMode: 'reject',
+      onProgress: () => uploadProgress.resolve(),
     });
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    try {
+      await uploadProgress.promise;
+    } finally {
+      clearTimeout(progressTimeout);
+    }
     await resetDemoState();
     const uploadResult = await uploadPromise;
     assert.equal(uploadResult.ok, false);

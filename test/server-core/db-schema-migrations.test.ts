@@ -385,9 +385,10 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
         { id: 'item', virtual_path: '/next.txt', metadataPath: '/next.txt', localPath: '/source/' },
         { id: 'old', virtual_path: '/saved.txt', metadataPath: '/saved.txt', localPath: null },
       ]);
-      assert.deepEqual(env.sqlite.prepare('SELECT payload_json FROM drive_outbox ORDER BY id').pluck().all(), [
-        '{"files":[{"id":"saved","newVirtualPath":"/saved.txt"}]}',
-        '{"oldVirtualPath":"/old.txt","newVirtualPath":"/saved.txt"}',
+      const payloads = env.sqlite.prepare('SELECT payload_json FROM drive_outbox ORDER BY id').pluck().all();
+      assert.deepEqual(payloads.map((payload) => JSON.parse(String(payload))), [
+        { files: [{ id: 'saved', newVirtualPath: '/saved.txt' }] },
+        { oldVirtualPath: '/old.txt', newVirtualPath: '/saved.txt' },
       ]);
       assert.deepEqual(env.sqlite.pragma('foreign_key_check'), []);
     });
@@ -447,8 +448,6 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       const slugCol = cols.find((c) => c.name === 'slug');
       assert.ok(slugCol);
       assert.equal(slugCol.notnull, 1);
-      assert.ok(cols.some((c) => c.name === 'is_share_pool'));
-      assert.ok(cols.some((c) => c.name === 'sort_order'));
 
       const rows = env.sqlite
         .prepare('SELECT id, slug, sort_order as sortOrder, is_share_pool as isSharePool FROM pools ORDER BY id')

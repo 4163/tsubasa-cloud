@@ -30,7 +30,7 @@ describe('S5-1: src/electron/paths.ts', () => {
   });
 
   describe('resolveElectronHomeDir precedence', () => {
-    it('prefers TSUBASA_HOME over !isPackaged, portable markers, and userDataPath', () => {
+    it('prefers a trimmed TSUBASA_HOME and falls back to packageRoot in development', () => {
       const root = allocTempDir('tsubasa-epaths-env-');
       const envHome = path.join(root, 'env-home');
       const execDir = path.join(root, 'exec');
@@ -39,106 +39,46 @@ describe('S5-1: src/electron/paths.ts', () => {
       fs.mkdirSync(execDir, { recursive: true });
       fs.writeFileSync(path.join(execDir, '.portable'), '', 'utf8');
 
-      withTempEnv({ TSUBASA_HOME: `  ${envHome}  ` }, () => {
-        const devResolved = resolveElectronHomeDir({
-          isPackaged: false,
-          execPath: path.join(execDir, 'tsubasa.exe'),
-          userDataPath,
-          packageRoot,
+      const override = `  ${envHome}  `;
+      for (const { home, isPackaged, expected } of [
+        { home: override, isPackaged: false, expected: envHome },
+        { home: override, isPackaged: true, expected: envHome },
+        { home: undefined, isPackaged: false, expected: packageRoot },
+        { home: '   \t  ', isPackaged: false, expected: packageRoot },
+      ]) {
+        withTempEnv({ TSUBASA_HOME: home }, () => {
+          const resolved = resolveElectronHomeDir({
+            isPackaged,
+            execPath: path.join(execDir, 'tsubasa.exe'),
+            userDataPath,
+            packageRoot,
+          });
+          assert.equal(resolved, path.resolve(expected));
         });
-        assert.equal(devResolved, path.resolve(envHome));
-
-        const packagedResolved = resolveElectronHomeDir({
-          isPackaged: true,
-          execPath: path.join(execDir, 'tsubasa.exe'),
-          userDataPath,
-          packageRoot,
-        });
-        assert.equal(packagedResolved, path.resolve(envHome));
-      });
+      }
     });
 
-    it('falls through when TSUBASA_HOME is unset or whitespace-only and uses packageRoot when unpackaged', () => {
-      const root = allocTempDir('tsubasa-epaths-dev-');
-      const execDir = path.join(root, 'exec');
-      const userDataPath = path.join(root, 'userdata');
-      const packageRoot = path.join(root, 'pkg');
-      fs.mkdirSync(execDir, { recursive: true });
-      fs.writeFileSync(path.join(execDir, '.portable'), '', 'utf8');
-
+    it('uses execDir for portable packages and userDataPath for installed packages', () => {
       withTempEnv({ TSUBASA_HOME: undefined }, () => {
-        const resolved = resolveElectronHomeDir({
-          isPackaged: false,
-          execPath: path.join(execDir, 'electron.exe'),
-          userDataPath,
-          packageRoot,
-        });
-        assert.equal(resolved, path.resolve(packageRoot));
-      });
-
-      withTempEnv({ TSUBASA_HOME: '   \t  ' }, () => {
-        const resolved = resolveElectronHomeDir({
-          isPackaged: false,
-          execPath: path.join(execDir, 'electron.exe'),
-          userDataPath,
-          packageRoot,
-        });
-        assert.equal(resolved, path.resolve(packageRoot));
-      });
-    });
-
-    it('uses execDir when packaged and any portable marker (.portable, data, or .oauths) exists', () => {
-      const markers: Array<{ name: string; kind: 'file' | 'dir' }> = [
-        { name: '.portable', kind: 'file' },
-        { name: 'data', kind: 'dir' },
-        { name: '.oauths', kind: 'dir' },
-      ];
-
-      withTempEnv({ TSUBASA_HOME: undefined }, () => {
-        for (const marker of markers) {
-          const root = allocTempDir(`tsubasa-epaths-marker-${marker.name.replace('.', '')}-`);
-          const execDir = path.join(root, 'portable-app');
-          const userDataPath = path.join(root, 'userdata');
-          const packageRoot = path.join(root, 'pkg');
+        for (const marker of ['.portable', 'data', '.oauths', undefined]) {
+          const root = allocTempDir('tsubasa-epaths-packaged-');
+          const execDir = path.join(root, marker ? 'portable-app' : 'installed-app');
+          const userDataPath = path.join(root, 'AppData', 'Tsubasa~ Cloud');
           fs.mkdirSync(execDir, { recursive: true });
-
-          const markerPath = path.join(execDir, marker.name);
-          if (marker.kind === 'dir') {
-            fs.mkdirSync(markerPath, { recursive: true });
-          } else {
-            fs.writeFileSync(markerPath, '', 'utf8');
+          if (marker === '.portable') {
+            fs.writeFileSync(path.join(execDir, marker), '', 'utf8');
+          } else if (marker) {
+            fs.mkdirSync(path.join(execDir, marker));
           }
 
           const resolved = resolveElectronHomeDir({
             isPackaged: true,
             execPath: path.join(execDir, 'Tsubasa.exe'),
             userDataPath,
-            packageRoot,
+            packageRoot: path.join(root, 'pkg'),
           });
-          assert.equal(
-            resolved,
-            path.resolve(execDir),
-            `Expected packaged app with marker '${marker.name}' to resolve to execDir`
-          );
+          assert.equal(resolved, path.resolve(marker ? execDir : userDataPath), marker ?? 'installed');
         }
-      });
-    });
-
-    it('falls back to userDataPath when packaged and no portable markers exist', () => {
-      const root = allocTempDir('tsubasa-epaths-userdata-');
-      const execDir = path.join(root, 'installed-app');
-      const userDataPath = path.join(root, 'AppData', 'Tsubasa~ Cloud');
-      const packageRoot = path.join(root, 'pkg');
-      fs.mkdirSync(execDir, { recursive: true });
-
-      withTempEnv({ TSUBASA_HOME: undefined }, () => {
-        const resolved = resolveElectronHomeDir({
-          isPackaged: true,
-          execPath: path.join(execDir, 'Tsubasa.exe'),
-          userDataPath,
-          packageRoot,
-        });
-        assert.equal(resolved, path.resolve(userDataPath));
       });
     });
   });
@@ -154,7 +94,6 @@ describe('S5-1: src/electron/paths.ts', () => {
       const choices: DesktopThemeChoice[] = ['dark', 'light', 'auto'];
       for (const choice of choices) {
         writeDesktopPrefs(homeDir, { themeChoice: choice });
-        assert.equal(fs.existsSync(expectedPath), true);
         const raw = fs.readFileSync(expectedPath, 'utf8');
         assert.deepEqual(JSON.parse(raw), { themeChoice: choice });
         assert.deepEqual(readDesktopPrefs(homeDir), { themeChoice: choice });

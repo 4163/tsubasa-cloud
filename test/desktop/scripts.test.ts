@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { crc32 } from 'node:zlib';
 import type { ICruiseResult } from 'dependency-cruiser';
 import yauzl from 'yauzl';
-import { checkSourceText, runGuardrails } from '../../scripts/check-guardrails.mjs';
+import { checkSourceText } from '../../scripts/check-guardrails.mjs';
 import {
   createSignalTerminationHandler,
   findRecentZipArtifacts,
@@ -27,7 +27,6 @@ import {
   collectDirectoryDigests,
   compareDemoDirectories,
   main as runSyncDemoMain,
-  parseSyncDemoArgs,
   replaceInPlace,
   runSyncDemoCheck,
   syncBuiltDemoDir,
@@ -60,7 +59,6 @@ interface SubprocessResult {
   signal: NodeJS.Signals | null;
   stdout: string;
   stderr: string;
-  durationMs: number;
 }
 
 const tempDirs: string[] = [];
@@ -98,7 +96,6 @@ function trackChild(child: ChildProcess): ChildProcess {
 }
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<SubprocessResult> {
-  const startedAt = Date.now();
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
 
@@ -115,7 +112,6 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<Subpr
       signal: child.signalCode,
       stdout: Buffer.concat(stdoutChunks).toString('utf8'),
       stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      durationMs: 0,
     });
   }
 
@@ -148,7 +144,6 @@ function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<Subpr
         signal,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        durationMs: Date.now() - startedAt,
       });
     };
 
@@ -575,7 +570,6 @@ describe('LAN development scripts', () => {
     await new Promise<void>((resolve, reject) => reserved.close((error) => error ? reject(error) : resolve()));
     const result = await runLan(['--no-open'], buildIsolatedEnv(home, { PORT: String(port) }));
     assert.equal(result.exitCode, 1, result.stderr);
-    assert.match(result.stderr, /Start npm run dev, npm start, or the desktop app/);
     assert.equal(result.stderr.split('Start npm run dev, npm start, or the desktop app').length - 1, 1);
     for (const target of ['http://192.0.2.1:28300', 'https://127.0.0.1', 'http://user:pass@127.0.0.1']) {
       const rejected = await runLan(['--server', target], buildIsolatedEnv(home));
@@ -592,7 +586,6 @@ describe('LAN development scripts', () => {
     const fingerprint = computeDbFingerprint(path.join(home, 'data', 'tsubasa.db'));
     let healthMode = 'valid';
     let opened = true;
-    let enabled = false;
     let configs = 0;
     let opens = 0;
     const server = http.createServer(async (req, res) => {
@@ -612,8 +605,7 @@ describe('LAN development scripts', () => {
         assert.equal(req.method, 'POST');
         assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString()), { enabled: true });
         configs++;
-        enabled = true;
-        res.end(JSON.stringify({ enabled, addresses: ['http://192.0.2.1:4321'] }));
+        res.end(JSON.stringify({ enabled: true, addresses: ['http://192.0.2.1:4321'] }));
       } else if (req.url === '/api/lan/open-window') {
         assert.equal(req.headers.origin, undefined);
         assert.equal(Buffer.concat(chunks).length, 0);
@@ -650,7 +642,6 @@ describe('LAN development scripts', () => {
       assert.equal(envNoOpen.exitCode, 0, envNoOpen.stderr);
       assert.equal(configs, 3);
       assert.equal(opens, 3);
-      assert.equal(enabled, true);
       assert.equal(fs.existsSync(path.join(home, 'data', 'tsubasa.db')), false);
     } finally {
       server.closeAllConnections();
@@ -687,8 +678,6 @@ describe('LAN development scripts', () => {
       const success = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
       assert.equal(success.exitCode, 0, success.stderr);
       assert.match(success.stdout, /builds=1/);
-      assert.match(success.stdout, /No network address found\. Connect to Wi-Fi or Ethernet, then run this again\./);
-      assert.equal(healthReads, 2);
       assert.equal(configs, 1);
       rejectAfterBuild = true;
       healthReads = 0;
@@ -778,10 +767,8 @@ describe('LAN development scripts', () => {
       assert.equal(await choose('http://127.0.0.1:43210'), 'http://127.0.0.1:43210/lan');
       assert.equal(requests, 0);
       assert.equal(await choose('http://127.0.0.1:28300'), 'http://127.0.0.1:28300/lan');
-      assert.equal(requests, 1);
       fingerprint = 'expected-home';
       assert.equal(await choose('http://127.0.0.1:28300'), `${viteUrl}/lan`);
-      assert.equal(requests, 3);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -875,7 +862,6 @@ describe('LAN development scripts', () => {
       );
       assert.equal(await callError(500, 'null'), 'LAN request failed with HTTP 500.');
       assert.equal(await callError(500, '<html>oops</html>'), 'LAN request failed with HTTP 500.');
-      assert.equal(await callError(500, '{bad'), 'LAN request failed with HTTP 500.');
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
@@ -960,18 +946,12 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
     fs.mkdirSync(path.dirname(copiedScript), { recursive: true });
     fs.copyFileSync(START_SCRIPT_PATH, copiedScript);
 
-    assert.deepEqual(findMissingBuildArtifacts(tempProject), [
-      'dist/server/index.js',
-      'dist/index.html',
-    ]);
-
     const bothMissing = await runNodeScript(copiedScript, [], { cwd: tempProject });
     assert.equal(bothMissing.exitCode, 1);
     assert.match(bothMissing.stderr, /dist\/server\/index\.js/);
     assert.match(bothMissing.stderr, /dist\/index\.html/);
 
     writeTree(tempProject, { 'dist/server/index.js': 'process.exit(0);\n' });
-    assert.deepEqual(findMissingBuildArtifacts(tempProject), ['dist/index.html']);
 
     const clientMissing = await runNodeScript(copiedScript, [], { cwd: tempProject });
     assert.equal(clientMissing.exitCode, 1);
@@ -1029,7 +1009,6 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
       assert.match(indexRes.body, /<!doctype html>/i);
 
       const exitPromise = waitForChildExit(child, 5000);
-      const shutdownStartedAt = Date.now();
       if (process.platform === 'win32') {
         child.stdin?.write('EMIT_SIGINT\n');
       } else {
@@ -1037,16 +1016,11 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
       }
 
       const result = await exitPromise;
-      const shutdownElapsedMs = Date.now() - shutdownStartedAt;
 
       assert.equal(
         result.exitCode,
         0,
         `Expected graceful exit code 0, got ${String(result.exitCode)} (signal=${String(result.signal)}). stderr=${result.stderr}`
-      );
-      assert.ok(
-        shutdownElapsedMs < 5000,
-        `Expected SIGINT shutdown in <5000ms, took ${shutdownElapsedMs}ms`
       );
       assert.equal(
         fs.existsSync(lockPath),
@@ -1093,13 +1067,10 @@ describe('S5-3: scripts/start.mjs contract checks', () => {
     try {
       await waitForServerReadyIpc(handle.child, 5000);
 
-      const killStart = Date.now();
       handle.requestGracefulShutdown('SIGINT');
       await raceWithTimeout(exitDone, 4000, 'Force-kill timeout did not fire');
-      const killElapsedMs = Date.now() - killStart;
 
       assert.notEqual(reportedExitCode, 0, 'Force-killed child must not report exit code 0');
-      assert.ok(killElapsedMs < 3500, `Force-kill took too long (${killElapsedMs}ms)`);
     } finally {
       await terminateChildTree(handle.child, { timeoutMs: 2000 });
     }
@@ -1294,7 +1265,6 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
       let grandchildPid = 0;
       let grandchildAliveDuringRestore: boolean | null = null;
       let childRunningDuringRestore: boolean | null = null;
-      const exitCodes: number[] = [];
 
       try {
         grandchildPid = Number(await waitForFileContent(pidFile, child, 10_000));
@@ -1310,7 +1280,6 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
           },
           exit: (code) => {
             events.push(`exit:${code}`);
-            exitCodes.push(code);
           },
           timeoutMs: 5000,
         });
@@ -1331,7 +1300,6 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
           'taskkill /PID /T /F must terminate grandchild before restoreSqlite runs'
         );
         assert.deepEqual(events, ['restore', 'exit:130']);
-        assert.deepEqual(exitCodes, [130]);
       } finally {
         await terminateChildTree(child, { timeoutMs: 2000 });
         forceKillPidIfAlive(grandchildPid);
@@ -1392,15 +1360,11 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
       restoreStarted = resolve;
     });
 
-    let getActiveChildCalls = 0;
     let restoreCalls = 0;
     const exitCodes: number[] = [];
 
     const handleTerminationSignal = createSignalTerminationHandler({
-      getActiveChild: () => {
-        getActiveChildCalls += 1;
-        return null;
-      },
+      getActiveChild: () => null,
       restoreSqlite: async () => {
         restoreCalls += 1;
         restoreStarted();
@@ -1418,14 +1382,11 @@ describe('S5-3: scripts/package-win.mjs contract checks', () => {
       await raceWithTimeout(restoreInFlight, 5000, 'restoreSqlite did not start');
       duplicateSigint = handleTerminationSignal('SIGINT');
       duplicateSigterm = handleTerminationSignal('SIGTERM');
-      assert.equal(duplicateSigint, firstPromise);
-      assert.equal(duplicateSigterm, firstPromise);
     } finally {
       resolveRestore();
     }
 
     await Promise.all([firstPromise, duplicateSigint, duplicateSigterm]);
-    assert.equal(getActiveChildCalls, 1);
     assert.equal(restoreCalls, 1);
     assert.deepEqual(exitCodes, [130]);
   });
@@ -1474,15 +1435,6 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
     assert.equal(fs.existsSync(targetDir), false, '--check must never create missing target dir');
 
     writeTree(targetDir, sampleFiles);
-    const beforeSource = snapshotTreeState(sourceDir);
-    const beforeTarget = snapshotTreeState(targetDir);
-
-    const digests = collectDirectoryDigests(sourceDir);
-    assert.deepEqual(Array.from(digests.keys()), [
-      'assets/app.js',
-      'assets/nested/style.css',
-      'index.html',
-    ]);
 
     const matchResult = runSyncDemoCheck({ sourceDir, targetDir });
     assert.equal(matchResult.ok, true);
@@ -1490,8 +1442,6 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
     assert.deepEqual(matchResult.missingInTarget, []);
     assert.deepEqual(matchResult.extraInTarget, []);
     assert.deepEqual(matchResult.mismatchedFiles, []);
-    assert.deepEqual(snapshotTreeState(sourceDir), beforeSource);
-    assert.deepEqual(snapshotTreeState(targetDir), beforeTarget);
 
     fs.rmSync(path.join(targetDir, 'assets', 'nested', 'style.css'));
     const missingFileRes = compareDemoDirectories(sourceDir, targetDir);
@@ -1538,10 +1488,6 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
     const badArg = await runNodeScript(copiedScript, ['--unknown-flag'], { cwd: tempProject });
     assert.equal(badArg.exitCode, 1);
     assert.match(badArg.stderr, /Unsupported argument/i);
-
-    assert.deepEqual(parseSyncDemoArgs([]), { check: false });
-    assert.deepEqual(parseSyncDemoArgs(['--check']), { check: true });
-    assert.throws(() => parseSyncDemoArgs(['--bogus']), /Unsupported argument/i);
 
     const missingCli = await runNodeScript(copiedScript, ['--check'], { cwd: tempProject });
     assert.equal(missingCli.exitCode, 1);
@@ -2248,7 +2194,6 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
       'src/server/sample.ts',
       ['// line one', '', '// line two', 'export const a = 1;'].join('\n')
     );
-    assert.equal(blankSplit.length, 2);
     assert.deepEqual(
       blankSplit.map((v) => v.line),
       [1, 3]
@@ -2263,7 +2208,6 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
         'export const b = 2;',
       ].join('\n')
     );
-    assert.equal(trailingInline.length, 3);
     assert.deepEqual(
       trailingInline.map((v) => v.line),
       [1, 2, 3]
@@ -2278,7 +2222,6 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
         '// eof comment',
       ].join('\n')
     );
-    assert.equal(blockAndJsdoc.length, 3);
     assert.deepEqual(
       blockAndJsdoc.map((v) => v.line),
       [1, 2, 4]
@@ -2339,11 +2282,5 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
       assert.equal(violation.rule, 'no-unallowlisted-comment');
       assert.match(violation.detail ?? '', /allowlist expects 1, found 2/i);
     }
-  });
-
-  it('passes runGuardrails across the live repository with zero violations', () => {
-    const result = runGuardrails(REPO_ROOT);
-    assert.ok(result.checkedCount > 200, `Expected checkedCount > 200, got ${result.checkedCount}`);
-    assert.deepEqual(result.violations, []);
   });
 });

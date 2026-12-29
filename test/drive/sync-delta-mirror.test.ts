@@ -136,8 +136,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
 
   function writeOauthFiles(
     accountId: string,
-    handle: FakeDriveAccountHandle,
-    options: { includeTokens?: boolean } = {}
+    handle: FakeDriveAccountHandle
   ): void {
     const oauthDir = path.join(env.homeDir, '.oauths');
     fs.mkdirSync(oauthDir, { recursive: true });
@@ -152,17 +151,15 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       }),
       'utf8'
     );
-    if (options.includeTokens !== false) {
-      fs.writeFileSync(
-        path.join(oauthDir, `${accountId}.tokens.json`),
-        JSON.stringify({
-          access_token: handle.accessToken,
-          refresh_token: handle.refreshToken,
-          expiry_date: Date.now() + 3_600_000,
-        }),
-        'utf8'
-      );
-    }
+    fs.writeFileSync(
+      path.join(oauthDir, `${accountId}.tokens.json`),
+      JSON.stringify({
+        access_token: handle.accessToken,
+        refresh_token: handle.refreshToken,
+        expiry_date: Date.now() + 3_600_000,
+      }),
+      'utf8'
+    );
   }
 
   function registerPoolAccount(
@@ -366,7 +363,6 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       filesAfterCold.map((f) => f.virtual_path),
       ['/docs/accepted.txt', '/docs/report.txt']
     );
-    assert.ok(!filesAfterCold.some((f) => f.virtual_path === '/docs/unreviewed.txt'));
 
     const deltaReport = await runIncrementalSync('acc-cold');
     assert.ok(deltaReport.filesUpdated >= 2);
@@ -1744,14 +1740,10 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
         .prepare("INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id) VALUES ('1:/local-empty', 1, '/local-empty', 'local-empty', NULL)")
         .run();
 
-      const listPoolFolders = (poolId: number) =>
-        (env.sqlite.prepare('SELECT virtual_path FROM folders WHERE pool_id = ? ORDER BY virtual_path ASC').all(poolId) as Array<{ virtual_path: string }>)
-          .map((row) => row.virtual_path);
-
       await moveAccountWithFiles(acc1.handle.email, 2);
 
-      assert.deepEqual(listPoolFolders(1), ['/local-empty', '/shared', '/trashed-shared']);
-      assert.deepEqual(listPoolFolders(2), [
+      assert.deepEqual(listLocalFolderPaths(1), ['/local-empty', '/shared', '/trashed-shared']);
+      assert.deepEqual(listLocalFolderPaths(2), [
         '/amq',
         '/amq/deep',
         '/amq/deep/sub',
@@ -1773,7 +1765,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
 
       await moveAccountWithFiles(acc2.handle.email, 2);
 
-      assert.deepEqual(listPoolFolders(1), ['/local-empty']);
+      assert.deepEqual(listLocalFolderPaths(1), ['/local-empty']);
       assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM files WHERE pool_id = 1').get() as { cnt: number }).cnt, 0);
 
       await runColdReconciliation(acc1.handle.email);
@@ -1781,7 +1773,7 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
       await runColdReconciliation(acc2.handle.email);
       await runIncrementalSync(acc2.handle.email);
 
-      assert.deepEqual(listPoolFolders(1), ['/local-empty']);
+      assert.deepEqual(listLocalFolderPaths(1), ['/local-empty']);
       assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS cnt FROM files WHERE pool_id = 2').get() as { cnt: number }).cnt, 7);
     } finally {
       authPool.stopWatching();

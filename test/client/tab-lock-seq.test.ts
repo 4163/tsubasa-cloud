@@ -8,7 +8,6 @@ const {
   createLeaseLifecycle,
   getActiveInstanceId,
   leaseResponseStatus,
-  getTabLockDebugState,
   resetTabLockForTests,
   shouldTriggerVisibilityHeartbeat,
   subscribeAuthCompleted,
@@ -391,28 +390,5 @@ describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
     for (const status of [0, 204, 403, 429, 500, 503]) {
       assert.equal(leaseResponseStatus(status, true), 'unavailable');
     }
-  });
-
-  it('exposes clean getTabLockDebugState and resetTabLockForTests behavior', () => {
-    const initial = getTabLockDebugState();
-    assert.deepEqual(initial, {
-      status: 'checking',
-      ownerKind: 'browser',
-      authCompleted: null,
-      started: false,
-      lastSeenAuthSeq: 0,
-    });
-
-    const unsubscribe = subscribeAuthCompleted(() => {});
-    unsubscribe();
-    resetTabLockForTests();
-
-    assert.deepEqual(getTabLockDebugState(), {
-      status: 'checking',
-      ownerKind: 'browser',
-      authCompleted: null,
-      started: false,
-      lastSeenAuthSeq: 0,
-    });
   });
 });

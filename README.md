@@ -96,7 +96,7 @@ npm run check:guardrails # AST guardrails (imports, process.cwd(), route SQL, in
 | `npm run test:drive` | Delta sync, outbox, discrepancies, resumable uploads, persisted jobs, ZIP64 (`test/drive/`) | None |
 | `npm run test:cli` | CLI contracts, transfers, jobs, transport/locks, extensions (`test/cli/`) | `npm run build:cli` |
 | `npm run test:client` | Pure client logic, demo/server parity, demo build isolation, tab locks (`test/client/`) | None |
-| `npm run test:desktop-build` | Multi-tsconfig checks, Electron `.cjs` preloads, packaging inputs, scripts, `site/` build (`test/desktop/`) | `npm run build:web`, `npm run build:server` (`site/` checks require `site/` worktree) |
+| `npm run test:desktop-build` | Electron `.cjs` preloads, packaging inputs, scripts, `site/` build (`test/desktop/`) | `npm run build:web`, `npm run build:server` (`site/` checks require `site/` worktree) |
 | `npm run test:e2e:web` | Demo and live-server browser E2E (`test/e2e/web-demo.spec.ts`, `web-live.spec.ts`) | `npm run build:web`, `npm run build:demo` |
 | `npm run test:e2e:desktop` | Isolated Electron CDP smoke E2E (`test/e2e/electron-smoke.spec.ts`) | `npm run build:web`, `npm run build:server`, `npm run build:electron` |
 | `npm run test:e2e:site` | Static site preview and synced demo iframe E2E (`test/e2e/site-demo.spec.ts`) | `site/` worktree, `npm run sync:demo` |

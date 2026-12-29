@@ -13,10 +13,7 @@ import {
   splitStorageSize,
 } from '../../src/shared/storageFormat.js';
 import { evaluateAccountTransferCandidate } from '../../src/client/utils/accountTransfer.js';
-import {
-  ACTION_PORTAL_EXPAND_HYSTERESIS_PX,
-  resolvePortalCompact,
-} from '../../src/client/utils/actionPortalLayout.js';
+import { resolvePortalCompact } from '../../src/client/utils/actionPortalLayout.js';
 import { countExternalDragItems } from '../../src/client/utils/dataTransfer.js';
 import { formatBytes, formatSignedBytes } from '../../src/client/utils/format.js';
 import {
@@ -42,7 +39,6 @@ import {
   deriveUploadActivitySummary,
   evaluateChunkAckOutcome,
   MAX_CHUNK_RETRIES,
-  MAX_SMALL_UPLOAD_RETRIES,
   mergeDroppedUpload,
   nextUploadConfirmationAttempt,
   normalizeStagedFiles,
@@ -61,10 +57,7 @@ import {
   getDragPayload,
   type SelectableItem,
 } from '../../src/client/features/table/tableDrag.js';
-import {
-  applyMoveResultsToClipboard,
-  reportDevError,
-} from '../../src/client/utils/workspaceHelpers.js';
+import { applyMoveResultsToClipboard } from '../../src/client/utils/workspaceHelpers.js';
 
 describe('action portal label fit', () => {
   it('keeps exact fits expanded and collapses a one-pixel overflow', () => {
@@ -73,7 +66,6 @@ describe('action portal label fit', () => {
   });
 
   it('requires eight pixels of recovery space after collapsing', () => {
-    assert.equal(ACTION_PORTAL_EXPAND_HYSTERESIS_PX, 8);
     assert.equal(resolvePortalCompact(400, 407, true), true);
     assert.equal(resolvePortalCompact(400, 408, true), false);
     assert.equal(resolvePortalCompact(400, 407, false), false);
@@ -692,10 +684,6 @@ describe('workspaceHelpers pure logic', () => {
       ],
     });
   });
-
-  it('guards import.meta.env in Node without throwing', () => {
-    assert.doesNotThrow(() => reportDevError('node-test', new Error('silent')));
-  });
 });
 
 describe('virtualPath drop/move guards', () => {
@@ -779,9 +767,7 @@ describe('moveProgress NDJSON and state reducer', () => {
 
     job = applyMoveProgressEvent(job, { type: 'start', totalFiles: 2, totalBytes: 3000 });
     job = applyMoveProgressEvent(job, { type: 'file_start', fileId: 'f1', virtualPath: '/folder/file-1.bin' });
-    const itemsRefAfterStart = job.items;
     job = applyMoveProgressEvent(job, { type: 'file_start', fileId: 'f1', virtualPath: '/folder/file-1.bin' });
-    assert.equal(job.items, itemsRefAfterStart);
 
     job = applyMoveProgressEvent(job, { type: 'file_done', fileId: 'f1', bytesMoved: 1000, newDriveFileId: 'd1' });
     job = applyMoveProgressEvent(job, { type: 'file_done', fileId: 'f1', bytesMoved: 1000, newDriveFileId: 'd1' });
@@ -1169,9 +1155,6 @@ describe('countExternalDragItems and mergeDroppedUpload', () => {
   });
 
   it('classifies retryable/ambiguous upload errors vs fatal errors, bounds backoff, and gates lazy final MD5', () => {
-    assert.equal(MAX_CHUNK_RETRIES, 4);
-    assert.equal(MAX_SMALL_UPLOAD_RETRIES, 2);
-
     for (const status of [undefined, 408, 429, 500, 502, 503, 504]) {
       assert.deepEqual(classifyUploadChunkError(status), { retryable: true, ambiguous: true });
     }

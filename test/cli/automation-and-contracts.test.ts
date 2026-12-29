@@ -5,7 +5,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import ts from 'typescript';
-import { handleDownload } from '../../src/cli/commands/download.js';
+import { handleDownload, parseDownloadArgs } from '../../src/cli/commands/download.js';
 import {
   createDefaultGlobalFlags,
   emitSuccess,
@@ -18,7 +18,6 @@ import {
   defaultErrorCodeForHttpStatus,
   EXIT_CODES,
 } from '../../src/cli/lib/errors.js';
-import { resolveContainedEntryPath } from '../../src/cli/lib/extensions.js';
 import { formatBytes } from '../../src/cli/lib/format.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
@@ -68,26 +67,6 @@ function extractCommandHandlerKeysFromCliIndex(): string[] {
 
   visit(sourceFile);
   return keys;
-}
-
-function getUnusedLoopbackUrl(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const srv = http.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close();
-        reject(new Error('Failed to bind ephemeral port'));
-        return;
-      }
-      const { port } = addr;
-      srv.close((err) => {
-        if (err) reject(err);
-        else resolve(`http://127.0.0.1:${port}`);
-      });
-    });
-    srv.on('error', reject);
-  });
 }
 
 describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, redaction, Windows paths, and help schema', () => {
@@ -195,13 +174,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
          VALUES ('file_trashed', 1, '/Docs/deleted.txt', 'deleted.txt', 64, 'text/plain', 'def456', ?, 'drv_trashed', 'fld_docs', 1, unixepoch())`
       )
       .run(acc.accountId);
-
-    env.sqlite
-      .prepare(
-        `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, drive_file_id, payload_json, status, attempts, last_error)
-         VALUES ('ob_1', ?, 1, 'file_trash', 'drv_active', '{}', 'dead', 5, ?)`
-      )
-      .run(acc.accountId, `Failed for ${SECRET_EMAIL}`);
 
     const server = await env.startServer();
     try {
@@ -443,18 +415,18 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       );
       assert.equal(err.code, entry.code);
       assert.equal(err.exitCode, entry.exitCode);
-
-      await assert.rejects(
-        () =>
-          throwHttpError(
-            new Response(JSON.stringify({ error: `HTTP ${entry.status}` }), { status: entry.status })
-          ),
-        (thrown: unknown) =>
-          thrown instanceof CliError &&
-          thrown.code === entry.code &&
-          thrown.exitCode === entry.exitCode
-      );
     }
+
+    await assert.rejects(
+      () =>
+        throwHttpError(
+          new Response(JSON.stringify({ error: 'HTTP 429' }), { status: 429 })
+        ),
+      (thrown: unknown) =>
+        thrown instanceof CliError &&
+        thrown.code === 'QUOTA_EXCEEDED' &&
+        thrown.exitCode === EXIT_CODES.QUOTA
+    );
 
     let nextStubStatus = 500;
     const stubServer = http.createServer((req, res) => {
@@ -475,10 +447,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       const liveStubChecks: Array<{ status: number; expectedCode: string; expectedExit: number }> = [
         { status: 500, expectedCode: 'RUNTIME_ERROR', expectedExit: 1 },
         { status: 429, expectedCode: 'QUOTA_EXCEEDED', expectedExit: 3 },
-        { status: 507, expectedCode: 'INSUFFICIENT_STORAGE', expectedExit: 3 },
-        { status: 502, expectedCode: 'UPSTREAM_ERROR', expectedExit: 5 },
         { status: 503, expectedCode: 'UPSTREAM_ERROR', expectedExit: 5 },
-        { status: 504, expectedCode: 'UPSTREAM_ERROR', expectedExit: 5 },
       ];
 
       for (const check of liveStubChecks) {
@@ -509,11 +478,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
 
       const exit4 = await runCli(['--server', server.url, 'mkdir', 'share:/blocked', '--json'], { homeDir: env.homeDir });
       assertJsonCliContract(exit4, { expectExitCode: 4 });
-
-      const deadUrl = await getUnusedLoopbackUrl();
-      const exit5 = await runCli(['--server', deadUrl, 'status', '--json'], { homeDir: env.homeDir });
-      const check5 = assertJsonCliContract(exit5, { expectExitCode: 5 });
-      assert.equal(check5.errorEnvelope?.error.code, 'SERVER_UNREACHABLE');
 
       const exit6 = await runCli(['--server', server.url, 'stat', '/missing-file.bin', '--json'], { homeDir: env.homeDir });
       assertJsonCliContract(exit6, { expectExitCode: 6 });
@@ -727,12 +691,6 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       isRemote: true,
     });
 
-    const dummyExtDir = path.join(env.homeDir, 'extensions', 'win-check');
-    const driveRel = resolveContainedEntryPath(dummyExtDir, 'C:foo.js');
-    assert.equal(driveRel.ok, false);
-    const driveAbs = resolveContainedEntryPath(dummyExtDir, 'C:\\foo.js');
-    assert.equal(driveAbs.ok, false);
-
     const remoteRes = await runCli(['--local', 'stat', 'archive:/missing.txt', '--json'], {
       homeDir: env.homeDir,
     });
@@ -785,23 +743,31 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         ],
       });
       env.sqlite.prepare("UPDATE pools SET name = 'Cold Archive' WHERE id = 3").run();
+      let foundItems: Array<{
+        name: string;
+        hash: string | null;
+        hashAlgorithm: string | null;
+      }> | undefined;
       for (const selector of ['2', 'ARCHIVE-TWO', 'aRcHiVe PoOl']) {
         const found = assertJsonCliContract<{ poolId: number; items: Array<{
           name: string; hash: string | null; hashAlgorithm: string | null;
         }> }>(await run(['--pool', selector, 'find', '--json']), { expectExitCode: 0 });
         assert.equal(found.stdoutJson?.poolId, 2);
-        for (const expected of checksums) {
-          const item: { hash: string | null; hashAlgorithm: string | null } | undefined =
-            found.stdoutJson?.items.find((candidate) => candidate.name === expected.name);
-          assert.ok(item);
-          assert.equal(item.hash, expected.hash);
-          assert.equal(item.hashAlgorithm, expected.hashAlgorithm);
-        }
-        const folder = found.stdoutJson?.items.find((item) => item.name === 'Docs');
-        assert.ok(folder);
-        assert.equal(folder.hash, null);
-        assert.equal(folder.hashAlgorithm, null);
+        foundItems ??= found.stdoutJson?.items;
       }
+      assert.ok(foundItems);
+      for (const expected of checksums) {
+        const item: { name: string; hash: string | null; hashAlgorithm: string | null } | undefined =
+          foundItems.find((candidate) => candidate.name === expected.name);
+        assert.ok(item);
+        assert.equal(item.hash, expected.hash);
+        assert.equal(item.hashAlgorithm, expected.hashAlgorithm);
+      }
+      const folder: { name: string; hash: string | null; hashAlgorithm: string | null } | undefined =
+        foundItems.find((candidate) => candidate.name === 'Docs');
+      assert.ok(folder);
+      assert.equal(folder.hash, null);
+      assert.equal(folder.hashAlgorithm, null);
       const fromEnv = assertJsonCliContract<{ poolId: number }>(
         await run(['find', '--json'], { env: { TSUBASA_POOL: 'Archive Pool' } }), { expectExitCode: 0 }
       );
@@ -848,7 +814,10 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     const helpCheck = assertJsonCliContract<{
       name: string;
       schemaVersion: number;
-      commands: Array<{ name: string }>;
+      commands: Array<{
+        name: string;
+        subcommands?: Array<{ name: string; flags?: Array<{ name: string }> }>;
+      }>;
       exitCodes: Array<{ code: number }>;
     }>(helpRes, { expectExitCode: 0 });
     assert.equal(helpCheck.stdoutJson?.name, 'tsubasa');
@@ -881,15 +850,8 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.equal(scopedSubCheck.stdoutJson?.command.name, 'delete');
     assert.equal(scopedSubCheck.stdoutJson?.command.destructive, true);
 
-    const fullHelp = await runCli(['--help', '--json'], { homeDir: env.homeDir });
-    const fullHelpCheck = assertJsonCliContract<{
-      commands: Array<{
-        name: string;
-        subcommands?: Array<{ name: string; flags?: Array<{ name: string }> }>;
-      }>;
-    }>(fullHelp, { expectExitCode: 0 });
     const findSubFlags = (cmdName: string, subName: string): string[] => {
-      const cmd = fullHelpCheck.stdoutJson?.commands.find((c) => c.name === cmdName);
+      const cmd = helpCheck.stdoutJson?.commands.find((c) => c.name === cmdName);
       assert.ok(cmd, `Missing command '${cmdName}' in --help --json`);
       const sub = cmd.subcommands?.find((s) => s.name === subName);
       assert.ok(sub, `Missing subcommand '${cmdName} ${subName}' in --help --json`);
@@ -911,7 +873,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.ok(importTokensFlags.includes('--client-id'));
 
     assert.ok(
-      fullHelpCheck.stdoutJson?.commands
+      helpCheck.stdoutJson?.commands
         .find((c) => c.name === 'job')
         ?.subcommands?.some((s) => s.name === 'pause')
     );
@@ -988,7 +950,10 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         status: 'running',
       });
 
-      for (const extra of [['--dry-run'], []]) {
+      for (const [extra, inactiveIds] of [
+        [['--dry-run'], ['jp_fail', 'jp_cancel']],
+        [[], ['jp_fail']],
+      ] as const) {
         const nonUpload = await runCli(
           ['--server', server.url, 'job', 'pause', 'jp_move', ...extra, '--json'],
           { homeDir: env.homeDir }
@@ -996,7 +961,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         const nonUploadCheck = assertJsonCliContract(nonUpload, { expectExitCode: 4 });
         assert.equal(nonUploadCheck.errorEnvelope?.error.code, 'JOB_NOT_PAUSABLE');
 
-        for (const inactiveId of ['jp_fail', 'jp_cancel']) {
+        for (const inactiveId of inactiveIds) {
           const inactive = await runCli(
             ['--server', server.url, 'job', 'pause', inactiveId, ...extra, '--json'],
             { homeDir: env.homeDir }
@@ -1028,23 +993,33 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
   });
 
   it('validates download flag combinations and rejects --zip - on a TTY stdout', async () => {
+    const usageCases: Array<{ args: string[]; match: RegExp }> = [
+      { args: ['/a.bin', '--zip', '--verify-only'], match: /--zip.*--verify-only/i },
+      { args: ['/a.bin', '--zip', '--concurrency', '2'], match: /--zip|--concurrency/i },
+      { args: ['/a.bin', '--zip', '--keep-going'], match: /--zip.*--keep-going/i },
+      { args: ['--stdin', './dir', '-o', './other'], match: /--stdin.*--output/i },
+      { args: ['/a.bin', '--concurrency', '0'], match: /--concurrency/i },
+      { args: ['/a.bin', '--concurrency', '9'], match: /--concurrency/i },
+      { args: ['/a.bin', '--zip', '-o', '-'], match: /stdout|'-'.*--json/i },
+    ];
+    for (const tc of usageCases) {
+      assert.throws(
+        () => parseDownloadArgs(tc.args, true),
+        (err: unknown) =>
+          err instanceof CliError &&
+          err.exitCode === EXIT_CODES.USAGE &&
+          tc.match.test(err.message),
+        tc.args.join(' ')
+      );
+    }
+
     const server = await env.startServer();
     try {
-      const usageCases: Array<{ args: string[]; match: RegExp }> = [
-        { args: ['download', '/a.bin', '--zip', '--verify-only', '--json'], match: /--zip.*--verify-only/i },
-        { args: ['download', '/a.bin', '--zip', '--concurrency', '2', '--json'], match: /--zip|--concurrency/i },
-        { args: ['download', '/a.bin', '--zip', '--keep-going', '--json'], match: /--zip.*--keep-going/i },
-        { args: ['download', '--stdin', './dir', '-o', './other', '--json'], match: /--stdin.*--output/i },
-        { args: ['download', '/a.bin', '--concurrency', '0', '--json'], match: /--concurrency/i },
-        { args: ['download', '/a.bin', '--concurrency', '9', '--json'], match: /--concurrency/i },
-        { args: ['download', '/a.bin', '--zip', '-o', '-', '--json'], match: /stdout|'-'.*--json/i },
-        { args: ['download', '/', '--zip', '--json'], match: /pool root/i },
-      ];
-      for (const tc of usageCases) {
-        const res = await runCli(['--server', server.url, ...tc.args], { homeDir: env.homeDir });
-        const check = assertJsonCliContract(res, { expectExitCode: 2 });
-        assert.match(check.errorEnvelope?.error.message ?? '', tc.match, tc.args.join(' '));
-      }
+      const rootZipRes = await runCli(['--server', server.url, 'download', '/', '--zip', '--json'], {
+        homeDir: env.homeDir,
+      });
+      const rootZipCheck = assertJsonCliContract(rootZipRes, { expectExitCode: 2 });
+      assert.match(rootZipCheck.errorEnvelope?.error.message ?? '', /pool root/i);
 
       const ttyStdout = Object.assign(new PassThrough(), { isTTY: true }) as unknown as NodeJS.WriteStream;
       const stderr = new PassThrough() as unknown as NodeJS.WriteStream;

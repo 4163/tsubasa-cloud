@@ -41,7 +41,7 @@
    - `GET /api/items/stat` reflects each create, rename, move, restore, and purge.
    - `GET /api/debug/state` shows `serverCore.poolRevisions["1"]` incremented, `drive.outbox.drainActive === false`, and `drive.pendingDriveSync` counts (`total`, `pending`, `failed`, `exhausted`) all `0` (and `GET /api/sync/outbox` shows zero stuck rows).
    - `GET <urls.fakeDrive>/_control/state` shows matching file names, parents, and trashed/deleted state.
-8. Check responsive portal geometry with the matrix below. Use the demo folders `Media`, `Photos`, and `Projects` for the selection checks.
+8. Check responsive portal geometry with the matrix below. Before the selection checks, create three folders as in step 3, such as `Media`, `Photos`, and `Projects`.
 9. Save desktop (`1366x768`) and mobile (`390x844`) screenshots plus `/api/debug/state` JSON to `.agents/verification-evidence/<run-id>-01-crud/`.
 
 | Viewport and pointer | Check |

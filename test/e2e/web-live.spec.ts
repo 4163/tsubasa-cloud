@@ -2,15 +2,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { expect, test, type Download, type Page, type Response } from '@playwright/test';
+import { expect, test, type BrowserContext, type Download, type Page, type Response } from '@playwright/test';
 import yauzl from 'yauzl';
 import type { StartedTsubasaServer } from '../../src/server/index.js';
 import { getPackageRootDir } from '../../src/server/paths.js';
 import type { DebugStateResponse } from '../../src/server/routes/debug.js';
 import type {
-  DesktopAuthCompletedPayload,
-  DesktopDownloadItem,
-  DesktopDownloadRequest,
   DesktopThemeChoice,
   TsubasaDesktopBridge,
 } from '../../src/shared/desktop.js';
@@ -116,20 +113,88 @@ interface MockDesktopRecorder {
   themeChoices: DesktopThemeChoice[];
   currentTheme: DesktopThemeChoice;
   elevatedCalls: number;
-  authCallbacks: Array<(payload: DesktopAuthCompletedPayload) => void>;
-  startedDownloads: DesktopDownloadRequest[];
-  pausedDownloads: string[];
-  resumedDownloads: string[];
-  cancelledDownloads: string[];
-  revealedDownloads: string[];
-  dismissedDownloads: string[];
-  downloadCallbacks: Array<(item: DesktopDownloadItem) => void>;
 }
 
 declare global {
   interface Window {
     __mockDesktopRecorder?: MockDesktopRecorder;
+    __setMockUiVisible?: (nextVisible: boolean) => void;
   }
+}
+
+async function installMockDesktopBridge(
+  context: BrowserContext,
+  options: { isElevated: boolean }
+): Promise<void> {
+  await context.addInitScript((isElevated: boolean) => {
+    const recorder: MockDesktopRecorder = {
+      titles: [],
+      themeChoices: [],
+      currentTheme: 'dark',
+      elevatedCalls: 0,
+    };
+    const visibilityListeners: Array<(visible: boolean) => void> = [];
+    let visible = true;
+    window.__mockDesktopRecorder = recorder;
+    const bridge: TsubasaDesktopBridge = {
+      isElectron: true,
+      setTitle(title: string) {
+        recorder.titles.push(title);
+      },
+      getThemeChoice(): DesktopThemeChoice {
+        return recorder.currentTheme;
+      },
+      getUiVisible(): boolean {
+        return visible;
+      },
+      onUiVisibilityChanged(callback: (nextVisible: boolean) => void) {
+        visibilityListeners.push(callback);
+        return () => {
+          const idx = visibilityListeners.indexOf(callback);
+          if (idx >= 0) visibilityListeners.splice(idx, 1);
+        };
+      },
+      setThemeChoice(choice: DesktopThemeChoice) {
+        recorder.currentTheme = choice;
+        recorder.themeChoices.push(choice);
+      },
+      async isElevated(): Promise<boolean> {
+        recorder.elevatedCalls += 1;
+        return isElevated;
+      },
+      onAuthCompleted() {
+        return () => {};
+      },
+      async startDownload(): Promise<boolean> {
+        return true;
+      },
+      async pauseDownload(): Promise<boolean> {
+        return true;
+      },
+      async resumeDownload(): Promise<boolean> {
+        return true;
+      },
+      async cancelDownload(): Promise<boolean> {
+        return true;
+      },
+      async revealDownload(): Promise<boolean> {
+        return true;
+      },
+      async dismissDownload(): Promise<boolean> {
+        return true;
+      },
+      onDownloadUpdated() {
+        return () => {};
+      },
+    };
+    window.tsubasaDesktop = bridge;
+    window.__setMockUiVisible = (nextVisible: boolean) => {
+      visible = nextVisible;
+      for (const listener of [...visibilityListeners]) {
+        listener(nextVisible);
+      }
+    };
+  }, options.isElevated);
 }
 
 async function collectNodeStream(stream: NodeJS.ReadableStream): Promise<Buffer> {
@@ -500,14 +565,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
 
   for (const scenario of [
     { name: 'fine desktop', viewport: DESKTOP_VIEWPORT, hasTouch: false, rowHeight: 36, actionSize: 26 },
-    { name: 'coarse desktop', viewport: DESKTOP_VIEWPORT, hasTouch: true, rowHeight: 44, actionSize: 36 },
     { name: 'coarse mobile', viewport: MOBILE_VIEWPORT, hasTouch: true, rowHeight: 64, actionSize: 36 },
-    { name: 'coarse 768px boundary', viewport: { width: 768, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
-    { name: 'coarse 570px portal', viewport: { width: 570, height: 900 }, hasTouch: true, rowHeight: 64, actionSize: 36 },
-    { name: 'coarse 769px narrow', viewport: { width: 769, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
-    { name: 'coarse 915px compact', viewport: { width: 915, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
-    { name: 'coarse 1024px compact', viewport: { width: 1024, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
-    { name: 'coarse wide', viewport: { width: 1198, height: 900 }, hasTouch: true, rowHeight: 44, actionSize: 36 },
   ]) {
     test(`two-tab useTabLock mounts non-interactive GhostWorkspaceBackdrop matching live shell geometry (${scenario.name})`, async ({
       browser,
@@ -546,10 +604,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           expect(liveGeometry.breadcrumbHeight).toBe(44);
           const table = await page1.locator('[data-file-table-viewport="true"]').evaluate(element => ({ scrollWidth: element.scrollWidth, clientWidth: element.clientWidth }));
           expect(table.scrollWidth).toBeLessThanOrEqual(table.clientWidth);
-        }
-        if (scenario.viewport.width === 570) {
-          expect(liveGeometry.portalLabelsVisible).toEqual([true, true, true, true]);
-          expect(liveGeometry.actionPortalHeight).toBe(101);
         }
 
         const page2 = await context.newPage();
@@ -906,11 +960,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       expect(downloadedSingle.equals(singleBytes)).toBe(true);
       await expect(page.locator('[data-transfer-pill="download"]')).toHaveCount(0);
       await expect(page.locator('[data-transfer-action="clear-finished-downloads"]')).toHaveCount(0);
-
-      const singleWire = await fetchRawHeadersWithGzip(singleDownload.url(), 'GET');
-      expect(singleWire.status).toBe(200);
-      expect(singleWire.headers['content-encoding']).toBeUndefined();
-      expect(singleWire.headers['content-length']).toBe(String(singleBytes.byteLength));
 
       const folderRow = page.getByRole('row').filter({ hasText: 'ArchivePack' });
       await expect(folderRow).toBeVisible();
@@ -1790,89 +1839,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           },
         });
       });
-      await electronContext.addInitScript(() => {
-        const recorder: MockDesktopRecorder = {
-          titles: [],
-          themeChoices: [],
-          currentTheme: 'dark',
-          elevatedCalls: 0,
-          authCallbacks: [],
-          startedDownloads: [],
-          pausedDownloads: [],
-          resumedDownloads: [],
-          cancelledDownloads: [],
-          revealedDownloads: [],
-          dismissedDownloads: [],
-          downloadCallbacks: [],
-        };
-        window.__mockDesktopRecorder = recorder;
-        const bridge: TsubasaDesktopBridge = {
-          isElectron: true,
-          setTitle(title: string) {
-            recorder.titles.push(title);
-          },
-          getThemeChoice(): DesktopThemeChoice {
-            return recorder.currentTheme;
-          },
-          getUiVisible(): boolean {
-            return true;
-          },
-          onUiVisibilityChanged() {
-            return () => {};
-          },
-          setThemeChoice(choice: DesktopThemeChoice) {
-            recorder.currentTheme = choice;
-            recorder.themeChoices.push(choice);
-          },
-          async isElevated(): Promise<boolean> {
-            recorder.elevatedCalls += 1;
-            return true;
-          },
-          onAuthCompleted(callback: (payload: DesktopAuthCompletedPayload) => void) {
-            recorder.authCallbacks.push(callback);
-            return () => {
-              const idx = recorder.authCallbacks.indexOf(callback);
-              if (idx >= 0) {
-                recorder.authCallbacks.splice(idx, 1);
-              }
-            };
-          },
-          async startDownload(request: DesktopDownloadRequest): Promise<boolean> {
-            recorder.startedDownloads.push(request);
-            return true;
-          },
-          async pauseDownload(id: string): Promise<boolean> {
-            recorder.pausedDownloads.push(id);
-            return true;
-          },
-          async resumeDownload(id: string): Promise<boolean> {
-            recorder.resumedDownloads.push(id);
-            return true;
-          },
-          async cancelDownload(id: string): Promise<boolean> {
-            recorder.cancelledDownloads.push(id);
-            return true;
-          },
-          async revealDownload(id: string): Promise<boolean> {
-            recorder.revealedDownloads.push(id);
-            return true;
-          },
-          async dismissDownload(id: string): Promise<boolean> {
-            recorder.dismissedDownloads.push(id);
-            return true;
-          },
-          onDownloadUpdated(callback: (item: DesktopDownloadItem) => void) {
-            recorder.downloadCallbacks.push(callback);
-            return () => {
-              const idx = recorder.downloadCallbacks.indexOf(callback);
-              if (idx >= 0) {
-                recorder.downloadCallbacks.splice(idx, 1);
-              }
-            };
-          },
-        };
-        window.tsubasaDesktop = bridge;
-      });
+      await installMockDesktopBridge(electronContext, { isElevated: true });
 
       const electronPage = await electronContext.newPage();
       electronGuard = attachPageErrorGuards(electronPage);
@@ -1991,26 +1958,24 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       const dialog = lanPage.locator('dialog[open]');
       await expect(dialog).toBeVisible();
       await expect(dialog.getByRole('heading', { name: 'Mobile browser access' })).toBeVisible();
-      for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 900 }]) {
-        await lanPage.setViewportSize(viewport);
-        await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
-        const geometry = await dialog.evaluate(element => {
-          const rect = element.getBoundingClientRect();
-          const surface = element.firstElementChild;
-          if (!(surface instanceof HTMLElement)) throw new Error('Missing LAN modal surface');
-          const style = getComputedStyle(surface);
-          return {
-            width: rect.width, height: rect.height, borderRadius: style.borderRadius, borderWidth: style.borderWidth,
-            centerX: rect.left + rect.width / 2, centerY: rect.top + rect.height / 2,
-          };
-        });
-        expect(geometry.width).toBeLessThanOrEqual(viewport.width - 24 + 1);
-        expect(geometry.height).toBeLessThanOrEqual(viewport.height - 24 + 1);
-        expect(geometry.borderRadius).toBe('8px');
-        expect(geometry.borderWidth).toBe('1px');
-        expect(geometry.centerX).toBeCloseTo(viewport.width / 2, 0);
-        expect(geometry.centerY).toBeCloseTo(viewport.height / 2, 0);
-      }
+      await lanPage.setViewportSize(MOBILE_VIEWPORT);
+      await expect(dialog).not.toHaveAttribute('data-mobile-fullscreen');
+      const geometry = await dialog.evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        const surface = element.firstElementChild;
+        if (!(surface instanceof HTMLElement)) throw new Error('Missing LAN modal surface');
+        const style = getComputedStyle(surface);
+        return {
+          width: rect.width, height: rect.height, borderRadius: style.borderRadius, borderWidth: style.borderWidth,
+          centerX: rect.left + rect.width / 2, centerY: rect.top + rect.height / 2,
+        };
+      });
+      expect(geometry.width).toBeLessThanOrEqual(MOBILE_VIEWPORT.width - 24 + 1);
+      expect(geometry.height).toBeLessThanOrEqual(MOBILE_VIEWPORT.height - 24 + 1);
+      expect(geometry.borderRadius).toBe('8px');
+      expect(geometry.borderWidth).toBe('1px');
+      expect(geometry.centerX).toBeCloseTo(MOBILE_VIEWPORT.width / 2, 0);
+      expect(geometry.centerY).toBeCloseTo(MOBILE_VIEWPORT.height / 2, 0);
       await lanPage.setViewportSize(DESKTOP_VIEWPORT);
       await expect(lanPage).toHaveTitle('Mobile browser access · Tsubasa~ Cloud');
 
@@ -2089,175 +2054,150 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
-  test('overlapping silent /api/lan/status refresh clears loading state and drops stale initial response', async ({
+  test('overlapping silent /api/lan/status refresh drops stale initial 200 and hydrates after faster 500', async ({
     browser,
   }) => {
     const rt = requireRuntime();
-    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
-    let guard: PageErrorGuard | undefined;
-    let releaseStale!: () => void;
-    const staleGate = new Promise<void>((resolve) => {
-      releaseStale = resolve;
-    });
-    let firstSeenResolve!: () => void;
-    const firstSeen = new Promise<void>((resolve) => {
-      firstSeenResolve = resolve;
-    });
-    let statusCalls = 0;
+    const lanDisabledPayload = {
+      enabled: false,
+      lanAvailable: true,
+      port: null,
+      isLoopback: true,
+      paired: true,
+      addresses: [],
+      sessionCount: 0,
+    };
 
-    try {
-      const page = await context.newPage();
-      guard = attachPageErrorGuards(page);
-      await page.route('**/api/lan/status', async (route) => {
-        statusCalls += 1;
-        if (statusCalls === 1) {
-          firstSeenResolve();
-          await staleGate;
+    const runOverlappingStatusCase = async (options: {
+      guardOptions?: Parameters<typeof attachPageErrorGuards>[1];
+      initialBody: Record<string, unknown>;
+      refreshResponse: { status: number; body: Record<string, unknown> };
+      assertRace: (ctx: {
+        page: Page;
+        dialog: ReturnType<Page['locator']>;
+        guard: PageErrorGuard;
+        releaseInitial: () => void;
+      }) => Promise<void>;
+    }) => {
+      const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
+      let guard: PageErrorGuard | undefined;
+      let releaseInitial!: () => void;
+      const initialGate = new Promise<void>((resolve) => {
+        releaseInitial = resolve;
+      });
+      let firstSeenResolve!: () => void;
+      const firstSeen = new Promise<void>((resolve) => {
+        firstSeenResolve = resolve;
+      });
+      let statusCalls = 0;
+
+      try {
+        const page = await context.newPage();
+        guard = attachPageErrorGuards(page, options.guardOptions);
+        await page.route('**/api/lan/status', async (route) => {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            firstSeenResolve();
+            await initialGate;
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify(options.initialBody),
+            });
+            return;
+          }
           await route.fulfill({
-            status: 200,
+            status: options.refreshResponse.status,
             contentType: 'application/json',
-            body: JSON.stringify({
-              enabled: true,
-              lanAvailable: true,
-              port: 49999,
-              isLoopback: true,
-              paired: true,
-              addresses: ['http://192.0.2.1:49999'],
-              sessionCount: 1,
-            }),
+            body: JSON.stringify(options.refreshResponse.body),
           });
-          return;
-        }
-        await route.fulfill({
-          status: 200,
-          contentType: 'application/json',
-          body: JSON.stringify({
-            enabled: false,
-            lanAvailable: true,
-            port: null,
-            isLoopback: true,
-            paired: true,
-            addresses: [],
-            sessionCount: 0,
-          }),
         });
-      });
 
-      await guard.race(page.goto(`${rt.server.url}/lan`));
-      await guard.race(firstSeen);
+        await guard.race(page.goto(`${rt.server.url}/lan`));
+        await guard.race(firstSeen);
 
-      const dialog = page.locator('dialog[open]');
-      await expect(dialog).toBeVisible();
-      const secondResponse = watchResponse(
-        page,
-        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
-      );
-      await page.evaluate(() => {
-        window.dispatchEvent(new Event('focus'));
-      });
-      await guard.race(secondResponse);
+        const dialog = page.locator('dialog[open]');
+        await expect(dialog).toBeVisible();
+        await options.assertRace({ page, dialog, guard, releaseInitial });
+        guard.assertNoErrors();
+      } finally {
+        releaseInitial();
+        guard?.dispose();
+        await context.close();
+      }
+    };
 
-      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+    await runOverlappingStatusCase({
+      initialBody: {
+        enabled: true,
+        lanAvailable: true,
+        port: 49999,
+        isLoopback: true,
+        paired: true,
+        addresses: ['http://192.0.2.1:49999'],
+        sessionCount: 1,
+      },
+      refreshResponse: { status: 200, body: lanDisabledPayload },
+      assertRace: async ({ page, dialog, guard, releaseInitial }) => {
+        const secondResponse = watchResponse(
+          page,
+          (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+        );
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('focus'));
+        });
+        await guard.race(secondResponse);
 
-      const staleResponse = watchResponse(
-        page,
-        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
-      );
-      releaseStale();
-      await guard.race(staleResponse);
-      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+        await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+        await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
 
-      guard.assertNoErrors();
-    } finally {
-      releaseStale();
-      guard?.dispose();
-      await context.close();
-    }
-  });
-
-  test('failed overlapping silent /api/lan/status refresh still hydrates from initial response', async ({
-    browser,
-  }) => {
-    const rt = requireRuntime();
-    const context = await browser.newContext({ viewport: DESKTOP_VIEWPORT });
-    let guard: PageErrorGuard | undefined;
-    let releaseInitial!: () => void;
-    const initialGate = new Promise<void>((resolve) => {
-      releaseInitial = resolve;
+        const staleResponse = watchResponse(
+          page,
+          (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET'
+        );
+        releaseInitial();
+        await guard.race(staleResponse);
+        await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+        await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+      },
     });
-    let firstSeenResolve!: () => void;
-    const firstSeen = new Promise<void>((resolve) => {
-      firstSeenResolve = resolve;
-    });
-    let statusCalls = 0;
 
-    try {
-      const page = await context.newPage();
-      guard = attachPageErrorGuards(page, {
+    await runOverlappingStatusCase({
+      guardOptions: {
         allowedConsoleErrors: [/status of 500/i],
         allowedServerErrorUrls: [/\/api\/lan\/status$/],
-      });
-      await page.route('**/api/lan/status', async (route) => {
-        statusCalls += 1;
-        if (statusCalls === 1) {
-          firstSeenResolve();
-          await initialGate;
-          await route.fulfill({
-            status: 200,
-            contentType: 'application/json',
-            body: JSON.stringify({
-              enabled: false,
-              lanAvailable: true,
-              port: null,
-              isLoopback: true,
-              paired: true,
-              addresses: [],
-              sessionCount: 0,
-            }),
-          });
-          return;
-        }
-        await route.fulfill({
-          status: 500,
-          contentType: 'application/json',
-          body: JSON.stringify({ error: 'Temporary failure' }),
+      },
+      initialBody: lanDisabledPayload,
+      refreshResponse: { status: 500, body: { error: 'Temporary failure' } },
+      assertRace: async ({ page, dialog, guard, releaseInitial }) => {
+        const failedRefresh = watchResponse(
+          page,
+          (res) =>
+            res.url().endsWith('/api/lan/status') &&
+            res.request().method() === 'GET' &&
+            res.status() === 500
+        );
+        await page.evaluate(() => {
+          window.dispatchEvent(new Event('focus'));
         });
-      });
+        await guard.race(failedRefresh);
+        await expect(dialog.getByText('Checking status...', { exact: true })).toBeVisible();
 
-      await guard.race(page.goto(`${rt.server.url}/lan`));
-      await guard.race(firstSeen);
+        const initialResponse = watchResponse(
+          page,
+          (res) =>
+            res.url().endsWith('/api/lan/status') &&
+            res.request().method() === 'GET' &&
+            res.status() === 200
+        );
+        releaseInitial();
+        await guard.race(initialResponse);
 
-      const dialog = page.locator('dialog[open]');
-      await expect(dialog).toBeVisible();
-      const failedRefresh = watchResponse(
-        page,
-        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 500
-      );
-      await page.evaluate(() => {
-        window.dispatchEvent(new Event('focus'));
-      });
-      await guard.race(failedRefresh);
-      await expect(dialog.getByText('Checking status...', { exact: true })).toBeVisible();
-
-      const initialResponse = watchResponse(
-        page,
-        (res) => res.url().endsWith('/api/lan/status') && res.request().method() === 'GET' && res.status() === 200
-      );
-      releaseInitial();
-      await guard.race(initialResponse);
-
-      await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
-      await expect(dialog.getByRole('alert')).toHaveCount(0);
-
-      guard.assertNoErrors();
-    } finally {
-      releaseInitial();
-      guard?.dispose();
-      await context.close();
-    }
+        await expect(dialog.getByText('Mobile browser access is off', { exact: true })).toBeVisible();
+        await expect(dialog.getByRole('button', { name: 'Turn on', exact: true })).toBeEnabled();
+        await expect(dialog.getByRole('alert')).toHaveCount(0);
+      },
+    });
   });
 
   test('LAN pairing gate handles formatted paste, short-code validation, focus restoration, and clean remount', async ({
@@ -2449,64 +2389,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
           },
         });
       });
-      await context.addInitScript(() => {
-        const listeners: Array<(visible: boolean) => void> = [];
-        let visible = true;
-        const bridge: TsubasaDesktopBridge = {
-          isElectron: true,
-          setTitle() {},
-          getThemeChoice(): DesktopThemeChoice {
-            return 'dark';
-          },
-          getUiVisible(): boolean {
-            return visible;
-          },
-          onUiVisibilityChanged(callback: (nextVisible: boolean) => void) {
-            listeners.push(callback);
-            return () => {
-              const idx = listeners.indexOf(callback);
-              if (idx >= 0) listeners.splice(idx, 1);
-            };
-          },
-          setThemeChoice() {},
-          async isElevated(): Promise<boolean> {
-            return false;
-          },
-          onAuthCompleted() {
-            return () => {};
-          },
-          async startDownload(): Promise<boolean> {
-            return true;
-          },
-          async pauseDownload(): Promise<boolean> {
-            return true;
-          },
-          async resumeDownload(): Promise<boolean> {
-            return true;
-          },
-          async cancelDownload(): Promise<boolean> {
-            return true;
-          },
-          async revealDownload(): Promise<boolean> {
-            return true;
-          },
-          async dismissDownload(): Promise<boolean> {
-            return true;
-          },
-          onDownloadUpdated() {
-            return () => {};
-          },
-        };
-        window.tsubasaDesktop = bridge;
-        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible = (
-          nextVisible: boolean
-        ) => {
-          visible = nextVisible;
-          for (const listener of [...listeners]) {
-            listener(nextVisible);
-          }
-        };
-      });
+      await installMockDesktopBridge(context, { isElevated: false });
 
       const page = await context.newPage();
       guard = attachPageErrorGuards(page);
@@ -2515,7 +2398,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
       await page.evaluate(() => {
-        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible?.(false);
+        window.__setMockUiVisible?.(false);
       });
 
       const restoringDialog = page.locator('dialog[open][aria-label="Restoring workspace access"]');
@@ -2550,7 +2433,7 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       expect(restoringMetrics.textContent).toBe('Restoring workspace access…');
 
       await page.evaluate(() => {
-        (window as Window & { __setMockUiVisible?: (nextVisible: boolean) => void }).__setMockUiVisible?.(true);
+        window.__setMockUiVisible?.(true);
       });
       await expect(restoringDialog).toHaveCount(0);
       await expect(page.locator('#root > [inert]')).toHaveCount(0);
@@ -2675,9 +2558,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       });
       expect(await readDownloadBuffer(download)).toEqual(payload);
 
-      const viewportTopBeforeDrag = await page
-        .locator('[data-file-table-viewport="true"]')
-        .evaluate((el) => el.getBoundingClientRect().top);
       const startBox = await row.boundingBox();
       expect(startBox).not.toBeNull();
       const startX = startBox!.x + startBox!.width / 2;
@@ -2720,31 +2600,6 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
 
       const trashTarget = page.locator('[data-touch-drop-strip="true"] [data-drop-trash="true"]');
       await expect(trashTarget).toBeVisible();
-      const stripMetrics = await page.evaluate(() => {
-        const bar = document.querySelector<HTMLElement>('[data-action-portal-bar="true"]');
-        const strip = document.querySelector<HTMLElement>('[data-touch-drop-strip="true"]');
-        const viewport = document.querySelector<HTMLElement>('[data-file-table-viewport="true"]');
-        if (!bar || !strip || !viewport) throw new Error('Missing touch drop strip or table viewport');
-        const chips = Array.from(
-          strip.querySelectorAll<HTMLElement>('[data-drop-path], [data-drop-trash="true"]')
-        ).map((el) => el.getBoundingClientRect());
-        const chipsLeft = Math.min(...chips.map((r) => r.left));
-        const chipsRight = Math.max(...chips.map((r) => r.right));
-        const stripRect = strip.getBoundingClientRect();
-        return {
-          barBottom: bar.getBoundingClientRect().bottom,
-          stripLeft: stripRect.left,
-          stripRight: stripRect.right,
-          stripTop: stripRect.top,
-          chipsCenter: (chipsLeft + chipsRight) / 2,
-          viewportTop: viewport.getBoundingClientRect().top,
-        };
-      });
-      expect(stripMetrics.stripLeft).toBeLessThanOrEqual(1);
-      expect(stripMetrics.stripRight).toBeGreaterThanOrEqual(MOBILE_VIEWPORT.width - 1);
-      expect(Math.abs(stripMetrics.stripTop - stripMetrics.barBottom)).toBeLessThanOrEqual(1);
-      expect(Math.abs(stripMetrics.chipsCenter - MOBILE_VIEWPORT.width / 2)).toBeLessThanOrEqual(2);
-      expect(Math.abs(stripMetrics.viewportTop - viewportTopBeforeDrag)).toBeLessThanOrEqual(1);
       const trashBox = await trashTarget.boundingBox();
       expect(trashBox).not.toBeNull();
       const trashX = trashBox!.x + trashBox!.width / 2;

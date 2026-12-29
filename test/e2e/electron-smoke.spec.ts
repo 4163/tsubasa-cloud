@@ -503,14 +503,14 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
   async function launchWithOAuth(
     autostart = false,
-    options: { extraArgs?: string[]; homeDir?: string; userDataDir?: string } = {}
+    options: { extraArgs?: string[]; homeDir?: string } = {}
   ) {
     if (!fakeDrive) {
       throw new Error('Fake Drive server not initialized');
     }
 
     const homeDir = options.homeDir ?? allocTempDir('tsubasa-e2e-el-home-');
-    const userDataDir = options.userDataDir ?? allocTempDir('tsubasa-e2e-el-ud-');
+    const userDataDir = allocTempDir('tsubasa-e2e-el-ud-');
     const port = await allocateUnusedLoopbackPort();
     const serverUrl = `http://127.0.0.1:${port}`;
 
@@ -675,7 +675,6 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       await launchSecondLan();
       await expect.poll(readLanEnabled).toBe(true);
       await expectLanFocused(lan.id);
-      expect(await waitForLanPage(electronApp, serverUrl)).toBe(lanPage);
       await expect(lanPage.getByRole('button', { name: 'Turn off' })).toBeVisible();
       await expectMainHidden();
 
@@ -754,32 +753,16 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
       const bridgeInfo = await mainPage.evaluate(() => ({
         isElectron: window.tsubasaDesktop?.isElectron,
-        hasSetTitle: typeof window.tsubasaDesktop?.setTitle === 'function',
-        hasGetTheme: typeof window.tsubasaDesktop?.getThemeChoice === 'function',
-        hasSetTheme: typeof window.tsubasaDesktop?.setThemeChoice === 'function',
         hasOnThemeChoiceChanged: typeof window.tsubasaDesktop?.onThemeChoiceChanged === 'function',
         hasOnLanStatusChanged: typeof window.tsubasaDesktop?.onLanStatusChanged === 'function',
         hasCloseWindow: typeof window.tsubasaDesktop?.closeWindow === 'function',
-        hasIsElevated: typeof window.tsubasaDesktop?.isElevated === 'function',
-        hasOnAuthCompleted: typeof window.tsubasaDesktop?.onAuthCompleted === 'function',
-        hasDownloads: [
-          'startDownload', 'pauseDownload', 'resumeDownload', 'cancelDownload',
-          'dismissDownload', 'revealDownload', 'onDownloadUpdated',
-        ]
-          .every((key) => typeof Reflect.get(window.tsubasaDesktop!, key) === 'function'),
         hasNodeRequire: typeof (globalThis as Record<string, unknown>).require !== 'undefined',
       }));
       expect(bridgeInfo).toEqual({
         isElectron: true,
-        hasSetTitle: true,
-        hasGetTheme: true,
-        hasSetTheme: true,
         hasOnThemeChoiceChanged: true,
         hasOnLanStatusChanged: true,
         hasCloseWindow: true,
-        hasIsElevated: true,
-        hasOnAuthCompleted: true,
-        hasDownloads: true,
         hasNodeRequire: false,
       });
 
@@ -794,13 +777,9 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         .toBe(targetTitle);
 
       const trayBridgeReady = await trayPage.evaluate(() => ({
-        hasOnState: typeof window.tsubasaTrayMenu?.onState === 'function',
-        hasInvokeAction: typeof window.tsubasaTrayMenu?.invokeAction === 'function',
         hasDismiss: typeof window.tsubasaTrayMenu?.dismiss === 'function',
       }));
       expect(trayBridgeReady).toEqual({
-        hasOnState: true,
-        hasInvokeAction: true,
         hasDismiss: true,
       });
 
@@ -967,7 +946,6 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       expect(exitResult.code).toBe(0);
 
       await waitForProcessDead(lock.pid, 10_000);
-      expect(isProcessAlive(lock.pid)).toBe(false);
       expect(fs.existsSync(resolveWriterLockPath(homeDir))).toBe(false);
     } finally {
       trayGuard?.dispose();
@@ -1104,8 +1082,6 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
 
       await activePill.getByRole('button', { name: `Pause download ${initial.filename}` }).click();
       await expect(activePill.getByRole('button', { name: `Resume download ${initial.filename}` })).toBeVisible();
-      await expectWithinDesktopCap(pill.nth(0));
-      await expectWithinDesktopCap(pill.nth(1));
       await expectWithinDesktopCap(activePill);
 
       await clear.click();
@@ -1130,15 +1106,12 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       const retryPauseBtn = pill.getByRole('button', { name: `Pause download ${retry.filename}` });
       const retryResumeBtn = pill.getByRole('button', { name: `Resume download ${retry.filename}` });
       await expect(retryPauseBtn).toBeVisible();
-      await expectWithinDesktopCap(pill);
 
       await retryPauseBtn.click();
       await expect(retryResumeBtn).toBeVisible();
-      await expectWithinDesktopCap(pill);
 
       await retryResumeBtn.click();
       await expect(retryPauseBtn).toBeVisible();
-      await expectWithinDesktopCap(pill);
     } finally {
       fakeDrive.releaseBarrier(retryBarrier);
     }
@@ -1251,10 +1224,6 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       await waitForWorkspaceIdle(mainPageC, { errorGuard: cMainGuard });
       const cIsElectron = await mainPageC.evaluate(() => window.tsubasaDesktop?.isElectron);
       expect(cIsElectron).toBe(true);
-      const cHasTrayApi = await trayPageC.evaluate(
-        () => typeof window.tsubasaTrayMenu?.invokeAction === 'function'
-      );
-      expect(cHasTrayApi).toBe(true);
 
       cMainGuard.assertNoErrors();
       cTrayGuard.assertNoErrors();

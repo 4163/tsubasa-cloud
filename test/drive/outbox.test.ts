@@ -157,13 +157,9 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
     accountId: string;
     driveFileId: string;
     virtualPath: string;
-    poolId?: number;
-    sizeBytes?: number;
-    isTrashed?: boolean;
   }): void {
-    const poolId = opts.poolId ?? 1;
     const dir = path.posix.dirname(opts.virtualPath);
-    const folderId = dir === '/' || dir === '.' ? null : seedLocalFolder(poolId, dir);
+    const folderId = dir === '/' || dir === '.' ? null : seedLocalFolder(1, dir);
     const name = path.posix.basename(opts.virtualPath);
     env.sqlite
       .prepare(
@@ -172,15 +168,15 @@ describe('S2-2: Drive outbox ordering, retry, idempotency, and drain', () => {
       )
       .run(
         opts.id,
-        poolId,
+        1,
         opts.virtualPath,
         name,
-        opts.sizeBytes ?? 16,
+        16,
         opts.accountId,
         opts.driveFileId,
         folderId,
-        opts.isTrashed ? 1 : 0,
-        opts.isTrashed ? Math.floor(Date.now() / 1000) : null
+        0,
+        null
       );
   }
 
