@@ -2,7 +2,7 @@ import React from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, typography, motion } from '../../tokens.stylex.js';
 import { IconAlertTriangle, FileTypeIcon, IconFolderFilled } from '../../primitives/Icons.js';
-import { DrawerSectionHeader, DrawerButton } from '../../primitives/DrawerPrimitives.js';
+import { DrawerSectionHeader, DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { formatBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { MAX_SINGLE_FILE_LABEL, SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
@@ -43,20 +43,6 @@ const styles = stylex.create({
   sectionSubBar: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -69,20 +55,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -314,20 +286,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -417,7 +375,7 @@ export function DiscrepancyDisplayRow({
       );
     case 'overCeiling-subbar':
       return (
-        <div {...stylex.props(styles.sectionSubBar)}>
+        <div {...stylex.props(styles.sectionSubBar, drawerStyles.insetX)}>
           <p {...stylex.props(styles.cardDesc)}>
             Files over {MAX_SINGLE_FILE_LABEL} exceed the single-file ceiling and cannot be indexed into Tsubasa. Eject them to Drive root to keep them outside the pool folder.
           </p>
@@ -426,7 +384,7 @@ export function DiscrepancyDisplayRow({
     case 'overCeiling-item': {
       const { item } = row;
       return (
-        <div {...stylex.props(styles.card, styles.cardOverCeiling)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX, styles.cardOverCeiling)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap)}>
@@ -472,7 +430,7 @@ export function DiscrepancyDisplayRow({
         (report?.conflicts?.length ?? 0) > 0 &&
         report!.conflicts.every((c) => c.conflictSource === 'unindexed');
       return (
-        <div {...stylex.props(styles.sectionSubBar)}>
+        <div {...stylex.props(styles.sectionSubBar, drawerStyles.insetX)}>
           <p {...stylex.props(styles.cardDesc)}>
             {allUnindexedConflicts
               ? 'Multiple files in this Drive folder resolve to the same path.'
@@ -505,7 +463,7 @@ export function DiscrepancyDisplayRow({
       const { item } = row;
       const isUnindexedConflict = item.conflictSource === 'unindexed';
       return (
-        <div {...stylex.props(styles.card, styles.cardConflict)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX, styles.cardConflict)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap)}>
@@ -635,7 +593,7 @@ export function DiscrepancyDisplayRow({
     case 'pool-summary-card':
       if (!report) return null;
       return (
-        <div {...stylex.props(styles.card)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap, styles.poolFolderIcon)}>
@@ -716,7 +674,7 @@ export function DiscrepancyDisplayRow({
     case 'unindexed-item': {
       const { item } = row;
       return (
-        <div {...stylex.props(styles.card)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap)}>
@@ -766,7 +724,7 @@ export function DiscrepancyDisplayRow({
     case 'modified-item': {
       const { item } = row;
       return (
-        <div {...stylex.props(styles.card)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap)}>
@@ -809,7 +767,7 @@ export function DiscrepancyDisplayRow({
       );
     case 'missingRemote-subbar':
       return (
-        <div {...stylex.props(styles.sectionSubBar)}>
+        <div {...stylex.props(styles.sectionSubBar, drawerStyles.insetX)}>
           <p {...stylex.props(styles.cardDesc)}>
             These files were moved outside the Tsubasa folder structure or removed directly in Google Drive.
           </p>
@@ -819,7 +777,7 @@ export function DiscrepancyDisplayRow({
       const { item } = row;
       const baseName = item.virtualPath.split('/').filter(Boolean).pop() || item.virtualPath;
       return (
-        <div {...stylex.props(styles.card)}>
+        <div {...stylex.props(styles.card, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
             <div {...stylex.props(styles.fileTitleGroup)}>
               <span {...stylex.props(styles.fileIconWrap)}>
@@ -850,7 +808,7 @@ export function DiscrepancyDisplayRow({
     }
     case 'rebalance-banner':
       return (
-        <div {...stylex.props(styles.rebalanceBanner)}>
+        <div {...stylex.props(styles.rebalanceBanner, drawerStyles.insetX)}>
           <div {...stylex.props(styles.rebalanceTitle)}>
             Auto-rebalance files
           </div>

@@ -6,6 +6,25 @@ import { useTapActivation } from '../hooks/useTapActivation.js';
 import { IconClose } from './Icons.js';
 import { useBeforeUnload } from '../hooks/useBeforeUnload.js';
 
+export const drawerStyles = stylex.create({
+  insetX: {
+    paddingLeft: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
+      },
+    },
+    paddingRight: {
+      default: spacing.space6,
+      '@media (max-width: 768px)': {
+        default: spacing.space6,
+        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
+      },
+    },
+  },
+});
+
 const styles = stylex.create({
   dialog: {
     position: 'fixed',
@@ -95,20 +114,6 @@ const styles = stylex.create({
         '@media (pointer: coarse)': 'env(safe-area-inset-top, 0px)',
       },
     },
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -172,20 +177,6 @@ const styles = stylex.create({
     minHeight: '32px',
     paddingTop: spacing.space1,
     paddingBottom: spacing.space1,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     backgroundColor: colors.surfaceAlt,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -369,7 +360,7 @@ export interface DrawerSectionHeaderProps {
 
 export function DrawerSectionHeader({ icon, title, count }: DrawerSectionHeaderProps) {
   return (
-    <div {...stylex.props(styles.sectionHeaderBand)}>
+    <div {...stylex.props(styles.sectionHeaderBand, drawerStyles.insetX)}>
       <h3 {...stylex.props(styles.sectionTitle)}>
         {icon}
         <span>{title}</span>
@@ -513,7 +504,7 @@ export function DrawerSheet({
       {...stylex.props(styles.dialog, hideMobileBackdrop && styles.dialogHideMobileBackdrop)}
     >
       <div {...stylex.props(styles.drawerSurface)}>
-        <div {...stylex.props(styles.drawerHeader)}>
+        <div {...stylex.props(styles.drawerHeader, drawerStyles.insetX)}>
           <div {...stylex.props(styles.titleGroup)}>
             {icon}
             <h2 {...stylex.props(styles.title)}>{title}</h2>

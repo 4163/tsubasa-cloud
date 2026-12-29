@@ -15,7 +15,7 @@ import {
 } from '../../primitives/Icons.js';
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { DrawerSectionHeader, DrawerButton, DrawerSheet } from '../../primitives/DrawerPrimitives.js';
+import { DrawerSectionHeader, DrawerButton, DrawerSheet, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import { useTapActivation } from '../../hooks/useTapActivation.js';
 import type { UploadDisplayRow } from '../../utils/uploadQueueModel.js';
@@ -56,20 +56,6 @@ const styles = stylex.create({
   summaryBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -156,8 +142,6 @@ const styles = stylex.create({
   queueContextBanner: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -196,8 +180,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -279,20 +261,6 @@ const styles = stylex.create({
       '@media (max-width: 768px)': {
         default: spacing.space3,
         '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-bottom, 0px))',
-      },
-    },
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
       },
     },
     borderTopWidth: '1px',
@@ -388,8 +356,6 @@ const styles = stylex.create({
     marginBottom: 0,
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -428,8 +394,6 @@ const styles = stylex.create({
   conflictBanner: {
     paddingTop: spacing.space2,
     paddingBottom: spacing.space2,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     backgroundColor: colors.surface,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -812,7 +776,7 @@ export function UploadDrawer({
 
     if (row.kind === 'empty_folder') {
       return (
-        <div {...stylex.props(styles.fileCard)}>
+        <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileCardHeader)}>
             <div {...stylex.props(styles.fileInfoGroup)}>
               <span {...stylex.props(styles.poolFolderIcon)}>
@@ -881,7 +845,7 @@ export function UploadDrawer({
           ? `${task.poolName} · ${task.folderPath}`
           : task.folderPath;
       return (
-        <div {...stylex.props(styles.fileCard)}>
+        <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
           <div {...stylex.props(styles.fileCardHeader)}>
             <div {...stylex.props(styles.fileInfoGroup)}>
               <span {...stylex.props(styles.poolFolderIcon)}>
@@ -973,7 +937,7 @@ export function UploadDrawer({
       closeAriaLabel="Close upload drawer"
       requestCloseRef={requestCloseRef}
     >
-      <div {...stylex.props(styles.summaryBar)}>
+      <div {...stylex.props(styles.summaryBar, drawerStyles.insetX)}>
         <div {...stylex.props(styles.summaryMainRow)}>
           <div {...stylex.props(styles.destinationGroup)}>
             <span {...stylex.props(styles.destinationLabel)}>Destination:</span>
@@ -1025,7 +989,7 @@ export function UploadDrawer({
       </div>
 
       {isStaging && hasCommittedQueue && (
-        <div role="status" {...stylex.props(styles.queueContextBanner)}>
+        <div role="status" {...stylex.props(styles.queueContextBanner, drawerStyles.insetX)}>
           <span>
             {activity?.status === 'uploading'
               ? `${activity.completedCount}/${activity.totalCount} uploading in background. New files will join the queue.`
@@ -1037,7 +1001,7 @@ export function UploadDrawer({
       )}
 
       {isStaging && hasEditableConflicts && (
-        <div {...stylex.props(styles.conflictBanner)}>
+        <div {...stylex.props(styles.conflictBanner, drawerStyles.insetX)}>
           <div {...stylex.props(styles.conflictBannerTop)}>
             <IconAlertTriangle size={14} />
             <span>
@@ -1088,7 +1052,7 @@ export function UploadDrawer({
         {...stylex.props(styles.fileList, drop.hoverCount !== undefined && styles.fileListDropActive)}
       >
         {isStaging && planError && (
-          <div {...stylex.props(styles.planErrorBanner)}>
+          <div {...stylex.props(styles.planErrorBanner, drawerStyles.insetX)}>
             <span {...stylex.props(styles.planErrorNotice)}>{planError}</span>
             {!isPlanning && (
               <DrawerButton variant="secondary" onClick={retryPlan}>
@@ -1151,17 +1115,17 @@ export function UploadDrawer({
       )}
       </div>
       {drop.error ? (
-        <div role="alert" {...stylex.props(styles.planErrorBanner)}>
+        <div role="alert" {...stylex.props(styles.planErrorBanner, drawerStyles.insetX)}>
           <span {...stylex.props(styles.planErrorNotice)}>{drop.error}</span>
         </div>
       ) : drop.notice && (
-        <div role="status" {...stylex.props(styles.queueContextBanner)}>
+        <div role="status" {...stylex.props(styles.queueContextBanner, drawerStyles.insetX)}>
           {drop.notice}
         </div>
       )}
       </div>
 
-      <div {...stylex.props(styles.footer)}>
+      <div {...stylex.props(styles.footer, drawerStyles.insetX)}>
         {isStaging ? (
           <>
             <button

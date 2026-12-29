@@ -15,7 +15,7 @@ import {
 import { formatBytes, formatSignedBytes } from '../../utils/format.js';
 import { evaluateAccountTransferCandidate } from '../../utils/accountTransfer.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
-import { DrawerButton } from '../../primitives/DrawerPrimitives.js';
+import { DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import {
   MAX_SINGLE_FILE_BYTES,
   MAX_SINGLE_FILE_LABEL,
@@ -47,20 +47,6 @@ const styles = stylex.create({
     position: 'relative',
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderRadius: radius.none,
     borderWidth: '0px',
     borderBottomWidth: '1px',
@@ -425,6 +411,7 @@ export const UploadFileCard = React.memo(function UploadFileCard({
     <div
       {...stylex.props(
         styles.fileCard,
+        drawerStyles.insetX,
         isRejected && styles.fileCardRejected,
         isSkipped && !isComplete && styles.fileCardSkipped
       )}
@@ -660,6 +647,7 @@ export const UploadFolderCard = React.memo(function UploadFolderCard({
     <div
       {...stylex.props(
         styles.fileCard,
+        drawerStyles.insetX,
         allRejected && styles.fileCardRejected,
         allSkipped && !allComplete && styles.fileCardSkipped
       )}
@@ -856,7 +844,7 @@ export const UploadTransferFileCard = React.memo(function UploadTransferFileCard
   const driveLabel = targetAcc?.displayName || item.targetAccountId || null;
 
   return (
-    <div {...stylex.props(styles.fileCard)}>
+    <div {...stylex.props(styles.fileCard, drawerStyles.insetX)}>
       <div {...stylex.props(styles.fileCardHeader)}>
         <div {...stylex.props(styles.fileInfoGroup)}>
           <FileTypeIcon

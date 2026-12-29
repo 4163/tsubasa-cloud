@@ -3,7 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 import { IconAlertTriangle, IconCheck, IconChevronDown } from '../../primitives/Icons.js';
-import { DrawerSheet, DrawerButton } from '../../primitives/DrawerPrimitives.js';
+import { DrawerSheet, DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { useExternalChanges } from './useExternalChanges.js';
 import { useScrollableKeyboardNav } from '../../hooks/useScrollableKeyboardNav.js';
 import { DiscrepancyDisplayRow, type ExternalChangesDisplayRow } from './DiscrepancySectionLists.js';
@@ -31,20 +31,6 @@ const styles = stylex.create({
   accountSelectorBar: {
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-left, 0px))',
-      },
-    },
-    paddingRight: {
-      default: spacing.space6,
-      '@media (max-width: 768px)': {
-        default: spacing.space6,
-        '@media (pointer: coarse)': 'max(12px, env(safe-area-inset-right, 0px))',
-      },
-    },
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: colors.borderSubtle,
@@ -161,8 +147,6 @@ const styles = stylex.create({
     flexShrink: 0,
     paddingTop: spacing.space3,
     paddingBottom: spacing.space3,
-    paddingLeft: spacing.space6,
-    paddingRight: spacing.space6,
     borderRadius: radius.none,
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
@@ -433,7 +417,7 @@ export function ExternalChangesDrawer({
       closeAriaLabel="Close drawer"
       hideMobileBackdrop={isMobileSidebarOpen}
     >
-      <div {...stylex.props(styles.accountSelectorBar)}>
+      <div {...stylex.props(styles.accountSelectorBar, drawerStyles.insetX)}>
         <div {...stylex.props(styles.selectWrapper)}>
           <select
             aria-label="Select connected account"
@@ -472,7 +456,7 @@ export function ExternalChangesDrawer({
       </div>
 
       {statusNotice && (
-        <div {...stylex.props(styles.statusNoticeBanner)}>
+        <div {...stylex.props(styles.statusNoticeBanner, drawerStyles.insetX)}>
           {statusNotice}
         </div>
       )}
