@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { WebContents } from 'electron';
 import {
   isLoopbackHostname,
@@ -7,6 +8,7 @@ import {
   type DesktopControlEvent,
   type LanStatus,
 } from '../shared/lanAccess.js';
+import type { ServerHostHandle } from './serverHost.js';
 
 const DEFAULT_RECONNECT_BASE_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 2_000;
@@ -40,6 +42,7 @@ function parseControlEvent(raw: string): DesktopControlEvent | null {
 
 export interface DesktopEventSubscriptionOptions {
   onReady?: () => void;
+  onSessionInvalid?: () => void;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
 }
@@ -82,12 +85,14 @@ export async function createDesktopSession(serverUrl: string) {
   const headers = { [TSUBASA_ELECTRON_HEADER]: proof };
   let pending: Promise<unknown> = Promise.resolve();
   let closed = false;
+  let invalid = false;
   const activeSubscriptions = new Set<() => void>();
 
   return {
     attach(contents: WebContents, rendererUrl: string): () => void {
       const origins = new Set([serverUrl, rendererUrl].map((value) => new URL(value)).filter(isLoopbackHttpUrl).map((url) => url.origin));
-      contents.session.webRequest.onBeforeSendHeaders((details, respond) => {
+      const { webRequest } = contents.session;
+      webRequest.onBeforeSendHeaders((details, respond) => {
         const requestHeaders = { ...details.requestHeaders };
         for (const key of Object.keys(requestHeaders)) {
           if (key.toLowerCase() === TSUBASA_ELECTRON_HEADER) delete requestHeaders[key];
@@ -98,7 +103,7 @@ export async function createDesktopSession(serverUrl: string) {
         }
         respond({ requestHeaders });
       });
-      return () => contents.session.webRequest.onBeforeSendHeaders(null);
+      return () => webRequest.onBeforeSendHeaders(null);
     },
     subscribe(
       onEvent: (event: DesktopControlEvent) => void,
@@ -166,6 +171,8 @@ export async function createDesktopSession(serverUrl: string) {
             if (res.statusCode === 403) {
               res.resume();
               stop();
+              invalid = true;
+              options.onSessionInvalid?.();
               return;
             }
             if (res.statusCode !== 200) {
@@ -263,7 +270,9 @@ export async function createDesktopSession(serverUrl: string) {
       return stop;
     },
     setVisible(visible: boolean): Promise<void> {
+      if (closed) return Promise.resolve();
       const next = pending.catch(() => {}).then(async () => {
+        if (invalid) throw new Error('Desktop enrollment is no longer valid');
         await requestDesktopApi(serverUrl, '/api/lan/desktop-session', 'PATCH', { visible }, headers);
       });
       pending = next;
@@ -279,5 +288,106 @@ export async function createDesktopSession(serverUrl: string) {
     },
     status: () => requestDesktopApi<LanStatus>(serverUrl, '/api/lan/status'),
     configure: (enabled: boolean) => requestDesktopApi<LanStatus>(serverUrl, '/api/lan/config', 'POST', { enabled }),
+  };
+}
+
+type DesktopSession = Awaited<ReturnType<typeof createDesktopSession>>;
+
+export async function retryDesktopOperation(
+  operation: () => Promise<void>,
+  signal: AbortSignal
+): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      await operation();
+      return;
+    } catch (err) {
+      if (attempt === 3) throw err;
+      await delay(DEFAULT_RECONNECT_BASE_MS * 2 ** attempt, undefined, { signal });
+    }
+  }
+}
+
+export function createDesktopSessionLifecycle(
+  host: Pick<ServerHostHandle, 'serverUrl' | 'revalidate'>,
+  callbacks: {
+    refreshLanStatus: (session: DesktopSession) => Promise<void>;
+    onEvent: (event: DesktopControlEvent) => void;
+    onSessionInvalid: () => void;
+  }
+) {
+  const shutdown = new AbortController();
+  let session: DesktopSession | null = null;
+  let desktopSessionPromise: Promise<DesktopSession | null> | null = null;
+  let lanActivation: Promise<void> | null = null;
+  let revalidate: (() => Promise<void>) | undefined;
+
+  async function enroll(): Promise<DesktopSession | null> {
+    if (revalidate) {
+      await retryDesktopOperation(revalidate, shutdown.signal);
+      if (shutdown.signal.aborted) return null;
+    }
+    session = await createDesktopSession(host.serverUrl);
+    if (shutdown.signal.aborted) return null;
+    await callbacks.refreshLanStatus(session);
+    if (shutdown.signal.aborted) return null;
+    session.subscribe(callbacks.onEvent, {
+      onSessionInvalid() {
+        if (!host.revalidate || shutdown.signal.aborted) return;
+        revalidate = host.revalidate;
+        session = null;
+        lanActivation = null;
+        callbacks.onSessionInvalid();
+      },
+    });
+    return session;
+  }
+
+  async function enableLan(openWindow: (status: LanStatus | null) => void): Promise<void> {
+    const enrolled = desktopSessionPromise ? await desktopSessionPromise.catch(() => null) : session;
+    if (!enrolled || enrolled !== session || shutdown.signal.aborted) return;
+    let status: LanStatus | null = null;
+    try {
+      status = await enrolled.configure(true);
+    } catch (err) {
+      console.error('Cannot enable mobile browser access:', err);
+    }
+    if (enrolled === session && !shutdown.signal.aborted) openWindow(status);
+  }
+
+  return {
+    get current() {
+      return desktopSessionPromise ? null : session;
+    },
+    get connecting() {
+      return desktopSessionPromise !== null;
+    },
+    get activatingLan() {
+      return lanActivation !== null;
+    },
+    activateLan(openWindow: (status: LanStatus | null) => void): Promise<void> {
+      if (lanActivation) return lanActivation;
+      const activation = enableLan(openWindow).finally(() => {
+        if (lanActivation === activation) lanActivation = null;
+      });
+      lanActivation = activation;
+      return activation;
+    },
+    connect(): Promise<DesktopSession | null> {
+      if (shutdown.signal.aborted) return Promise.resolve(null);
+      if (desktopSessionPromise) return desktopSessionPromise;
+      if (session) return Promise.resolve(session);
+      desktopSessionPromise = enroll().finally(() => {
+        desktopSessionPromise = null;
+      });
+      return desktopSessionPromise;
+    },
+    async close(): Promise<void> {
+      shutdown.abort();
+      await desktopSessionPromise?.catch(() => {});
+      await session?.close();
+      session = null;
+    },
   };
 }

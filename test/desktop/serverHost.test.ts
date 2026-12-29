@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
-import { createDesktopSession, requestDesktopApi } from '../../src/electron/desktopSession.js';
+import {
+  createDesktopSession,
+  createDesktopSessionLifecycle,
+  requestDesktopApi,
+  retryDesktopOperation,
+} from '../../src/electron/desktopSession.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { json as readJson } from 'node:stream/consumers';
 import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import {
@@ -188,11 +194,6 @@ describe('S5-2: src/electron/serverHost.ts', () => {
   }
 
   before(async () => {
-    assert.equal(
-      fs.existsSync(DIST_SERVER_ENTRY),
-      true,
-      `Missing compiled server artifact at ${DIST_SERVER_ENTRY}. Run "npm run build:server" first.`
-    );
     fakeDrive = await startFakeDriveServer();
   });
 
@@ -543,6 +544,14 @@ describe('S5-2: src/electron/serverHost.ts', () => {
   });
 
   describe('occupied-port fallback, hung-port handling, and compiled dist/server/index.js lifecycle', () => {
+    before(() => {
+      assert.equal(
+        fs.existsSync(DIST_SERVER_ENTRY),
+        true,
+        `Missing compiled server artifact at ${DIST_SERVER_ENTRY}. Run "npm run build:server" first.`
+      );
+    });
+
     it('falls back to an ephemeral port when preferredPort is occupied or hung by an unrelated listener', async () => {
       const homeDir = allocTempDir('tsubasa-sh-occupied-');
       const occupiedStub = trackStub(
@@ -1245,159 +1254,433 @@ describe('S5-2: src/electron/serverHost.ts', () => {
   });
 
   describe('desktopSession SSE control channel, reconnect backoff, 403 stop, and close ordering', () => {
-    it('parses chunked SSE control events, reconnects on drop, stops on 403, and aborts SSE before DELETE', async () => {
-      const proof = 'stub-desktop-proof-token';
-      const timeline: string[] = [];
-      let sseAttempts = 0;
-      let rejectWith403 = false;
-      let activeSseRes: http.ServerResponse | null = null;
-      let releaseHeldPatch: (() => void) | null = null;
-      let resolvePatchReceived!: () => void;
-      const patchReceivedPromise = new Promise<void>((resolve) => {
-        resolvePatchReceived = resolve;
+    for (const phase of ['enrollment', 'status refresh']) {
+      it('releases the proof without subscribing when quitting during ' + phase, async () => {
+        const paused = Promise.withResolvers<void>();
+        const resume = Promise.withResolvers<void>();
+        const requests: string[] = [];
+        const stub = trackStub(await startStubHttpServer((req, res) => {
+          requests.push(req.method + ' ' + req.url);
+          if (req.method === 'DELETE') {
+            assert.equal(req.headers['x-tsubasa-electron-proof'], 'shutdown-proof');
+            res.end('{}');
+            return;
+          }
+          const enrolling = req.method === 'POST';
+          const respond = () => res.end(enrolling ? '{"proof":"shutdown-proof"}' : '{"enabled":false}');
+          if (enrolling === (phase === 'enrollment')) {
+            paused.resolve();
+            void resume.promise.then(respond);
+          } else {
+            respond();
+          }
+        }));
+        const sessions = createDesktopSessionLifecycle({ serverUrl: stub.url }, {
+          refreshLanStatus: async (session) => { await session.status(); },
+          onEvent: () => assert.fail('Unexpected desktop event'),
+          onSessionInvalid: () => assert.fail('Unexpected enrollment failure'),
+        });
+        let closing: Promise<void> | undefined;
+        try {
+          const connecting = sessions.connect();
+          assert.equal(sessions.connect(), connecting);
+          await raceWithTimeout(paused.promise, 5_000, phase);
+          closing = sessions.close();
+          resume.resolve();
+          assert.equal(await connecting, null);
+          await raceWithTimeout(closing, 5_000, 'desktop session release');
+          assert.deepEqual(requests, [
+            'POST /api/lan/desktop-session',
+            ...(phase === 'status refresh' ? ['GET /api/lan/status'] : []),
+            'DELETE /api/lan/desktop-session',
+          ]);
+        } finally {
+          resume.resolve();
+          await (closing ?? sessions.close()).finally(() => closeStub(stub));
+        }
       });
-      let resolveSseClosed!: () => void;
-      const sseClosedPromise = new Promise<void>((resolve) => {
-        resolveSseClosed = resolve;
-      });
-      let resolveSecondConnect!: () => void;
-      const secondConnectPromise = new Promise<void>((resolve) => {
-        resolveSecondConnect = resolve;
-      });
-      let resolveForbiddenAttempt!: () => void;
-      const forbiddenAttemptPromise = new Promise<void>((resolve) => {
-        resolveForbiddenAttempt = resolve;
-      });
+    }
 
-      const stub = trackStub(
-        await startStubHttpServer((req, res) => {
+    it('retries a failed show PATCH and cancels superseded retries', async () => {
+      let attempts = 0;
+      const stub = trackStub(await startStubHttpServer((req, res) => {
+        if (req.method === 'POST') {
+          res.end('{"proof":"visibility-proof"}');
+          return;
+        }
+        assert.equal(req.headers['x-tsubasa-electron-proof'], 'visibility-proof');
+        if (req.method === 'PATCH') {
+          attempts++;
+          if (attempts !== 2) res.statusCode = 503;
+        }
+        res.end('{}');
+      }));
+      try {
+        const session = await createDesktopSession(stub.url);
+        try {
+          const show = () => session.setVisible(true);
+          await retryDesktopOperation(show, new AbortController().signal);
+          assert.equal(attempts, 2);
+          const superseded = new AbortController();
+          await assert.rejects(retryDesktopOperation(async () => {
+            try {
+              await show();
+            } finally {
+              superseded.abort();
+            }
+          }, superseded.signal), { name: 'AbortError' });
+          assert.equal(attempts, 3);
+        } finally {
+          await session.close();
+        }
+      } finally {
+        await closeStub(stub);
+      }
+    });
+
+    it('re-enrolls after an attached server restart and refuses a different database', async () => {
+      const homeDir = allocTempDir('tsubasa-sh-restart-');
+      let dbFingerprint = computeDbFingerprint(resolveHostDbPath(homeDir));
+      let enrollments = 0;
+      let healthChecks = 0;
+      let statusChecks = 0;
+      const subscriptions: string[] = [];
+      const patches: string[] = [];
+      let invalid = Promise.withResolvers<void>();
+      const initialStream = Promise.withResolvers<http.ServerResponse>();
+      const replacementStream = Promise.withResolvers<http.ServerResponse>();
+      const stub = trackStub(await startStubHttpServer((req, res) => {
+        if (req.url === '/api/health') {
+          healthChecks++;
+          if (healthChecks === 2) res.statusCode = 503;
+          res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint }));
+          return;
+        }
+        if (req.url === '/') {
+          res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html></html>');
+          return;
+        }
+        if (req.url === '/api/lan/status') {
+          statusChecks++;
+          res.end('{"enabled":false}');
+          return;
+        }
+        if (req.method === 'POST') {
+          enrollments++;
+          res.end(JSON.stringify({ proof: 'proof-' + enrollments }));
+          return;
+        }
+        const proof = String(req.headers['x-tsubasa-electron-proof']);
+        if (req.method === 'PATCH') {
+          patches.push(proof);
+          res.end('{}');
+          return;
+        }
+        if (req.method === 'DELETE') {
+          res.end('{}');
+          return;
+        }
+        subscriptions.push(proof);
+        if (subscriptions.length % 2 === 0) {
+          res.writeHead(403).end();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('event: ready\ndata: {}\n\n');
+        if (subscriptions.length === 1) initialStream.resolve(res);
+        else replacementStream.resolve(res);
+      }));
+      try {
+        const host = trackHandle(await startServerHost({
+          isPackaged: false, homeDir, packageRoot: REPO_ROOT, preferredPort: stub.port,
+        }));
+        const sessions = createDesktopSessionLifecycle(host, {
+          refreshLanStatus: async (session) => { await session.status(); },
+          onEvent: () => assert.fail('Unexpected desktop event'),
+          onSessionInvalid: () => invalid.resolve(),
+        });
+        try {
+          assert.equal(host.mode, 'attached');
+          const first = await sessions.connect();
+          assert.ok(first);
+          const original = await raceWithTimeout(initialStream.promise, 5_000, 'original SSE stream');
+          await first.setVisible(true);
+          original.end();
+          await raceWithTimeout(invalid.promise, 5_000, 'invalidated original proof');
+          assert.equal(sessions.current, null);
+          invalid = Promise.withResolvers<void>();
+          const second = await sessions.connect();
+          assert.ok(second);
+          const stream = await raceWithTimeout(replacementStream.promise, 5_000, 'replacement SSE stream');
+          await second.setVisible(true);
+          assert.deepEqual(patches, ['proof-1', 'proof-2']);
+          assert.equal(healthChecks, 3);
+          assert.equal(statusChecks, 2);
+
+          dbFingerprint = 'different-database';
+          stream.end();
+          await raceWithTimeout(invalid.promise, 5_000, 'invalidated replacement proof');
+          await assert.rejects(sessions.connect(), /Cannot verify the original Tsubasa database/);
+          assert.equal(sessions.current, null);
+          assert.equal(enrollments, 2);
+          assert.deepEqual(subscriptions, ['proof-1', 'proof-1', 'proof-2', 'proof-2']);
+        } finally {
+          await sessions.close().finally(() => closeHandle(host));
+        }
+      } finally {
+        await closeStub(stub);
+      }
+    });
+
+    for (const database of ['original', 'mismatched']) {
+      it('coalesces hidden --lan launches during revalidation of the ' + database + ' database', async () => {
+        const homeDir = allocTempDir('tsubasa-sh-recover-lan-');
+        const fingerprint = computeDbFingerprint(resolveHostDbPath(homeDir));
+        const invalid = Promise.withResolvers<void>();
+        const probing = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const writes: unknown[] = [];
+        const opened: boolean[] = [];
+        let enrollments = 0;
+        const stub = trackStub(await startStubHttpServer(async (req, res) => {
+          if (req.url === '/api/health') {
+            if (enrollments > 0) {
+              probing.resolve();
+              await release.promise;
+            }
+            const mismatch = enrollments > 0 && database === 'mismatched';
+            res.end(JSON.stringify({
+              service: 'tsubasa-backend',
+              dbFingerprint: mismatch ? 'different-database' : fingerprint,
+            }));
+            return;
+          }
+          if (req.url === '/') {
+            res.writeHead(200, { 'Content-Type': 'text/html' }).end('<html></html>');
+            return;
+          }
+          if (req.method === 'POST' || req.method === 'PATCH') {
+            writes.push([req.method, req.url, await readJson(req)]);
+          }
+          if (req.method === 'POST' && req.url === '/api/lan/desktop-session') {
+            res.end(JSON.stringify({ proof: 'proof-' + ++enrollments }));
+            return;
+          }
+          if (req.url === '/api/lan/desktop-session/events') {
+            if (enrollments === 1) res.writeHead(403).end();
+            else res.writeHead(200, { 'Content-Type': 'text/event-stream' }).write('event: ready\ndata: {}\n\n');
+            return;
+          }
+          if (req.url === '/api/lan/config') {
+            res.end('{"enabled":true}');
+            return;
+          }
+          if (req.url === '/api/lan/status' || req.method === 'DELETE') {
+            res.end('{"enabled":false}');
+            return;
+          }
+          res.writeHead(404).end();
+        }));
+        try {
+          const host = trackHandle(await startServerHost({
+            isPackaged: false, homeDir, packageRoot: REPO_ROOT, preferredPort: stub.port,
+          }));
+          const sessions = createDesktopSessionLifecycle(host, {
+            refreshLanStatus: async (session) => { await session.status(); },
+            onEvent: () => assert.fail('Unexpected desktop event'),
+            onSessionInvalid: () => invalid.resolve(),
+          });
+          try {
+            assert.equal(host.mode, 'attached');
+            await sessions.connect();
+            await raceWithTimeout(invalid.promise, 5_000, 'SSE 403');
+            const recovery = sessions.connect();
+            await raceWithTimeout(probing.promise, 5_000, 'held fingerprint probe');
+            assert.equal(sessions.current, null);
+            const activate = () => sessions.activateLan((status) => opened.push(status?.enabled === true));
+            const activation = activate();
+            assert.equal(activate(), activation);
+            assert.equal(sessions.activatingLan, true);
+            const hiddenEnrollment = ['POST', '/api/lan/desktop-session', { visible: false }];
+            assert.deepEqual(writes, [hiddenEnrollment]);
+            assert.deepEqual(opened, []);
+            release.resolve();
+            if (database === 'original') {
+              assert.ok(await recovery);
+              await activation;
+              assert.deepEqual(writes, [
+                hiddenEnrollment, hiddenEnrollment, ['POST', '/api/lan/config', { enabled: true }],
+              ]);
+              assert.deepEqual(opened, [true]);
+            } else {
+              await assert.rejects(recovery, /Cannot verify the original Tsubasa database/);
+              await activation;
+              assert.deepEqual(writes, [hiddenEnrollment]);
+              assert.deepEqual(opened, []);
+            }
+            assert.equal(sessions.activatingLan, false);
+          } finally {
+            release.resolve();
+            await sessions.close().finally(() => closeHandle(host));
+          }
+        } finally {
+          await closeStub(stub);
+        }
+      });
+    }
+
+    for (const state of ['while idle', 'with a pending PATCH']) {
+      it('parses chunked events, reconnects, and aborts SSE on close ' + state, async () => {
+        const holdPatch = state === 'with a pending PATCH';
+        const proof = 'stub-desktop-proof-token';
+        const timeline: string[] = [];
+        const patchReceived = Promise.withResolvers<void>();
+        const sseClosed = Promise.withResolvers<void>();
+        const openEvent = Promise.withResolvers<void>();
+        let sseAttempts = 0;
+        let patchCount = 0;
+        let activeSseRes: http.ServerResponse | null = null;
+        let releaseHeldPatch = () => {};
+        const stub = trackStub(await startStubHttpServer((req, res) => {
           if (req.url === '/api/lan/desktop-session' && req.method === 'POST') {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ proof }));
-            return;
-          }
-          if (req.url === '/api/lan/desktop-session' && req.method === 'PATCH') {
-            releaseHeldPatch = () => {
-              releaseHeldPatch = null;
-              res.writeHead(200, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ visible: true }));
-            };
-            resolvePatchReceived();
-            return;
-          }
-          if (req.url === '/api/lan/desktop-session' && req.method === 'DELETE') {
-            timeline.push('delete');
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ released: true }));
-            return;
-          }
-          if (req.url === '/api/lan/desktop-session/events' && req.method === 'GET') {
-            assert.equal(req.headers['x-tsubasa-electron-proof'], proof);
-            sseAttempts += 1;
-            if (rejectWith403) {
-              res.writeHead(403, { 'Content-Type': 'application/json' });
-              res.end(JSON.stringify({ error: 'Invalid proof', code: 'INVALID_ELECTRON_PROOF' }));
-              resolveForbiddenAttempt();
-              return;
-            }
-            res.writeHead(200, {
-              'Content-Type': 'text/event-stream; charset=utf-8',
-              'Cache-Control': 'no-store',
-            });
-            res.write('event: ready\ndata: {}\n\n');
-            if (sseAttempts === 1) {
-              res.write('event: message\ndata: {"type":"lan-status",');
-              res.write('"enabled":true,"lanAvailable":true}\n\n');
-              res.end();
-              return;
-            }
-            activeSseRes = res;
-            req.once('close', () => {
-              if (activeSseRes === res) {
-                activeSseRes = null;
-              }
-              timeline.push('sse-closed');
-              resolveSseClosed();
-              releaseHeldPatch?.();
-            });
-            res.write('event: message\ndata: {"type":"open-lan-window"}\n\n');
-            resolveSecondConnect();
             return;
           }
           if (req.url === '/api/lan/open-window' && req.method === 'POST') {
             const opened = Boolean(activeSseRes && !activeSseRes.writableEnded);
-            if (opened) {
-              activeSseRes!.write('event: message\ndata: {"type":"open-lan-window"}\n\n');
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
+            activeSseRes?.write('event: message\ndata: {"type":"open-lan-window"}\n\n');
             res.end(JSON.stringify({ opened } satisfies LanWindowResult));
             return;
           }
-          res.writeHead(404);
-          res.end();
-        })
-      );
+          assert.equal(req.headers['x-tsubasa-electron-proof'], proof);
+          if (req.url === '/api/lan/desktop-session' && req.method === 'PATCH') {
+            patchCount++;
+            if (!holdPatch || patchCount > 1) {
+              res.writeHead(409).end();
+              return;
+            }
+            releaseHeldPatch = () => {
+              if (!res.writableEnded) res.end(JSON.stringify({ visible: true }));
+            };
+            patchReceived.resolve();
+            return;
+          }
+          if (req.url === '/api/lan/desktop-session' && req.method === 'DELETE') {
+            timeline.push('delete');
+            res.end(JSON.stringify({ released: true }));
+            return;
+          }
+          if (req.url === '/api/lan/desktop-session/events' && req.method === 'GET') {
+            sseAttempts++;
+            res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+            res.write('event: ready\ndata: {}\n\n');
+            if (sseAttempts === 1) {
+              res.write('event: message\ndata: {"type":"lan-status",');
+              res.end('"enabled":true,"lanAvailable":true}\n\n');
+              return;
+            }
+            activeSseRes = res;
+            req.once('close', () => {
+              activeSseRes = null;
+              timeline.push('sse-closed');
+              sseClosed.resolve();
+              releaseHeldPatch();
+            });
+            res.write('event: message\ndata: {"type":"open-lan-window"}\n\n');
+            return;
+          }
+          res.writeHead(404).end();
+        }));
 
+        try {
+          const session = await createDesktopSession(stub.url);
+          let unsubscribe: (() => void) | undefined;
+          let closing: Promise<void> | undefined;
+          try {
+            const received: DesktopControlEvent[] = [];
+            let readyCount = 0;
+            unsubscribe = session.subscribe((event) => {
+              received.push(event);
+              if (event.type === 'open-lan-window') openEvent.resolve();
+            }, {
+              onReady: () => { readyCount++; },
+              reconnectBaseMs: 20,
+              reconnectMaxMs: 60,
+            });
+            await raceWithTimeout(openEvent.promise, 5_000, 'reconnected open-lan-window SSE event');
+            assert.equal(sseAttempts, 2);
+            assert.equal(readyCount, 2);
+            assert.deepEqual(received, [
+              { type: 'lan-status', enabled: true, lanAvailable: true },
+              { type: 'open-lan-window' },
+            ]);
+
+            const pendingVisibility = holdPatch ? session.setVisible(true) : undefined;
+            if (holdPatch) {
+              await raceWithTimeout(patchReceived.promise, 5_000, 'PATCH before close');
+            }
+            closing = session.close();
+            const lateVisibility = session.setVisible(false);
+            await raceWithTimeout(
+              Promise.all([closing, pendingVisibility, lateVisibility, sseClosed.promise]),
+              5_000,
+              'SSE abort and session DELETE'
+            );
+            assert.equal(patchCount, holdPatch ? 1 : 0);
+            if (holdPatch) {
+              assert.deepEqual(timeline, ['sse-closed', 'delete']);
+            } else {
+              assert.deepEqual(timeline.toSorted(), ['delete', 'sse-closed']);
+            }
+            const result = await requestDesktopApi<LanWindowResult>(stub.url, '/api/lan/open-window', 'POST');
+            assert.deepEqual(result, { opened: false });
+            await new Promise<void>((resolve) => setTimeout(resolve, 100));
+            assert.equal(sseAttempts, 2);
+          } finally {
+            unsubscribe?.();
+            releaseHeldPatch();
+            await (closing ?? session.close());
+          }
+        } finally {
+          await closeStub(stub);
+        }
+      });
+    }
+
+    it('stops the current subscription on 403 and reports invalid enrollment once', async () => {
+      const invalid = Promise.withResolvers<void>();
+      let attempts = 0;
+      let notifications = 0;
+      const stub = trackStub(await startStubHttpServer((req, res) => {
+        if (req.method === 'POST') {
+          res.end(JSON.stringify({ proof: 'expired' }));
+          return;
+        }
+        assert.equal(req.headers['x-tsubasa-electron-proof'], 'expired');
+        if (req.method === 'DELETE') {
+          res.end('{}');
+          return;
+        }
+        attempts++;
+        res.writeHead(403).end();
+      }));
       try {
         const session = await createDesktopSession(stub.url);
-        const received: DesktopControlEvent[] = [];
-        let readyCount = 0;
-        let resolveOpenEvent!: () => void;
-        const openEventPromise = new Promise<void>((resolve) => {
-          resolveOpenEvent = resolve;
-        });
-
-        session.subscribe(
-          (event) => {
-            received.push(event);
-            if (event.type === 'open-lan-window') {
-              resolveOpenEvent();
-            }
-          },
-          {
-            onReady: () => {
-              readyCount += 1;
-            },
-            reconnectBaseMs: 20,
-            reconnectMaxMs: 60,
-          }
-        );
-
-        await raceWithTimeout(secondConnectPromise, 5_000, 'SSE reconnect after stream drop');
-        await raceWithTimeout(openEventPromise, 5_000, 'open-lan-window SSE event');
-
-        assert.equal(sseAttempts, 2);
-        assert.equal(readyCount, 2);
-        assert.deepEqual(received, [
-          { type: 'lan-status', enabled: true, lanAvailable: true },
-          { type: 'open-lan-window' },
-        ]);
-
-        const pendingVisibility = session.setVisible(true);
-        await raceWithTimeout(patchReceivedPromise, 5_000, 'in-flight PATCH received before close()');
-
-        const closePromise = session.close();
-        await raceWithTimeout(sseClosedPromise, 5_000, 'SSE closed before DELETE');
-        await raceWithTimeout(Promise.all([pendingVisibility, closePromise]), 5_000, 'session.close()');
-        assert.deepEqual(timeline, ['sse-closed', 'delete']);
-
-        const openAfterClose = await fetch(`${stub.url}/api/lan/open-window`, { method: 'POST' });
-        assert.equal(openAfterClose.status, 200);
-        assert.deepEqual(await openAfterClose.json(), { opened: false });
-
-        await new Promise<void>((resolve) => setTimeout(resolve, 100));
-        assert.equal(sseAttempts, 2);
-
-        rejectWith403 = true;
-        const forbiddenSession = await createDesktopSession(stub.url);
-        const attemptsBefore403 = sseAttempts;
         try {
-          forbiddenSession.subscribe(() => {}, { reconnectBaseMs: 20, reconnectMaxMs: 40 });
-          await raceWithTimeout(forbiddenAttemptPromise, 5_000, 'SSE 403 response');
+          session.subscribe(() => {}, {
+            reconnectBaseMs: 20,
+            reconnectMaxMs: 40,
+            onSessionInvalid() {
+              notifications++;
+              invalid.resolve();
+            },
+          });
+          await raceWithTimeout(invalid.promise, 5_000, 'SSE 403 response');
           await new Promise<void>((resolve) => setTimeout(resolve, 120));
-          assert.equal(sseAttempts, attemptsBefore403 + 1);
+          assert.equal(attempts, 1);
+          assert.equal(notifications, 1);
         } finally {
-          await forbiddenSession.close();
+          await session.close();
         }
       } finally {
         await closeStub(stub);

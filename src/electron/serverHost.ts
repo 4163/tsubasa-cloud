@@ -17,6 +17,7 @@ import {
   DEFAULT_HEALTH_PROBE_TIMEOUT_MS,
   DEFAULT_HTML_PROBE_TIMEOUT_MS,
   isHtmlEndpointAvailable,
+  probeBackendUrl,
   probeExistingBackend,
   resolveProbeTimeoutMs,
   type BackendProbeResult,
@@ -24,15 +25,18 @@ import {
 import {
   startSpawnedDevServer,
   type ServerHostExitEvent,
-  type ServerHostHandle,
+  type ServerHostHandle as BaseServerHostHandle,
 } from './spawnedServer.js';
 
 export {
   probeExistingBackend,
   type BackendProbeResult,
   type ServerHostExitEvent,
-  type ServerHostHandle,
 };
+
+export interface ServerHostHandle extends BaseServerHostHandle {
+  revalidate?(): Promise<void>;
+}
 
 export interface StartServerHostOptions {
   isPackaged: boolean;
@@ -76,33 +80,6 @@ function isDefaultWebDevOrigin(candidateUrl: string): boolean {
   }
 }
 
-async function isMatchingViteProxy(
-  viteDevUrl: string,
-  expectedFingerprint: string,
-  timeoutMs: number
-): Promise<boolean> {
-  let healthUrl: string;
-  try {
-    healthUrl = new URL('/api/health', viteDevUrl).href;
-  } catch {
-    return false;
-  }
-  try {
-    const res = await fetch(healthUrl, {
-      method: 'GET',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return false;
-    }
-    const body = (await res.json()) as { service?: unknown; dbFingerprint?: unknown };
-    return body.service === 'tsubasa-backend' && body.dbFingerprint === expectedFingerprint;
-  } catch {
-    return false;
-  }
-}
-
 export async function resolveAttachedRendererUrl(
   serverUrl: string,
   options: {
@@ -132,12 +109,8 @@ export async function resolveAttachedRendererUrl(
   }
 
   if (options.expectedFingerprint) {
-    const matchesBackend = await isMatchingViteProxy(
-      viteDevUrl,
-      options.expectedFingerprint,
-      timeoutMs
-    );
-    if (!matchesBackend) {
+    const probe = await probeBackendUrl(viteDevUrl, options.expectedFingerprint, timeoutMs);
+    if (probe.status !== 'attach') {
       return staticRootUrl;
     }
   }
@@ -162,6 +135,12 @@ async function createAttachedHandle(
     port,
     serverUrl,
     rendererUrl,
+    async revalidate() {
+      const probe = await probeBackendUrl(serverUrl, expectedFingerprint, probeTimeoutMs);
+      if (probe.status !== 'attach') {
+        throw new Error(`Cannot verify the original Tsubasa database at ${serverUrl} (${probe.status})`);
+      }
+    },
     close: async () => {},
   };
 }

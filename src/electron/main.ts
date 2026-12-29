@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { app, dialog, ipcMain, nativeTheme, shell, Tray, type WebContents } from 'electron';
 import type { DesktopThemeChoice } from '../shared/desktop.js';
 import { buildLanControlUrl } from '../shared/lanAccess.js';
-import { createDesktopSession } from './desktopSession.js';
+import { createDesktopSessionLifecycle, retryDesktopOperation } from './desktopSession.js';
 import { attachDownloads } from './downloads.js';
 import { attachNavigationPolicy } from './navigationPolicy.js';
 import {
@@ -53,14 +53,11 @@ if (customUserDataDir) {
 
 let mainWindow: RimmedWindowHandle | null = null;
 let lanWindow: RimmedWindowHandle | null = null;
-let desktopSession: Awaited<ReturnType<typeof createDesktopSession>> | null = null;
+let desktopSessions: ReturnType<typeof createDesktopSessionLifecycle> | null = null;
 let disposeDesktopHeaders: (() => void) | undefined;
-let disposeDesktopEvents: (() => void) | undefined;
 let uiVisible = false;
-let visibilityGeneration = 0;
+let visibilityRequest = new AbortController();
 let lanEnabled = false;
-let lanEnablePromise: Promise<void> | null = null;
-let lanActivatingCount = 0;
 let startupReady = false;
 let pendingRestoreMain = false;
 let pendingActivateLan = startedWithLan;
@@ -92,7 +89,7 @@ function isLanWindowSender(sender: WebContents): boolean {
 function hasPendingOrOpenLanWindow(): boolean {
   return (
     pendingActivateLan ||
-    lanActivatingCount > 0 ||
+    desktopSessions?.activatingLan ||
     Boolean(lanWindow && !lanWindow.win.isDestroyed())
   );
 }
@@ -154,38 +151,13 @@ function notifyLanWindowStatus(): void {
   }
 }
 
-async function refreshLanStatus(): Promise<void> {
+async function refreshLanStatus(session = desktopSessions?.current): Promise<void> {
+  if (!session || isQuitting) return;
   try {
-    const status = await desktopSession?.status();
-    if (status) {
-      lanEnabled = status.enabled;
-    }
+    const status = await session.status();
+    if (!isQuitting) syncLanState(status.enabled);
   } catch {
   }
-  syncLanState();
-}
-
-function ensureLanEnabled(): Promise<void> {
-  if (!desktopSession || isQuitting) {
-    return Promise.resolve();
-  }
-  const session = desktopSession;
-  if (!lanEnablePromise) {
-    lanEnablePromise = (async () => {
-      try {
-        const status = await session.configure(true);
-        syncLanState(status.enabled);
-        notifyLanWindowStatus();
-      } catch (err) {
-        console.error('Cannot enable mobile browser access:', err);
-        await refreshLanStatus();
-        notifyLanWindowStatus();
-      } finally {
-        lanEnablePromise = null;
-      }
-    })();
-  }
-  return lanEnablePromise;
 }
 
 function openLanWindow(): void {
@@ -268,33 +240,94 @@ function openLanWindow(): void {
   void refreshLanStatus();
 }
 
-async function activateLanFromCli(): Promise<void> {
-  if (isQuitting || !serverHost) {
-    return;
+function activateLanFromCli(): void {
+  if (isQuitting || !serverHost || !desktopSessions) return;
+  if (!desktopSessions.current) void recoverDesktopSession();
+  void desktopSessions.activateLan((status) => {
+    if (isQuitting) return;
+    if (status) syncLanState(status.enabled);
+    openLanWindow();
+  });
+}
+
+function publishUiVisibility(visible: boolean): void {
+  uiVisible = visible;
+  if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('tsubasa:ui-visible', visible);
   }
-  lanActivatingCount += 1;
+}
+
+function isMainWindowVisible(): boolean {
+  return Boolean(mainWindow && !mainWindow.win.isDestroyed() && mainWindow.win.isVisible());
+}
+
+function beginVisibilityUpdate(visible: boolean): AbortSignal {
+  visibilityRequest.abort();
+  visibilityRequest = new AbortController();
+  if (visible) uiVisible = false;
+  else publishUiVisibility(false);
+  return visibilityRequest.signal;
+}
+
+async function offerDesktopRecovery(message: string, retry: () => void): Promise<void> {
+  if (isQuitting || !mainWindow || !isMainWindowVisible()) return;
+  if (process.env.TSUBASA_NO_ERROR_DIALOG === '1' || app.commandLine.hasSwitch('headless')) return;
+  const { signal } = visibilityRequest;
   try {
-    await ensureLanEnabled();
-    if (!isQuitting) {
-      openLanWindow();
-    }
-  } finally {
-    lanActivatingCount -= 1;
+    const { response } = await dialog.showMessageBox(mainWindow.win, {
+      type: 'error',
+      title: APP_NAME,
+      message,
+      buttons: ['Retry', 'Quit'],
+      defaultId: 0,
+      cancelId: 1,
+      signal,
+    });
+    if (signal.aborted || isQuitting || !isMainWindowVisible()) return;
+    if (response === 0) retry();
+    else app.quit();
+  } catch (err) {
+    if (!signal.aborted) console.error('Cannot show desktop recovery dialog:', err);
+  }
+}
+
+async function recoverDesktopSession(): Promise<void> {
+  if (isQuitting || !desktopSessions || desktopSessions.connecting || !serverHost) return;
+  beginVisibilityUpdate(false);
+  disposeDesktopHeaders?.();
+  disposeDesktopHeaders = undefined;
+  try {
+    const session = await desktopSessions.connect();
+    if (isQuitting || !session || !mainWindow || mainWindow.webContents.isDestroyed()) return;
+    disposeDesktopHeaders = session.attach(mainWindow.webContents, serverHost.rendererUrl);
+    notifyLanWindowStatus();
+    updateUiVisibility(isMainWindowVisible());
+  } catch (err) {
+    if (isQuitting) return;
+    console.error('Cannot reconnect to the original Tsubasa server:', err);
+    void offerDesktopRecovery('Could not reconnect to the original Tsubasa server.', recoverDesktopSession);
   }
 }
 
 function updateUiVisibility(visible: boolean): void {
-  if (!desktopSession) return;
-  const generation = ++visibilityGeneration;
-  uiVisible = false;
-  if (!visible && mainWindow && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send('tsubasa:ui-visible', false);
+  if (isQuitting) return;
+  const signal = beginVisibilityUpdate(visible);
+  const session = desktopSessions?.current;
+  if (!session) {
+    if (visible) void recoverDesktopSession();
+    return;
   }
-  void desktopSession.setVisible(visible).then(() => {
-    if (generation !== visibilityGeneration || !mainWindow || mainWindow.win.isDestroyed() || mainWindow.win.isVisible() !== visible) return;
-    uiVisible = visible;
-    mainWindow.webContents.send('tsubasa:ui-visible', visible);
-  }).catch((err: unknown) => console.error('Cannot update desktop visibility:', err));
+  const patch = () => session.setVisible(visible);
+  const request = visible ? retryDesktopOperation(patch, signal) : patch();
+  void request.then(() => {
+    if (visible && !signal.aborted && !isQuitting && isMainWindowVisible()) publishUiVisibility(true);
+  }).catch((err: unknown) => {
+    if (signal.aborted || isQuitting) return;
+    console.error('Cannot update desktop visibility:', err);
+    if (visible) {
+      void offerDesktopRecovery('Could not resume the desktop workspace.', () => updateUiVisibility(true));
+    }
+  });
 }
 
 function createTray(icoFrames: Map<number, Buffer>): void {
@@ -458,7 +491,7 @@ function createMainWindow(host: ServerHostHandle): RimmedWindowHandle {
     webContents.once('did-finish-load', showOnce);
   }
 
-  disposeDesktopHeaders = desktopSession?.attach(webContents, host.rendererUrl);
+  disposeDesktopHeaders = desktopSessions?.current?.attach(webContents, host.rendererUrl);
   win.on('show', () => updateUiVisibility(true));
   win.on('hide', () => updateUiVisibility(false));
 
@@ -495,19 +528,20 @@ function runTeardown(requestedExitCode = 0): Promise<void> {
     exitCode = requestedExitCode;
   }
   if (!teardownPromise) {
+    visibilityRequest.abort();
+    uiVisible = false;
     teardownPromise = (async () => {
       try {
-        disposeDesktopEvents?.();
-        disposeDesktopEvents = undefined;
+        const closingSession = desktopSessions?.close();
+        desktopSessions = null;
         if (lanWindow && !lanWindow.win.isDestroyed()) {
           lanWindow.win.destroy();
         }
         lanWindow = null;
         disposeDesktopHeaders?.();
         disposeDesktopHeaders = undefined;
-        if (desktopSession) {
-          await desktopSession.close().catch((err: unknown) => console.error('Cannot release desktop session:', err));
-          desktopSession = null;
+        if (closingSession) {
+          await closingSession.catch((err: unknown) => console.error('Cannot release desktop session:', err));
         }
         disposeDownloads?.();
         disposeDownloads = undefined;
@@ -568,7 +602,7 @@ if (!gotSingleInstanceLock) {
         pendingActivateLan = true;
         return;
       }
-      void activateLanFromCli();
+      activateLanFromCli();
       return;
     }
     if (!startupReady) {
@@ -656,19 +690,21 @@ if (!gotSingleInstanceLock) {
       }
       serverHost = startedHost;
 
-      desktopSession = await createDesktopSession(serverHost.serverUrl);
-      disposeDesktopEvents = desktopSession.subscribe((event) => {
-        if (isQuitting) return;
-        if (event.type === 'lan-status') {
-          syncLanState(event.enabled);
-          notifyLanWindowStatus();
-          return;
-        }
-        if (event.type === 'open-lan-window') {
-          openLanWindow();
-        }
+      desktopSessions = createDesktopSessionLifecycle(serverHost, {
+        refreshLanStatus,
+        onSessionInvalid: recoverDesktopSession,
+        onEvent(event) {
+          if (isQuitting) return;
+          if (event.type === 'lan-status') {
+            syncLanState(event.enabled);
+            notifyLanWindowStatus();
+            return;
+          }
+          if (event.type === 'open-lan-window') openLanWindow();
+        },
       });
-      await refreshLanStatus();
+      const session = await desktopSessions.connect();
+      if (isQuitting || !session) return;
       const icoFrames = readIcoPngFrames(APP_ICON_PATH);
       createTray(icoFrames);
       syncLanState();
@@ -688,7 +724,7 @@ if (!gotSingleInstanceLock) {
         restoreMainWindow();
       }
       if (shouldActivateLan) {
-        void activateLanFromCli();
+        activateLanFromCli();
       }
     })
     .catch((err) => {

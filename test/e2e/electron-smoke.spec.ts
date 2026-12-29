@@ -256,12 +256,25 @@ async function waitForLanPageClosed(
   throw new Error(`Timed out waiting for Electron LAN target (${expectedServerOrigin}/lan) to close`);
 }
 
+function showTrayMenu(electronApp: ElectronApplication) {
+  return electronApp.evaluate(({ BrowserWindow }) => {
+    const menu = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL().startsWith('data:text/html'));
+    if (!menu) throw new Error('Tray menu missing');
+    menu.show();
+    menu.focus();
+    const { width, height } = menu.getBounds();
+    return { width, height };
+  });
+}
+
 function readRimmedWindowState(
   electronApp: ElectronApplication,
   targetKind: 'main' | 'lan'
 ): Promise<{
+  id: number;
   title: string;
   visible: boolean;
+  minimized: boolean;
   focused: boolean;
   alwaysOnTop: boolean;
 } | null> {
@@ -281,8 +294,10 @@ function readRimmedWindowState(
       }
       if ((kind === 'lan') === isLan) {
         return {
+          id: win.id,
           title: win.getTitle(),
           visible: win.isVisible(),
+          minimized: win.isMinimized(),
           focused: win.isFocused(),
           alwaysOnTop: win.isAlwaysOnTop(),
         };
@@ -539,13 +554,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       const state = await fetch(`${serverUrl}/api/debug/state`);
       expect(state.ok).toBe(true);
       expect(((await state.json()) as DebugStateResponse).serverCore.activeInstanceLease).toBeNull();
-      const geometry = await electronApp.evaluate(({ BrowserWindow }) => {
-        const menu = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL().startsWith('data:text/html'));
-        if (!menu) throw new Error('Tray menu missing');
-        menu.show();
-        const { width, height } = menu.getBounds();
-        return { width, height };
-      });
+      const geometry = await showTrayMenu(electronApp);
       expect(geometry).toEqual({ width: 224, height: 99 });
 
       const lanItem = trayPage.locator('[data-action="open-lan"]');
@@ -565,11 +574,7 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       expect(await mainPage.evaluate(() => window.tsubasaDesktop?.getUiVisible())).toBe(false);
       expect(((await (await fetch(`${serverUrl}/api/debug/state`)).json()) as DebugStateResponse).serverCore.activeInstanceLease).toBeNull();
 
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        const menu = BrowserWindow.getAllWindows().find((win) => win.webContents.getURL().startsWith('data:text/html'));
-        if (!menu) throw new Error('Tray menu missing');
-        menu.show();
-      });
+      await showTrayMenu(electronApp);
       await expect(lanItem).toHaveAttribute('data-active', 'true');
       await expect(lanItem).toHaveAttribute('aria-label', 'Mobile browser access, active');
 
@@ -598,22 +603,27 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       const { mainPage, trayPage } = await waitForElectronPages(electronApp, serverUrl);
       const lanPage = await waitForLanPage(electronApp, serverUrl);
 
-      await expect.poll(async () => {
-        const res = await fetch(`${serverUrl}/api/lan/status`);
-        return ((await res.json()) as { enabled: boolean }).enabled;
-      }).toBe(true);
+      const readLanEnabled = async () =>
+        (await requestDesktopApi<{ enabled: boolean }>(serverUrl, '/api/lan/status')).enabled;
+      const readLease = async () =>
+        (await requestDesktopApi<DebugStateResponse>(serverUrl, '/api/debug/state')).serverCore.activeInstanceLease;
+      const expectLanFocused = (id?: number) =>
+        expect.poll(() => readRimmedWindowState(electronApp, 'lan')).toMatchObject({
+          ...(id === undefined ? {} : { id }),
+          visible: true,
+          focused: true,
+          minimized: false,
+          alwaysOnTop: false,
+        });
+      const expectMainHidden = async () => {
+        expect((await readRimmedWindowState(electronApp, 'main'))?.visible).toBe(false);
+        expect(await mainPage.evaluate(() => window.tsubasaDesktop?.getUiVisible())).toBe(false);
+        expect(await readLease()).toBeNull();
+      };
+      await expect.poll(readLanEnabled).toBe(true);
       expect(fs.existsSync(path.join(homeDir, 'data', 'lan-access.json'))).toBe(false);
 
-      await expect.poll(async () => {
-        const lanState = await readRimmedWindowState(electronApp, 'lan');
-        return lanState
-          ? {
-              visible: lanState.visible,
-              focused: lanState.focused,
-              alwaysOnTop: lanState.alwaysOnTop,
-            }
-          : null;
-      }).toEqual({ visible: true, focused: true, alwaysOnTop: false });
+      await expectLanFocused();
 
       const lanItem = trayPage.locator('[data-action="open-lan"]');
       await expect(lanItem).toHaveAttribute('data-active', 'true');
@@ -626,55 +636,55 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
         .poll(() => lanPage.evaluate(() => window.tsubasaDesktop?.getThemeChoice()))
         .toBe('dark');
 
-      await lanPage.evaluate(() => {
-        window.tsubasaDesktop?.closeWindow?.();
-      });
-      await waitForLanPageClosed(electronApp, serverUrl);
-      expect(((await (await fetch(`${serverUrl}/api/lan/status`)).json()) as { enabled: boolean }).enabled).toBe(true);
-
-      await electronApp.evaluate(({ BaseWindow, BrowserWindow, WebContentsView }) => {
-        for (const win of BaseWindow.getAllWindows()) {
-          if (win instanceof BrowserWindow) continue;
-          const view = win.contentView.children.find(
-            (child): child is Electron.WebContentsView => child instanceof WebContentsView
-          );
-          const rawUrl = view?.webContents.getURL() ?? '';
-          const pathname = rawUrl ? new URL(rawUrl).pathname : '';
-          if (pathname !== '/lan' && pathname !== '/lan/') {
-            win.hide();
-          }
-        }
-      });
+      const main = await readRimmedWindowState(electronApp, 'main');
+      const lan = await readRimmedWindowState(electronApp, 'lan');
+      if (!main || !lan) throw new Error('Expected main and LAN windows');
+      await electronApp.evaluate(({ BaseWindow }, id) => BaseWindow.fromId(id)?.hide(), main.id);
       await expect.poll(async () => (await readRimmedWindowState(electronApp, 'main'))?.visible).toBe(false);
-      await expect
-        .poll(async () => ((await (await fetch(`${serverUrl}/api/debug/state`)).json()) as DebugStateResponse).serverCore.activeInstanceLease)
-        .toBeNull();
-
-      const secondLan = trackChild(
-        spawn(ELECTRON_BINARY, [DIST_ELECTRON_MAIN, '--lan'], {
-          cwd: REPO_ROOT,
-          stdio: ['ignore', 'ignore', 'pipe'],
-          env: buildIsolatedElectronEnv({
-            TSUBASA_HOME: homeDir,
-            TSUBASA_ELECTRON_USER_DATA: userDataDir,
-            TSUBASA_NO_ERROR_DIALOG: '1',
-            TSUBASA_DRIVE_ENDPOINT: fakeDrive!.url,
-            TSUBASA_DRIVE_RETRY_SCALE: '0.01',
-          }),
-        })
-      );
-      const secondExit = await waitForChildExit(secondLan, 10_000);
-      expect(secondExit.code).toBe(0);
-
-      const reopenedLanPage = await waitForLanPage(electronApp, serverUrl);
-      await expect.poll(async () => (await readRimmedWindowState(electronApp, 'lan'))?.visible).toBe(true);
-      expect((await readRimmedWindowState(electronApp, 'main'))?.visible).toBe(false);
-      expect(((await (await fetch(`${serverUrl}/api/debug/state`)).json()) as DebugStateResponse).serverCore.activeInstanceLease).toBeNull();
-
-      await reopenedLanPage.evaluate(() => {
-        window.tsubasaDesktop?.closeWindow?.();
+      await expect.poll(readLease).toBeNull();
+      await lanPage.getByRole('button', { name: 'Turn off' }).click();
+      await expect.poll(readLanEnabled).toBe(false);
+      await electronApp.evaluate(({ BaseWindow }, id) => BaseWindow.fromId(id)?.minimize(), lan.id);
+      await showTrayMenu(electronApp);
+      await expect.poll(() => readRimmedWindowState(electronApp, 'lan')).toMatchObject({
+        id: lan.id, minimized: true, focused: false,
       });
-      await waitForLanPageClosed(electronApp, serverUrl);
+
+      const launchSecondLan = async () => {
+        const child = trackChild(
+          spawn(ELECTRON_BINARY, [DIST_ELECTRON_MAIN, '--lan'], {
+            cwd: REPO_ROOT,
+            stdio: ['ignore', 'ignore', 'pipe'],
+            env: buildIsolatedElectronEnv({
+              TSUBASA_HOME: homeDir,
+              TSUBASA_ELECTRON_USER_DATA: userDataDir,
+              TSUBASA_NO_ERROR_DIALOG: '1',
+              TSUBASA_DRIVE_ENDPOINT: fakeDrive!.url,
+              TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+            }),
+          })
+        );
+        expect((await waitForChildExit(child, 10_000)).code).toBe(0);
+      };
+      const closeLan = async (page: Page) => {
+        await page.evaluate(() => window.tsubasaDesktop?.closeWindow?.());
+        await waitForLanPageClosed(electronApp, serverUrl);
+        expect(await readLanEnabled()).toBe(true);
+      };
+
+      await launchSecondLan();
+      await expect.poll(readLanEnabled).toBe(true);
+      await expectLanFocused(lan.id);
+      expect(await waitForLanPage(electronApp, serverUrl)).toBe(lanPage);
+      await expect(lanPage.getByRole('button', { name: 'Turn off' })).toBeVisible();
+      await expectMainHidden();
+
+      await closeLan(lanPage);
+      await launchSecondLan();
+      const reopenedLanPage = await waitForLanPage(electronApp, serverUrl);
+      await expectLanFocused();
+      await expectMainHidden();
+      await closeLan(reopenedLanPage);
 
       const openResult = await requestDesktopApi<LanWindowResult>(
         serverUrl,
@@ -684,9 +694,8 @@ test.describe('S5-5: Isolated Electron CDP smoke', () => {
       expect(openResult).toEqual({ opened: true });
 
       await waitForLanPage(electronApp, serverUrl);
-      await expect.poll(async () => (await readRimmedWindowState(electronApp, 'lan'))?.visible).toBe(true);
-      expect((await readRimmedWindowState(electronApp, 'main'))?.visible).toBe(false);
-      expect(((await (await fetch(`${serverUrl}/api/debug/state`)).json()) as DebugStateResponse).serverCore.activeInstanceLease).toBeNull();
+      await expectLanFocused();
+      await expectMainHidden();
 
       const exitPromise = waitForChildExit(electronProc, 15_000);
       await trayPage.locator('button[data-action="quit"]').click();
