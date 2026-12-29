@@ -1,15 +1,45 @@
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { config as loadDotenv } from 'dotenv';
 import { createProbeOnlyTransport } from '../src/cli/transport.ts';
 import { readWriterLock } from '../src/server/lock.ts';
+import { resolveWriterLockPath } from '../src/server/paths.ts';
 import { getDefaultServerPort, DEFAULT_SERVER_PORT, DEFAULT_WEB_DEV_PORT, isValidPort } from '../src/server/ports.ts';
 import { buildLanControlUrl, isLoopbackHostname } from '../src/shared/lanAccess.ts';
 import { buildLanWeb, PROJECT_ROOT } from './lanWebBuild.mjs';
 
 const START_HINT = 'Start npm run dev, npm start, or the desktop app, then run this again.';
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeEntryPath(filePath) {
+  const resolved = path.resolve(filePath);
+  let real = resolved;
+  try {
+    real = (fs.realpathSync.native ?? fs.realpathSync)(resolved);
+  } catch {
+    real = resolved;
+  }
+  const normalized = path.normalize(real);
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+function isMainModule(metaUrl) {
+  const entryArg = process.argv[1];
+  if (!entryArg) {
+    return false;
+  }
+  try {
+    return normalizeEntryPath(fileURLToPath(metaUrl)) === normalizeEntryPath(entryArg);
+  } catch {
+    return false;
+  }
+}
 
 export function loadLanEnvironment() {
   loadDotenv({ path: path.join(PROJECT_ROOT, '.env'), override: false });
@@ -57,11 +87,23 @@ export function requestLanApi(serverUrl, pathname, { body, signal, method = 'GET
       });
       res.on('error', reject);
       res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
         if (res.statusCode !== 200) {
-          reject(new Error(`LAN request failed with HTTP ${res.statusCode}.`));
+          let serverError = '';
+          try {
+            const parsed = JSON.parse(raw);
+            if (isRecord(parsed) && typeof parsed.error === 'string') {
+              serverError = parsed.error.trim();
+            }
+          } catch {}
+          reject(new Error(
+            serverError
+              ? `LAN request failed with HTTP ${res.statusCode}: ${serverError}`
+              : `LAN request failed with HTTP ${res.statusCode}.`
+          ));
           return;
         }
-        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
+        try { resolve(JSON.parse(raw)); }
         catch { reject(new Error('Invalid LAN response.')); }
       });
     });
@@ -76,7 +118,7 @@ export async function discoverLanServer(options = {}) {
   const explicit = options.server ?? process.env.TSUBASA_API_URL?.trim();
   if (explicit) loopbackUrl(explicit);
   const probe = await createProbeOnlyTransport({ homeDir: options.homeDir, skipServerProbe: true });
-  const lockPort = readWriterLock(path.join(probe.homeDir, 'data', 'tsubasa.writer.lock'))?.port;
+  const lockPort = readWriterLock(resolveWriterLockPath(probe.homeDir))?.port;
   const defaultPort = getDefaultServerPort();
   const ports = process.env.PORT?.trim() ? [defaultPort, lockPort] : [lockPort, defaultPort];
   const candidates = explicit ? [loopbackUrl(explicit)] :
@@ -94,7 +136,7 @@ export async function discoverLanServer(options = {}) {
 
 export async function verifyLanServer(serverUrl, dbFingerprint, signal) {
   const health = await requestLanApi(serverUrl, '/api/health', { signal });
-  if (health.service !== 'tsubasa-backend' || health.dbFingerprint !== dbFingerprint ||
+  if (!isRecord(health) || health.service !== 'tsubasa-backend' || health.dbFingerprint !== dbFingerprint ||
       !['dev', 'static', 'none'].includes(health.lanFrontend)) {
     throw new Error('Server identity does not match this Tsubasa home.');
   }
@@ -127,10 +169,14 @@ function openBrowser(url) {
 }
 
 export function printLanStatus(serverUrl, status) {
-  if (status.enabled !== true || !Array.isArray(status.addresses) ||
+  if (!isRecord(status) || status.enabled !== true || !Array.isArray(status.addresses) ||
       !status.addresses.every((address) => typeof address === 'string')) throw new Error('Invalid LAN status.');
   console.log(`Tsubasa server: ${serverUrl}`);
   console.log('Mobile browser access is on for this session.');
+  if (status.addresses.length === 0) {
+    console.log('No network address found. Connect to Wi-Fi or Ethernet, then run this again.');
+    return;
+  }
   for (const address of status.addresses) console.log(`LAN URL: ${address}`);
 }
 
@@ -153,7 +199,7 @@ export async function runDevLan(args = process.argv.slice(2), { signal, build = 
     printLanStatus(target.serverUrl, status);
     console.log(`Frontend: ${target.health.lanFrontend}`);
     const result = await requestLanApi(target.serverUrl, '/api/lan/open-window', { method: 'POST', signal });
-    if (typeof result.opened !== 'boolean') throw new Error('Invalid desktop window response.');
+    if (!isRecord(result) || typeof result.opened !== 'boolean') throw new Error('Invalid desktop window response.');
     if (result.opened) {
       console.log('Opened in the Tsubasa~ desktop app.');
       return 0;
@@ -171,7 +217,7 @@ export async function runDevLan(args = process.argv.slice(2), { signal, build = 
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   const controller = new AbortController();
   let interrupted = 0;
   const stop = (code) => { interrupted = code; controller.abort(); };

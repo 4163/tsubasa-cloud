@@ -687,6 +687,7 @@ describe('LAN development scripts', () => {
       const success = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
       assert.equal(success.exitCode, 0, success.stderr);
       assert.match(success.stdout, /builds=1/);
+      assert.match(success.stdout, /No network address found\. Connect to Wi-Fi or Ethernet, then run this again\./);
       assert.equal(healthReads, 2);
       assert.equal(configs, 1);
       rejectAfterBuild = true;
@@ -838,6 +839,116 @@ describe('LAN development scripts', () => {
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('surfaces server error messages on non-200 responses and falls back on malformed bodies', async () => {
+    const home = allocTempDir('tsubasa-lan-http-errors-');
+    let nextStatus = 503;
+    let nextBody = JSON.stringify({ error: 'Build the web frontend before enabling LAN', code: 'LAN_FRONTEND_UNAVAILABLE' });
+    const server = http.createServer((_req, res) => {
+      res.writeHead(nextStatus, { 'Content-Type': 'application/json' });
+      res.end(nextBody);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    async function callError(status: number, body: string): Promise<string> {
+      nextStatus = status;
+      nextBody = body;
+      const script = `import { requestLanApi } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+        try { await requestLanApi(${JSON.stringify(url)}, '/api/lan/config', { method: 'POST', body: { enabled: true } }); process.exitCode = 2; }
+        catch (error) { console.log(error.message); }`;
+      const result = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', script], { env: buildIsolatedEnv(home) });
+      assert.equal(result.exitCode, 0, result.stderr);
+      return result.stdout.trim();
+    }
+    try {
+      assert.equal(
+        await callError(503, JSON.stringify({ error: '  Build the web frontend before enabling LAN  ', code: 'LAN_FRONTEND_UNAVAILABLE' })),
+        'LAN request failed with HTTP 503: Build the web frontend before enabling LAN'
+      );
+      assert.equal(
+        await callError(502, JSON.stringify({ error: '   ' })),
+        'LAN request failed with HTTP 502.'
+      );
+      assert.equal(await callError(500, 'null'), 'LAN request failed with HTTP 500.');
+      assert.equal(await callError(500, '<html>oops</html>'), 'LAN request failed with HTTP 500.');
+      assert.equal(await callError(500, '{bad'), 'LAN request failed with HTTP 500.');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('rejects null JSON payloads with operation-specific errors', async () => {
+    const home = allocTempDir('tsubasa-lan-null-json-');
+    const fingerprint = computeDbFingerprint(path.join(home, 'data', 'tsubasa.db'));
+    let mode = 'health-null';
+    const server = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      req.resume();
+      if (req.url === '/api/health') {
+        res.end(mode === 'health-null' ? 'null' : JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: fingerprint, lanFrontend: 'static' }));
+      } else if (req.url === '/api/lan/config') {
+        res.end(JSON.stringify({ enabled: true, addresses: [] }));
+      } else if (req.url === '/api/lan/open-window') {
+        res.end('null');
+      } else {
+        res.writeHead(404);
+        res.end('{}');
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      const healthScript = `import { verifyLanServer, printLanStatus } from ${JSON.stringify(pathToFileURL(lanScript).href)};
+        try { await verifyLanServer(${JSON.stringify(url)}, ${JSON.stringify(fingerprint)}); process.exitCode = 2; }
+        catch (error) { console.log('HEALTH=' + error.message); }
+        try { printLanStatus(${JSON.stringify(url)}, null); process.exitCode = 2; }
+        catch (error) { console.log('STATUS=' + error.message); }`;
+      const checks = await runNodeScript('--import', ['tsx', '--input-type=module', '-e', healthScript], { env: buildIsolatedEnv(home) });
+      assert.equal(checks.exitCode, 0, checks.stderr);
+      assert.match(checks.stdout, /^HEALTH=Server identity does not match this Tsubasa home\.$/m);
+      assert.match(checks.stdout, /^STATUS=Invalid LAN status\.$/m);
+      mode = 'open-window-null';
+      const openFailure = await runLan(['--server', url, '--no-open'], buildIsolatedEnv(home));
+      assert.equal(openFailure.exitCode, 1, openFailure.stderr);
+      assert.match(openFailure.stdout, /No network address found\. Connect to Wi-Fi or Ethernet, then run this again\./);
+      assert.equal(openFailure.stderr.trim(), 'Invalid desktop window response.');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    }
+  });
+
+  it('runs dev-lan main entrypoint through directory aliases and drive-letter casing', async () => {
+    const home = allocTempDir('tsubasa-lan-entry-alias-');
+    const aliasDir = path.join(home, 'scripts-alias');
+    fs.symlinkSync(path.join(REPO_ROOT, 'scripts'), aliasDir, 'junction');
+    try {
+      const viaAlias = await runNodeScript('--import', ['tsx', path.join(aliasDir, 'dev-lan.mjs'), '-h'], {
+        env: buildIsolatedEnv(home),
+      });
+      assert.equal(viaAlias.exitCode, 0, viaAlias.stderr);
+      assert.match(viaAlias.stdout, /Usage:/);
+      if (process.platform === 'win32' && /^[A-Za-z]:/.test(lanScript)) {
+        const flipped = (lanScript[0] === lanScript[0].toUpperCase()
+          ? lanScript[0].toLowerCase()
+          : lanScript[0].toUpperCase()) + lanScript.slice(1);
+        const viaFlippedDrive = await runNodeScript('--import', ['tsx', flipped, '-h'], {
+          env: buildIsolatedEnv(home),
+        });
+        assert.equal(viaFlippedDrive.exitCode, 0, viaFlippedDrive.stderr);
+        assert.match(viaFlippedDrive.stdout, /Usage:/);
+      }
+    } finally {
+      if (fs.existsSync(aliasDir)) {
+        fs.unlinkSync(aliasDir);
+      }
     }
   });
 });

@@ -220,7 +220,7 @@ async function printReadyLan(signal) {
       const status = await requestLanApi(target.serverUrl, '/api/lan/status', { signal });
       if (status.enabled) {
         printLanStatus(target.serverUrl, status);
-        console.log(`LAN controls: ${await controlUrlFor(target.serverUrl, 'dev', target.dbFingerprint, signal)}`);
+        console.log(`LAN controls: ${await controlUrlFor(target.serverUrl, target.health.lanFrontend, target.dbFingerprint, signal)}`);
         return;
       }
     } catch (error) { if (signal.aborted) throw error; }
