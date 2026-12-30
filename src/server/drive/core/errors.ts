@@ -9,6 +9,46 @@ export class UploadConflictError extends Error {}
 export class SharePoolReadOnlyError extends Error {}
 export class UploadValidationError extends Error {}
 
+const IMPORT_DRIVE_HTTP_STATUS = {
+  SOURCE_AUTH_REQUIRED: 401,
+  SOURCE_IDENTITY_MISMATCH: 409,
+  SOURCE_QUOTA_EXCEEDED: 429,
+  DRIVE_RATE_LIMITED: 429,
+  SHARING_RATE_LIMIT_EXCEEDED: 429,
+  SHARE_RATE_LIMITED: 429,
+  TARGET_STORAGE_EXCEEDED: 507,
+  TARGET_AUTH_UNAVAILABLE: 401,
+  STREAM_FALLBACK_REQUIRED: 409,
+  SHARE_REVOCATION_FAILED: 502,
+  SHARES_NOT_REVOKED: 409,
+  IMPORT_INCOMPLETE: 409,
+  IMPORT_ALREADY_ACTIVE: 409,
+  IDEMPOTENCY_CONFLICT: 409,
+  UPSTREAM_ERROR: 502,
+} as const;
+
+export type ImportDriveErrorCode = keyof typeof IMPORT_DRIVE_HTTP_STATUS;
+
+export class ImportDriveError extends Error {
+  readonly httpStatus: number;
+  readonly retryAfterMs?: number;
+  readonly details?: Record<string, unknown>;
+  readonly hint?: string;
+
+  constructor(
+    readonly code: ImportDriveErrorCode,
+    message: string,
+    options?: { httpStatus?: number; retryAfterMs?: number; details?: Record<string, unknown>; hint?: string }
+  ) {
+    super(message);
+    this.name = 'ImportDriveError';
+    this.httpStatus = options?.httpStatus ?? IMPORT_DRIVE_HTTP_STATUS[code];
+    this.retryAfterMs = options?.retryAfterMs;
+    this.details = options?.details;
+    this.hint = options?.hint;
+  }
+}
+
 export class UploadOwnerMismatchError extends Error {
   readonly code = 'INSTANCE_NOT_ACTIVE';
 
@@ -286,13 +326,37 @@ export function getDriveErrorReason(err: unknown): string | null {
     return dataError.trim();
   }
   const msg = typeof e?.message === 'string' ? e.message : '';
-  if (msg.includes('userRateLimitExceeded')) {
-    return 'userRateLimitExceeded';
+  return msg.match(/sharingRateLimitExceeded|downloadQuotaExceeded|dailyLimitExceeded|storageQuotaExceeded|userRateLimitExceeded|rateLimitExceeded|cannotCopyFile|copyRequiresWriterPermission|cannotShare/)?.[0] ?? null;
+}
+
+export function classifyImportDriveError(
+  err: unknown,
+  side: 'source' | 'target' | 'share'
+): ImportDriveErrorCode | null {
+  if (err instanceof ImportDriveError) return err.code;
+  const status = getDriveErrorStatus(err);
+  const reason = getDriveErrorReason(err);
+  if (isAuthInvalidError(err) || reason === 'invalid_grant' || err instanceof AccountAuthUnavailableError) {
+    return side === 'target' ? 'TARGET_AUTH_UNAVAILABLE' : 'SOURCE_AUTH_REQUIRED';
   }
-  if (msg.includes('rateLimitExceeded')) {
-    return 'rateLimitExceeded';
+  switch (reason) {
+    case 'sharingRateLimitExceeded':
+      return 'SHARING_RATE_LIMIT_EXCEEDED';
+    case 'downloadQuotaExceeded':
+    case 'dailyLimitExceeded':
+      return 'SOURCE_QUOTA_EXCEEDED';
+    case 'storageQuotaExceeded':
+      return side === 'target' ? 'TARGET_STORAGE_EXCEEDED' : 'SOURCE_QUOTA_EXCEEDED';
+    case 'userRateLimitExceeded':
+    case 'rateLimitExceeded':
+      return 'DRIVE_RATE_LIMITED';
+    case 'cannotCopyFile':
+    case 'copyRequiresWriterPermission':
+    case 'cannotShare':
+      if (status === 403) return 'STREAM_FALLBACK_REQUIRED';
   }
-  return null;
+  if (status === 429) return 'DRIVE_RATE_LIMITED';
+  return isRetryableDriveError(err) ? 'UPSTREAM_ERROR' : null;
 }
 
 export function getDriveErrorSocketCode(err: unknown): string | null {
@@ -453,7 +517,7 @@ function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
 
 export async function withDriveRetry<T>(
   fn: () => Promise<T>,
-  options?: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; label?: string }
+  options?: { maxRetries?: number; baseDelayMs?: number; signal?: AbortSignal; label?: string; retrySharingRateLimit?: boolean }
 ): Promise<T> {
   const maxRetries = options?.maxRetries ?? 5;
   const baseDelayMs = options?.baseDelayMs ?? 500;
@@ -477,7 +541,8 @@ export async function withDriveRetry<T>(
       const canRetry =
         !signal?.aborted &&
         attempt < maxRetries &&
-        isRetryableDriveError(err) &&
+        (isRetryableDriveError(err) ||
+          (options?.retrySharingRateLimit === true && status === 403 && reason === 'sharingRateLimitExceeded')) &&
         (retryAfterMs === null || retryAfterMs <= MAX_RETRY_AFTER_MS);
 
       if (!canRetry) {
@@ -588,9 +653,14 @@ export function isCopiedFileIntegrityValid(params: {
   expectedHash: string | null;
   actualSize: number | null;
   actualMd5: string | null;
+  requireObservedMetadata?: boolean;
 }): boolean {
   const expectedMd5 = normalizeMd5(params.expectedHash);
   const actualMd5 = normalizeMd5(params.actualMd5);
+  if (params.requireObservedMetadata && params.expectedSizeBytes > 0 &&
+      (params.actualSize === null || (expectedMd5 && !actualMd5))) {
+    return false;
+  }
   if (expectedMd5 && actualMd5 && actualMd5 !== expectedMd5) {
     return false;
   }

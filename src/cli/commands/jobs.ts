@@ -7,8 +7,9 @@ import {
   type CliContext,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
-import { formatAccountCell, formatBytes, renderTable } from '../lib/format.js';
+import { formatAccountCell, formatBytes, parseProgressIntervalMs, renderTable } from '../lib/format.js';
 import {
+  assertJobSucceeded,
   pollJobUntilTerminal,
   redactFailedItems,
   redactTargetAccountSummary,
@@ -111,6 +112,7 @@ export async function handleJobList(ctx: CliContext, args: string[]): Promise<vo
 
 export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<void> {
   let follow = false;
+  let pollIntervalMs: number | undefined;
   let itemsLimit: number | undefined;
   let itemsOffset: number | undefined;
   let itemStatus: string | undefined;
@@ -120,6 +122,15 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     const token = args[i];
     if (token === '--follow' || token === '-f') {
       follow = true;
+      continue;
+    }
+    if (token === '--progress-interval') {
+      pollIntervalMs = parseProgressIntervalMs(readFlagValue(args, i, '--progress-interval'));
+      i += 1;
+      continue;
+    }
+    if (token.startsWith('--progress-interval=')) {
+      pollIntervalMs = parseProgressIntervalMs(readInlineFlagValue(token, '--progress-interval'));
       continue;
     }
     if (token === '--failed') {
@@ -136,13 +147,13 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
       continue;
     }
     if (token === '--limit' || token === '--items-limit') {
-      itemsLimit = parseBoundedInt(readFlagValue(args, i, token), token, { max: 500 });
+      itemsLimit = parseBoundedInt(readFlagValue(args, i, token), token, { min: 0, max: 500 });
       i += 1;
       continue;
     }
     if (token.startsWith('--limit=') || token.startsWith('--items-limit=')) {
       const flagName = token.slice(0, token.indexOf('='));
-      itemsLimit = parseBoundedInt(token.slice(flagName.length + 1), flagName, { max: 500 });
+      itemsLimit = parseBoundedInt(token.slice(flagName.length + 1), flagName, { min: 0, max: 500 });
       continue;
     }
     if (token === '--offset' || token === '--items-offset') {
@@ -166,7 +177,7 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
   if (positionals.length !== 1) {
     throw new CliError(
       'USAGE_ERROR',
-      'Usage: tsubasa job status <job-id> [--follow] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
+      'Usage: tsubasa job status <job-id> [--follow] [--progress-interval <ms|s>] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
       { exitCode: EXIT_CODES.USAGE }
     );
   }
@@ -181,6 +192,8 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
   const detail = follow
     ? await pollJobUntilTerminal(ctx, jobId, {
         eventName: 'job_progress',
+        pollIntervalMs,
+        pauseOnInterrupt: false,
         queryString: qs || undefined,
       })
     : await ctx.transport.requestJson<JobDetailResponse>(
@@ -188,6 +201,45 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
       );
 
   const j = detail.job;
+  const phase = typeof j.phase === 'string'
+    ? j.phase
+    : typeof j.metadata?.phase === 'string'
+      ? j.metadata.phase
+      : null;
+  const errorCode = typeof j.errorCode === 'string'
+    ? j.errorCode
+    : typeof j.metadata?.errorCode === 'string'
+      ? j.metadata.errorCode
+      : null;
+  const warnings = Array.isArray(j.metadata?.warnings)
+    ? j.metadata.warnings.filter((w): w is string => typeof w === 'string')
+    : [];
+  const retryAfterMs = typeof j.metadata?.retryAfterMs === 'number' ? j.metadata.retryAfterMs : null;
+
+  if (follow) {
+    assertJobSucceeded(ctx, {
+      jobId: j.id,
+      kind: j.kind,
+      status: j.status,
+      phase,
+      totalItems: j.totalItems,
+      completedItems: j.completedItems,
+      failedItemsCount: j.failedItems,
+      skippedItems: j.skippedItems,
+      totalBytes: j.totalBytes,
+      transferredBytes: j.transferredBytes,
+      pauseReason: j.pauseReason,
+      lastError: j.lastError,
+      errorCode,
+      retryAfterMs,
+      activeShareCount: detail.activeShareCount ?? 0,
+      warnings,
+      targetAccountSummary: detail.targetAccountSummary,
+      failedItems: detail.failedItems,
+      failedItemsTotal: detail.failedItemsTotal ?? j.failedItems,
+    });
+  }
+
   const redactedTargets = redactTargetAccountSummary(
     detail.targetAccountSummary,
     ctx.flags.showEmails
@@ -206,6 +258,14 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     `Job ID:      ${j.id}`,
     `Kind:        ${j.kind} (${j.source ?? 'persisted'})`,
     `Status:      ${j.status}`,
+  ];
+  if (phase) {
+    lines.push(`Phase:       ${phase}`);
+  }
+  if (errorCode) {
+    lines.push(`Error Code:  ${errorCode}`);
+  }
+  lines.push(
     `Pool:        ${j.poolId ?? '-'}`,
     `Source Pool: ${j.sourcePoolId ?? '-'}`,
     `Account:     ${formatAccountCell(j.accountId, ctx.flags.showEmails)}`,
@@ -214,8 +274,8 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     `Shares Open: ${detail.activeShareCount}`,
     `Created:     ${formatTimestamp(j.createdAt)}`,
     `Updated:     ${formatTimestamp(j.updatedAt)}`,
-    `Completed:   ${formatTimestamp(j.completedAt)}`,
-  ];
+    `Completed:   ${formatTimestamp(j.completedAt)}`
+  );
   if (j.pauseReason) {
     lines.push(`Pause:       ${j.pauseReason}`);
   }
@@ -223,6 +283,9 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
     lines.push(
       `Last Error:  ${ctx.flags.showEmails ? j.lastError : scrubEmailsInString(j.lastError)}`
     );
+  }
+  for (const warning of warnings) {
+    lines.push(`Warning:     ${ctx.flags.showEmails ? warning : scrubEmailsInString(warning)}`);
   }
   if (redactedTargets.length > 0) {
     lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(redactedTargets));
@@ -248,6 +311,8 @@ export async function handleJobStatus(ctx: CliContext, args: string[]): Promise<
       failedItemsTotal: failedTotal,
       job: {
         ...j,
+        phase,
+        errorCode,
         accountRef: j.accountId ? toAccountRef(j.accountId) : null,
         metadata: j.metadata,
       },
@@ -329,8 +394,10 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
     return;
   }
 
+  const isImportDrive = detail.job.kind === 'import_drive';
   const result = await runAndWaitJob<Record<string, unknown>>(ctx, {
     localNoticeLabel: `${detail.job.kind} job resume`,
+    alwaysAsyncStart: isImportDrive,
     wait,
     start: (waitInPlace) =>
       ctx.transport.requestJson<Record<string, unknown>>(
@@ -338,10 +405,15 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ wait: waitInPlace }),
+          body: JSON.stringify({ wait: isImportDrive ? false : waitInPlace }),
+          signal: ctx.signal,
         }
       ),
     getJobId: () => jobId,
+    getInitialStatus: (startResult) =>
+      typeof startResult.status === 'string' ? startResult.status : null,
+    getInitialPhase: (startResult) =>
+      typeof startResult.phase === 'string' ? startResult.phase : null,
     kind: (_startResult, finalDetail) => finalDetail?.job.kind ?? detail.job.kind,
     eventName: 'job_resume_progress',
     labelPrefix: `resume:${detail.job.kind}`,
@@ -349,6 +421,9 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
 
   if (result.detached) {
     const res = result.startResult;
+    const warnings = Array.isArray(res.warnings)
+      ? res.warnings.filter((w): w is string => typeof w === 'string')
+      : [];
     const sanitizedRes: Record<string, unknown> = {
       ...res,
       ...(typeof res.sourceAccountId === 'string'
@@ -358,19 +433,31 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
           }
         : {}),
     };
-    emitSuccess(
-      ctx,
-      sanitizedRes,
-      `Job ${jobId} resume: status=${String(res.status ?? 'ok')}${res.queued ? ' (queued)' : ''}`
-    );
+    const shareSuffix =
+      typeof res.activeShareCount === 'number' && res.activeShareCount > 0
+        ? `, sharesOpen=${res.activeShareCount}`
+        : '';
+    const phaseSuffix = typeof res.phase === 'string' ? `, phase=${res.phase}` : '';
+    const lines = [
+      `Job ${jobId} resume: status=${String(res.status ?? 'ok')}${phaseSuffix}${shareSuffix}${res.queued ? ' (queued)' : ''}`,
+    ];
+    for (const warning of warnings) {
+      lines.push(`Warning: ${ctx.flags.showEmails ? warning : scrubEmailsInString(warning)}`);
+    }
+    emitSuccess(ctx, sanitizedRes, lines.join('\n'));
     return;
   }
 
   const { outcome } = result;
   const resolvedJobId = outcome.jobId ?? jobId;
+  const phaseSuffix = outcome.phase ? `, phase=${outcome.phase}` : '';
+  const shareSuffix = outcome.activeShareCount > 0 ? `, sharesOpen=${outcome.activeShareCount}` : '';
   const lines = [
-    `Job ${resolvedJobId} (${outcome.kind}) resumed and finished: status=${outcome.status}, ${outcome.completedItems}/${outcome.totalItems} completed, ${formatBytes(outcome.transferredBytes)}.`,
+    `Job ${resolvedJobId} (${outcome.kind}) resumed and finished: status=${outcome.status}${phaseSuffix}, ${outcome.completedItems}/${outcome.totalItems} completed, ${formatBytes(outcome.transferredBytes)}${shareSuffix}.`,
   ];
+  for (const warning of outcome.warnings) {
+    lines.push(`Warning: ${ctx.flags.showEmails ? warning : scrubEmailsInString(warning)}`);
+  }
   if (outcome.targetAccountSummary.length > 0) {
     lines.push('', 'Target Accounts:', renderTargetAccountSummaryTable(outcome.targetAccountSummary));
   }
@@ -381,12 +468,23 @@ export async function handleJobResume(ctx: CliContext, args: string[]): Promise<
       jobId: resolvedJobId,
       kind: outcome.kind,
       status: outcome.status,
+      phase: outcome.phase,
+      errorCode: outcome.errorCode,
       totalItems: outcome.totalItems,
       completedItems: outcome.completedItems,
       failedItems: outcome.failedItems,
       skippedItems: outcome.skippedItems,
       totalBytes: outcome.totalBytes,
       transferredBytes: outcome.transferredBytes,
+      copiedBytes: outcome.copiedBytes,
+      streamedBytes: outcome.streamedBytes,
+      totalSkippedBytes: outcome.totalSkippedBytes,
+      skipCounts: outcome.skipCounts,
+      skippedBytesByReason: outcome.skippedBytesByReason,
+      activeShareCount: outcome.activeShareCount,
+      warnings: outcome.warnings,
+      pauseReason: outcome.pauseReason,
+      lastError: outcome.lastError,
       queued: false,
       targetAccountSummary: outcome.targetAccountSummary,
     },
@@ -412,13 +510,14 @@ export async function handleJobPause(ctx: CliContext, args: string[]): Promise<v
   const jobUrl = `/api/jobs/${encodeURIComponent(jobId)}`;
   if (ctx.flags.dryRun) {
     const { job } = await ctx.transport.requestJson<JobDetailResponse>(jobUrl);
-    if (job.kind !== 'upload') {
+    if (job.kind !== 'upload' && job.kind !== 'import_drive') {
       throw new CliError('JOB_NOT_PAUSABLE', `Job '${jobId}' (${job.kind}) cannot be paused.`, {
         exitCode: EXIT_CODES.CONFLICT,
       });
     }
     if (job.status === 'failed' || job.status === 'cancelled') {
-      throw new CliError('JOB_NOT_ACTIVE', `Upload job '${jobId}' is ${job.status} and cannot be paused.`, {
+      const label = job.kind === 'upload' ? 'Upload' : 'Import drive';
+      throw new CliError('JOB_NOT_ACTIVE', `${label} job '${jobId}' is ${job.status} and cannot be paused.`, {
         exitCode: EXIT_CODES.CONFLICT,
       });
     }
@@ -432,15 +531,38 @@ export async function handleJobPause(ctx: CliContext, args: string[]): Promise<v
 
   const res = await ctx.transport.requestJson<{
     jobId: string;
-    status: 'paused' | 'completed';
-    offsetBytes: number;
-    totalBytes: number;
+    status: string;
+    offsetBytes?: number;
+    totalBytes?: number;
+    phase?: string | null;
+    errorCode?: string | null;
     pauseReason: string | null;
+    activeShareCount?: number;
+    warnings?: string[];
+    lastError?: string | null;
   }>(`${jobUrl}/pause`, { method: 'POST' });
-  const message = res.status === 'completed'
-    ? `Upload job ${res.jobId} is already completed.`
-    : `Paused upload job ${res.jobId}: ${res.offsetBytes}/${res.totalBytes} bytes${res.pauseReason ? ` (${res.pauseReason})` : ''}.`;
-  emitSuccess(ctx, res, message);
+
+  if (typeof res.offsetBytes === 'number' && typeof res.totalBytes === 'number') {
+    const message = res.status === 'completed'
+      ? `Upload job ${res.jobId} is already completed.`
+      : `Paused upload job ${res.jobId}: ${res.offsetBytes}/${res.totalBytes} bytes${res.pauseReason ? ` (${res.pauseReason})` : ''}.`;
+    emitSuccess(ctx, res, message);
+    return;
+  }
+
+  const warnings = Array.isArray(res.warnings)
+    ? res.warnings.filter((w): w is string => typeof w === 'string')
+    : [];
+  const shares = typeof res.activeShareCount === 'number' ? res.activeShareCount : 0;
+  const lines = [
+    res.status === 'completed'
+      ? `Import drive job ${res.jobId} is already completed (sharesOpen=${shares}).`
+      : `Import drive job ${res.jobId}: status=${res.status}${res.pauseReason ? ` (${res.pauseReason})` : ''}, sharesOpen=${shares}.`,
+  ];
+  for (const warning of warnings) {
+    lines.push(`Warning: ${ctx.flags.showEmails ? warning : scrubEmailsInString(warning)}`);
+  }
+  emitSuccess(ctx, res, lines.join('\n'));
 }
 
 export async function handleJobCancel(ctx: CliContext, args: string[]): Promise<void> {

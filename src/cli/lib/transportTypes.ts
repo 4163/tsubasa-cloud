@@ -3,6 +3,7 @@ export interface TransportOptions {
   server?: string;
   local?: boolean;
   write?: boolean;
+  recoverOrphanedJobs?: boolean;
   noWaitOutbox?: boolean;
   outboxTimeoutMs?: number;
   json?: boolean;
@@ -30,5 +31,6 @@ export interface CliTransport {
     state: string
   ): Promise<OAuthCallbackResult>;
   backupDatabase(destPath: string): Promise<void>;
+  quiesceJobs?(timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
 }

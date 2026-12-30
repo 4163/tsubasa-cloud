@@ -24,8 +24,23 @@ import storageRouter from './routes/storage.js';
 import syncRouter from './routes/sync.js';
 import transfersRouter from './routes/transfers.js';
 import trashRouter from './routes/trash.js';
+import { closeAllSourceAuthSessions, openTransferAdmission, quiesceTransferJobs, recoverOrphanedTransferJobsOnStartup } from './drive/index.js';
 
 export type { AuthCompletedEvent };
+
+export async function recoverOrphanedJobsForLocalCli(): Promise<void> {
+  openTransferAdmission();
+  await recoverOrphanedTransferJobsOnStartup();
+}
+
+export function closeSourceAuthSessionsForLocalCli(): void {
+  closeAllSourceAuthSessions();
+}
+
+export async function quiesceActiveJobsForShutdown(timeoutMs?: number): Promise<void> {
+  closeAllSourceAuthSessions();
+  await quiesceTransferJobs(timeoutMs);
+}
 
 export interface CreateAppOptions {
   lan?: LanAccess;
@@ -269,7 +284,8 @@ export function createApp(options: CreateAppOptions = {}) {
       }
       if ((path.startsWith('/api/lan/') && path !== '/api/lan/logout') ||
         path === '/api/health' || path.startsWith('/api/debug/') ||
-        path.startsWith('/api/transfers/import-drive') || path.startsWith('/api/transfers/source-tokens')) {
+        path.startsWith('/api/transfers/import-drive') || path.startsWith('/api/transfers/source-tokens') ||
+        path === '/api/transfers/source-auth' || path.startsWith('/api/transfers/source-auth/')) {
         return c.json({ error: 'Desktop access required', code: 'LOOPBACK_ONLY' }, 403);
       }
       if (!lan.session(c)) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);

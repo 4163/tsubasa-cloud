@@ -32,8 +32,13 @@ export class FileExceedsCeilingError extends Error {
   }
 }
 
+export type PlacementFailureReason = 'INSUFFICIENT_STORAGE' | 'DAILY_TRANSFER_CAP' | 'TARGET_UNAVAILABLE';
+
 export class InsufficientStorageError extends Error {
-  constructor(message = 'No account in pool has sufficient headroom or daily transfer quota') {
+  constructor(
+    message = 'No account in pool has sufficient headroom',
+    readonly reason: PlacementFailureReason = 'INSUFFICIENT_STORAGE'
+  ) {
     super(message);
     this.name = 'InsufficientStorageError';
   }
@@ -101,9 +106,10 @@ export function assertValidFileSize(sizeBytes: number): void {
 
 export function getEligibleAccountsSync(
   poolId = 1,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  excludedAccountIds?: ReadonlySet<string>
 ): CandidateAccount[] {
-  const allAccounts = db
+  const rows = db
     .select()
     .from(accounts)
     .where(
@@ -115,6 +121,7 @@ export function getEligibleAccountsSync(
     )
     .orderBy(asc(accounts.id))
     .all();
+  const allAccounts = excludedAccountIds ? rows.filter((account) => !excludedAccountIds.has(account.id)) : rows;
 
   const transferStatsByAccount = getTransferStatsByAccountMapSync(
     allAccounts.map((acc) => acc.id),
@@ -321,7 +328,7 @@ function commitCandidateDecision(
 
 function selectPlacementFromCandidatesSync(
   item: PlacementItem,
-  candidates: CandidateAccount[],
+  candidates: readonly CandidateAccount[],
   simulatedHeadrooms?: Map<string, number>,
   simulatedTransferBudgets?: Map<string, number>,
   poolId?: number,
@@ -359,11 +366,12 @@ function selectPlacementFromCandidatesSync(
     );
     if (hasSpaceAccount) {
       throw new InsufficientStorageError(
-        `All accounts with available headroom have exhausted their Google 750 GB daily transfer quota for ${item.virtualPath} (${item.sizeBytes} bytes)`
+        `All accounts with available headroom have exhausted their Google 750 GB daily transfer quota for ${item.virtualPath} (${item.sizeBytes} bytes)`,
+        'DAILY_TRANSFER_CAP'
       );
     }
     throw new InsufficientStorageError(
-      `No account has sufficient headroom or daily transfer quota for ${item.virtualPath} (${item.sizeBytes} bytes)`
+      `No account has sufficient headroom for ${item.virtualPath} (${item.sizeBytes} bytes)`
     );
   }
 
@@ -407,10 +415,11 @@ function selectPlacementFromCandidatesSync(
 export function selectAndReservePlacementForFile(
   item: PlacementItem,
   nowMs = Date.now(),
-  poolId = 1
+  poolId = 1,
+  excludedAccountIds?: ReadonlySet<string>
 ): { decision: PlacementDecision; release: CapacityRelease } {
   assertValidFileSize(item.sizeBytes);
-  const candidates = getEligibleAccountsSync(poolId, nowMs);
+  const candidates = getEligibleAccountsSync(poolId, nowMs, excludedAccountIds);
   const decision = selectPlacementFromCandidatesSync(item, candidates, undefined, undefined, poolId);
   const release = reserveAccountCapacity(decision.accountId, item.sizeBytes);
   return { decision, release };
@@ -448,7 +457,7 @@ interface TreeNode {
   totalBranchBytes: number;
 }
 
-function buildDirectoryTree(items: PlacementItem[]): TreeNode {
+function buildDirectoryTree(items: readonly PlacementItem[], decreasing: boolean): TreeNode {
   const root: TreeNode = {
     name: '/',
     fullPath: '/',
@@ -491,6 +500,11 @@ function buildDirectoryTree(items: PlacementItem[]): TreeNode {
     for (const child of node.subdirs.values()) {
       size += computeBranchSize(child);
     }
+    if (decreasing) {
+      node.files.sort(compareFileSize);
+      node.subdirs = new Map([...node.subdirs].sort(([, a], [, b]) =>
+        b.totalBranchBytes - a.totalBranchBytes || comparePaths(a.fullPath, b.fullPath)));
+    }
     node.totalBranchBytes = size;
     return size;
   }
@@ -504,9 +518,18 @@ export interface IndexedBatchPlacementPlan extends BatchPlacementPlan {
 }
 
 export async function simulateBatchPlacementIndexed(
-  items: PlacementItem[],
-  candidates: CandidateAccount[],
+  items: readonly PlacementItem[],
+  candidates: readonly CandidateAccount[],
   poolId?: number
+): Promise<IndexedBatchPlacementPlan> {
+  return placeDirectoryBranches(items, candidates, poolId, false);
+}
+
+async function placeDirectoryBranches(
+  items: readonly PlacementItem[],
+  candidates: readonly CandidateAccount[],
+  poolId: number | undefined,
+  decreasing: boolean
 ): Promise<IndexedBatchPlacementPlan> {
   for (const item of items) {
     assertValidFileSize(item.sizeBytes);
@@ -542,20 +565,9 @@ export async function simulateBatchPlacementIndexed(
     affinityMap?.recordAssignment(decision.virtualPath, decision.accountId);
   };
 
-  const tree = buildDirectoryTree(items);
+  const tree = buildDirectoryTree(items, decreasing);
 
   function placeNode(node: TreeNode): void {
-    function collectFiles(n: TreeNode): IndexedPlacementItem[] {
-      const list = [...n.files];
-      for (const child of n.subdirs.values()) {
-        list.push(...collectFiles(child));
-      }
-      return list;
-    }
-
-    const branchFiles = collectFiles(node);
-    if (branchFiles.length === 0) return;
-
     const eligibleForBranch = candidates.filter((cand) => {
       if (cand.isOverCeiling) return false;
       const effectiveHeadroom = getEffectiveHeadroom(cand.id, cand.headroomBytes);
@@ -591,29 +603,34 @@ export async function simulateBatchPlacementIndexed(
         );
       }
 
-      for (const entry of branchFiles) {
-        recordDecision(
-          entry.inputIndex,
-          commitCandidateDecision(
-            targetAccount,
-            entry.item.virtualPath,
-            entry.item.sizeBytes,
-            reason,
-            getEffectiveHeadroom,
-            getEffectiveBudget,
-            simulatedHeadrooms,
-            simulatedTransferBudgets
-          )
-        );
+      function assignBranch(branch: TreeNode, target: CandidateAccount): void {
+        for (const entry of branch.files) {
+          recordDecision(
+            entry.inputIndex,
+            commitCandidateDecision(
+              target,
+              entry.item.virtualPath,
+              entry.item.sizeBytes,
+              reason,
+              getEffectiveHeadroom,
+              getEffectiveBudget,
+              simulatedHeadrooms,
+              simulatedTransferBudgets
+            )
+          );
+        }
+        for (const child of branch.subdirs.values()) assignBranch(child, target);
       }
+      assignBranch(node, targetAccount);
       return;
     }
 
-    for (const child of node.subdirs.values()) {
-      placeNode(child);
-    }
-
+    const children = [...node.subdirs.values()];
+    let childIndex = 0;
     for (const entry of node.files) {
+      while (childIndex < children.length && (!decreasing || children[childIndex].totalBranchBytes >= entry.item.sizeBytes)) {
+        placeNode(children[childIndex++]);
+      }
       const decision = selectPlacementFromCandidatesSync(
         entry.item,
         candidates,
@@ -624,6 +641,7 @@ export async function simulateBatchPlacementIndexed(
       );
       recordDecision(entry.inputIndex, decision);
     }
+    while (childIndex < children.length) placeNode(children[childIndex++]);
   }
 
   placeNode(tree);
@@ -636,6 +654,112 @@ export async function simulateBatchPlacementIndexed(
     decisions,
     accountAllocations,
     decisionByInputIndex,
+  };
+}
+
+export interface ImportBatchPlacementResult {
+  canPack: boolean;
+  failureReason: PlacementFailureReason | null;
+  strategyUsed: 'branch' | 'bfd' | 'none';
+  decisionByInputIndex: Array<PlacementDecision | null>;
+  unplaceableCount: number;
+  unplaceableBytes: number;
+  accountAllocations: Record<string, { filesCount: number; bytesAllocated: number; projectedHeadroomAfterBytes: number }>;
+}
+
+function comparePaths(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareFileSize(a: IndexedPlacementItem, b: IndexedPlacementItem): number {
+  return b.item.sizeBytes - a.item.sizeBytes ||
+    comparePaths(a.item.virtualPath, b.item.virtualPath) || a.inputIndex - b.inputIndex;
+}
+
+function bestFitDecreasing(
+  items: readonly PlacementItem[],
+  candidates: readonly CandidateAccount[]
+): Array<PlacementDecision | null> {
+  const ordered = items.map((item, inputIndex) => ({ item, inputIndex })).sort(compareFileSize);
+  const result = new Array<PlacementDecision | null>(items.length).fill(null);
+  const available = candidates.filter((c) => !c.isOverCeiling).map((account) => ({
+    account,
+    disk: account.headroomBytes,
+    budget: account.transferStats.remainingUploadBytes24h,
+  }));
+  for (const { item, inputIndex } of ordered) {
+    let best: typeof available[number] | undefined;
+    let smallest = Infinity;
+    for (const candidate of available) {
+      const capacity = Math.min(candidate.disk, candidate.budget);
+      if (capacity < item.sizeBytes) continue;
+      if (!best || capacity < smallest || (capacity === smallest && candidate.account.id < best.account.id)) {
+        best = candidate;
+        smallest = capacity;
+      }
+    }
+    if (!best) continue;
+    result[inputIndex] = {
+      accountId: best.account.id,
+      virtualPath: normalizeVirtualPath(item.virtualPath),
+      sizeBytes: item.sizeBytes,
+      reason: 'best_fit',
+      headroomBeforeBytes: best.disk,
+      headroomAfterBytes: best.disk - item.sizeBytes,
+    };
+    best.disk -= item.sizeBytes;
+    best.budget -= item.sizeBytes;
+  }
+  return result;
+}
+
+export async function planImportPlacement(
+  items: readonly PlacementItem[],
+  candidates: readonly CandidateAccount[],
+  poolId: number
+): Promise<ImportBatchPlacementResult> {
+  async function attempt(accounts: readonly CandidateAccount[]) {
+    try {
+      const plan = await placeDirectoryBranches(items, accounts, poolId, true);
+      return { strategyUsed: 'branch' as const, decisionByInputIndex: plan.decisionByInputIndex };
+    } catch (err) {
+      if (!(err instanceof InsufficientStorageError)) throw err;
+      const decisions = bestFitDecreasing(items, accounts);
+      const strategyUsed: ImportBatchPlacementResult['strategyUsed'] = decisions.includes(null) ? 'none' : 'bfd';
+      return { strategyUsed, decisionByInputIndex: decisions };
+    }
+  }
+  const { strategyUsed, decisionByInputIndex } = await attempt(candidates);
+  const accountAllocations: ImportBatchPlacementResult['accountAllocations'] = {};
+  let unplaceableCount = 0;
+  let unplaceableBytes = 0;
+  for (const [index, decision] of decisionByInputIndex.entries()) {
+    if (!decision) {
+      unplaceableCount++;
+      unplaceableBytes += items[index].sizeBytes;
+      continue;
+    }
+    const allocation = accountAllocations[decision.accountId] ??= {
+      filesCount: 0, bytesAllocated: 0, projectedHeadroomAfterBytes: decision.headroomBeforeBytes,
+    };
+    allocation.filesCount++;
+    allocation.bytesAllocated += decision.sizeBytes;
+    allocation.projectedHeadroomAfterBytes = Math.min(allocation.projectedHeadroomAfterBytes, decision.headroomAfterBytes);
+  }
+
+  let failureReason: PlacementFailureReason | null = null;
+  if (unplaceableCount) {
+    failureReason = 'INSUFFICIENT_STORAGE';
+    if (candidates.some((c) => !c.isOverCeiling && c.transferStats.remainingUploadBytes24h < c.headroomBytes)) {
+      const diskOnly = candidates.map((c) => ({
+        ...c, transferStats: { ...c.transferStats, remainingUploadBytes24h: c.headroomBytes },
+      }));
+      if ((await attempt(diskOnly)).strategyUsed !== 'none') failureReason = 'DAILY_TRANSFER_CAP';
+    }
+  }
+  return {
+    canPack: unplaceableCount === 0, failureReason, strategyUsed, decisionByInputIndex,
+    unplaceableCount, unplaceableBytes, accountAllocations,
   };
 }
 
@@ -773,30 +897,34 @@ function validateAccountCapacity(
   loggedBytes = 0
 ): CandidateAccount {
   if (!account) {
-    throw new Error(`Target account ${accountId} not found in database`);
+    throw new InsufficientStorageError(`Target account ${accountId} not found in database`, 'TARGET_UNAVAILABLE');
   }
 
   if (expectedPoolId !== undefined && account.poolId !== expectedPoolId) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" does not belong to Pool ${expectedPoolId}`
+      `Drive "${account.displayName || accountId}" does not belong to Pool ${expectedPoolId}`,
+      'TARGET_UNAVAILABLE'
     );
   }
 
   if (account.isDisabled) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" is disabled and cannot accept uploads`
+      `Drive "${account.displayName || accountId}" is disabled and cannot accept uploads`,
+      'TARGET_UNAVAILABLE'
     );
   }
 
   if (account.syncState === 'error') {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" is in an error state`
+      `Drive "${account.displayName || accountId}" is in an error state`,
+      'TARGET_UNAVAILABLE'
     );
   }
 
   if (isOverCeiling(account.quotaLimitBytes, account.quotaUsedBytes)) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" has exceeded its usable storage ceiling`
+      `Drive "${account.displayName || accountId}" has exceeded its usable storage ceiling`,
+      'TARGET_UNAVAILABLE'
     );
   }
 
@@ -815,7 +943,8 @@ function validateAccountCapacity(
 
   if (transferStats.remainingUploadBytes24h < sizeBytes - loggedBytes) {
     throw new InsufficientStorageError(
-      `Drive "${account.displayName || accountId}" has exhausted its Google 750 GB daily transfer quota (${formatStorageSize(transferStats.remainingUploadBytes24h)} remaining)`
+      `Drive "${account.displayName || accountId}" has exhausted its Google 750 GB daily transfer quota (${formatStorageSize(transferStats.remainingUploadBytes24h)} remaining)`,
+      'DAILY_TRANSFER_CAP'
     );
   }
 

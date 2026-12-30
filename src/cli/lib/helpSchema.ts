@@ -402,37 +402,41 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         },
         {
           name: 'status',
-          usage: 'tsubasa job status <job-id> [--follow] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
+          usage: 'tsubasa job status <job-id> [--follow] [--progress-interval <ms|s>] [--limit <n>] [--offset <n>] [--status <status>|--failed]',
           description: 'Show per-target account totals, failed items, byte progress, and paginated job items.',
           flags: [
-            { name: '--follow', alias: '-f', description: 'Poll until the job reaches a terminal state.' },
-            { name: '--limit', arg: '<n>', description: 'Maximum item rows to return (1-500, default 100).' },
+            { name: '--follow', alias: '-f', description: 'Poll lightweight job summaries until the job reaches a terminal state.' },
+            { name: '--progress-interval', arg: '<ms|s>', description: 'Polling interval when using --follow (default 1000ms).' },
+            { name: '--limit', arg: '<n>', description: 'Maximum item rows to return (0-500, default 100).' },
             { name: '--offset', arg: '<n>', description: 'Zero-based item offset for pagination (default 0).' },
             { name: '--status', arg: '<status>', description: 'Filter returned item rows by status.' },
             { name: '--failed', description: 'Shorthand for --status failed.' },
+          ],
+          notes: [
+            'Snapshot mode exits 0 for any existing job. With --follow, exit code reflects terminal status and exits nonzero on failed, paused, cancelled, or completed jobs with unrevoked temporary shares (SHARES_NOT_REVOKED).',
           ],
         },
         {
           name: 'pause',
           usage: 'tsubasa job pause <job-id>',
-          description: 'Pause an active resumable upload job while preserving its Drive session URI.',
+          description: 'Pause an active resumable upload or Drive import job.',
           notes: [
-            'Supports upload jobs only; non-upload jobs exit 4 with JOB_NOT_PAUSABLE.',
-            'Idempotent on already paused or completed upload jobs; failed or cancelled upload jobs exit 4 with JOB_NOT_ACTIVE.',
-            'Pausing releases capacity reservations and in-flight path claims while keeping uploaded bytes for job resume.',
-            'Use HTTP server mode to pause another live upload process; standalone --local mode hits WRITER_LOCK_HELD (exit 4) while the writer lock is held.',
+            'Supports upload and import_drive jobs; other job kinds exit 4 with JOB_NOT_PAUSABLE.',
+            'Idempotent on already paused or completed jobs; failed or cancelled jobs exit 4 with JOB_NOT_ACTIVE.',
+            'Pausing an import_drive job checkpoints progress and revokes temporary Drive shares while keeping completed files for job resume.',
+            'Use HTTP server mode to pause another live process; standalone --local mode hits WRITER_LOCK_HELD (exit 4) while the writer lock is held.',
           ],
         },
         {
           name: 'resume',
           usage: 'tsubasa job resume <job-id> [--wait|--detach]',
-          description: 'Resume an interrupted or paused upload, cross-pool move, evacuation, or Drive import job and retry failed items.',
+          description: 'Resume an interrupted or paused upload, cross-pool move, evacuation, or Drive import job and retry failed items or unrevoked shares.',
           flags: [
             { name: '--wait', description: 'Wait for the resumed job to finish (default in HTTP and local modes).' },
             { name: '--detach', description: 'Resume asynchronously in HTTP server mode.' },
           ],
           notes: [
-            'Paused job failures distinguish pauseReason: DAILY_TRANSFER_CAP exits 3 with a 24h reset hint; USER_PAUSED exits 4 with an immediate resume hint; SESSION_EXPIRED exits 4 with a Drive session restart hint.',
+            'Paused job failures use structured errorCode first: DAILY_TRANSFER_CAP exits 3 with a 24h reset hint; TARGET_STORAGE_EXCEEDED and INSUFFICIENT_STORAGE exit 3 with storage hints; rate-limit codes (DRIVE_RATE_LIMITED, SHARE_RATE_LIMITED, SHARING_RATE_LIMIT_EXCEEDED, SOURCE_QUOTA_EXCEEDED) exit 5 with retry hints; SOURCE_AUTH_REQUIRED exits 5; SHARES_NOT_REVOKED, SERVER_RESTART_RECOVERY, and USER_PAUSED exit 4.',
           ],
         },
         { name: 'cancel', usage: 'tsubasa job cancel <job-id>', description: 'Cancel an active or paused job and revoke temporary Drive shares.', destructive: true },
@@ -554,8 +558,22 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     {
       name: 'import',
       usage: 'tsubasa import <action>',
-      description: 'Import external Google Drive folders into a storage pool and manage source tokens.',
+      description: 'Authorize external source Drive accounts, import Drive folders into a storage pool, and manage source tokens.',
       subcommands: [
+        {
+          name: 'auth',
+          usage: 'tsubasa import auth --source-auth <cred.json> [--mode copy|stream] [--no-browser]',
+          description: 'Authorize an external source Google Drive account and cache its token in data/source-tokens/.',
+          flags: [
+            { name: '--source-auth', arg: '<cred.json>', description: 'External source OAuth client credentials file.' },
+            { name: '--mode', arg: '<copy|stream>', description: 'OAuth scope mode: drive (copy) or drive.readonly (stream).' },
+            { name: '--no-browser', description: 'Print source OAuth URL without launching a browser and allow pasting callback code/URL on TTY.' },
+          ],
+          notes: [
+            'Runs without acquiring data/tsubasa.writer.lock in standalone --local mode.',
+            'Reuses valid cached tokens immediately. With --json, emits a source_auth_url NDJSON event on stderr while polling.',
+          ],
+        },
         {
           name: 'drive',
           usage: 'tsubasa import drive <folderIdOrUrl> --dest <path> --source-auth <cred.json>',
@@ -565,10 +583,18 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--source-auth', arg: '<cred.json>', description: 'External source OAuth client credentials file.' },
             { name: '--mode', arg: '<copy|stream>', description: 'Transfer mode: temporary folder shares (copy) or streaming (stream).' },
             { name: '--conflict', arg: '<skip|reject|replace|keep_both>', description: 'Collision policy (default skip).' },
+            { name: '--items-limit', arg: '<n>', description: 'Maximum preview items returned when combined with --dry-run (default 20; 0 for summary only).' },
+            { name: '--idempotency-key', arg: '<key>', description: 'Client idempotency key for safe retries (auto-generated UUID when omitted).' },
+            { name: '--progress-interval', arg: '<ms|s>', description: 'Polling interval when waiting for import completion (default 1000ms).' },
             { name: '--no-browser', description: 'Print source OAuth URL without launching a browser.' },
             { name: '--wait', description: 'Wait for the import job to finish (default in HTTP and local modes).' },
             { name: '--detach', description: 'Start import and return jobId immediately (HTTP mode only).' },
             { name: '--clear-source-tokens', description: 'Clear cached external source OAuth tokens before importing (or alone to clear all).' },
+          ],
+          notes: [
+            'Always starts asynchronously (wait: false) and polls GET /api/jobs/:id?summary=1 in both HTTP and --local modes.',
+            'For multi-hour imports, run against a live Tsubasa server with --detach and monitor progress with tsubasa job status <job-id> --follow.',
+            'On SIGINT/SIGTERM in HTTP mode, detaches cleanly without stopping the server job. In --local mode, pauses and checkpoints the job and revokes temporary shares.',
           ],
         },
         {
@@ -579,6 +605,9 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--key', arg: '<cacheKey>', description: 'Clear only the cached token matching this cache key (clear only).' },
             { name: '--email', arg: '<email>', description: 'Clear cached tokens matching this email address (clear only).' },
             { name: '--client-id', arg: '<clientId>', description: 'Clear cached tokens matching this OAuth client ID (clear only).' },
+          ],
+          notes: [
+            'Clearing cached tokens while an import job is active or paused can cause SOURCE_AUTH_REQUIRED when resuming.',
           ],
         },
       ],
@@ -591,8 +620,11 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         { name: 'upload', usage: 'tsubasa plan upload <local-path> <remote-path>', description: 'Thin alias for upload --dry-run.' },
         {
           name: 'import-drive',
-          usage: 'tsubasa plan import-drive <folderIdOrUrl> --dest <path> --source-auth <cred.json>',
+          usage: 'tsubasa plan import-drive <folderIdOrUrl> --dest <path> --source-auth <cred.json> [--items-limit <n>]',
           description: 'Thin alias for import drive --dry-run.',
+          flags: [
+            { name: '--items-limit', arg: '<n>', description: 'Maximum preview items returned (default 20; 0 for summary only).' },
+          ],
         },
       ],
     },

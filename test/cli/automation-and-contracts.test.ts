@@ -17,11 +17,12 @@ import {
   CliError,
   defaultErrorCodeForHttpStatus,
   EXIT_CODES,
+  mapErrorCodeToExitCode,
 } from '../../src/cli/lib/errors.js';
 import { formatBytes } from '../../src/cli/lib/format.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
-import { parseRemoteSelector } from '../../src/cli/lib/selectors.js';
+import { InvalidRemoteSelectorError, parseRemoteSelector } from '../../src/cli/lib/selectors.js';
 import {
   assertJsonCliContract,
   parseNdjsonLines,
@@ -811,12 +812,68 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       path: '/path/to/file.bin',
       isRemote: true,
     });
+    assert.deepEqual(parseRemoteSelector('/literal:name.txt'), {
+      path: '/literal:name.txt',
+      isRemote: false,
+    });
+    assert.throws(
+      () => parseRemoteSelector('pool-5:archive'),
+      (err: unknown) => {
+        assert.ok(err instanceof InvalidRemoteSelectorError);
+        assert.equal(err.code, 'USAGE_ERROR');
+        assert.equal(err.exitCode, 2);
+        assert.match(err.hint, /pool-5:\/archive/);
+        return true;
+      }
+    );
+
+    const malformedRes = await runCli(['--local', 'stat', 'pool-5:archive', '--json'], {
+      homeDir: env.homeDir,
+    });
+    const malformedCheck = assertJsonCliContract(malformedRes, { expectExitCode: 2 });
+    assert.equal(malformedCheck.errorEnvelope?.error.code, 'USAGE_ERROR');
+    assert.match(malformedCheck.errorEnvelope?.error.hint ?? '', /pool-5:\/archive/);
 
     const remoteRes = await runCli(['--local', 'stat', 'archive:/missing.txt', '--json'], {
       homeDir: env.homeDir,
     });
     const remoteCheck = assertJsonCliContract(remoteRes, { expectExitCode: 6 });
     assert.equal(remoteCheck.errorEnvelope?.error.code, 'POOL_NOT_FOUND');
+
+    const codeCases: Array<[string, number]> = [
+      ['DAILY_TRANSFER_CAP', EXIT_CODES.QUOTA],
+      ['INSUFFICIENT_STORAGE', EXIT_CODES.QUOTA],
+      ['TARGET_STORAGE_EXCEEDED', EXIT_CODES.QUOTA],
+      ['IMPORT_ALREADY_ACTIVE', EXIT_CODES.CONFLICT],
+      ['IDEMPOTENCY_CONFLICT', EXIT_CODES.CONFLICT],
+      ['SOURCE_IDENTITY_MISMATCH', EXIT_CODES.CONFLICT],
+      ['STREAM_FALLBACK_REQUIRED', EXIT_CODES.CONFLICT],
+      ['SHARES_NOT_REVOKED', EXIT_CODES.CONFLICT],
+      ['SOURCE_AUTH_REQUIRED', EXIT_CODES.AUTH_UPSTREAM],
+      ['TARGET_AUTH_UNAVAILABLE', EXIT_CODES.AUTH_UPSTREAM],
+      ['TARGET_UNAVAILABLE', EXIT_CODES.AUTH_UPSTREAM],
+      ['USER_PAUSED', EXIT_CODES.CONFLICT],
+      ['DRIVE_RATE_LIMITED', EXIT_CODES.AUTH_UPSTREAM],
+      ['SHARE_RATE_LIMITED', EXIT_CODES.AUTH_UPSTREAM],
+      ['SHARING_RATE_LIMIT_EXCEEDED', EXIT_CODES.AUTH_UPSTREAM],
+      ['SOURCE_QUOTA_EXCEEDED', EXIT_CODES.AUTH_UPSTREAM],
+      ['SERVER_SHUTTING_DOWN', EXIT_CODES.AUTH_UPSTREAM],
+    ];
+    for (const [code, expectedExit] of codeCases) {
+      assert.equal(mapErrorCodeToExitCode(code), expectedExit, `Unexpected exit code for ${code}`);
+    }
+    const rateLimited = buildCliErrorFromHttpResponse(
+      429,
+      JSON.stringify({
+        error: 'Rate limited',
+        code: 'DRIVE_RATE_LIMITED',
+        details: { retryAfterMs: 3000 },
+        hint: 'Retry after backoff',
+      })
+    );
+    assert.equal(rateLimited.exitCode, EXIT_CODES.AUTH_UPSTREAM);
+    assert.deepEqual(rateLimited.details, { retryAfterMs: 3000 });
+    assert.equal(rateLimited.hint, 'Retry after backoff');
   });
 
   it('resolves pool display names safely and labels checksums across browse formats', async () => {
@@ -1357,8 +1414,19 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
         ]
       );
 
-      const badItemsLimit = await runCli(
+      const summaryOnly = await runCli(
         ['--server', server.url, 'job', 'status', 'job_meta_redact', '--items-limit=0', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const summaryCheck = assertJsonCliContract<{
+        items: unknown[];
+        itemSummary: Record<string, number>;
+      }>(summaryOnly, { expectExitCode: 0 });
+      assert.deepEqual(summaryCheck.stdoutJson?.items, []);
+      assert.ok(summaryCheck.stdoutJson?.itemSummary);
+
+      const badItemsLimit = await runCli(
+        ['--server', server.url, 'job', 'status', 'job_meta_redact', '--items-limit=-1', '--json'],
         { homeDir: env.homeDir }
       );
       const limitCheck = assertJsonCliContract(badItemsLimit, { expectExitCode: 2 });

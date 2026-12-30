@@ -15,6 +15,19 @@ export {
 } from '../../shared/redact.js';
 
 const REMOTE_PREFIX_PATTERN = /^([a-zA-Z0-9][a-zA-Z0-9-]{1,62}):\/(.*)$/;
+const MALFORMED_REMOTE_PREFIX_PATTERN = /^([a-zA-Z0-9][a-zA-Z0-9-]{1,62}):(.*)$/;
+
+export class InvalidRemoteSelectorError extends Error {
+  readonly code = 'USAGE_ERROR' as const;
+  readonly exitCode = 2 as const;
+  readonly hint: string;
+
+  constructor(message: string, hint: string) {
+    super(message);
+    this.name = 'InvalidRemoteSelectorError';
+    this.hint = hint;
+  }
+}
 
 export function validatePoolSlug(
   slug: string,
@@ -46,6 +59,15 @@ export function parseRemoteSelector(input: string): {
 } {
   const match = REMOTE_PREFIX_PATTERN.exec(input);
   if (!match) {
+    const malformed = MALFORMED_REMOTE_PREFIX_PATTERN.exec(input);
+    if (malformed) {
+      const rawPool = malformed[1];
+      const rawRest = (malformed[2] ?? '').replace(/^\\+/, '');
+      throw new InvalidRemoteSelectorError(
+        `Malformed remote selector '${input}': missing leading '/' after ':'.`,
+        `Use '${rawPool}:/${rawRest}' (or '/${input}' for a literal path in the default pool).`
+      );
+    }
     return { path: input, isRemote: false };
   }
 

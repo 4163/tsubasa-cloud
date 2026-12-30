@@ -246,8 +246,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       }),
     });
     const result = await response.json() as { code: string };
-    assert.equal(response.status, 507, JSON.stringify(result));
-    assert.equal(result.code, 'INSUFFICIENT_STORAGE');
+    assert.equal(response.status, 503, JSON.stringify(result));
+    assert.equal(result.code, 'TARGET_UNAVAILABLE');
     assert.equal(fakeDrive.getFile(root.id)?.name, '_Tsubasa~ Pool 1');
     assert.deepEqual(
       env.sqlite.prepare('SELECT pool_id, quota_used_bytes FROM accounts WHERE id = ?').get(target.id),
@@ -358,12 +358,13 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     assert.match(rejection.error, /\bcancelled\b/i);
   });
 
-  it('reports a failed queued import when source credentials disappear before resume', async () => {
+  it('rejects resume before queueing when source credentials disappear', async () => {
     env.sqlite.prepare(
       `INSERT INTO transfer_jobs (id, kind, status, pool_id, total_items, metadata_json)
        VALUES ('retry-import', 'import_drive', 'paused', 1, 1, ?)`
     ).run(JSON.stringify({
       sourceAuthPath: path.join(env.homeDir, 'missing.json'),
+      sourceFolderId: 'root',
       homeDir: env.homeDir,
       sourceScopeMode: 'drive',
       noBrowser: true,
@@ -374,7 +375,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
     ).run();
     const app = env.createApp({ enableHttpLogger: false });
     const response = await app.request('/api/jobs/retry-import/resume', { method: 'POST' });
-    assert.equal(response.status, 202);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, 'VALIDATION_ERROR');
     await waitForIdle(() => env.buildDebugState().drive.activeJobs.importDrive);
     const detail = await app.request('/api/jobs/retry-import');
     assert.equal(detail.status, 200);
@@ -382,8 +384,8 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       job: { status: string; lastError: string };
       items: Array<{ status: string }>;
     };
-    assert.equal(job.status, 'failed');
-    assert.match(job.lastError, /credential file not found/i);
+    assert.equal(job.status, 'paused');
+    assert.equal(job.lastError, null);
     assert.deepEqual(items.map((item) => item.status), ['pending']);
   });
 
@@ -784,6 +786,70 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
   });
 
   describe('server lifecycle: ephemeral fallback, writer.lock port, and standalone IPC', () => {
+    it('reopens transfer admission when a server restarts in the same process', async () => {
+      const { isTransferAdmissionClosed } = await import('../../src/server/drive/index.js');
+      const first = await env.startServer();
+      try {
+        assert.equal(isTransferAdmissionClosed(), false);
+      } finally {
+        await first.close();
+      }
+      assert.equal(isTransferAdmissionClosed(), true);
+      const second = await env.startServer();
+      try {
+        assert.equal(isTransferAdmissionClosed(), false);
+        const response = await fetch(`${second.url}/api/transfers/source-auth/start`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        });
+        assert.equal(response.status, 400);
+        assert.equal((await response.json()).code, 'VALIDATION_ERROR');
+      } finally {
+        await second.close();
+      }
+    });
+
+    it('reopens standalone writer admission through the local recovery bridge', async () => {
+      const { recoverOrphanedJobsForLocalCli, quiesceActiveJobsForShutdown,
+        closeSourceAuthSessionsForLocalCli } = await import('../../src/server/app.js');
+      const { isTransferAdmissionClosed } = await import('../../src/server/drive/index.js');
+      await quiesceActiveJobsForShutdown(0);
+      assert.equal(isTransferAdmissionClosed(), true);
+      await recoverOrphanedJobsForLocalCli();
+      assert.equal(isTransferAdmissionClosed(), false);
+      closeSourceAuthSessionsForLocalCli();
+    });
+
+    it('settles an active import checkpoint before releasing server writer ownership', async () => {
+      const { getSourceTokenPath, getSourceTokenCacheKey, startImportDrive } = await import('../../src/server/drive/index.js');
+      const source = fakeDrive.addAccount({ accountId: 'shutdown-source', email: 'shutdown-source@example.com' });
+      const sourceAuthPath = path.join(env.homeDir, 'shutdown-source.json');
+      fs.writeFileSync(sourceAuthPath, JSON.stringify({ installed: { client_id: source.clientId, client_secret: source.clientSecret } }));
+      const tokenPath = getSourceTokenPath(source.clientId, 'drive', env.homeDir);
+      fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+      fs.writeFileSync(tokenPath, JSON.stringify({ cacheKey: getSourceTokenCacheKey(source.clientId, 'drive'),
+        clientId: source.clientId, scopeMode: 'drive', email: source.email,
+        tokens: { access_token: source.accessToken, refresh_token: source.refreshToken, expiry_date: Date.now() + 3600_000 } }));
+      const folder = fakeDrive.seedFolder(source.email, { name: 'shutdown', parents: [source.rootFolderId] });
+      const barrier = fakeDrive.addBarrier({ method: 'GET', pathPrefix: '/drive/v3/files', account: source.email, once: true });
+      const server = await env.startServer();
+      try {
+        const started = await startImportDrive({ folderIdOrUrl: folder.id, sourceAuthPath,
+          homeDir: env.homeDir, destPath: '/shutdown', wait: false, interactive: false });
+        await fakeDrive.waitForBarrierHit(barrier, 5_000);
+        const closing = server.close();
+        assert.ok(readWriterLock(resolveWriterLockPath(env.homeDir)));
+        await closing;
+        assert.equal(readWriterLock(resolveWriterLockPath(env.homeDir)), null);
+        const row = env.sqlite.prepare('SELECT status, pause_reason AS pauseReason FROM transfer_jobs WHERE id = ?')
+          .get(started.jobId);
+        assert.deepEqual(row, { status: 'paused', pauseReason: 'SERVER_SHUTDOWN' });
+        assert.deepEqual(env.buildDebugState().drive.activeJobs.importDrive, []);
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+        await server.close();
+      }
+    });
+
     it('dispatches desktop controls only to live native streams and closes them on deletion and shutdown', async () => {
       const staticDir = path.join(env.homeDir, 'desktop-web');
       fs.mkdirSync(staticDir);
@@ -1563,6 +1629,7 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
           .run(
             JSON.stringify({
               sourceAuthPath: missingCredPath,
+              sourceFolderId: 'root',
               homeDir: env.homeDir,
               sourceScopeMode: 'drive',
               noBrowser: true,
@@ -1581,8 +1648,11 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         const localResume = await remote.app.request('/api/jobs/redact-import/resume', {
           method: 'POST',
         });
-        assert.equal(localResume.status, 202);
+        assert.equal(localResume.status, 400);
+        assert.equal((await localResume.json()).code, 'VALIDATION_ERROR');
         await waitForIdle(() => env.buildDebugState().drive.activeJobs.importDrive);
+        env.sqlite.prepare('UPDATE transfer_jobs SET last_error = ? WHERE id = ?')
+          .run(`Source OAuth credential file not found: ${missingCredPath}`, 'redact-import');
 
         env.sqlite
           .prepare(

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
+import { startFakeDriveServer } from '../helpers/fakeDriveServer.js';
+import { createServerTestEnv, type ServerTestEnv, withTempEnv } from '../helpers/serverTestEnv.js';
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -531,6 +534,277 @@ describe('storage, quota, placement, uploadPlan, and export snapshot (S1-4)', ()
 
       capOk[0].value.release();
       assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), {});
+    });
+  });
+
+  describe('external Drive import planning and recovery', () => {
+    it('packs 936 GiB on 72 accounts despite small files arriving first', async () => {
+      env.reset();
+      for (let i = 0; i < 72; i++) seedAccount({ id: `target-${i}`, quotaUsedBytes: 2 * MIB });
+      const candidates = placement.getEligibleAccountsSync();
+      const items = [5, 8].flatMap((size) => candidates.map(({ id }) => ({
+        virtualPath: `/archive/${size}-${id}`, sizeBytes: size * GIB,
+      })));
+      const plan = await placement.planImportPlacement(items, candidates, 1);
+      assert.equal(plan.canPack, true);
+      assert.equal(plan.failureReason, null);
+      assert.equal(plan.strategyUsed, 'branch');
+      assert.deepEqual(plan.decisionByInputIndex.map((d) => d?.virtualPath), items.map((item) => item.virtualPath));
+      assert.equal(Object.keys(plan.accountAllocations).length, 72);
+      for (const account of candidates) {
+        assert.deepEqual(plan.accountAllocations[account.id], {
+          filesCount: 2, bytesAllocated: 13 * GIB, projectedHeadroomAfterBytes: account.headroomBytes - 13 * GIB,
+        });
+      }
+      assert.deepEqual(placement.getInFlightAccountReservationsSnapshot(), {});
+    });
+
+    it('falls back to best-fit decreasing and distinguishes rolling quota from fragmentation', async () => {
+      env.reset();
+      for (const id of ['a', 'b']) seedAccount({ id, quotaUsedBytes: 4.5 * GIB });
+      const items = ['/pair/a', '/pair/b', '/large/b', '/other/a'].map((virtualPath, i) => ({
+        virtualPath, sizeBytes: (i < 2 ? 4 : 6) * GIB,
+      }));
+      const plan = await placement.planImportPlacement(items, placement.getEligibleAccountsSync(), 1);
+      assert.equal(plan.strategyUsed, 'bfd');
+      assert.deepEqual(plan.decisionByInputIndex.map((d) => d?.accountId), ['a', 'b', 'a', 'b']);
+      assert.equal(plan.accountAllocations.a.projectedHeadroomAfterBytes, 0);
+
+      quota.recordTransferSync('a', 'upload', quota.DAILY_UPLOAD_LIMIT_BYTES, BASE_NOW_MS, 1);
+      const accounts = placement.getEligibleAccountsSync(1, BASE_NOW_MS);
+      const capped = await placement.planImportPlacement(items, accounts, 1);
+      assert.equal(capped.failureReason, 'DAILY_TRANSFER_CAP');
+      assert.equal(capped.unplaceableCount, 2);
+      assert.equal(capped.unplaceableBytes, 10 * GIB);
+      assert.deepEqual(capped.decisionByInputIndex.map((d) => d?.accountId ?? null), ['b', null, 'b', null]);
+      const blocked = await placement.planImportPlacement([...items, { virtualPath: '/x', sizeBytes: 1 }], accounts, 1);
+      assert.equal(blocked.canPack, false);
+      assert.equal(blocked.failureReason, 'INSUFFICIENT_STORAGE');
+      assert.equal(blocked.strategyUsed, 'none');
+      assert.throws(() => placement.selectAndReservePlacementForFile(items[0], BASE_NOW_MS, 1, new Set(['b'])),
+        { reason: 'DAILY_TRANSFER_CAP' });
+      assert.throws(() => placement.validateAndReserveTargetPlacement('b', 1, BASE_NOW_MS, 5),
+        { reason: 'TARGET_UNAVAILABLE' });
+      assert.throws(() => placement.selectAndReservePlacementForFile({ virtualPath: '/big', sizeBytes: 11 * GIB }, BASE_NOW_MS),
+        (err) => err instanceof placement.InsufficientStorageError && err.reason === 'INSUFFICIENT_STORAGE' &&
+          !err.message.includes('daily transfer quota'));
+    });
+
+    it('returns job counters and active shares without disclosing source identity or transfer credentials', async () => {
+      env.reset();
+      const jobs = await import('../../src/server/storage/transferJobs.js');
+      const metadata = {
+        phase: 'copying', errorCode: 'SHARE_RATE_LIMITED', sourcePermissionId: 'private-id',
+        sourceAuthPath: '/private/client.json', driveSessionUri: 'private-session', homeDir: '/private',
+      };
+      env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, metadata_json, total_items)
+        VALUES ('import', 'import_drive', 'paused', ?, 1)`).run(JSON.stringify(metadata));
+      env.sqlite.prepare(`INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id)
+        VALUES ('import', 'dir', 'a', 'permission')`).run();
+      env.sqlite.prepare(`INSERT INTO transfer_job_items (id, job_id, virtual_path, file_name)
+        VALUES ('item', 'import', '/x', 'x')`).run();
+      env.sqlite.prepare("UPDATE transfer_jobs SET last_error = ? WHERE id = 'import'").run(
+        [metadata.sourceAuthPath, metadata.driveSessionUri, metadata.sourcePermissionId].join(' ')
+      );
+      const progress = jobs.getPersistedTransferJobProgress('import', { redactLocalPaths: true });
+      assert.ok(progress);
+      assert.equal(progress.activeShareCount, 1);
+      assert.doesNotMatch(JSON.stringify(progress), /private/);
+      assert.equal(progress.job.phase, 'copying');
+      assert.equal(progress.job.errorCode, 'SHARE_RATE_LIMITED');
+      assert.deepEqual(progress.job.metadata, { phase: 'copying', errorCode: 'SHARE_RATE_LIMITED' });
+      assert.equal(jobs.getPersistedTransferJobProgress('missing'), null);
+      const summary = jobs.getPersistedTransferJobDetails('import', { itemsLimit: 0, itemsOffset: 0 });
+      assert.ok(summary);
+      assert.deepEqual(summary.items, []);
+      assert.equal(summary.itemSummary.pending, 1);
+      assert.equal(summary.itemsPagination.total, 1);
+    });
+
+    it('redacts warning paths on remote lists, details and progress while preserving loopback warnings', async () => {
+      env.reset();
+      const jobs = await import('../../src/server/storage/transferJobs.js');
+      const paths = {
+        sourceAuthPath: '/vault/team (A)/source.json',
+        homeDir: '/custom-home',
+        localPath: 'archive/part[1].zip',
+        credPath: 'keys/client+id.json',
+      };
+      const warnings = [
+        `Retry ${paths.sourceAuthPath} from ${paths.homeDir}`,
+        `Check ${paths.localPath} with ${paths.credPath}`,
+        'Failed to open "/tmp/other.json"',
+        'One temporary share remains open.',
+      ];
+      env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, metadata_json)
+        VALUES ('warnings', 'import_drive', 'paused', ?)`).run(JSON.stringify({ ...paths, warnings }));
+      const readJobs = (redactLocalPaths: boolean) => [
+        jobs.listPersistedTransferJobs({ limit: 1, redactLocalPaths })[0],
+        jobs.getPersistedTransferJobDetails('warnings', { itemsLimit: 1, itemsOffset: 0, redactLocalPaths })?.job,
+        jobs.getPersistedTransferJobProgress('warnings', { redactLocalPaths })?.job,
+      ];
+      for (const job of readJobs(true)) {
+        assert.deepEqual(job?.metadata, {
+          warnings: [
+            'Retry [redacted local path] from [redacted local path]',
+            'Check [redacted local path] with [redacted local path]',
+            'Failed to open "[redacted local path]"',
+            'One temporary share remains open.',
+          ],
+        });
+      }
+      for (const job of readJobs(false)) {
+        assert.deepEqual(job?.metadata?.warnings, warnings);
+      }
+    });
+
+    it('classifies a missing Drive client as an unavailable import target', async () => {
+      env.reset();
+      const { getDriveClient, AccountAuthUnavailableError, classifyImportDriveError } =
+        await import('../../src/server/drive/index.js');
+      seedAccount({ id: 'missing-client' });
+      assert.throws(() => getDriveClient('missing-client'), (err) => {
+        assert.ok(err instanceof AccountAuthUnavailableError);
+        assert.equal(err.accountId, 'missing-client');
+        assert.equal(classifyImportDriveError(err, 'target'), 'TARGET_AUTH_UNAVAILABLE');
+        return true;
+      });
+    });
+
+    it('retries sharing throttles only when requested and requires observed binary metadata', async () => {
+      const errors = await import('../../src/server/drive/core/errors.js');
+      const throttle = { response: { status: 403, data: { error: { errors: [{ reason: 'sharingRateLimitExceeded' }] } } } };
+      assert.equal(errors.classifyImportDriveError(throttle, 'share'), 'SHARING_RATE_LIMIT_EXCEEDED');
+      assert.equal(errors.classifyImportDriveError({ status: 401 }, 'target'), 'TARGET_AUTH_UNAVAILABLE');
+      assert.equal(errors.classifyImportDriveError({ status: 403, message: 'downloadQuotaExceeded' }, 'source'), 'SOURCE_QUOTA_EXCEEDED');
+      assert.equal(errors.classifyImportDriveError({ status: 403, message: 'storageQuotaExceeded' }, 'target'), 'TARGET_STORAGE_EXCEEDED');
+      assert.equal(errors.classifyImportDriveError({ status: 403, message: 'cannotShare' }, 'share'), 'STREAM_FALLBACK_REQUIRED');
+      assert.equal(errors.classifyImportDriveError({ status: 403 }, 'share'), null);
+      let attempts = 0;
+      const attempt = async () => {
+        attempts++;
+        throw throttle;
+      };
+      await assert.rejects(errors.withDriveRetry(attempt, { baseDelayMs: 0 }), (err) => err === throttle);
+      assert.equal(attempts, 1);
+      await assert.rejects(errors.withDriveRetry(attempt, { maxRetries: 2, baseDelayMs: 0, retrySharingRateLimit: true }),
+        (err) => err === throttle);
+      assert.equal(attempts, 4);
+      const data = { expectedSizeBytes: 1, expectedHash: 'a'.repeat(32), actualSize: null, actualMd5: null };
+      assert.equal(errors.isCopiedFileIntegrityValid(data), true);
+      const strict = { ...data, requireObservedMetadata: true };
+      assert.equal(errors.isCopiedFileIntegrityValid({ ...strict, actualSize: 1 }), false);
+      assert.equal(errors.isCopiedFileIntegrityValid({ ...strict, actualMd5: data.expectedHash }), false);
+      assert.equal(errors.isCopiedFileIntegrityValid({ ...strict, expectedSizeBytes: 0 }), true);
+    });
+
+    it('binds single-use loopback grants to the source client, state, scope and verified identity', async () => {
+      env.reset();
+      const auth = await import('../../src/server/drive/core/sourceAuth.js');
+      const server = await startFakeDriveServer();
+      try {
+        await withTempEnv({ TSUBASA_DRIVE_ENDPOINT: server.url }, async () => {
+          const handle = server.addAccount({ email: 'external@example.com' });
+          const credPath = path.join(env.homeDir, 'external-client.json');
+          fs.writeFileSync(credPath, JSON.stringify({
+            installed: { client_id: handle.clientId, client_secret: handle.clientSecret },
+          }));
+          const options = { credPath, scopeMode: 'drive' as const, homeDir: env.homeDir, interactive: false };
+          await assert.rejects(auth.acquireSourceOAuthClient(options), { code: 'SOURCE_AUTH_REQUIRED', httpStatus: 401 });
+          const session = await auth.startSourceAuthSession(options);
+          assert.equal(session.status, 'pending');
+          const query = new URL(session.authUrl).searchParams;
+          const redirect = new URL(query.get('redirect_uri') ?? '');
+          assert.equal(redirect.hostname, '127.0.0.1');
+          const state = query.get('state');
+          const codeChallenge = query.get('code_challenge');
+          assert.ok(state && codeChallenge);
+          server.issueAuthCode('grant', { clientId: handle.clientId, email: handle.email, codeChallenge });
+          redirect.searchParams.set('code', 'grant');
+          assert.equal((await fetch(redirect)).status, 400);
+          redirect.searchParams.set('state', 'wrong');
+          await assert.rejects(auth.completeSourceAuthSession(session.sessionId, redirect.href), /Invalid source/);
+          assert.equal(auth.getSourceAuthSessionStatus(session.sessionId)?.status, 'pending');
+          redirect.searchParams.set('state', state);
+          const completed = await auth.completeSourceAuthSession(session.sessionId, redirect.href);
+          assert.equal(completed.status, 'authorized');
+          assert.equal(completed.email, handle.email);
+          assert.doesNotMatch(JSON.stringify(completed), /access_token|refresh_token|client_secret|authUrl/);
+          await assert.rejects(auth.completeSourceAuthSession(session.sessionId, 'grant'), /no longer pending/);
+          const reuse = await auth.startSourceAuthSession(options);
+          assert.equal(reuse.status, 'authorized');
+          assert.equal(reuse.reused, true);
+          assert.equal(reuse.sessionId, '');
+          await assert.rejects(auth.acquireSourceOAuthClient({ ...options, scopeMode: 'drive.readonly' }),
+            { code: 'SOURCE_AUTH_REQUIRED' });
+          const acquired = await auth.acquireSourceOAuthClient({ ...options, expectedEmail: handle.email.toUpperCase() });
+          await assert.rejects(auth.verifySourceDriveIdentity(acquired.drive, 'wrong', handle.email),
+            { code: 'SOURCE_IDENTITY_MISMATCH', httpStatus: 409 });
+          await assert.rejects(auth.acquireSourceOAuthClient({ ...options, expectedEmail: 'wrong@example.com' }),
+            { code: 'SOURCE_IDENTITY_MISMATCH' });
+          const record = JSON.parse(fs.readFileSync(acquired.tokenPath, 'utf8'));
+          delete record.sourcePermissionId;
+          record.tokens.expiry_date = 1;
+          fs.writeFileSync(acquired.tokenPath, JSON.stringify(record));
+          assert.equal((await auth.acquireSourceOAuthClient(options)).email, handle.email);
+          server.revokeAccountTokens(handle.email);
+          record.tokens.expiry_date = 1;
+          fs.writeFileSync(acquired.tokenPath, JSON.stringify(record));
+          await assert.rejects(auth.acquireSourceOAuthClient(options), { code: 'SOURCE_AUTH_REQUIRED' });
+          const invalid = await auth.startSourceAuthSession(options);
+          assert.equal(invalid.status, 'pending');
+          const denied = await auth.completeSourceAuthSession(invalid.sessionId, 'invalid-grant');
+          assert.equal(denied.status, 'failed');
+          assert.equal(denied.errorCode, 'SOURCE_AUTH_REQUIRED');
+          const pending = await auth.startSourceAuthSession(options);
+          assert.equal(pending.status, 'pending');
+          auth.closeAllSourceAuthSessions();
+          assert.equal(auth.getSourceAuthSessionStatus(pending.sessionId), null);
+          const callback = Promise.withResolvers<string>();
+          const login = auth.acquireSourceOAuthClient({
+            ...options, interactive: true, noBrowser: true, onAuthUrl: callback.resolve,
+          });
+          const consent = new URL(await callback.promise).searchParams;
+          const url = new URL(consent.get('redirect_uri') ?? '');
+          server.issueAuthCode('callback-grant', {
+            clientId: handle.clientId, email: handle.email, codeChallenge: consent.get('code_challenge') ?? '',
+          });
+          url.searchParams.set('state', consent.get('state') ?? '');
+          url.searchParams.set('code', 'callback-grant');
+          const [response, signedIn] = await Promise.all([fetch(url), login]);
+          assert.equal(response.status, 200);
+          assert.equal(signedIn.email, handle.email);
+        });
+      } finally {
+        auth.closeAllSourceAuthSessions();
+        await server.close();
+      }
+    });
+
+    it('holds the recovery usage floor without changing normal quota refresh', async () => {
+      env.reset();
+      const { authPool, refreshAccountLiveQuota } = await import('../../src/server/drive/index.js');
+      const server = await startFakeDriveServer();
+      try {
+        await withTempEnv({ TSUBASA_DRIVE_ENDPOINT: server.url }, async () => {
+          const account = server.addAccount({ accountId: 'floor', email: 'floor@example.com', quotaUsedBytes: 100 });
+          seedAccount({ id: account.accountId, quotaUsedBytes: 500 });
+          const dir = path.join(env.homeDir, '.oauths');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'floor.json'), JSON.stringify({
+            installed: {
+              client_id: account.clientId, client_secret: account.clientSecret,
+              access_token: account.accessToken, refresh_token: account.refreshToken, expiry_date: Date.now() + 3_600_000,
+            },
+          }));
+          authPool.scan();
+          assert.equal(await refreshAccountLiveQuota('floor', { minimumUsageBytes: 500 }), 500);
+          assert.equal(env.sqlite.prepare("SELECT quota_used_bytes FROM accounts WHERE id = 'floor'").pluck().get(), 500);
+          assert.equal(await refreshAccountLiveQuota('floor'), 100);
+        });
+      } finally {
+        await server.close();
+      }
     });
   });
 

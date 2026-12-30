@@ -1,13 +1,14 @@
-import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
 import type { drive_v3 } from 'googleapis';
-import type { OAuth2Client, Credentials } from 'google-auth-library';
+import { CodeChallengeMethod, type OAuth2Client, type Credentials } from 'google-auth-library';
 import { resolveSourceTokensDir } from '../../paths.js';
-import { extractEmailFromIdToken } from './auth.js';
+import { ImportDriveError, isAuthInvalidError, UploadValidationError, withDriveRetry } from './errors.js';
 import { createDriveClient, createOAuth2Client } from './endpoint.js';
 
 export type SourceAuthScopeMode = 'drive' | 'drive.readonly';
@@ -24,6 +25,7 @@ export interface CachedSourceTokenRecord {
   clientId: string;
   scopeMode: SourceAuthScopeMode;
   email: string | null;
+  sourcePermissionId: string | null;
   tokens: Credentials;
   updatedAtMs: number;
 }
@@ -43,6 +45,10 @@ export interface AcquireSourceDriveClientOptions {
   credPath: string;
   scopeMode?: SourceAuthScopeMode;
   noBrowser?: boolean;
+  interactive?: boolean;
+  expectedSourcePermissionId?: string | null;
+  expectedEmail?: string | null;
+  signal?: AbortSignal;
   homeDir?: string;
   timeoutMs?: number;
   onAuthUrl?: (url: string) => void;
@@ -54,6 +60,7 @@ export interface AcquiredSourceDriveClient {
   email: string | null;
   cacheKey: string;
   tokenPath: string;
+  sourcePermissionId: string | null;
   reusedCache: boolean;
 }
 
@@ -181,6 +188,7 @@ function readTokenRecord(tokenPath: string): CachedSourceTokenRecord | null {
       clientId: parsed.clientId,
       scopeMode: parsed.scopeMode,
       email: typeof parsed.email === 'string' ? parsed.email : null,
+      sourcePermissionId: typeof parsed.sourcePermissionId === 'string' ? parsed.sourcePermissionId : null,
       tokens: parsed.tokens,
       updatedAtMs: typeof parsed.updatedAtMs === 'number' ? parsed.updatedAtMs : Date.now(),
     };
@@ -273,249 +281,338 @@ function tryOpenBrowser(url: string): void {
   }
 }
 
-function startLoopbackServer(expectedState: string): Promise<{
-  redirectUri: string;
-  waitForCode: (timeoutMs: number) => Promise<string>;
-  close: () => void;
-}> {
-  return new Promise((resolveStart, rejectStart) => {
-    let settled = false;
-    let resolveCode: ((code: string) => void) | null = null;
-    let rejectCode: ((err: Error) => void) | null = null;
+export async function verifySourceDriveIdentity(
+  drive: drive_v3.Drive,
+  expectedSourcePermissionId?: string | null,
+  expectedEmail?: string | null,
+  signal?: AbortSignal
+): Promise<{ permissionId: string | null; email: string | null }> {
+  const { data } = await withDriveRetry(
+    () => drive.about.get({ fields: 'user(permissionId,emailAddress)' }, { signal }),
+    { signal }
+  );
+  const permissionId = data.user?.permissionId?.trim() || null;
+  const email = data.user?.emailAddress?.trim().toLowerCase() || null;
+  const mismatch = expectedSourcePermissionId
+    ? permissionId !== expectedSourcePermissionId
+    : expectedEmail && email !== expectedEmail.trim().toLowerCase();
+  if (mismatch || (!permissionId && !email)) {
+    throw new ImportDriveError('SOURCE_IDENTITY_MISMATCH', 'Could not confirm the expected source Drive account.');
+  }
+  return { permissionId, email };
+}
 
-    const codePromise = new Promise<string>((resolve, reject) => {
-      resolveCode = resolve;
-      rejectCode = reject;
-    });
-
-    const server = http.createServer((req, res) => {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      if (reqUrl.pathname !== '/callback') {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Not found');
-        return;
-      }
-
-      const errorParam = reqUrl.searchParams.get('error');
-      const code = reqUrl.searchParams.get('code');
-      const state = reqUrl.searchParams.get('state');
-
-      if (errorParam) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<h1>Source Drive authorization failed</h1><p>You may close this tab.</p>');
-        if (!settled) {
-          settled = true;
-          rejectCode?.(new Error(`Google OAuth error: ${errorParam}`));
-        }
-        return;
-      }
-
-      if (!code || (state && state !== expectedState)) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end('<h1>Invalid callback parameters</h1><p>You may close this tab.</p>');
-        return;
-      }
-
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end('<h1>Source Drive authorization complete</h1><p>Return to your terminal.</p>');
-      if (!settled) {
-        settled = true;
-        resolveCode?.(code);
-      }
-    });
-
-    server.on('error', (err) => {
-      if (!settled) {
-        settled = true;
-        rejectCode?.(err);
-      }
-      rejectStart(err);
-    });
-
-    server.listen(0, '127.0.0.1', () => {
-      const address = server.address();
-      if (!address || typeof address === 'string') {
-        server.close();
-        rejectStart(new Error('Failed to bind ephemeral loopback port'));
-        return;
-      }
-      const redirectUri = `http://127.0.0.1:${address.port}/callback`;
-
-      resolveStart({
-        redirectUri,
-        waitForCode: (timeoutMs: number) =>
-          new Promise<string>((resolve, reject) => {
-            const timer = setTimeout(() => {
-              if (!settled) {
-                settled = true;
-                reject(new Error('Timed out waiting for source Drive OAuth callback'));
-              }
-            }, timeoutMs);
-            timer.unref?.();
-
-            codePromise.then(
-              (code) => {
-                clearTimeout(timer);
-                resolve(code);
-              },
-              (err) => {
-                clearTimeout(timer);
-                reject(err);
-              }
-            );
-          }),
-        close: () => {
-          try {
-            server.close();
-          } catch {
-          }
-        },
-      });
-    });
+function sourceAuthRequired(): ImportDriveError {
+  return new ImportDriveError('SOURCE_AUTH_REQUIRED', 'Source Drive authorization is required.', {
+    hint: 'Run tsubasa import auth with the source credentials and matching scope, then retry.',
   });
 }
 
-async function promptForManualCode(): Promise<string> {
-  const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try {
-    const raw = (await rl.question('Paste the authorization code or callback URL: ')).trim();
-    if (!raw) {
-      throw new Error('Authorization code is required');
-    }
-    if (raw.startsWith('http://') || raw.startsWith('https://')) {
-      const parsed = new URL(raw);
-      const code = parsed.searchParams.get('code');
-      if (!code) {
-        throw new Error('Callback URL is missing the code query parameter');
-      }
-      return code;
-    }
-    return raw;
-  } finally {
-    rl.close();
+function sourceContext(options: AcquireSourceDriveClientOptions) {
+  const { clientId, clientSecret } = parseSourceCredentialFile(options.credPath);
+  const scopeMode = options.scopeMode ?? 'drive';
+  const cacheKey = getSourceTokenCacheKey(clientId, scopeMode);
+  const tokenPath = getSourceTokenPath(clientId, scopeMode, options.homeDir);
+  return { clientId, clientSecret, scopeMode, cacheKey, tokenPath };
+}
+
+type SourceContext = ReturnType<typeof sourceContext>;
+
+function matchesSourceContext(record: CachedSourceTokenRecord, context: SourceContext): boolean {
+  return record.cacheKey === context.cacheKey && record.clientId === context.clientId &&
+    record.scopeMode === context.scopeMode;
+}
+
+function hasUsableTokens(tokens: Credentials): boolean {
+  return Boolean((typeof tokens.refresh_token === 'string' && tokens.refresh_token.trim()) ||
+    (typeof tokens.access_token === 'string' && tokens.access_token.trim() &&
+      typeof tokens.expiry_date === 'number' && tokens.expiry_date > Date.now() + 60_000));
+}
+
+function hasSourceScope(tokens: Credentials, scopeMode: SourceAuthScopeMode): boolean {
+  if (tokens.scope === undefined) return true;
+  if (typeof tokens.scope !== 'string') return false;
+  const granted = tokens.scope.split(' ');
+  return granted.includes(getScopesForMode(scopeMode)[0]) ||
+    (scopeMode === 'drive.readonly' && granted.includes(getScopesForMode('drive')[0]));
+}
+
+async function bindSourceClient(
+  client: OAuth2Client,
+  context: SourceContext,
+  options: AcquireSourceDriveClientOptions,
+  cached?: CachedSourceTokenRecord
+): Promise<AcquiredSourceDriveClient> {
+  const { clientId, scopeMode, cacheKey, tokenPath } = context;
+  if (!hasSourceScope(client.credentials, scopeMode)) throw sourceAuthRequired();
+  const drive = createDriveClient(client);
+  const { permissionId, email } = await verifySourceDriveIdentity(
+    drive,
+    options.expectedSourcePermissionId ?? (options.expectedEmail ? null : cached?.sourcePermissionId),
+    options.expectedEmail ?? cached?.email,
+    options.signal
+  );
+  options.signal?.throwIfAborted();
+  const record: CachedSourceTokenRecord = {
+    cacheKey, clientId, scopeMode, email, sourcePermissionId: permissionId,
+    tokens: { ...cached?.tokens, ...client.credentials },
+    updatedAtMs: Date.now(),
+  };
+  if (!cached || cached.sourcePermissionId !== permissionId || cached.email !== email ||
+      cached.tokens.access_token !== record.tokens.access_token) {
+    writeTokenRecordAtomic(tokenPath, record);
   }
+  client.on('tokens', (tokens) => {
+    const current = readTokenRecord(tokenPath);
+    if (!current || !matchesSourceContext(current, context) ||
+        current.sourcePermissionId !== permissionId || current.email !== email ||
+        current.tokens.refresh_token !== record.tokens.refresh_token) return;
+    record.tokens = {
+      ...record.tokens, ...tokens, refresh_token: tokens.refresh_token || record.tokens.refresh_token,
+    };
+    record.updatedAtMs = Date.now();
+    try {
+      writeTokenRecordAtomic(tokenPath, record);
+    } catch {
+      return;
+    }
+  });
+  return { client, drive, email, sourcePermissionId: permissionId, cacheKey, tokenPath, reusedCache: Boolean(cached) };
+}
+
+async function acquireCachedSource(
+  context: SourceContext,
+  options: AcquireSourceDriveClientOptions
+): Promise<AcquiredSourceDriveClient | null> {
+  const cached = readTokenRecord(context.tokenPath);
+  if (!cached || !matchesSourceContext(cached, context) || !hasUsableTokens(cached.tokens)) return null;
+  const client = createOAuth2Client(context.clientId, context.clientSecret);
+  client.setCredentials({ ...cached.tokens });
+  try {
+    const access = await client.getAccessToken();
+    if (!access.token) return null;
+  } catch {
+    options.signal?.throwIfAborted();
+    return null;
+  }
+  try {
+    return await bindSourceClient(client, context, options, cached);
+  } catch (err) {
+    options.signal?.throwIfAborted();
+    if (isAuthInvalidError(err) || (err instanceof ImportDriveError && err.code === 'SOURCE_AUTH_REQUIRED')) return null;
+    throw err;
+  }
+}
+
+function parseCallbackCode(input: string, redirectUri: string, state: string): string {
+  const value = input.trim();
+  if (value && !value.includes('://')) return value;
+  const url = URL.canParse(value) ? new URL(value) : null;
+  const code = url?.searchParams.get('code');
+  if (!url || !code || url.origin + url.pathname !== redirectUri || url.username || url.password ||
+      url.searchParams.get('state') !== state || url.searchParams.has('error')) {
+    throw new UploadValidationError('Invalid source Drive authorization callback.');
+  }
+  return code;
+}
+
+async function beginAuthorization(context: SourceContext, options: AcquireSourceDriveClientOptions) {
+  const state = randomBytes(32).toString('base64url');
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+  signal.throwIfAborted();
+  const server = http.createServer();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string' || signal.aborted) {
+    server.close();
+    signal.throwIfAborted();
+    throw new Error('Could not bind source Drive authorization listener.');
+  }
+  const redirectUri = `http://127.0.0.1:${address.port}/callback`;
+  const client = createOAuth2Client(context.clientId, context.clientSecret, redirectUri);
+  const authUrl = client.generateAuthUrl({
+    access_type: 'offline',
+    prompt: 'consent',
+    scope: getScopesForMode(context.scopeMode),
+    state,
+    code_challenge_method: CodeChallengeMethod.S256,
+    code_challenge: createHash('sha256').update(codeVerifier).digest('base64url'),
+  });
+  const timeoutMs = Math.min(600_000, Math.max(1, options.timeoutMs ?? 300_000));
+  const expiresAt = Date.now() + timeoutMs;
+  const timer = setTimeout(() => controller.abort(new Error('Source Drive authorization timed out.')), timeoutMs);
+  timer.unref();
+  let submitted = false;
+  const exchange = Promise.withResolvers<AcquiredSourceDriveClient>();
+  const close = () => controller.abort();
+  const onAbort = () => {
+    server.close();
+    exchange.reject(signal.reason);
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  const result = exchange.promise.finally(() => {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+    server.closeAllConnections();
+  });
+  function submit(codeOrUrl: string) {
+    if (submitted || signal.aborted || Date.now() >= expiresAt) {
+      throw new UploadValidationError('Source authorization session is no longer pending.');
+    }
+    const code = parseCallbackCode(codeOrUrl, redirectUri, state);
+    submitted = true;
+    server.close();
+    void client.getToken({ code, codeVerifier, redirect_uri: redirectUri })
+      .then(({ tokens }) => {
+        signal.throwIfAborted();
+        client.setCredentials(tokens);
+        return bindSourceClient(client, context, { ...options, signal });
+      })
+      .then(exchange.resolve, exchange.reject);
+  }
+  server.on('error', (err) => controller.abort(err));
+  server.on('request', (req, res) => {
+    const url = URL.parse(req.url || '/', redirectUri);
+    if (!url || req.method !== 'GET' || url.origin + url.pathname !== redirectUri ||
+        url.searchParams.get('state') !== state || submitted) {
+      res.writeHead(400).end('Invalid source Drive callback.');
+      return;
+    }
+    if (url.searchParams.has('error')) {
+      res.writeHead(400).end('Source Drive authorization denied.');
+      controller.abort(sourceAuthRequired());
+      return;
+    }
+    try {
+      submit(url.href);
+      res.writeHead(200).end('Authorization received. Return to your terminal.');
+    } catch {
+      res.writeHead(400).end('Invalid source Drive callback.');
+    }
+  });
+  return { authUrl, expiresAt, result, submit, close };
 }
 
 export async function acquireSourceOAuthClient(
   options: AcquireSourceDriveClientOptions
 ): Promise<AcquiredSourceDriveClient> {
-  const scopeMode: SourceAuthScopeMode = options.scopeMode ?? 'drive';
-  const config = parseSourceCredentialFile(options.credPath);
-  const cacheKey = getSourceTokenCacheKey(config.clientId, scopeMode);
-  const tokenPath = getSourceTokenPath(config.clientId, scopeMode, options.homeDir);
+  options.signal?.throwIfAborted();
+  const context = sourceContext(options);
+  const cached = await acquireCachedSource(context, options);
+  if (cached) return cached;
+  if (options.interactive === false) throw sourceAuthRequired();
 
-  const attachTokenPersistence = (
-    client: OAuth2Client,
-    initialRecord: CachedSourceTokenRecord
-  ): void => {
-    let current = initialRecord;
-    client.on('tokens', (newTokens) => {
-      const merged: Credentials = {
-        ...current.tokens,
-        ...newTokens,
-        refresh_token: newTokens.refresh_token || current.tokens.refresh_token,
-      };
-      const email = extractEmailFromIdToken(merged.id_token) ?? current.email;
-      current = {
-        ...current,
-        email,
-        tokens: merged,
-        updatedAtMs: Date.now(),
-      };
-      try {
-        writeTokenRecordAtomic(tokenPath, current);
-      } catch {
-      }
-    });
-  };
-
-  const cached = readTokenRecord(tokenPath);
-  const nowMs = Date.now();
-  const isCacheUsable =
-    cached !== null &&
-    (Boolean(cached.tokens.refresh_token) ||
-      (typeof cached.tokens.expiry_date === 'number' && cached.tokens.expiry_date > nowMs + 60_000));
-
-  if (cached && isCacheUsable) {
-    const client = createOAuth2Client(config.clientId, config.clientSecret);
-    client.setCredentials(cached.tokens);
-    attachTokenPersistence(client, cached);
-    await client.getAccessToken();
-    const drive = createDriveClient(client);
-    return {
-      client,
-      drive,
-      email: cached.email,
-      cacheKey,
-      tokenPath,
-      reusedCache: true,
-    };
-  }
-
-  const state = cacheKey;
-  const loopback = await startLoopbackServer(state);
+  const flow = await beginAuthorization(context, options);
   try {
-    const client = createOAuth2Client(config.clientId, config.clientSecret, loopback.redirectUri);
-    const authUrl = client.generateAuthUrl({
-      access_type: 'offline',
-      prompt: 'consent',
-      scope: getScopesForMode(scopeMode),
-      state,
-    });
-
-    if (options.onAuthUrl) {
-      options.onAuthUrl(authUrl);
-    } else {
-      process.stderr.write(`Open this URL to authorize the source Drive account:\n${authUrl}\n`);
-    }
-
-    const timeoutMs = options.timeoutMs ?? 300_000;
-    let code: string;
-    if (options.noBrowser) {
-      if (process.stdin.isTTY) {
-        code = await Promise.race([
-          loopback.waitForCode(timeoutMs),
-          promptForManualCode(),
-        ]);
-      } else {
-        code = await loopback.waitForCode(timeoutMs);
+    if (options.onAuthUrl) options.onAuthUrl(flow.authUrl);
+    else process.stderr.write(`Open this URL to authorize the source Drive account:\n${flow.authUrl}\n`);
+    if (!options.noBrowser) tryOpenBrowser(flow.authUrl);
+    if (options.noBrowser && process.stdin.isTTY) {
+      const rl = createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        const manual = rl.question('Paste the authorization code or callback URL: ')
+          .then((input) => {
+            flow.submit(input);
+            return flow.result;
+          });
+        return await Promise.race([flow.result, manual]);
+      } finally {
+        rl.close();
       }
-    } else {
-      tryOpenBrowser(authUrl);
-      code = await loopback.waitForCode(timeoutMs);
     }
-
-    const tokenRes = await client.getToken({
-      code,
-      redirect_uri: loopback.redirectUri,
-    });
-    const tokens = tokenRes.tokens;
-    client.setCredentials(tokens);
-
-    const email = extractEmailFromIdToken(tokens.id_token);
-    const record: CachedSourceTokenRecord = {
-      cacheKey,
-      clientId: config.clientId,
-      scopeMode,
-      email,
-      tokens,
-      updatedAtMs: Date.now(),
-    };
-    writeTokenRecordAtomic(tokenPath, record);
-    attachTokenPersistence(client, record);
-
-    const drive = createDriveClient(client);
-    return {
-      client,
-      drive,
-      email,
-      cacheKey,
-      tokenPath,
-      reusedCache: false,
-    };
+    return await flow.result;
   } finally {
-    loopback.close();
+    flow.close();
+    await flow.result.catch(() => {});
   }
+}
+
+export type SourceAuthSessionStartResult =
+  | { sessionId: ''; status: 'authorized'; reused: true; email: string | null; sourcePermissionId: string | null; cacheKey: string }
+  | { sessionId: string; status: 'pending'; authUrl: string; reused: false; cacheKey: string; expiresAt: number };
+
+export interface SourceAuthSessionStatus {
+  sessionId: string;
+  status: 'pending' | 'authorized' | 'failed' | 'expired';
+  cacheKey: string;
+  expiresAt: number;
+  email: string | null;
+  sourcePermissionId: string | null;
+  errorCode?: 'SOURCE_AUTH_REQUIRED';
+}
+
+interface SourceAuthSession {
+  status: SourceAuthSessionStatus;
+  flow?: Awaited<ReturnType<typeof beginAuthorization>>;
+  cleanup?: NodeJS.Timeout;
+}
+
+const sourceAuthSessions = new Map<string, SourceAuthSession>();
+
+export async function startSourceAuthSession(options: {
+  credPath: string;
+  scopeMode: SourceAuthScopeMode;
+  homeDir?: string;
+  timeoutMs?: number;
+}): Promise<SourceAuthSessionStartResult> {
+  const context = sourceContext(options);
+  const { cacheKey } = context;
+  const cached = await acquireCachedSource(context, options);
+  if (cached) {
+    return {
+      sessionId: '', status: 'authorized', reused: true, cacheKey,
+      email: cached.email, sourcePermissionId: cached.sourcePermissionId,
+    };
+  }
+  const sessionId = randomBytes(32).toString('base64url');
+  const flow = await beginAuthorization(context, options);
+  const { expiresAt, authUrl } = flow;
+  const session: SourceAuthSession = {
+    flow,
+    status: { sessionId, status: 'pending', cacheKey, expiresAt, email: null, sourcePermissionId: null },
+  };
+  sourceAuthSessions.set(sessionId, session);
+  function finish(source?: AcquiredSourceDriveClient) {
+    if (!sourceAuthSessions.has(sessionId)) return;
+    session.flow = undefined;
+    if (source) {
+      session.status.status = 'authorized';
+      session.status.email = source.email;
+      session.status.sourcePermissionId = source.sourcePermissionId;
+    } else {
+      session.status.status = Date.now() >= expiresAt ? 'expired' : 'failed';
+      session.status.errorCode = 'SOURCE_AUTH_REQUIRED';
+    }
+    session.cleanup = setTimeout(() => sourceAuthSessions.delete(sessionId), 60_000);
+    session.cleanup.unref();
+  }
+  void flow.result.then(finish, () => finish());
+  return { sessionId, status: 'pending', authUrl, reused: false, cacheKey, expiresAt };
+}
+
+export function getSourceAuthSessionStatus(sessionId: string): SourceAuthSessionStatus | null {
+  const session = sourceAuthSessions.get(sessionId);
+  return session ? { ...session.status } : null;
+}
+
+export async function completeSourceAuthSession(sessionId: string, codeOrUrl: string): Promise<SourceAuthSessionStatus> {
+  const session = sourceAuthSessions.get(sessionId);
+  if (!session?.flow) throw new UploadValidationError('Source authorization session is no longer pending.');
+  session.flow.submit(codeOrUrl);
+  await session.flow.result.catch(() => {});
+  if (!sourceAuthSessions.has(sessionId)) throw sourceAuthRequired();
+  return { ...session.status };
+}
+
+export function closeAllSourceAuthSessions(): void {
+  for (const session of sourceAuthSessions.values()) {
+    session.flow?.close();
+    clearTimeout(session.cleanup);
+  }
+  sourceAuthSessions.clear();
 }
 
 export function tryLoadCachedSourceDriveNonInteractive(
@@ -527,9 +624,9 @@ export function tryLoadCachedSourceDriveNonInteractive(
     return { drive: null, reason: 'missing source credential path in job metadata' };
   }
 
-  let config: SourceOAuthClientConfig;
+  let context: SourceContext;
   try {
-    config = parseSourceCredentialFile(credPath);
+    context = sourceContext({ credPath, scopeMode, homeDir });
   } catch (err) {
     return {
       drive: null,
@@ -537,28 +634,21 @@ export function tryLoadCachedSourceDriveNonInteractive(
     };
   }
 
-  const tokenPath = getSourceTokenPath(config.clientId, scopeMode, homeDir);
+  const { tokenPath, clientId, clientSecret } = context;
   if (!fs.existsSync(tokenPath)) {
     return { drive: null, reason: 'no cached source OAuth token on disk' };
   }
 
   const record = readTokenRecord(tokenPath);
-  if (!record) {
+  if (!record || !matchesSourceContext(record, context) || !hasSourceScope(record.tokens, scopeMode)) {
     return { drive: null, reason: 'unreadable cached source token' };
   }
 
-  const tokens = record.tokens;
-  const hasRefresh = Boolean(tokens?.refresh_token);
-  const hasUnexpiredAccess = Boolean(
-    tokens?.access_token &&
-      typeof tokens.expiry_date === 'number' &&
-      tokens.expiry_date > Date.now() + 60_000
-  );
-  if (!tokens || (!hasRefresh && !hasUnexpiredAccess)) {
+  if (!hasUsableTokens(record.tokens)) {
     return { drive: null, reason: 'cached source OAuth token is expired and lacks a refresh token' };
   }
 
-  const client = createOAuth2Client(config.clientId, config.clientSecret);
-  client.setCredentials(tokens);
+  const client = createOAuth2Client(clientId, clientSecret);
+  client.setCredentials(record.tokens);
   return { drive: createDriveClient(client) };
 }

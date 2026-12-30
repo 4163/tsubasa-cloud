@@ -52,6 +52,7 @@ export interface FakeDriveAccountInput {
   accountId?: string;
   email: string;
   displayName?: string;
+  permissionId?: string;
   accessToken?: string;
   refreshToken?: string;
   quotaLimitBytes?: number;
@@ -66,6 +67,7 @@ export interface FakeDriveAccountHandle {
   accountId: string;
   email: string;
   displayName: string;
+  permissionId: string;
   rootFolderId: string;
   accessToken: string;
   refreshToken: string;
@@ -157,6 +159,14 @@ export interface FakeDriveFaultRule {
   body?: unknown;
   corruptMd5?: string;
   corruptSize?: number | string;
+  omitMd5?: boolean;
+  omitSize?: boolean;
+  failAfterSideEffect?: {
+    status?: number;
+    reason?: string;
+    message?: string;
+    abortSocket?: 'beforeHeaders';
+  };
 }
 
 export interface FakeDriveBarrierRule {
@@ -185,6 +195,7 @@ export interface FakeDriveStateSnapshot {
     accountId: string;
     email: string;
     displayName: string;
+    permissionId: string;
     rootFolderId: string;
     quotaLimitBytes: number;
     quotaUsedBytes: number;
@@ -257,6 +268,7 @@ interface InternalAccount {
   accountId: string;
   email: string;
   displayName: string;
+  permissionId: string;
   rootFolderId: string;
   quotaLimitBytes: number;
   quotaUsedOverrideBytes: number | null;
@@ -350,6 +362,9 @@ const FAULT_RULE_KEYS = new Set([
   'body',
   'corruptMd5',
   'corruptSize',
+  'omitMd5',
+  'omitSize',
+  'failAfterSideEffect',
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -477,6 +492,16 @@ function validateFaultRule(raw: unknown): { rule: FakeDriveFaultRule; compiledPa
   if (record.headers !== undefined) {
     validateStringRecord(record.headers, 'headers', 'FakeDriveFaultRule');
   }
+  for (const boolKey of ['omitMd5', 'omitSize'] as const) {
+    if (record[boolKey] !== undefined && typeof record[boolKey] !== 'boolean') {
+      throw new ControlValidationError(`FakeDriveFaultRule.${boolKey} must be a boolean`);
+    }
+  }
+  if (record.failAfterSideEffect !== undefined) {
+    if (!isPlainObject(record.failAfterSideEffect)) {
+      throw new ControlValidationError('FakeDriveFaultRule.failAfterSideEffect must be a plain object');
+    }
+  }
 
   return {
     rule: {
@@ -504,6 +529,11 @@ function validateFaultRule(raw: unknown): { rule: FakeDriveFaultRule; compiledPa
       ...(record.body !== undefined ? { body: record.body } : {}),
       ...(record.corruptMd5 !== undefined ? { corruptMd5: record.corruptMd5 as string } : {}),
       ...(record.corruptSize !== undefined ? { corruptSize: record.corruptSize as number | string } : {}),
+      ...(record.omitMd5 !== undefined ? { omitMd5: record.omitMd5 as boolean } : {}),
+      ...(record.omitSize !== undefined ? { omitSize: record.omitSize as boolean } : {}),
+      ...(record.failAfterSideEffect !== undefined
+        ? { failAfterSideEffect: record.failAfterSideEffect as FakeDriveFaultRule['failAfterSideEffect'] }
+        : {}),
     },
     compiledPathRegex,
   };
@@ -1351,10 +1381,28 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     return { account, token, hasAuthHeader: true };
   }
 
+  function computeUserPermissionId(email: string): string {
+    return `perm_user_${crypto.createHash('sha256').update(email.toLowerCase().trim()).digest('hex').slice(0, 12)}`;
+  }
+
+  function resolveGranteePermissionId(
+    type: FakeDrivePermission['type'],
+    emailAddress: string | undefined,
+    explicitId?: string
+  ): string {
+    if (explicitId) return explicitId;
+    if (type === 'user' && emailAddress) {
+      const normalized = emailAddress.toLowerCase().trim();
+      return accountsByEmail.get(normalized)?.permissionId ?? computeUserPermissionId(normalized);
+    }
+    return allocId('perm');
+  }
+
   function addAccount(input: FakeDriveAccountInput): FakeDriveAccountHandle {
     const email = input.email.toLowerCase().trim();
     const accountId = input.accountId?.trim() || email;
     const displayName = input.displayName ?? email.split('@')[0];
+    const permissionId = input.permissionId?.trim() || computeUserPermissionId(email);
     const rootFolderId = input.rootFolderId ?? `root_${accountId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
     const accessToken = input.accessToken ?? `fake_access_${allocId('tok')}`;
     const refreshToken = input.refreshToken ?? `fake_refresh_${allocId('ref')}`;
@@ -1373,6 +1421,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       accountId,
       email,
       displayName,
+      permissionId,
       rootFolderId,
       quotaLimitBytes,
       quotaUsedOverrideBytes: input.quotaUsedBytes ?? null,
@@ -1403,6 +1452,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       accountId,
       email,
       displayName,
+      permissionId,
       rootFolderId,
       accessToken,
       refreshToken,
@@ -1594,11 +1644,21 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     if (!file) {
       throw new Error(`Fake Drive file not found: ${fileId}`);
     }
+    const emailAddress = perm.emailAddress?.toLowerCase().trim();
+    if (perm.type === 'user' && emailAddress) {
+      const existing = file.permissions.find(
+        (p) => p.type === 'user' && p.emailAddress?.toLowerCase() === emailAddress
+      );
+      if (existing) {
+        existing.role = perm.role;
+        return existing;
+      }
+    }
     const created: FakeDrivePermission = {
-      id: perm.id ?? allocId('perm'),
+      id: resolveGranteePermissionId(perm.type, emailAddress, perm.id),
       type: perm.type,
       role: perm.role,
-      emailAddress: perm.emailAddress?.toLowerCase(),
+      emailAddress,
     };
     file.permissions.push(created);
     return created;
@@ -1732,6 +1792,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         accountId: a.accountId,
         email: a.email,
         displayName: a.displayName,
+        permissionId: a.permissionId,
         rootFolderId: a.rootFolderId,
         quotaLimitBytes: a.quotaLimitBytes,
         quotaUsedBytes: computeQuotaUsed(a),
@@ -2208,6 +2269,12 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     if (fault.corruptSize !== undefined) {
       out.size = String(fault.corruptSize);
     }
+    if (fault.omitMd5) {
+      delete out.md5Checksum;
+    }
+    if (fault.omitSize) {
+      delete out.size;
+    }
     return out;
   }
 
@@ -2477,6 +2544,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
           kind: 'drive#user',
           displayName: account.displayName,
           emailAddress: account.email,
+          permissionId: account.permissionId,
           me: true,
         },
         storageQuota: {
@@ -2642,7 +2710,25 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
             : { ...sourceFile.appProperties },
       });
 
-      sendJson(res, 200, projectFields(serializeFileResource(copied), fieldsParam));
+      if (responseFault?.failAfterSideEffect) {
+        if (responseFault.failAfterSideEffect.abortSocket === 'beforeHeaders') {
+          req.socket.destroy();
+          return;
+        }
+        sendDriveError(
+          res,
+          responseFault.failAfterSideEffect.status ?? 500,
+          responseFault.failAfterSideEffect.message ?? 'Injected failure after copy side effect',
+          responseFault.failAfterSideEffect.reason ?? 'backendError'
+        );
+        return;
+      }
+
+      sendJson(
+        res,
+        200,
+        projectFields(applyUploadResponseOverrides(serializeFileResource(copied), responseFault), fieldsParam)
+      );
       return;
     }
 
@@ -2718,15 +2804,50 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
 
         const rawBody = (await readRequestBody(req)).toString('utf8');
         const body = rawBody.trim() ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-        const created: FakeDrivePermission = {
-          id: allocId('perm'),
-          type: (body.type as FakeDrivePermission['type']) ?? 'user',
-          role: (body.role as FakeDrivePermission['role']) ?? 'reader',
-          emailAddress:
-            typeof body.emailAddress === 'string' ? body.emailAddress.toLowerCase().trim() : undefined,
-        };
-        file.permissions.push(created);
-        sendJson(res, 200, projectFields(created as unknown as Record<string, unknown>, fieldsParam));
+        const permType = (body.type as FakeDrivePermission['type']) ?? 'user';
+        const permRole = (body.role as FakeDrivePermission['role']) ?? 'reader';
+        const permEmail =
+          typeof body.emailAddress === 'string' ? body.emailAddress.toLowerCase().trim() : undefined;
+        let resultPerm: FakeDrivePermission;
+        if (permType === 'user' && permEmail) {
+          const existingPerm = file.permissions.find(
+            (p) => p.type === 'user' && p.emailAddress?.toLowerCase() === permEmail
+          );
+          if (existingPerm) {
+            existingPerm.role = permRole;
+            resultPerm = existingPerm;
+          } else {
+            resultPerm = {
+              id: resolveGranteePermissionId(permType, permEmail),
+              type: permType,
+              role: permRole,
+              emailAddress: permEmail,
+            };
+            file.permissions.push(resultPerm);
+          }
+        } else {
+          resultPerm = {
+            id: resolveGranteePermissionId(permType, permEmail),
+            type: permType,
+            role: permRole,
+            emailAddress: permEmail,
+          };
+          file.permissions.push(resultPerm);
+        }
+        if (responseFault?.failAfterSideEffect) {
+          if (responseFault.failAfterSideEffect.abortSocket === 'beforeHeaders') {
+            req.socket.destroy();
+            return;
+          }
+          sendDriveError(
+            res,
+            responseFault.failAfterSideEffect.status ?? 500,
+            responseFault.failAfterSideEffect.message ?? 'Injected failure after permission create side effect',
+            responseFault.failAfterSideEffect.reason ?? 'backendError'
+          );
+          return;
+        }
+        sendJson(res, 200, projectFields(resultPerm as unknown as Record<string, unknown>, fieldsParam));
         return;
       }
     }
@@ -2979,7 +3100,10 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
           matchedFault.status === undefined &&
           (matchedFault.abortSocket === 'midStream' ||
             matchedFault.corruptMd5 !== undefined ||
-            matchedFault.corruptSize !== undefined);
+            matchedFault.corruptSize !== undefined ||
+            matchedFault.omitMd5 === true ||
+            matchedFault.omitSize === true ||
+            matchedFault.failAfterSideEffect !== undefined);
 
         if (!isResponseModifier && matchedFault.status !== undefined) {
           const faultHeaders: Record<string, string> = { ...(matchedFault.headers ?? {}) };

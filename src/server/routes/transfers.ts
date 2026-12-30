@@ -9,6 +9,10 @@ import {
   type ImportDriveMode,
   clearSourceTokens,
   listCachedSourceTokens,
+  startSourceAuthSession,
+  getSourceAuthSessionStatus,
+  completeSourceAuthSession,
+  isTransferAdmissionClosed,
   initChunkedResumableUpload,
   probeOrResumeUploadJob,
   uploadResumableChunk,
@@ -362,7 +366,62 @@ const router = new Hono()
       return mapTransferError(c, err);
     }
   })
+  .post('/api/transfers/source-auth/start', async (c) => {
+    if (isTransferAdmissionClosed()) {
+      return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);
+    }
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || !('sourceAuthPath' in body) ||
+      typeof body.sourceAuthPath !== 'string' || !body.sourceAuthPath.trim()) {
+      return c.json({ error: 'sourceAuthPath must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+    }
+    const mode = 'mode' in body ? body.mode : 'copy';
+    if (mode !== 'copy' && mode !== 'stream') {
+      return c.json({ error: 'mode must be copy or stream', code: 'VALIDATION_ERROR' }, 400);
+    }
+    const timeoutMs = 'timeoutMs' in body ? body.timeoutMs : undefined;
+    if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)) {
+      return c.json({ error: 'timeoutMs must be a positive integer', code: 'VALIDATION_ERROR' }, 400);
+    }
+    try {
+      return c.json(await startSourceAuthSession({
+        credPath: body.sourceAuthPath.trim(),
+        scopeMode: mode === 'stream' ? 'drive.readonly' : 'drive',
+        timeoutMs,
+      }), 200);
+    } catch (err) {
+      return mapTransferError(c, err, { sourceImport: true });
+    }
+  })
+  .get('/api/transfers/source-auth/:sessionId', (c) => {
+    const status = getSourceAuthSessionStatus(c.req.param('sessionId'));
+    if (!status) {
+      return c.json({ error: 'Source authorization session not found', code: 'NOT_FOUND' }, 404);
+    }
+    return c.json(status, 200);
+  })
+  .post('/api/transfers/source-auth/:sessionId/complete', async (c) => {
+    if (isTransferAdmissionClosed()) {
+      return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);
+    }
+    const body: unknown = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || !('codeOrUrl' in body) ||
+      typeof body.codeOrUrl !== 'string' || !body.codeOrUrl.trim()) {
+      return c.json({ error: 'codeOrUrl must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (!getSourceAuthSessionStatus(c.req.param('sessionId'))) {
+      return c.json({ error: 'Source authorization session not found', code: 'NOT_FOUND' }, 404);
+    }
+    try {
+      return c.json(await completeSourceAuthSession(c.req.param('sessionId'), body.codeOrUrl.trim()), 200);
+    } catch (err) {
+      return mapTransferError(c, err, { sourceImport: true });
+    }
+  })
   .post('/api/transfers/import-drive/plan', async (c) => {
+    if (isTransferAdmissionClosed()) {
+      return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);
+    }
     let body: Record<string, unknown>;
     try {
       body = (await c.req.json()) as Record<string, unknown>;
@@ -370,6 +429,13 @@ const router = new Hono()
       return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
     }
 
+    if (body?.itemsLimit !== undefined && (typeof body.itemsLimit !== 'number' ||
+      !Number.isSafeInteger(body.itemsLimit) || body.itemsLimit < 0)) {
+      return c.json({ error: 'itemsLimit must be a non-negative integer', code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Request body must be an object', code: 'VALIDATION_ERROR' }, 400);
+    }
     const folderIdOrUrl =
       typeof body.folderIdOrUrl === 'string'
         ? body.folderIdOrUrl.trim()
@@ -419,6 +485,9 @@ const router = new Hono()
 
     try {
       const summary = await planImportDrive({
+        interactive: false,
+        signal: c.req.raw.signal,
+        itemsLimit: typeof body.itemsLimit === 'number' ? body.itemsLimit : undefined,
         folderIdOrUrl,
         destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
         poolId,
@@ -429,10 +498,13 @@ const router = new Hono()
       });
       return c.json(summary, 200);
     } catch (err) {
-      return mapTransferError(c, err);
+      return mapTransferError(c, err, { sourceImport: true });
     }
   })
   .post('/api/transfers/import-drive', async (c) => {
+    if (isTransferAdmissionClosed()) {
+      return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);
+    }
     let body: Record<string, unknown>;
     try {
       body = (await c.req.json()) as Record<string, unknown>;
@@ -440,6 +512,9 @@ const router = new Hono()
       return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
     }
 
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Request body must be an object', code: 'VALIDATION_ERROR' }, 400);
+    }
     const folderIdOrUrl =
       typeof body.folderIdOrUrl === 'string'
         ? body.folderIdOrUrl.trim()
@@ -488,9 +563,16 @@ const router = new Hono()
     }
 
     const wait = body.detach === true ? false : body.wait !== false;
+    const idempotencyKey = body.idempotencyKey === undefined ? c.req.header('Idempotency-Key') : body.idempotencyKey;
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey.trim())) {
+      return c.json({ error: 'idempotencyKey must be a non-empty string', code: 'VALIDATION_ERROR' }, 400);
+    }
 
     try {
       const result = await startImportDrive({
+        interactive: false,
+        signal: wait ? c.req.raw.signal : undefined,
+        idempotencyKey,
         folderIdOrUrl,
         destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
         poolId,
@@ -500,9 +582,9 @@ const router = new Hono()
         noBrowser: body.noBrowser === true,
         wait,
       });
-      return c.json(result, result.queued ? 202 : 200);
+      return c.json(result, wait ? 200 : 202);
     } catch (err) {
-      return mapTransferError(c, err);
+      return mapTransferError(c, err, { sourceImport: true });
     }
   })
   .get('/api/transfers/source-tokens', (c) => {

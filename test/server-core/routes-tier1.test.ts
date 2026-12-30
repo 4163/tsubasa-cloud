@@ -812,6 +812,16 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal((await remote('/api/transfers/source-tokens', { method: 'DELETE' })).status, 403);
       assert.equal((await remote('/api/transfers/import-drive/plan', post())).status, 403);
       assert.equal((await remote('/api/transfers/import-drive', post())).status, 403);
+      for (const [route, init] of [
+        ['/api/transfers/source-auth', undefined],
+        ['/api/transfers/source-auth/start', post()],
+        ['/api/transfers/source-auth/session', undefined],
+        ['/api/transfers/source-auth/session/complete', post({ codeOrUrl: 'code' })],
+      ] as const) {
+        const response = await remote(route, init);
+        assert.equal(response.status, 403);
+        assert.equal((await response.json()).code, 'LOOPBACK_ONLY');
+      }
       assert.equal((await remote('/api/lan/status', undefined, '')).status, 403);
       const code = await issue();
       const pair = await remote('/api/lan/pair', post({ code }));
@@ -1629,6 +1639,206 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   });
 
   describe('/api/sync/audit/local, /api/sync/outbox, and /api/jobs', () => {
+    it('maps import, placement, and upstream errors with stable codes and retry details', async () => {
+      const { ImportDriveError, ServerShuttingDownError, AccountAuthUnavailableError } = await import('../../src/server/drive/index.js');
+      const { InsufficientStorageError } = await import('../../src/server/storage/index.js');
+      const { mapTransferError } = await import('../../src/server/routes/shared.js');
+      const cases = [
+        { error: new ImportDriveError('DRIVE_RATE_LIMITED', 'Slow down', {
+          retryAfterMs: 1200, details: { jobId: 'known-job' }, hint: 'Retry later',
+        }), status: 429, code: 'DRIVE_RATE_LIMITED' },
+        { error: new InsufficientStorageError('No disk'), status: 507, code: 'INSUFFICIENT_STORAGE' },
+        { error: new InsufficientStorageError('Daily cap', 'DAILY_TRANSFER_CAP'), status: 429, code: 'DAILY_TRANSFER_CAP' },
+        { error: new InsufficientStorageError('Unavailable', 'TARGET_UNAVAILABLE'), status: 503, code: 'TARGET_UNAVAILABLE' },
+        { error: new ServerShuttingDownError(), status: 503, code: 'SERVER_SHUTTING_DOWN' },
+        { error: Object.assign(new Error('Permission denied'), { response: { status: 403 } }), status: 403, code: 'AUTH_ERROR' },
+        { error: Object.assign(new Error('Invalid grant'), { response: { status: 401 } }), status: 401, code: 'AUTH_ERROR' },
+        { error: new AccountAuthUnavailableError('target-account'), status: 401, code: 'AUTH_ERROR' },
+        { error: Object.assign(new Error('Storage full'), { response: { status: 403 },
+          errors: [{ reason: 'storageQuotaExceeded' }] }), status: 507, code: 'INSUFFICIENT_STORAGE' },
+        { error: Object.assign(new Error('Unavailable'), { response: { status: 503 } }), status: 503, code: 'UPSTREAM_ERROR' },
+      ];
+      const app = env.createApp({ enableHttpLogger: false });
+      for (const [i, entry] of cases.entries()) {
+        app.get(`/api/test-error/${i}`, (c) => mapTransferError(c, entry.error));
+        app.get(`/api/test-import-error/${i}`, (c) => mapTransferError(c, entry.error, { sourceImport: true }));
+      }
+      for (const [i, entry] of cases.entries()) {
+        const response = await app.request(`/api/test-error/${i}`);
+        assert.equal(response.status, entry.status);
+        const body = await response.json();
+        assert.equal(body.code, entry.code);
+        if (i === 0) {
+          assert.deepEqual(body.details, { jobId: 'known-job', retryAfterMs: 1200 });
+          assert.equal(body.hint, 'Retry later');
+        }
+        const imported = await app.request(`/api/test-import-error/${i}`);
+        const importedBody = await imported.json();
+        if (entry.error instanceof AccountAuthUnavailableError) {
+          assert.equal(imported.status, 401);
+          assert.equal(body.hint, entry.error.hint);
+          assert.equal(importedBody.code, entry.error.code);
+          assert.equal(importedBody.hint, entry.error.hint);
+        }
+        if (entry.code === 'UPSTREAM_ERROR') assert.equal(imported.status, 503);
+        if (entry.code === 'INSUFFICIENT_STORAGE' && !(entry.error instanceof InsufficientStorageError)) {
+          assert.equal(imported.status, 429);
+          assert.equal(importedBody.code, 'SOURCE_QUOTA_EXCEEDED');
+        }
+      }
+    });
+
+    it('rejects pause for inactive imports while preserving idempotent terminal checkpoints', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+      for (const status of ['failed', 'cancelled', 'paused', 'completed']) {
+        env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, pool_id)
+          VALUES (?, 'import_drive', ?, 1)`).run(`pause-${status}`, status);
+        const response = await app.request(`/api/jobs/pause-${status}/pause`, { method: 'POST' });
+        const body = await response.json();
+        if (status === 'failed' || status === 'cancelled') {
+          assert.equal(response.status, 409);
+          assert.equal(body.code, 'JOB_NOT_ACTIVE');
+        } else {
+          assert.equal(response.status, 200);
+          assert.equal(body.status, status);
+        }
+        assert.equal((env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+          .get(`pause-${status}`) as { status: string }).status, status);
+      }
+    });
+
+    it('rejects new import, source auth and resume work after quiescence', async () => {
+      const { quiesceActiveJobsForShutdown } = await import('../../src/server/app.js');
+      await quiesceActiveJobsForShutdown(0);
+      const app = env.createApp({ enableHttpLogger: false });
+      for (const route of ['/api/transfers/import-drive', '/api/transfers/import-drive/plan',
+        '/api/transfers/source-auth/start', '/api/transfers/source-auth/session/complete', '/api/jobs/any/resume']) {
+        const response = await app.request(route, { method: 'POST', body: '{}' });
+        assert.equal(response.status, 503);
+        assert.equal((await response.json()).code, 'SERVER_SHUTTING_DOWN');
+      }
+    });
+
+    it('serves summary-only jobs and bounds failed diagnostics including zero items', async () => {
+      env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, pool_id, metadata_json)
+        VALUES ('summary-import', 'import_drive', 'failed', 1, ?)`)
+        .run(JSON.stringify({ phase: 'transferring', errorCode: 'UPSTREAM_ERROR' }));
+      const insert = env.sqlite.prepare(`INSERT INTO transfer_job_items
+        (id, job_id, status, virtual_path, file_name) VALUES (?, 'summary-import', 'failed', ?, ?)`);
+      for (let i = 0; i < 3; i++) insert.run(`failed-${i}`, `/file-${i}`, `file-${i}`);
+      const app = env.createApp({ enableHttpLogger: false });
+      for (const query of ['summary=1', 'summary=true', 'summaryOnly=1', 'summaryOnly=true']) {
+        const response = await app.request(`/api/jobs/summary-import?${query}`);
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.deepEqual(Object.keys(body).sort(), ['activeShareCount', 'job']);
+        assert.equal(body.job.phase, 'transferring');
+        assert.equal(body.job.errorCode, 'UPSTREAM_ERROR');
+      }
+      for (const limit of [0, 1]) {
+        const response = await app.request(`/api/jobs/summary-import?itemStatus=failed&itemsLimit=${limit}`);
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.equal(body.items.length, limit);
+        assert.equal(body.failedItems.length, limit);
+        assert.equal(body.failedItemsTotal, 3);
+      }
+      assert.equal((await app.request('/api/jobs/missing?summary=1')).status, 404);
+      assert.equal((await app.request('/api/jobs/summary-import?itemsLimit=-1')).status, 400);
+    });
+
+    it('authorizes source sessions without process prompts and validates import requests', async () => {
+      const source = fakeDrive.addAccount({ accountId: 'source-auth', email: 'source-auth@example.com' });
+      const sourceAuthPath = path.join(env.homeDir, 'source-route.json');
+      fs.writeFileSync(sourceAuthPath, JSON.stringify({ installed: {
+        client_id: source.clientId, client_secret: source.clientSecret,
+      } }));
+      const { closeAllSourceAuthSessions } = await import('../../src/server/drive/index.js');
+      const app = env.createApp({ enableHttpLogger: false });
+      const post = (body: unknown): RequestInit => ({ method: 'POST',
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      try {
+        for (const body of [{}, { sourceAuthPath, mode: 'bad' }, { sourceAuthPath, timeoutMs: -1 }]) {
+          assert.equal((await app.request('/api/transfers/source-auth/start', post(body))).status, 400);
+        }
+        const response = await app.request('/api/transfers/source-auth/start', post({ sourceAuthPath }));
+        assert.equal(response.status, 200);
+        const started = await response.json();
+        assert.equal(started.status, 'pending');
+        assert.ok(started.sessionId);
+        const url = new URL(started.authUrl);
+        fakeDrive.issueAuthCode('source-session-code', { email: source.email, clientId: source.clientId,
+          codeChallenge: url.searchParams.get('code_challenge')! });
+        const sessionPath = `/api/transfers/source-auth/${started.sessionId}`;
+        assert.equal((await (await app.request(sessionPath)).json()).status, 'pending');
+        assert.equal((await app.request(`${sessionPath}/complete`, post({}))).status, 400);
+        const completed = await app.request(`${sessionPath}/complete`, post({ codeOrUrl: 'source-session-code' }));
+        assert.equal(completed.status, 200);
+        assert.equal((await completed.json()).status, 'authorized');
+        const reused = await app.request('/api/transfers/source-auth/start', post({ sourceAuthPath }));
+        assert.equal((await reused.json()).reused, true);
+        assert.equal((await app.request('/api/transfers/source-auth/missing')).status, 404);
+        assert.equal((await app.request('/api/transfers/source-auth/missing/complete', post({ codeOrUrl: 'x' }))).status, 404);
+        const args = { sourceAuthPath, folderIdOrUrl: 'root', poolId: 1 };
+        assert.equal((await app.request('/api/transfers/import-drive/plan', post({ ...args, itemsLimit: -1 }))).status, 400);
+        const plan = await app.request('/api/transfers/import-drive/plan', post({ ...args, itemsLimit: 0 }));
+        assert.equal(plan.status, 200);
+        assert.deepEqual((await plan.json()).items, []);
+        const missing = await app.request('/api/transfers/source-auth/start', post({ sourceAuthPath: sourceAuthPath + '.missing' }));
+        assert.equal(missing.status, 400);
+        assert.equal((await missing.json()).code, 'VALIDATION_ERROR');
+      } finally {
+        closeAllSourceAuthSessions();
+      }
+    });
+
+    it('returns durable detached imports, replays keys, and pauses and resumes discovery', async () => {
+      const { getSourceTokenPath, getSourceTokenCacheKey, pauseImportDriveJob } = await import('../../src/server/drive/index.js');
+      const source = fakeDrive.addAccount({ accountId: 'detached-source', email: 'detached-source@example.com' });
+      const sourceAuthPath = path.join(env.homeDir, 'detached-source.json');
+      fs.writeFileSync(sourceAuthPath, JSON.stringify({ installed: { client_id: source.clientId, client_secret: source.clientSecret } }));
+      const tokenPath = getSourceTokenPath(source.clientId, 'drive', env.homeDir);
+      fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
+      fs.writeFileSync(tokenPath, JSON.stringify({ cacheKey: getSourceTokenCacheKey(source.clientId, 'drive'),
+        clientId: source.clientId, scopeMode: 'drive', email: source.email,
+        tokens: { access_token: source.accessToken, refresh_token: source.refreshToken, expiry_date: Date.now() + 3600_000 } }));
+      const folder = fakeDrive.seedFolder(source.email, { name: 'empty', parents: [source.rootFolderId] });
+      const barrier = fakeDrive.addBarrier({ method: 'GET', pathPrefix: '/drive/v3/files', account: source.email, once: true });
+      const app = env.createApp({ enableHttpLogger: false });
+      const args = { sourceAuthPath, folderIdOrUrl: folder.id, destPath: '/detached', wait: false };
+      const post = (body: unknown): RequestInit => ({ method: 'POST', headers: {
+        'Content-Type': 'application/json', 'Idempotency-Key': 'route-replay',
+      }, body: JSON.stringify(body) });
+      let jobId: string | undefined;
+      try {
+        const started = await app.request('/api/transfers/import-drive', post(args));
+        assert.equal(started.status, 202);
+        const body = await started.json();
+        jobId = body.jobId;
+        assert.ok(jobId);
+        assert.equal(body.phase, 'scanning');
+        await fakeDrive.waitForBarrierHit(barrier, 5_000);
+        const replay = await app.request('/api/transfers/import-drive', post(args));
+        assert.equal(replay.status, 202);
+        assert.equal((await replay.json()).jobId, jobId);
+        const mismatch = await app.request('/api/transfers/import-drive', post({ ...args, destPath: '/different' }));
+        assert.equal(mismatch.status, 409);
+        assert.equal((await mismatch.json()).code, 'IDEMPOTENCY_CONFLICT');
+        const overlap = await app.request('/api/transfers/import-drive', post({ ...args, idempotencyKey: 'different-key' }));
+        assert.equal(overlap.status, 409);
+        assert.equal((await overlap.json()).code, 'IMPORT_ALREADY_ACTIVE');
+        const paused = await app.request(`/api/jobs/${jobId}/pause`, { method: 'POST' });
+        assert.equal(paused.status, 200);
+        assert.equal((await paused.json()).status, 'paused');
+        fakeDrive.releaseBarrier(barrier);
+        const resumed = await app.request(`/api/jobs/${jobId}/resume`, post({ wait: true }));
+        assert.equal(resumed.status, 200);
+        assert.equal((await resumed.json()).status, 'completed');
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+        if (jobId) await pauseImportDriveJob(jobId);
+      }
+    });
     it('returns the same live cold-sync job payload in filtered lists and detail', async () => {
       const { startBackgroundJob } = await import('../../src/server/drive/index.js');
       const result = Promise.resolve({ imported: 3 });

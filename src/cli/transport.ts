@@ -521,6 +521,9 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
     let minOutboxId = 0;
     if (options.write) {
       authMod.authPool.ensureScanned({ readOnly: false });
+      if (options.recoverOrphanedJobs) {
+        await appMod.recoverOrphanedJobsForLocalCli();
+      }
       if (options.noWaitOutbox) {
         outboxMod.stopOutboxWorker();
       } else {
@@ -565,6 +568,9 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       async backupDatabase(destPath: string): Promise<void> {
         await backupSqliteDatabase(paths.dbPath, destPath, false);
       },
+      async quiesceJobs(timeoutMs?: number): Promise<void> {
+        await appMod.quiesceActiveJobsForShutdown(timeoutMs);
+      },
       async close(): Promise<void> {
         if (closed) {
           return;
@@ -572,6 +578,10 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
         closed = true;
 
         try {
+          appMod.closeSourceAuthSessionsForLocalCli();
+          if (options.write) {
+            await appMod.quiesceActiveJobsForShutdown().catch(() => {});
+          }
           if (options.write && !options.noWaitOutbox && !options.signal?.aborted) {
             const drainRes = await outboxMod.drainOutbox({
               minId: minOutboxId,

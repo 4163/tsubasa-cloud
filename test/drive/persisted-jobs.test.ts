@@ -53,9 +53,15 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let startCrossPoolMove: typeof import('../../src/server/drive/jobs/crossPoolMove.js').startCrossPoolMove;
   let resumeCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').resumeCrossPoolMoveJob;
   let cancelCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').cancelCrossPoolMoveJob;
+  let planImportDrive: typeof import('../../src/server/drive/jobs/importDriveScan.js').planImportDrive;
+  let ServerShuttingDownError: typeof import('../../src/server/drive/jobs/importDriveScan.js').ServerShuttingDownError;
   let startImportDrive: typeof import('../../src/server/drive/jobs/importDrive.js').startImportDrive;
+  let pauseImportDriveJob: typeof import('../../src/server/drive/jobs/importDrive.js').pauseImportDriveJob;
   let resumeImportDriveJob: typeof import('../../src/server/drive/jobs/importDrive.js').resumeImportDriveJob;
   let cancelImportDriveJob: typeof import('../../src/server/drive/jobs/importDrive.js').cancelImportDriveJob;
+  let quiesceTransferJobs: typeof import('../../src/server/drive/jobs/importDrive.js').quiesceTransferJobs;
+  let isTransferAdmissionClosed: typeof import('../../src/server/drive/jobs/importDrive.js').isTransferAdmissionClosed;
+  let openTransferAdmission: typeof import('../../src/server/drive/jobs/importDrive.js').openTransferAdmission;
   let recoverOrphanedTransferJobsOnStartup: typeof import('../../src/server/drive/jobs/recovery.js').recoverOrphanedTransferJobsOnStartup;
   let getSourceTokenCacheKey: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenCacheKey;
   let getSourceTokenPath: typeof import('../../src/server/drive/core/sourceAuth.js').getSourceTokenPath;
@@ -79,6 +85,9 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let tryLoadCachedSourceDriveNonInteractive: typeof import('../../src/server/drive/core/sourceAuth.js').tryLoadCachedSourceDriveNonInteractive;
   let restoreFile: typeof import('../../src/server/drive/operations/trash.js').restoreFile;
   let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
+  let ItemNotFoundError: typeof import('../../src/server/drive/core/errors.js').ItemNotFoundError;
+  let ImportDriveError: typeof import('../../src/server/drive/core/errors.js').ImportDriveError;
+  let UploadJobStateError: typeof import('../../src/server/drive/core/errors.js').UploadJobStateError;
   let MoveConflictError: typeof import('../../src/server/drive/core/errors.js').MoveConflictError;
   let selectAndReservePlacementForFile: typeof import('../../src/server/storage/index.js').selectAndReservePlacementForFile;
   let InsufficientStorageError: typeof import('../../src/server/storage/index.js').InsufficientStorageError;
@@ -102,6 +111,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       evacMod,
       cpmPlanMod,
       cpmMod,
+      importScanMod,
       importMod,
       recoveryMod,
       sourceAuthMod,
@@ -125,6 +135,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       import('../../src/server/drive/jobs/accountEvacuate.js'),
       import('../../src/server/drive/jobs/crossPoolMovePlan.js'),
       import('../../src/server/drive/jobs/crossPoolMove.js'),
+      import('../../src/server/drive/jobs/importDriveScan.js'),
       import('../../src/server/drive/jobs/importDrive.js'),
       import('../../src/server/drive/jobs/recovery.js'),
       import('../../src/server/drive/core/sourceAuth.js'),
@@ -155,9 +166,15 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     startCrossPoolMove = cpmMod.startCrossPoolMove;
     resumeCrossPoolMoveJob = cpmMod.resumeCrossPoolMoveJob;
     cancelCrossPoolMoveJob = cpmMod.cancelCrossPoolMoveJob;
+    planImportDrive = importScanMod.planImportDrive;
+    ServerShuttingDownError = importScanMod.ServerShuttingDownError;
     startImportDrive = importMod.startImportDrive;
+    pauseImportDriveJob = importMod.pauseImportDriveJob;
     resumeImportDriveJob = importMod.resumeImportDriveJob;
     cancelImportDriveJob = importMod.cancelImportDriveJob;
+    quiesceTransferJobs = importMod.quiesceTransferJobs;
+    isTransferAdmissionClosed = importMod.isTransferAdmissionClosed;
+    openTransferAdmission = importMod.openTransferAdmission;
     recoverOrphanedTransferJobsOnStartup = recoveryMod.recoverOrphanedTransferJobsOnStartup;
     getSourceTokenCacheKey = sourceAuthMod.getSourceTokenCacheKey;
     getSourceTokenPath = sourceAuthMod.getSourceTokenPath;
@@ -181,6 +198,9 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     runIncrementalSync = deltaMod.runIncrementalSync;
     restoreFile = trashMod.restoreFile;
     ItemConflictError = errorsMod.ItemConflictError;
+    ItemNotFoundError = errorsMod.ItemNotFoundError;
+    ImportDriveError = errorsMod.ImportDriveError;
+    UploadJobStateError = errorsMod.UploadJobStateError;
     MoveConflictError = errorsMod.MoveConflictError;
     selectAndReservePlacementForFile = storageMod.selectAndReservePlacementForFile;
     InsufficientStorageError = storageMod.InsufficientStorageError;
@@ -1725,7 +1745,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   });
 
 
-  it('importDrive: folder copy, My Drive root-split strategy, and 403 writersCanShare=false stream fallback', async () => {
+  it('importDrive: folder copy, My Drive root-split strategy, and strict copy-mode policy denial', async () => {
     const dst = registerAccount('imp-dst', 'imp-dst@example.com', { poolId: 1 });
     const ext = registerExternalSourceAccount('external-src@example.com');
 
@@ -1799,11 +1819,12 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       method: 'POST',
       pathPrefix: `/drive/v3/files/${lockedFolder.id}/permissions`,
       status: 403,
-      reason: 'forbidden',
+      reason: 'cannotShare',
       message: 'writersCanShare is false',
     });
 
-    const fallbackRes = await startImportDrive({
+    fakeDrive.clearRequests();
+    const deniedCopyRes = await startImportDrive({
       folderIdOrUrl: lockedFolder.id,
       destPath: '/fallback',
       poolId: 1,
@@ -1816,12 +1837,32 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     });
     fakeDrive.removeFault(share403Fault);
 
-    assert.equal(fallbackRes.status, 'completed');
-    assert.equal(fallbackRes.completedItems, 1);
-    const fallbackItem = env.sqlite
+    assert.equal(deniedCopyRes.status, 'failed');
+    assert.equal(deniedCopyRes.errorCode, 'STREAM_FALLBACK_REQUIRED');
+    assert.match(deniedCopyRes.lastError ?? '', /--mode stream/i);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'GET', account: ext.handle.email }).filter((r) => r.query.alt === 'media').length,
+      0,
+      'copy mode must never silently stream when sharing is denied by policy'
+    );
+
+    const explicitStreamRes = await startImportDrive({
+      folderIdOrUrl: lockedFolder.id,
+      destPath: '/fallback-stream',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'stream',
+      conflictMode: 'skip',
+      noBrowser: true,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    assert.equal(explicitStreamRes.status, 'completed');
+    assert.equal(explicitStreamRes.completedItems, 1);
+    const streamItem = env.sqlite
       .prepare('SELECT transfer_mode FROM transfer_job_items WHERE job_id = ?')
-      .get(fallbackRes.jobId) as { transfer_mode: string };
-    assert.equal(fallbackItem.transfer_mode, 'stream', '403 share error must fall back to stream mode');
+      .get(explicitStreamRes.jobId) as { transfer_mode: string };
+    assert.equal(streamItem.transfer_mode, 'stream');
   });
 
   it('importDrive: 750 GB daily cap pause/resume, post-pipeThrough cancel safety, and non-interactive share revocation', async () => {
@@ -1852,6 +1893,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       )
       .run(dst.accountId, DAILY_CAP_750GB - 150, Date.now());
 
+    fakeDrive.clearRequests();
     const pausedRes = await startImportDrive({
       folderIdOrUrl: srcFolder.id,
       destPath: '/capped',
@@ -1866,7 +1908,13 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
 
     assert.equal(pausedRes.status, 'paused');
     assert.equal(pausedRes.pauseReason, 'DAILY_TRANSFER_CAP');
-    assert.equal(pausedRes.completedItems, 1);
+    assert.equal(pausedRes.errorCode, 'DAILY_TRANSFER_CAP');
+    assert.equal(pausedRes.completedItems, 0, 'UX-1: unpackable batch must pause before starting transfers');
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST', pathPrefix: `/drive/v3/files/${srcFolder.id}/permissions` }).length,
+      0,
+      'UX-1: unpackable batch must not create Drive shares'
+    );
 
     env.sqlite.prepare('DELETE FROM transfer_logs WHERE id = ?').run('cap-seed');
     const resumed = await resumeImportDriveJob(pausedRes.jobId, true);
@@ -2947,5 +2995,1855 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       () => restoreFile('tr-parent-collide'),
       (err: unknown) => err instanceof ItemConflictError
     );
+  });
+
+  it('importDrive F1: reactivates reused grantee permission IDs, revokes incrementally, and surfaces/recovers SHARES_NOT_REVOKED', async () => {
+    const accA = registerAccount('f1-a', 'f1-a@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const ext = registerExternalSourceAccount('f1-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'shared-src',
+      parents: [ext.handle.rootFolderId],
+    });
+    const f1 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'alpha.bin',
+      parents: [srcFolder.id],
+      content: 'alpha-payload',
+      sizeBytes: 300 * MIB,
+    });
+    const f2 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'beta.bin',
+      parents: [srcFolder.id],
+      content: 'beta-payload',
+      sizeBytes: 300 * MIB,
+    });
+
+    const f2Barrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${f2.id}/copy`,
+      once: true,
+    });
+
+    const firstRun = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f1',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      conflictMode: 'skip',
+      noBrowser: true,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(f2Barrier, 5_000);
+      const paused = await pauseImportDriveJob(firstRun.jobId);
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.activeShareCount, 0);
+    } finally {
+      fakeDrive.releaseBarrier(f2Barrier);
+    }
+
+    const afterPauseRow = env.sqlite
+      .prepare('SELECT completed_items FROM transfer_jobs WHERE id = ?')
+      .get(firstRun.jobId) as { completed_items: number };
+    assert.equal(afterPauseRow.completed_items, 1);
+
+    const shareRowBefore = env.sqlite
+      .prepare('SELECT permission_id, revoked_at FROM transfer_job_shares WHERE job_id = ? AND target_account_id = ?')
+      .get(firstRun.jobId, accA.accountId) as { permission_id: string; revoked_at: number | null };
+    assert.ok(shareRowBefore.permission_id);
+    assert.notEqual(shareRowBefore.revoked_at, null);
+
+    const deleteFailFault = fakeDrive.addFault({
+      method: 'DELETE',
+      pathRegex: `^/drive/v3/files/${srcFolder.id}/permissions/`,
+      account: ext.handle.email,
+      status: 403,
+      reason: 'forbidden',
+      message: 'Simulated share revoke denial',
+    });
+
+    const resumed = await resumeImportDriveJob(firstRun.jobId, { wait: true, interactive: false });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.completedItems, 2);
+    assert.equal(resumed.activeShareCount, 1);
+    assert.equal(resumed.errorCode, 'SHARES_NOT_REVOKED');
+    assert.ok(resumed.warnings.length >= 1);
+
+    const shareRowReactivated = env.sqlite
+      .prepare('SELECT permission_id, revoked_at FROM transfer_job_shares WHERE job_id = ? AND target_account_id = ?')
+      .get(firstRun.jobId, accA.accountId) as { permission_id: string; revoked_at: number | null };
+    assert.equal(
+      shareRowReactivated.permission_id,
+      shareRowBefore.permission_id,
+      'FakeDrive must reuse the same grantee permission ID across revoke + re-grant'
+    );
+    assert.equal(
+      shareRowReactivated.revoked_at,
+      null,
+      'recordTransferJobShare upsert must reactivate revoked_at to NULL on reused permissionId'
+    );
+
+    fakeDrive.removeFault(deleteFailFault);
+    fakeDrive.clearRequests();
+    const cleaned = await resumeImportDriveJob(firstRun.jobId, { wait: true, interactive: false });
+    assert.equal(cleaned.status, 'completed');
+    assert.equal(cleaned.activeShareCount, 0);
+    assert.equal(cleaned.errorCode, null);
+    assert.equal(cleaned.lastError, null);
+    assert.equal(cleaned.warnings.length, 0);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST' }).filter((r) => r.path.endsWith('/copy')).length,
+      0,
+      'resuming completed job with active shares must only revoke shares without recopying'
+    );
+    assert.equal(
+      fakeDrive.getFile(srcFolder.id)?.permissions.some((p) => p.emailAddress === accA.email),
+      false
+    );
+    assert.ok(f1.id && f2.id);
+  });
+
+  it('importDrive F2/F3: planImportDrive validates pool early, uses bin-packing, prioritizes itemsLimit, and execution pauses with typed quota errorCode', async () => {
+    const ext = registerExternalSourceAccount('f2-src@example.com');
+    fakeDrive.clearRequests();
+
+    await assert.rejects(
+      () =>
+        planImportDrive({
+          folderIdOrUrl: 'root',
+          poolId: 999,
+          sourceAuthPath: ext.credPath,
+          interactive: false,
+          homeDir: env.homeDir,
+        }),
+      (err: unknown) => err instanceof ItemNotFoundError
+    );
+    assert.equal(fakeDrive.getRequests().length, 0, 'pool validation must occur before OAuth or Drive calls');
+
+    registerAccount('f2-acc1', 'f2-acc1@example.com', { poolId: 1, quotaLimitBytes: 1 * GIB, quotaUsedBytes: 100 * MIB });
+    registerAccount('f2-acc2', 'f2-acc2@example.com', { poolId: 1, quotaLimitBytes: 1 * GIB, quotaUsedBytes: 100 * MIB });
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'pack-test',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: '01-small.bin',
+      parents: [srcFolder.id],
+      content: 'small',
+      sizeBytes: 100 * MIB,
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: '02-doc',
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [srcFolder.id],
+      content: 'doc',
+      sizeBytes: 1024,
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: '03-too-wide.bin',
+      parents: [srcFolder.id],
+      content: 'wide',
+      sizeBytes: 450 * MIB,
+    });
+
+    const summaryOnly = await planImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/pack',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      interactive: false,
+      itemsLimit: 0,
+      homeDir: env.homeDir,
+    });
+    assert.equal(summaryOnly.items.length, 0);
+    assert.equal(summaryOnly.itemsTotal, 3);
+    assert.equal(summaryOnly.itemsTruncated, true);
+    assert.equal(summaryOnly.canPack, false);
+    assert.equal(summaryOnly.feasible, false);
+    assert.equal(summaryOnly.packingFailureReason, 'INSUFFICIENT_STORAGE');
+    assert.equal(summaryOnly.unplaceableCount, 1);
+    assert.equal(summaryOnly.unplaceableBytes, 450 * MIB);
+    assert.equal(summaryOnly.totalSkippedBytes, 1024);
+    assert.equal(summaryOnly.skippedBytesByReason.skipped_workspace_doc, 1024);
+    assert.ok(summaryOnly.projectedAccountSummary.length >= 1);
+
+    const truncated = await planImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/pack',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      interactive: false,
+      itemsLimit: 2,
+      homeDir: env.homeDir,
+    });
+    assert.equal(truncated.items.length, 2);
+    assert.equal(truncated.itemsTruncated, true);
+    assert.equal(truncated.items[0].unplaceable, true, 'unplaceable items must surface first');
+    assert.equal(truncated.items[1].status, 'skipped_workspace_doc', 'skipped items must surface before ordinary items');
+
+    fakeDrive.clearRequests();
+    const pausedStorage = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/pack-run',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    assert.equal(pausedStorage.status, 'paused');
+    assert.equal(pausedStorage.pauseReason, 'INSUFFICIENT_STORAGE');
+    assert.equal(pausedStorage.errorCode, 'INSUFFICIENT_STORAGE');
+    assert.equal(pausedStorage.completedItems, 0, 'UX-1: unpackable batch must pause before starting transfers');
+    assert.match(pausedStorage.lastError ?? '', /tsubasa plan import-drive/i);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST', pathPrefix: `/drive/v3/files/${srcFolder.id}/permissions` }).length,
+      0,
+      'UX-1: unpackable batch must not create Drive shares'
+    );
+    const metaRow = env.sqlite
+      .prepare('SELECT metadata_json FROM transfer_jobs WHERE id = ?')
+      .get(pausedStorage.jobId) as { metadata_json: string };
+    const parsedMeta = JSON.parse(metaRow.metadata_json) as {
+      unplaceableCount?: number;
+      unplaceableBytes?: number;
+    };
+    assert.equal(parsedMeta.unplaceableCount, 1);
+    assert.equal(parsedMeta.unplaceableBytes, 450 * MIB);
+  });
+
+  it('importDrive F4: reroutes around poisoned target accounts and pauses when no healthy accounts remain', async () => {
+    const badAuthAcc = registerAccount('f4-bad-auth', 'f4-bad-auth@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const fullAcc = registerAccount('f4-full', 'f4-full@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const healthyAcc = registerAccount('f4-healthy', 'f4-healthy@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const ext = registerExternalSourceAccount('f4-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'reroute-src',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'only.bin',
+      parents: [srcFolder.id],
+      content: 'reroute-payload',
+    });
+
+    fakeDrive.revokeAccountTokens(badAuthAcc.email);
+    fakeDrive.addFault({
+      method: 'POST',
+      pathRegex: '^/drive/v3/files/[^/]+/copy(?:\\?|$)',
+      account: fullAcc.email,
+      status: 403,
+      reason: 'storageQuotaExceeded',
+      message: 'The user Drive storage quota has been exceeded.',
+    });
+
+    const res = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f4-ok',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    assert.equal(res.status, 'completed');
+    assert.equal(res.completedItems, 1);
+    const saved = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE virtual_path = ?')
+      .get('/f4-ok/only.bin') as { account_id: string };
+    assert.equal(saved.account_id, healthyAcc.accountId);
+
+    fakeDrive.addFault({
+      method: 'POST',
+      pathRegex: '^/drive/v3/files/[^/]+/copy(?:\\?|$)',
+      account: healthyAcc.email,
+      status: 403,
+      reason: 'storageQuotaExceeded',
+      message: 'All accounts full',
+    });
+    const paused = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f4-paused',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    assert.equal(paused.status, 'paused');
+    assert.equal(paused.errorCode, 'TARGET_STORAGE_EXCEEDED');
+    assert.equal(paused.failedItems, 0);
+  });
+
+  it('importDrive F5: retries sharingRateLimitExceeded and pauses with SHARE_RATE_LIMITED instead of silent stream fallback', async () => {
+    registerAccount('f5-dst', 'f5-dst@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('f5-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'rate-src',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'doc.txt',
+      parents: [srcFolder.id],
+      content: 'hello-rate',
+    });
+
+    const transientFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${srcFolder.id}/permissions`,
+      status: 403,
+      reason: 'sharingRateLimitExceeded',
+      message: 'Sharing rate limit exceeded',
+      once: true,
+    });
+    const okRes = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f5-retry-ok',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    fakeDrive.removeFault(transientFault);
+    assert.equal(okRes.status, 'completed');
+    assert.equal(okRes.completedItems, 1);
+
+    const persistentFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${srcFolder.id}/permissions`,
+      status: 403,
+      reason: 'sharingRateLimitExceeded',
+      message: 'Sharing rate limit exceeded',
+      retryAfter: 5,
+    });
+    fakeDrive.clearRequests();
+    const pausedRes = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f5-paused',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    fakeDrive.removeFault(persistentFault);
+
+    assert.equal(pausedRes.status, 'paused');
+    assert.equal(pausedRes.pauseReason, 'SHARE_RATE_LIMITED');
+    assert.equal(pausedRes.errorCode, 'SHARE_RATE_LIMITED');
+    assert.equal(pausedRes.failedItems, 0);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'GET', account: ext.handle.email }).filter((r) => r.query.alt === 'media').length,
+      0,
+      'sharingRateLimitExceeded must never silently fall back to local streaming'
+    );
+    const metaRow = env.sqlite
+      .prepare('SELECT metadata_json FROM transfer_jobs WHERE id = ?')
+      .get(pausedRes.jobId) as { metadata_json: string };
+    const parsedMeta = JSON.parse(metaRow.metadata_json) as { retryAfterMs?: number };
+    assert.equal(parsedMeta.retryAfterMs, 5000);
+  });
+
+  it('importDrive F6: chunked streaming upload recovers from transient 503 via offset probe and aborts promptly on pause', async () => {
+    registerAccount('f6-dst', 'f6-dst@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('f6-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'stream-src',
+      parents: [ext.handle.rootFolderId],
+    });
+    const payload = crypto.randomBytes(600 * 1024);
+    const expectedHash = md5Hex(payload);
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'chunked.bin',
+      parents: [srcFolder.id],
+      content: payload,
+    });
+
+    const chunkFault = fakeDrive.addFault({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      status: 503,
+      reason: 'backendError',
+      message: 'Transient chunk failure',
+      once: true,
+    });
+    fakeDrive.clearRequests();
+
+    const streamed = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f6-ok',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'stream',
+      interactive: false,
+      homeDir: env.homeDir,
+      streamChunkSizeBytes: 256 * 1024,
+      wait: true,
+    });
+    fakeDrive.removeFault(chunkFault);
+
+    assert.equal(streamed.status, 'completed');
+    assert.equal(streamed.completedItems, 1);
+    assert.equal(streamed.streamedBytes, payload.byteLength);
+    const saved = env.sqlite
+      .prepare('SELECT hash, size_bytes FROM files WHERE virtual_path = ?')
+      .get('/f6-ok/chunked.bin') as { hash: string; size_bytes: number };
+    assert.equal(saved.hash, expectedHash);
+    assert.equal(saved.size_bytes, payload.byteLength);
+
+    const putRequests = fakeDrive.getRequests({ method: 'PUT', pathPrefix: '/upload/drive/v3/files' });
+    assert.ok(
+      putRequests.some((r) => r.headers['content-range'] === 'bytes */*'),
+      'chunk retry must probe server offset using Content-Range: bytes */*'
+    );
+
+    const barrier = fakeDrive.addBarrier({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      once: true,
+    });
+    const started = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f6-abort',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'stream',
+      interactive: false,
+      homeDir: env.homeDir,
+      streamChunkSizeBytes: 256 * 1024,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(barrier, 5_000);
+      const paused = await pauseImportDriveJob(started.jobId);
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.pauseReason, 'USER_PAUSED');
+      const abortedFile = env.sqlite
+        .prepare('SELECT id FROM files WHERE virtual_path = ?')
+        .get('/f6-abort/chunked.bin');
+      assert.equal(abortedFile, undefined);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+  });
+
+  it('importDrive F8 & F12: deduplicates ambiguous copy 500 via item key and enforces observed metadata for non-empty files', async () => {
+    const dst = registerAccount('f8-dst', 'f8-dst@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('f8-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'f8-folder',
+      parents: [ext.handle.rootFolderId],
+    });
+    const srcFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'dedupe.bin',
+      parents: [srcFolder.id],
+      content: 'idempotent-copy-content',
+    });
+
+    const ambiguousFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${srcFile.id}/copy`,
+      once: true,
+      failAfterSideEffect: { status: 500, reason: 'backendError', message: 'Ambiguous 500 after copy' },
+    });
+    fakeDrive.clearRequests();
+
+    const dedupedRes = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f8',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    fakeDrive.removeFault(ambiguousFault);
+
+    assert.equal(dedupedRes.status, 'completed');
+    assert.equal(dedupedRes.completedItems, 1);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST' }).filter((r) => r.path.endsWith('/copy')).length,
+      1,
+      'ambiguous 500 copy retry must adopt existing remote copy via tsubasa_import_item_key without second files.copy'
+    );
+    const copiedOnTarget = fakeDrive
+      .getState()
+      .files.filter((f) => f.ownerEmail === dst.email && f.name === 'dedupe.bin');
+    assert.equal(copiedOnTarget.length, 1);
+    assert.ok(copiedOnTarget[0].appProperties.tsubasa_import_item_key);
+
+    const f12Folder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'f12-folder',
+      parents: [ext.handle.rootFolderId],
+    });
+    const nonEmptyFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'non-empty.bin',
+      parents: [f12Folder.id],
+      content: 'needs-md5',
+    });
+    const zeroByteFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'empty.bin',
+      parents: [f12Folder.id],
+      content: Buffer.alloc(0),
+    });
+
+    const omitNonEmpty = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${nonEmptyFile.id}/copy`,
+      omitMd5: true,
+    });
+    const omitEmpty = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${zeroByteFile.id}/copy`,
+      omitMd5: true,
+    });
+
+    const f12Res = await startImportDrive({
+      folderIdOrUrl: f12Folder.id,
+      destPath: '/f12',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    fakeDrive.removeFault(omitNonEmpty);
+    fakeDrive.removeFault(omitEmpty);
+
+    assert.equal(f12Res.status, 'failed');
+    assert.equal(f12Res.completedItems, 1, '0-byte file must stay permissive when md5Checksum is omitted');
+    assert.equal(f12Res.failedItems, 1, 'non-empty file must fail strict observed metadata verification');
+    assert.ok(env.sqlite.prepare('SELECT id FROM files WHERE virtual_path = ?').get('/f12/empty.bin'));
+    assert.equal(env.sqlite.prepare('SELECT id FROM files WHERE virtual_path = ?').get('/f12/non-empty.bin'), undefined);
+  });
+
+  it('importDrive F9 & F14: runs concurrent copies across distinct target accounts and handles same-name folder merge plus file-vs-folder collision', async () => {
+    registerAccount('f9-a', 'f9-a@example.com', { poolId: 1, quotaLimitBytes: 1 * GIB });
+    registerAccount('f9-b', 'f9-b@example.com', { poolId: 1, quotaLimitBytes: 1 * GIB });
+    const ext = registerExternalSourceAccount('f9-src@example.com');
+
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'f9-root',
+      parents: [ext.handle.rootFolderId],
+    });
+    const dirA1 = fakeDrive.seedFolder(ext.handle.email, { name: 'photos', parents: [srcFolder.id] });
+    const dirA2 = fakeDrive.seedFolder(ext.handle.email, { name: 'photos', parents: [srcFolder.id] });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'photos',
+      parents: [srcFolder.id],
+      content: 'colliding-file',
+      sizeBytes: 100 * MIB,
+    });
+    const fileA = fakeDrive.seedFile(ext.handle.email, {
+      name: 'a.bin',
+      parents: [dirA1.id],
+      content: 'payload-a',
+      sizeBytes: 300 * MIB,
+    });
+    const fileB = fakeDrive.seedFile(ext.handle.email, {
+      name: 'b.bin',
+      parents: [dirA2.id],
+      content: 'payload-b',
+      sizeBytes: 300 * MIB,
+    });
+
+    const barrierA = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${fileA.id}/copy`,
+      once: true,
+    });
+    const barrierB = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${fileB.id}/copy`,
+      once: true,
+    });
+
+    const started = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f9',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+
+    try {
+      await Promise.all([
+        fakeDrive.waitForBarrierHit(barrierA, 5_000),
+        fakeDrive.waitForBarrierHit(barrierB, 5_000),
+      ]);
+    } finally {
+      fakeDrive.releaseBarrier(barrierA);
+      fakeDrive.releaseBarrier(barrierB);
+    }
+
+    const final = await resumeImportDriveJob(started.jobId, { wait: true, interactive: false });
+    assert.equal(final.status, 'completed');
+    assert.equal(final.completedItems, 3);
+
+    const paths = (
+      env.sqlite
+        .prepare('SELECT virtual_path FROM files WHERE pool_id = 1 ORDER BY virtual_path ASC')
+        .all() as Array<{ virtual_path: string }>
+    ).map((r) => r.virtual_path);
+    assert.deepEqual(paths, ['/f9/photos (1)', '/f9/photos/a.bin', '/f9/photos/b.bin']);
+  });
+
+  it('importDrive F10: pins sourcePermissionId and rejects account mismatch with 409 on resume and recovery', async () => {
+    const dst = registerAccount('f10-dst', 'f10-dst@example.com', { poolId: 1 });
+    const extA = registerExternalSourceAccount('f10-src-a@example.com');
+    const extB = fakeDrive.addAccount({ accountId: 'ext-f10-b', email: 'f10-src-b@example.com' });
+
+    const srcFolder = fakeDrive.seedFolder(extA.handle.email, {
+      name: 'pinned-src',
+      parents: [extA.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(extA.handle.email, {
+      name: 'item.txt',
+      parents: [srcFolder.id],
+      content: 'pinned',
+    });
+
+    const scanBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      account: extA.handle.email,
+      once: true,
+    });
+
+    const started = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f10',
+      poolId: 1,
+      sourceAuthPath: extA.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(scanBarrier, 5_000);
+      await pauseImportDriveJob(started.jobId);
+    } finally {
+      fakeDrive.releaseBarrier(scanBarrier);
+    }
+
+    const tokenPath = getSourceTokenPath(extA.handle.clientId, 'drive', env.homeDir);
+    fs.writeFileSync(
+      tokenPath,
+      JSON.stringify({
+        cacheKey: getSourceTokenCacheKey(extA.handle.clientId, 'drive'),
+        clientId: extA.handle.clientId,
+        scopeMode: 'drive',
+        email: extB.email,
+        sourcePermissionId: extB.permissionId,
+        tokens: {
+          access_token: extB.accessToken,
+          refresh_token: extB.refreshToken,
+          id_token: extB.idToken,
+          expiry_date: Date.now() + 3_600_000,
+        },
+        updatedAtMs: Date.now(),
+      }),
+      'utf8'
+    );
+
+    await assert.rejects(
+      () => resumeImportDriveJob(started.jobId, { wait: true, interactive: false }),
+      (err: unknown) =>
+        err instanceof ImportDriveError &&
+        err.code === 'SOURCE_IDENTITY_MISMATCH' &&
+        err.httpStatus === 409
+    );
+
+    const extPerm = fakeDrive.grantPermission(extA.handle.email, srcFolder.id, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: dst.email,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(started.jobId, srcFolder.id, dst.accountId, extPerm.id);
+
+    const recovery = await recoverOrphanedTransferJobsOnStartup();
+    assert.equal(recovery.failedShareRevocations, 1);
+    assert.equal(
+      fakeDrive.getFile(srcFolder.id)?.permissions.some((p) => p.id === extPerm.id),
+      true,
+      'recovery must refuse to revoke shares when cached source token identity does not match pinned account'
+    );
+  });
+
+  it('importDrive F17/F18/F13: async durable wait=false start, idempotency/overlap precedence, pause/resume from scanning, quiesce, and recovery quota floor', async () => {
+    const dst = registerAccount('f17-dst', 'f17-dst@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('f17-src@example.com');
+    const srcFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'async-src',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'doc.txt',
+      parents: [srcFolder.id],
+      content: 'async-payload',
+    });
+
+    const unauthCredPath = path.join(env.homeDir, 'unauth-source.json');
+    fs.writeFileSync(
+      unauthCredPath,
+      JSON.stringify({
+        installed: {
+          client_id: 'unauth-client-id',
+          client_secret: 'unauth-secret',
+          redirect_uris: ['http://127.0.0.1/callback'],
+        },
+      }),
+      'utf8'
+    );
+    await assert.rejects(
+      () =>
+        startImportDrive({
+          folderIdOrUrl: srcFolder.id,
+          destPath: '/unauth',
+          poolId: 1,
+          sourceAuthPath: unauthCredPath,
+          interactive: false,
+          homeDir: env.homeDir,
+          wait: false,
+        }),
+      (err: unknown) =>
+        err instanceof ImportDriveError &&
+        err.code === 'SOURCE_AUTH_REQUIRED' &&
+        err.httpStatus === 401
+    );
+    assert.equal(
+      (env.sqlite.prepare("SELECT COUNT(*) as cnt FROM transfer_jobs WHERE kind = 'import_drive'").get() as { cnt: number }).cnt,
+      0
+    );
+
+    const scanBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      account: ext.handle.email,
+      once: true,
+    });
+
+    const started = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f17/sub',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      idempotencyKey: 'idem-key-1',
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      assert.equal(started.queued, true);
+      assert.equal(started.status, 'running');
+      assert.equal(started.phase, 'scanning');
+      await fakeDrive.waitForBarrierHit(scanBarrier, 5_000);
+
+      const sameIdem = await startImportDrive({
+        folderIdOrUrl: srcFolder.id,
+        destPath: '/f17/sub',
+        poolId: 1,
+        sourceAuthPath: ext.credPath,
+        mode: 'copy',
+        interactive: false,
+        idempotencyKey: 'idem-key-1',
+        homeDir: env.homeDir,
+        wait: false,
+      });
+      assert.equal(sameIdem.jobId, started.jobId, 'identical idempotencyKey must return existing job before overlap check');
+
+      await assert.rejects(
+        () =>
+          startImportDrive({
+            folderIdOrUrl: srcFolder.id,
+            destPath: '/f17/different',
+            poolId: 1,
+            sourceAuthPath: ext.credPath,
+            mode: 'copy',
+            interactive: false,
+            idempotencyKey: 'idem-key-1',
+            homeDir: env.homeDir,
+            wait: false,
+          }),
+        (err: unknown) =>
+          err instanceof ImportDriveError &&
+          err.code === 'IDEMPOTENCY_CONFLICT' &&
+          err.httpStatus === 409 &&
+          err.details?.jobId === started.jobId
+      );
+
+      await assert.rejects(
+        () =>
+          startImportDrive({
+            folderIdOrUrl: srcFolder.id,
+            destPath: '/f17',
+            poolId: 1,
+            sourceAuthPath: ext.credPath,
+            mode: 'copy',
+            interactive: false,
+            homeDir: env.homeDir,
+            wait: false,
+          }),
+        (err: unknown) =>
+          err instanceof ImportDriveError &&
+          err.code === 'IMPORT_ALREADY_ACTIVE' &&
+          err.httpStatus === 409 &&
+          err.details?.jobId === started.jobId
+      );
+
+      const paused = await pauseImportDriveJob(started.jobId);
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.phase, 'paused');
+      assert.equal(paused.pauseReason, 'USER_PAUSED');
+    } finally {
+      fakeDrive.releaseBarrier(scanBarrier);
+    }
+
+    const resumedFromScan = await resumeImportDriveJob(started.jobId, { wait: true, interactive: false });
+    assert.equal(resumedFromScan.status, 'completed');
+    assert.equal(resumedFromScan.completedItems, 1);
+
+    const orphanScanJobId = 'orphan-scan-job';
+    env.sqlite
+      .prepare('UPDATE accounts SET quota_used_bytes = ? WHERE id = ?')
+      .run(400 * MIB, dst.accountId);
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, conflict_policy, mode, metadata_json)
+         VALUES (?, 'import_drive', 'running', 1, ?, 'skip', 'copy', ?)`
+      )
+      .run(
+        orphanScanJobId,
+        dst.accountId,
+        JSON.stringify({
+          sourceFolderId: srcFolder.id,
+          isRootTarget: false,
+          destPath: '/f13-recovered',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          mode: 'copy',
+          conflictMode: 'skip',
+          phase: 'scanning',
+          scanCompleted: false,
+          homeDir: env.homeDir,
+          noBrowser: true,
+        })
+      );
+
+    const rec = await recoverOrphanedTransferJobsOnStartup();
+    assert.equal(rec.recoveredJobs, 1);
+    const quotaAfterRecovery = env.sqlite
+      .prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?')
+      .get(dst.accountId) as { quota_used_bytes: number };
+    assert.equal(
+      quotaAfterRecovery.quota_used_bytes,
+      400 * MIB,
+      'startup recovery must apply minimumUsageBytes quota floor against stale Drive storageQuota.usage'
+    );
+    const recoveredResume = await resumeImportDriveJob(orphanScanJobId, { wait: true, interactive: false });
+    assert.equal(recoveredResume.status, 'completed');
+    assert.equal(recoveredResume.completedItems, 1);
+
+    const quiesceBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      account: ext.handle.email,
+      once: true,
+    });
+    const runningForQuiesce = await startImportDrive({
+      folderIdOrUrl: srcFolder.id,
+      destPath: '/f18-quiesce',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(quiesceBarrier, 5_000);
+      await quiesceTransferJobs(200);
+      assert.equal(isTransferAdmissionClosed(), true);
+
+      const postQuiesceRow = env.sqlite
+        .prepare('SELECT status, pause_reason FROM transfer_jobs WHERE id = ?')
+        .get(runningForQuiesce.jobId) as { status: string; pause_reason: string | null };
+      assert.equal(postQuiesceRow.status, 'paused');
+      assert.equal(postQuiesceRow.pause_reason, 'SERVER_SHUTDOWN');
+
+      await assert.rejects(
+        () =>
+          startImportDrive({
+            folderIdOrUrl: srcFolder.id,
+            destPath: '/rejected',
+            poolId: 1,
+            sourceAuthPath: ext.credPath,
+            interactive: false,
+            homeDir: env.homeDir,
+            wait: false,
+          }),
+        (err: unknown) => err instanceof ServerShuttingDownError && err.httpStatus === 503
+      );
+      await assert.rejects(
+        () =>
+          planImportDrive({
+            folderIdOrUrl: srcFolder.id,
+            destPath: '/rejected',
+            poolId: 1,
+            sourceAuthPath: ext.credPath,
+            interactive: false,
+            homeDir: env.homeDir,
+          }),
+        (err: unknown) => err instanceof ServerShuttingDownError && err.httpStatus === 503
+      );
+      await assert.rejects(
+        () => resumeImportDriveJob(runningForQuiesce.jobId, { wait: false, interactive: false }),
+        (err: unknown) => err instanceof ServerShuttingDownError && err.httpStatus === 503
+      );
+    } finally {
+      fakeDrive.releaseBarrier(quiesceBarrier);
+    }
+  });
+
+  it('importDrive Fix Slice B: pre-existing permissions survive cleanup, aborted share grants reconcile, paused overlap rejects with hint, concurrent resumes serialize, and terminal pause rejects', async () => {
+    const dst = registerAccount('fixb-dst', 'fixb-dst@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('fixb-src@example.com');
+
+    const preSharedFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'pre-shared',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'keep-perm.txt',
+      parents: [preSharedFolder.id],
+      content: 'pre-existing-access',
+    });
+    const prePerm = fakeDrive.grantPermission(ext.handle.email, preSharedFolder.id, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: dst.email,
+    });
+
+    fakeDrive.clearRequests();
+    const preSharedRes = await startImportDrive({
+      folderIdOrUrl: preSharedFolder.id,
+      destPath: '/fixb-pre',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    assert.equal(preSharedRes.status, 'completed');
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST', pathPrefix: `/drive/v3/files/${preSharedFolder.id}/permissions` }).length,
+      0,
+      'V1-3: must not call permissions.create when grantee already has reader access'
+    );
+    assert.equal(
+      fakeDrive.getRequests({ method: 'DELETE', pathPrefix: `/drive/v3/files/${preSharedFolder.id}/permissions` }).length,
+      0,
+      'V1-3: must never revoke pre-existing user permissions'
+    );
+    assert.equal(
+      fakeDrive.getFile(preSharedFolder.id)?.permissions.some((p) => p.id === prePerm.id),
+      true,
+      'V1-3: pre-existing permission must remain intact after import cleanup'
+    );
+
+    const reconcileFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'reconcile-share',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'a.txt',
+      parents: [reconcileFolder.id],
+      content: 'reconcile-me',
+    });
+    const permSideEffectFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${reconcileFolder.id}/permissions`,
+      failAfterSideEffect: { status: 500, reason: 'backendError', message: 'Ambiguous 500 after share create' },
+    });
+
+    const reconcileRes = await startImportDrive({
+      folderIdOrUrl: reconcileFolder.id,
+      destPath: '/fixb-reconcile',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    fakeDrive.removeFault(permSideEffectFault);
+    assert.equal(reconcileRes.status, 'failed');
+    assert.equal(
+      fakeDrive.getFile(reconcileFolder.id)?.permissions.some((p) => p.emailAddress === dst.email),
+      false,
+      'V1-4: ambiguous/aborted permissions.create must be reconciled via permissions.list and revoked on cleanup'
+    );
+
+    await assert.rejects(
+      () => pauseImportDriveJob(reconcileRes.jobId),
+      (err: unknown) => err instanceof UploadJobStateError && err.code === 'JOB_NOT_ACTIVE'
+    );
+    await cancelImportDriveJob(reconcileRes.jobId);
+    await assert.rejects(
+      () => pauseImportDriveJob(reconcileRes.jobId),
+      (err: unknown) => err instanceof UploadJobStateError && err.code === 'JOB_NOT_ACTIVE'
+    );
+
+    const pausedOverlapFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'paused-overlap',
+      parents: [ext.handle.rootFolderId],
+    });
+    const overlapFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'item.txt',
+      parents: [pausedOverlapFolder.id],
+      content: 'overlap-payload',
+    });
+
+    const copyBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${overlapFile.id}/copy`,
+      once: true,
+    });
+    const started = await startImportDrive({
+      folderIdOrUrl: pausedOverlapFolder.id,
+      destPath: '/fixb-overlap',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(copyBarrier, 5_000);
+      await pauseImportDriveJob(started.jobId);
+    } finally {
+      fakeDrive.releaseBarrier(copyBarrier);
+    }
+
+    await assert.rejects(
+      () =>
+        startImportDrive({
+          folderIdOrUrl: pausedOverlapFolder.id,
+          destPath: '/fixb-overlap',
+          poolId: 1,
+          sourceAuthPath: ext.credPath,
+          mode: 'copy',
+          interactive: false,
+          homeDir: env.homeDir,
+          wait: false,
+        }),
+      (err: unknown) =>
+        err instanceof ImportDriveError &&
+        err.code === 'IMPORT_ALREADY_ACTIVE' &&
+        err.httpStatus === 409 &&
+        err.details?.jobId === started.jobId &&
+        err.details?.status === 'paused' &&
+        Boolean(err.hint?.includes(`tsubasa job resume ${started.jobId}`))
+    );
+
+    fakeDrive.clearRequests();
+    const [res1, res2] = await Promise.all([
+      resumeImportDriveJob(started.jobId, { wait: true, interactive: false }),
+      resumeImportDriveJob(started.jobId, { wait: true, interactive: false }),
+    ]);
+    assert.equal(res1.status, 'completed');
+    assert.equal(res2.status, 'completed');
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST', pathPrefix: `/drive/v3/files/${overlapFile.id}/copy` }).length,
+      1,
+      'V1-1: concurrent resumeImportDriveJob calls must serialize and never launch duplicate workers'
+    );
+  });
+
+  it('importDrive Fix Slice B: source invalid_grant pauses without poisoning target, quota floor preserves adopted bytes, warnings redact paths, quiesce enforces deadline, and recovery clears SHARES_NOT_REVOKED', async () => {
+    const dst = registerAccount('fixb2-dst', 'fixb2-dst@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 2 * GIB,
+      quotaUsedBytes: 100 * MIB,
+    });
+    const ext = registerExternalSourceAccount('fixb2-src@example.com');
+
+    const streamFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'src-auth-drop',
+      parents: [ext.handle.rootFolderId],
+    });
+    const streamFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'secret.bin',
+      parents: [streamFolder.id],
+      content: 'stream-auth-content',
+    });
+
+    const authBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: '/upload/drive/v3/files',
+      once: true,
+    });
+    const streamJob = await startImportDrive({
+      folderIdOrUrl: streamFolder.id,
+      destPath: '/fixb2-stream',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'stream',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(authBarrier, 5_000);
+      fakeDrive.revokeAccountTokens(ext.handle.email);
+    } finally {
+      fakeDrive.releaseBarrier(authBarrier);
+    }
+
+    await waitUntil(() => {
+      const row = env.sqlite
+        .prepare('SELECT status FROM transfer_jobs WHERE id = ?')
+        .get(streamJob.jobId) as { status: string } | undefined;
+      return row?.status !== 'running';
+    });
+    const streamOutcome = env.sqlite
+      .prepare('SELECT status, pause_reason, metadata_json FROM transfer_jobs WHERE id = ?')
+      .get(streamJob.jobId) as { status: string; pause_reason: string | null; metadata_json: string };
+    assert.equal(streamOutcome.status, 'paused');
+    assert.equal(streamOutcome.pause_reason, 'SOURCE_AUTH_REQUIRED');
+    assert.equal((JSON.parse(streamOutcome.metadata_json) as { errorCode?: string }).errorCode, 'SOURCE_AUTH_REQUIRED');
+    const dstState = env.sqlite
+      .prepare('SELECT sync_state FROM accounts WHERE id = ?')
+      .get(dst.accountId) as { sync_state: string };
+    assert.equal(dstState.sync_state, 'idle', 'V1-6: source invalid_grant must never poison healthy target accounts');
+    await cancelImportDriveJob(streamJob.jobId);
+
+    const ext2 = registerExternalSourceAccount('fixb2-src2@example.com');
+    const adoptFolder = fakeDrive.seedFolder(ext2.handle.email, {
+      name: 'adopt-floor',
+      parents: [ext2.handle.rootFolderId],
+    });
+    const adoptSrc = fakeDrive.seedFile(ext2.handle.email, {
+      name: 'adopted.bin',
+      parents: [adoptFolder.id],
+      content: 'adopted-payload',
+      sizeBytes: 50 * MIB,
+    });
+    seedManagedFile({
+      id: 'committed-existing',
+      account: dst,
+      virtualPath: '/committed/existing.bin',
+      content: 'already-committed',
+      sizeOverride: 400 * MIB,
+    });
+    const preCopy = fakeDrive.seedFile(dst.email, {
+      name: 'adopted.bin',
+      parents: [dst.tsubasaRootFolderId],
+      content: 'adopted-payload',
+      sizeBytes: 50 * MIB,
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'adopt-virt-id' },
+    });
+
+    const adoptJobId = 'fixb2-adopt-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', 1, ?, ?)`
+      )
+      .run(
+        adoptJobId,
+        50 * MIB,
+        JSON.stringify({
+          sourceFolderId: adoptFolder.id,
+          isRootTarget: false,
+          destPath: '/',
+          sourceAuthPath: ext2.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext2.handle.email,
+          sourcePermissionId: ext2.handle.permissionId,
+          mode: 'copy',
+          conflictMode: 'skip',
+          homeDir: env.homeDir,
+          noBrowser: true,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, source_file_id, target_account_id, source_drive_file_id, source_parent_id, dest_drive_file_id, virtual_path, file_name, size_bytes, expected_hash, transfer_mode, attempts)
+         VALUES ('adopt-i1', ?, 'pending', 'adopt-virt-id', ?, ?, ?, ?, '/adopted.bin', 'adopted.bin', ?, ?, 'copy', 1)`
+      )
+      .run(adoptJobId, dst.accountId, adoptSrc.id, adoptFolder.id, preCopy.id, 50 * MIB, md5Hex('adopted-payload'));
+
+    const adoptResumed = await resumeImportDriveJob(adoptJobId, { wait: true, interactive: false });
+    assert.equal(adoptResumed.status, 'completed');
+    const quotaAfterAdopt = env.sqlite
+      .prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?')
+      .get(dst.accountId) as { quota_used_bytes: number };
+    assert.ok(
+      quotaAfterAdopt.quota_used_bytes >= 450 * MIB,
+      `V1-7: stale Drive quota must not drop below committed 400 MiB + adopted 50 MiB (got ${quotaAfterAdopt.quota_used_bytes})`
+    );
+
+    const missingCredPath = path.join(env.homeDir, 'deleted-secret-creds.json');
+    const leakedPerm = fakeDrive.grantPermission(ext2.handle.email, adoptFolder.id, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: dst.email,
+    });
+    const redactJobId = 'fixb2-redact-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', ?)`
+      )
+      .run(
+        redactJobId,
+        JSON.stringify({
+          sourceFolderId: adoptFolder.id,
+          destPath: '/redact',
+          sourceAuthPath: missingCredPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext2.handle.email,
+          mode: 'copy',
+          conflictMode: 'skip',
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(redactJobId, adoptFolder.id, dst.accountId, leakedPerm.id);
+
+    const cancelWithMissingCred = await cancelImportDriveJob(redactJobId);
+    assert.ok(cancelWithMissingCred.warnings.length >= 1);
+    for (const warn of cancelWithMissingCred.warnings) {
+      assert.equal(warn.includes('deleted-secret-creds.json'), false, 'V1-9: warning must not leak raw local credential path');
+    }
+
+    const staleDoneJobId = 'fixb2-stale-share-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, last_error, metadata_json)
+         VALUES (?, 'import_drive', 'completed', 1, 'skip', 'copy', ?, ?)`
+      )
+      .run(
+        staleDoneJobId,
+        '1 temporary Drive share(s) could not be revoked.',
+        JSON.stringify({
+          sourceFolderId: adoptFolder.id,
+          destPath: '/stale-done',
+          sourceAuthPath: ext2.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext2.handle.email,
+          sourcePermissionId: ext2.handle.permissionId,
+          phase: 'completed',
+          errorCode: 'SHARES_NOT_REVOKED',
+          warnings: ['1 temporary Drive share(s) could not be revoked.'],
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(staleDoneJobId, adoptFolder.id, dst.accountId, leakedPerm.id);
+    env.sqlite.prepare('DELETE FROM transfer_job_shares WHERE job_id = ?').run(redactJobId);
+
+    const recCleanup = await recoverOrphanedTransferJobsOnStartup();
+    assert.equal(recCleanup.revokedShares, 1);
+    const cleanedRow = env.sqlite
+      .prepare('SELECT last_error, metadata_json FROM transfer_jobs WHERE id = ?')
+      .get(staleDoneJobId) as { last_error: string | null; metadata_json: string };
+    assert.equal(cleanedRow.last_error, null, 'V1-10: startup recovery must clear share-only last_error once activeShareCount reaches 0');
+    const cleanedMeta = JSON.parse(cleanedRow.metadata_json) as { errorCode: string | null; warnings: string[] };
+    assert.equal(cleanedMeta.errorCode, null, 'V1-10: startup recovery must clear stale SHARES_NOT_REVOKED');
+    assert.deepEqual(cleanedMeta.warnings, []);
+
+    const qFolder = fakeDrive.seedFolder(ext2.handle.email, {
+      name: 'quiesce-deadline',
+      parents: [ext2.handle.rootFolderId],
+    });
+    const qFile = fakeDrive.seedFile(ext2.handle.email, {
+      name: 'stall.txt',
+      parents: [qFolder.id],
+      content: 'stall-payload',
+    });
+    const stallCopyBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${qFile.id}/copy`,
+      once: true,
+    });
+    const stallRevokeBarrier = fakeDrive.addBarrier({
+      method: 'DELETE',
+      pathRegex: `^/drive/v3/files/${qFolder.id}/permissions/`,
+      once: true,
+    });
+
+    const qStarted = await startImportDrive({
+      folderIdOrUrl: qFolder.id,
+      destPath: '/fixb2-quiesce',
+      poolId: 1,
+      sourceAuthPath: ext2.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(stallCopyBarrier, 5_000);
+      const t0 = Date.now();
+      await quiesceTransferJobs(150);
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 2_000, `V2-P1-5: quiesceTransferJobs(150) must return near deadline, took ${elapsed}ms`);
+      assert.equal(isTransferAdmissionClosed(), true);
+    } finally {
+      fakeDrive.releaseBarrier(stallCopyBarrier);
+      fakeDrive.releaseBarrier(stallRevokeBarrier);
+    }
+
+    openTransferAdmission();
+    assert.equal(isTransferAdmissionClosed(), false, 'V2-P1-6a: openTransferAdmission must reopen admission');
+    await waitUntil(() => {
+      const row = env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?').get(qStarted.jobId) as { status: string };
+      return row.status !== 'running';
+    });
+    const resumedAfterOpen = await resumeImportDriveJob(qStarted.jobId, { wait: true, interactive: false });
+    assert.equal(resumedAfterOpen.status, 'completed');
+    assert.ok(streamFile.id);
+  });
+
+  it('importDrive Astra re-check: persisted pending share intent survives failed reconciliation, busy fallback defers without spinning, partial observed excess avoids double-count, >32 depth ancestry blocks overlap, and inactive pause/cancel clears SHARES_NOT_REVOKED', async () => {
+    const acc1 = registerAccount('astra-1', 'astra-1@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 2 * GIB,
+      quotaUsedBytes: 500 * MIB,
+    });
+    const acc2 = registerAccount('astra-2', 'astra-2@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 2 * GIB,
+      quotaUsedBytes: 0,
+    });
+    const ext = registerExternalSourceAccount('astra-src@example.com');
+
+    const pendingFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'pending-reconcile',
+      parents: [ext.handle.rootFolderId],
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'a.txt',
+      parents: [pendingFolder.id],
+      content: 'pending-intent-payload',
+    });
+
+    const create500 = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${pendingFolder.id}/permissions`,
+      failAfterSideEffect: { status: 500, reason: 'backendError', message: 'Ambiguous 500 after grant' },
+    });
+
+    const initialListBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${pendingFolder.id}/permissions`,
+      once: true,
+    });
+    let list500Id: string | null = null;
+    const pendingRunPromise = startImportDrive({
+      folderIdOrUrl: pendingFolder.id,
+      destPath: '/astra-pending',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(initialListBarrier, 5_000);
+      list500Id = fakeDrive.addFault({
+        method: 'GET',
+        pathPrefix: `/drive/v3/files/${pendingFolder.id}/permissions`,
+        status: 403,
+        reason: 'forbidden',
+        message: 'Reconciliation list failed',
+      });
+    } finally {
+      fakeDrive.releaseBarrier(initialListBarrier);
+    }
+    const pendingOutcome = await pendingRunPromise;
+    fakeDrive.removeFault(create500);
+    if (list500Id) fakeDrive.removeFault(list500Id);
+
+    assert.equal(pendingOutcome.status, 'failed');
+    assert.equal(pendingOutcome.activeShareCount, 1, 'failed reconciliation must keep pending: share row active');
+    assert.equal(pendingOutcome.errorCode, 'SHARES_NOT_REVOKED');
+    const pendingShareRow = env.sqlite
+      .prepare('SELECT permission_id FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
+      .get(pendingOutcome.jobId) as { permission_id: string } | undefined;
+    assert.ok(pendingShareRow?.permission_id.startsWith('pending:'), 'pending intent sentinel must be persisted');
+    assert.equal(
+      fakeDrive.getFile(pendingFolder.id)?.permissions.some((p) => p.type === 'user'),
+      true,
+      'permission still exists on Drive until reconciled'
+    );
+
+    const resumedPending = await resumeImportDriveJob(pendingOutcome.jobId, { wait: true, interactive: false });
+    assert.equal(resumedPending.status, 'completed');
+    assert.equal(resumedPending.activeShareCount, 0);
+    assert.equal(resumedPending.errorCode, null);
+    assert.equal(
+      fakeDrive.getFile(pendingFolder.id)?.permissions.some((p) => p.type === 'user'),
+      false,
+      'resume must resolve and revoke pending: share intent on Drive'
+    );
+
+    const partialAcc = registerAccount('astra-partial', 'astra-partial@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 2 * GIB,
+      quotaUsedBytes: 500 * MIB,
+    });
+    const partialFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'partial-excess',
+      parents: [ext.handle.rootFolderId],
+    });
+    const partSrc1 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'part1.bin',
+      parents: [partialFolder.id],
+      content: 'part1-data',
+      sizeBytes: 100 * MIB,
+    });
+    const partSrc2 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'part2.bin',
+      parents: [partialFolder.id],
+      content: 'part2-data',
+      sizeBytes: 100 * MIB,
+    });
+    seedManagedFile({
+      id: 'astra-committed-400',
+      account: partialAcc,
+      virtualPath: '/astra-base/committed.bin',
+      content: 'committed',
+      sizeOverride: 400 * MIB,
+    });
+    env.sqlite
+      .prepare('UPDATE accounts SET quota_used_bytes = ? WHERE id = ?')
+      .run(400 * MIB, partialAcc.accountId);
+    const prePart1 = fakeDrive.seedFile(partialAcc.email, {
+      name: 'part1.bin',
+      parents: [partialAcc.tsubasaRootFolderId],
+      content: 'part1-data',
+      sizeBytes: 100 * MIB,
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'astra-p1' },
+    });
+    const prePart2 = fakeDrive.seedFile(partialAcc.email, {
+      name: 'part2.bin',
+      parents: [partialAcc.tsubasaRootFolderId],
+      content: 'part2-data',
+      sizeBytes: 100 * MIB,
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'astra-p2' },
+    });
+
+    const partialJobId = 'astra-partial-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', 2, ?, ?)`
+      )
+      .run(
+        partialJobId,
+        200 * MIB,
+        JSON.stringify({
+          sourceFolderId: partialFolder.id,
+          isRootTarget: false,
+          destPath: '/',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          mode: 'copy',
+          conflictMode: 'skip',
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, source_file_id, target_account_id, source_drive_file_id, source_parent_id, dest_drive_file_id, virtual_path, file_name, size_bytes, expected_hash, transfer_mode, attempts)
+         VALUES ('ap1', ?, 'pending', 'astra-p1', ?, ?, ?, ?, '/part1.bin', 'part1.bin', ?, ?, 'copy', 1),
+                ('ap2', ?, 'pending', 'astra-p2', ?, ?, ?, ?, '/part2.bin', 'part2.bin', ?, ?, 'copy', 1)`
+      )
+      .run(
+        partialJobId,
+        partialAcc.accountId,
+        partSrc1.id,
+        partialFolder.id,
+        prePart1.id,
+        100 * MIB,
+        md5Hex('part1-data'),
+        partialJobId,
+        partialAcc.accountId,
+        partSrc2.id,
+        partialFolder.id,
+        prePart2.id,
+        100 * MIB,
+        md5Hex('part2-data')
+      );
+
+    const partialRes = await resumeImportDriveJob(partialJobId, { wait: true, interactive: false });
+    assert.equal(partialRes.status, 'completed');
+    const partialQuota = env.sqlite
+      .prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?')
+      .get(partialAcc.accountId) as { quota_used_bytes: number };
+    assert.equal(
+      partialQuota.quota_used_bytes,
+      600 * MIB,
+      'per-account observed excess must account for 1 observed + 1 unobserved copy without double-counting'
+    );
+    env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(partialAcc.accountId);
+
+    const busyFolder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'busy-defer',
+      parents: [ext.handle.rootFolderId],
+    });
+    const busySrc1 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'busy1.bin',
+      parents: [busyFolder.id],
+      content: 'busy-1',
+    });
+    const busySrc2 = fakeDrive.seedFile(ext.handle.email, {
+      name: 'busy2.bin',
+      parents: [busyFolder.id],
+      content: 'busy-2',
+    });
+    env.sqlite
+      .prepare('UPDATE accounts SET quota_used_bytes = ? WHERE id = ?')
+      .run(2 * GIB - 100 * MIB, acc1.accountId);
+
+    const busyJobId = 'astra-busy-defer-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', 2, ?, ?)`
+      )
+      .run(
+        busyJobId,
+        12,
+        JSON.stringify({
+          sourceFolderId: busyFolder.id,
+          isRootTarget: false,
+          destPath: '/busy',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          mode: 'copy',
+          conflictMode: 'skip',
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, target_account_id, source_drive_file_id, source_parent_id, virtual_path, file_name, size_bytes, expected_hash, transfer_mode, attempts)
+         VALUES ('bi1', ?, 'pending', ?, ?, ?, '/busy/busy1.bin', 'busy1.bin', 6, ?, 'copy', 0),
+                ('bi2', ?, 'pending', ?, ?, ?, '/busy/busy2.bin', 'busy2.bin', 6, ?, 'copy', 1)`
+      )
+      .run(
+        busyJobId,
+        acc2.accountId,
+        busySrc1.id,
+        busyFolder.id,
+        md5Hex('busy-1'),
+        busyJobId,
+        acc1.accountId,
+        busySrc2.id,
+        busyFolder.id,
+        md5Hex('busy-2')
+      );
+
+    const busyBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${busySrc1.id}/copy`,
+      once: true,
+    });
+    const busyPromise = resumeImportDriveJob(busyJobId, { wait: true, interactive: false });
+    try {
+      await fakeDrive.waitForBarrierHit(busyBarrier, 5_000);
+      await new Promise((r) => setTimeout(r, 30));
+    } finally {
+      fakeDrive.releaseBarrier(busyBarrier);
+    }
+    const busyRes = await busyPromise;
+    assert.equal(busyRes.status, 'completed');
+    assert.equal(busyRes.completedItems, 2);
+    const busy2Row = env.sqlite
+      .prepare('SELECT account_id FROM files WHERE virtual_path = ?')
+      .get('/busy/busy2.bin') as { account_id: string };
+    assert.equal(busy2Row.account_id, acc2.accountId, 'deferred item must reroute cleanly to acc2 after acc2 settles');
+
+    let parentId = ext.handle.rootFolderId;
+    for (let d = 0; d < 35; d++) {
+      const nextFolder = fakeDrive.seedFolder(ext.handle.email, {
+        name: `lvl-${d}`,
+        parents: [parentId],
+      });
+      parentId = nextFolder.id;
+    }
+    const deepA = fakeDrive.seedFolder(ext.handle.email, { name: 'deep-a', parents: [parentId] });
+    const deepB = fakeDrive.seedFolder(ext.handle.email, { name: 'deep-b', parents: [parentId] });
+    fakeDrive.seedFile(ext.handle.email, { name: 'x.txt', parents: [deepA.id], content: 'x' });
+    fakeDrive.seedFile(ext.handle.email, { name: 'y.txt', parents: [deepB.id], content: 'y' });
+
+    const deepBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathRegex: '^/drive/v3/files\\?',
+      account: ext.handle.email,
+      once: true,
+    });
+    const deepJobA = await startImportDrive({
+      folderIdOrUrl: deepA.id,
+      destPath: '/deep-a',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      mode: 'copy',
+      interactive: false,
+      homeDir: env.homeDir,
+      wait: false,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(deepBarrier, 5_000);
+      await assert.rejects(
+        () =>
+          startImportDrive({
+            folderIdOrUrl: deepB.id,
+            destPath: '/deep-b',
+            poolId: 1,
+            sourceAuthPath: ext.credPath,
+            mode: 'copy',
+            interactive: false,
+            homeDir: env.homeDir,
+            wait: false,
+          }),
+        (err: unknown) =>
+          err instanceof ImportDriveError &&
+          err.code === 'IMPORT_ALREADY_ACTIVE' &&
+          err.httpStatus === 409
+      );
+      await cancelImportDriveJob(deepJobA.jobId);
+    } finally {
+      fakeDrive.releaseBarrier(deepBarrier);
+    }
+    await waitUntil(() => {
+      const r = env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?').get(deepJobA.jobId) as { status: string };
+      return r.status === 'cancelled';
+    });
+
+    const inactivePauseId = 'astra-inactive-pause-clear';
+    const pausePerm = fakeDrive.grantPermission(ext.handle.email, pendingFolder.id, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: acc2.email,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, pause_reason, last_error, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', 'USER_PAUSED', ?, ?)`
+      )
+      .run(
+        inactivePauseId,
+        '1 temporary Drive share(s) could not be revoked.',
+        JSON.stringify({
+          sourceFolderId: pendingFolder.id,
+          destPath: '/ip',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          phase: 'paused',
+          errorCode: 'SHARES_NOT_REVOKED',
+          warnings: ['1 temporary Drive share(s) could not be revoked.'],
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(inactivePauseId, pendingFolder.id, acc2.accountId, pausePerm.id);
+
+    const clearedPause = await pauseImportDriveJob(inactivePauseId);
+    assert.equal(clearedPause.activeShareCount, 0);
+    assert.equal(clearedPause.errorCode, null);
+    assert.equal(clearedPause.lastError, null);
+    assert.deepEqual(clearedPause.warnings, []);
+
+    const inactiveCancelId = 'astra-inactive-cancel-clear';
+    const cancelPerm = fakeDrive.grantPermission(ext.handle.email, pendingFolder.id, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: acc2.email,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, last_error, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', ?, ?)`
+      )
+      .run(
+        inactiveCancelId,
+        '1 temporary Drive share(s) could not be revoked.',
+        JSON.stringify({
+          sourceFolderId: pendingFolder.id,
+          destPath: '/ic',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          phase: 'paused',
+          errorCode: 'SHARES_NOT_REVOKED',
+          warnings: ['1 temporary Drive share(s) could not be revoked.'],
+          homeDir: env.homeDir,
+        })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES (?, ?, ?, ?, NULL)`
+      )
+      .run(inactiveCancelId, pendingFolder.id, acc2.accountId, cancelPerm.id);
+
+    const clearedCancel = await cancelImportDriveJob(inactiveCancelId);
+    assert.equal(clearedCancel.status, 'cancelled');
+    assert.equal(clearedCancel.activeShareCount, 0);
+    assert.equal(clearedCancel.errorCode, null);
+    assert.equal(clearedCancel.lastError, null);
+    assert.deepEqual(clearedCancel.warnings, []);
+  });
+
+  it('importDrive Item 5: preserves pending share intent across ambiguous retry->4xx and 404 permissions.list failures', async () => {
+    const helpersMod = await import('../../src/server/drive/jobs/helpers.js');
+    const acc = registerAccount('i5-acc', 'i5-acc@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const ext = registerExternalSourceAccount('i5-src@example.com');
+    const folder = fakeDrive.seedFolder(ext.handle.email, {
+      name: 'i5-folder',
+      parents: [ext.handle.rootFolderId],
+    });
+
+    const jobId = 'i5-pending-intent-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, metadata_json)
+         VALUES (?, 'import_drive', 'running', 1, 'skip', 'copy', ?)`
+      )
+      .run(
+        jobId,
+        JSON.stringify({
+          sourceFolderId: folder.id,
+          destPath: '/i5',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          homeDir: env.homeDir,
+        })
+      );
+
+    const { drive: sourceDrive } = tryLoadCachedSourceDriveNonInteractive(ext.credPath, 'drive', env.homeDir);
+    assert.ok(sourceDrive);
+
+    const createFault1 = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folder.id}/permissions`,
+      account: ext.handle.email,
+      failAfterSideEffect: {
+        status: 500,
+        message: 'Ambiguous 500 after Drive committed permission',
+      },
+      once: true,
+    });
+    const createFault2 = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folder.id}/permissions`,
+      account: ext.handle.email,
+      status: 403,
+      reason: 'cannotShare',
+      once: true,
+      message: 'Definitive client error on retry after ambiguous attempt',
+    });
+
+    try {
+      await assert.rejects(() =>
+        helpersMod.ensureExternalFolderShareForJob({
+          jobId,
+          sourceDrive,
+          sourceFolderId: folder.id,
+          targetAccountId: acc.accountId,
+          targetAccountEmail: acc.email,
+        })
+      );
+    } finally {
+      fakeDrive.removeFault(createFault1);
+      fakeDrive.removeFault(createFault2);
+    }
+
+    assert.equal(
+      helpersMod.countActiveJobShares(jobId),
+      1,
+      'pending share intent must stay persisted after an ambiguous retry followed by a definitive 4xx'
+    );
+
+    const list404Fault = fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${folder.id}/permissions`,
+      account: ext.handle.email,
+      status: 404,
+      reason: 'notFound',
+      message: 'Transient or missing-scope 404 on permissions.list',
+    });
+    try {
+      const failedRevoke = await helpersMod.revokeExternalImportJobShares(jobId, sourceDrive);
+      assert.equal(failedRevoke.failedCount, 1);
+      assert.equal(
+        helpersMod.countActiveJobShares(jobId),
+        1,
+        '404/410 on permissions.list must never mark a pending share intent as revoked'
+      );
+    } finally {
+      fakeDrive.removeFault(list404Fault);
+    }
+
+    const recoveredRevoke = await helpersMod.revokeExternalImportJobShares(jobId, sourceDrive);
+    assert.equal(recoveredRevoke.failedCount, 0);
+    assert.equal(recoveredRevoke.revokedCount, 1);
+    assert.equal(helpersMod.countActiveJobShares(jobId), 0);
   });
 });

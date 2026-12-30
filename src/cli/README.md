@@ -33,7 +33,7 @@ npm run --silent tsubasa '--' --pool "Archive Pool" find --json
 | `auth` | `check`, `add` |
 | `db` | `backup` |
 | `ext` | `list`, `<name>` |
-| `import` | `drive`, `tokens list`, `tokens clear` |
+| `import` | `auth`, `drive`, `tokens list`, `tokens clear` |
 | `plan` | `upload`, `import-drive` |
 
 > **Command help and schema.** Run `tsubasa <command> --help` or `tsubasa <command> <subcommand> --help` for flags, notes, and examples. Add `--json` to scope the JSON schema to that command or subcommand, or run `tsubasa --help --json` for the full schema.
@@ -42,7 +42,7 @@ npm run --silent tsubasa '--' --pool "Archive Pool" find --json
 
 Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--no-wait-outbox`, `--pool <id|slug|name>`, `--server <url>`, `--local`, `--home <dir>`, `--help`/`-h`.
 
-- **Remote paths.** Pass `--pool <id|slug|name>` or `<slug>:/path`. The prefix form requires 2+ characters so Windows drive letters (`C:\data\file.bin`) never match. Display names with spaces use `--pool`.
+- **Remote paths.** Pass `--pool <id|slug|name>` or `<slug>:/path`. Display names with spaces cannot use `<slug>:/path`; pass them with `--pool` or `TSUBASA_POOL`. The prefix form needs 2+ characters so Windows drive letters (`C:\data\file.bin`) do not match; prefixes missing `/` after `:` such as `pool-5:archive` exit `2` with a `<pool>:/<path>` hint.
 - **Pool resolution.** `<slug>:/path` or `--pool`, then `TSUBASA_POOL`, then the first standard pool (`sort_order ASC, id ASC`).
 - **Pool names.** Selectors match an ID first, then a case-insensitive slug, then a unique exact case-insensitive display name. Duplicate names exit `2` with candidate IDs and slugs.
 - **Account resolution.** `accountRef` (`acc_<8-hex>`), then exact `id` or `email`, then a unique case-insensitive email prefix. Ambiguous prefixes exit `2` with matching candidates.
@@ -67,32 +67,51 @@ Flags: `--json`, `--dry-run`, `--yes`/`-y`, `--quiet`/`-q`, `--show-emails`, `--
 
 - **Folder moves.** `mv` nests a folder inside an existing destination folder by default. Pass `--merge` to merge a single folder into an existing destination folder, or target the parent folder. Pass `--dry-run` to preview descendant counts, resolved paths, headroom, collisions, and self-nesting warnings.
 - **Account evacuation.** `account evacuate <account>` moves all files off an account and disables it by default. Pass `--to <account>` to target one active account in the same pool, `--keep-enabled` to keep the source enabled, or `--dry-run` to preview receiving headroom.
-- **Account pool moves.** `account list` and `account show` report `canSwitchPool` for empty-only moves alongside `movePoolMode` (`empty`, `with-files`, `share-pool`, or `requires-auth`). For populated accounts, `--with-files` keeps files and trash on the same accounts, checks cross-account conflicts up front, and prunes emptied source-pool folders and nested subfolders. `--evacuate` moves files onto other active accounts in the source pool and blocks when no active receiver remains. Preview any mode with `--dry-run --json` to inspect `canMove` and `blockedReason`; blocked previews exit `0`.
-- **Bulk pool moves.** `account move-pool` accepts `<account...>`, `--from-pool <pool>`, or `--stdin` with `--to <pool>`. Global `--pool` never triggers a pool-wide move. A single positional account preserves the single-account JSON shape. Bulk invocations return a batch summary and stop on the first runtime failure with `moved`, `failed`, and `remaining` details.
+- **Account pool moves.** `account move-pool` moves empty accounts without extra flags. `account list` and `account show` report `canSwitchPool` for that empty-only check, plus `movePoolMode` (`empty`, `with-files`, `share-pool`, or `requires-auth`). Preview any move with `--dry-run --json` to inspect `canMove` and `blockedReason`; blocked previews exit `0`.
+  - `--with-files` keeps files and trash on the same accounts, checks cross-account conflicts up front, and prunes emptied source-pool folders and nested subfolders.
+  - `--evacuate` moves files onto other active accounts in the source pool and blocks when no active receiver remains.
+- **Bulk pool moves.** `account move-pool` accepts `<account...>`, `--from-pool <pool>`, or `--stdin` with `--to <pool>`. Global `--pool` never triggers a pool-wide move. A single positional account keeps the single-account JSON shape; bulk runs return a batch summary and stop on the first runtime failure with `moved`, `failed`, and `remaining` details.
 - **Account-scoped search.** `find --account <selector>` returns only files stored on that account and selects its pool automatically when `--pool` and `<slug>:/path` are omitted.
 - **Checksums.** `stat` file metadata and `find`/`ls` JSON or JSONL items include `hash` and `hashAlgorithm`, labeled `md5`, `sha256`, or `null` when absent or unsupported.
 - **Account transfer stats.** `account show` includes 24-hour downloaded bytes. Quota counts and reset timestamps describe uploads. Direct CLI downloads do not create persisted jobs.
 - **Audits.** `audit --pool <id|slug|name>` isolates both `--local` and `--remote` checks to that pool. `--local` after `audit` selects local SQLite audit mode and works with `--server`; `--local` before `audit` (`tsubasa --local audit ...`) forces standalone transport.
 
-### Inspect and pause jobs
+### Inspect, pause, and resume jobs
 
-`job list` shows `paused (<pauseReason>)` when the job has a reason. Use `job status <job-id>` for per-account totals and individual items. Filter with `--failed` or `--status`, page with `--limit` and `--offset`, or track progress with `--follow`.
+```bash
+tsubasa job list
+tsubasa job status <job-id> --items-limit 0
+tsubasa job status <job-id> --follow --progress-interval 60s
+tsubasa job pause <job-id>
+tsubasa job resume <job-id>
+```
 
-`job pause <job-id>` sets `USER_PAUSED` on an active upload. It releases reserved capacity and the destination path but keeps the Drive session. To pause an upload from another process, run both commands against the same HTTP server. A standalone uploader holds the writer lock.
+- **List and inspect.** `job list` shows `paused (<pauseReason>)` when a pause reason is set. `job status <job-id>` returns per-account totals and failed items in terminal output, and includes paginated item rows by default under `--json`. Pass `--items-limit 0` (alias `--limit 0`) for summary-only checks without item rows, filter with `--failed` or `--status`, and page with `--items-limit`/`--limit` and `--offset`.
+- **Follow progress (`--follow`).** Without `--follow`, a successful status read exits `0` regardless of job state. `--follow` polls until terminal state using `--progress-interval` (see [Transfer progress](#transfer-progress)) and exits nonzero on `failed`, `paused`, `cancelled`, or completed jobs with unrevoked temporary shares (`SHARES_NOT_REVOKED`). On `SIGINT` or `SIGTERM`, `--follow` stops polling without pausing or mutating the job.
+- **Pause (`job pause <job-id>`).** Pauses active `upload` jobs (`USER_PAUSED`, keeping the Drive session) and `import_drive` jobs (checkpointing progress and revoking temporary shares). Already paused or completed upload and import jobs keep their status unchanged; pausing a paused import may still retry best-effort share revocation and clear stale warnings.
+- **Pause and `--detach` limits.** Non-pausable job kinds exit `4` with `JOB_NOT_PAUSABLE`; failed or cancelled jobs exit `4` with `JOB_NOT_ACTIVE`. To pause a live job from another terminal, run both commands against the same HTTP server because a standalone process holds the writer lock. Passing `--detach` in `--local` mode (including `import drive`) or on an upload `job resume` exits `2`.
+- **Resume (`job resume <job-id>`).** Retries failed or paused items and retries revoking remaining shares on completed `import_drive` jobs. Uploads resume in the foreground from the original local file.
 
-- Pausing an already paused or completed upload succeeds without changing it.
-- Other job types exit `4` with `JOB_NOT_PAUSABLE`. Failed or cancelled uploads exit `4` with `JOB_NOT_ACTIVE`.
-- `job resume <job-id>` retries failed or paused items. Uploads resume in the foreground from the original local file. Passing `--detach` for an upload exits `2`.
+`mv --to-pool`, `account evacuate`, `account remove --evacuate`, `job resume`, and `import drive` wait by default, streaming progress over HTTP and on polled `import_drive` runs (non-import `--local` jobs wait inline without polling). Pass `--detach` on detachable HTTP jobs (not upload resumes) to return `jobId` right away.
 
-When a command waits for a job that pauses, its exit code and recovery hint depend on `pauseReason`.
+- **Signals on polled `import_drive` runs.** For `import drive` and `import_drive` `job resume`, `SIGINT` or `SIGTERM` detaches cleanly in HTTP mode without stopping the server job. In `--local` mode, it pauses, checkpoints progress, attempts best-effort share revocation, releases the writer lock, and prints a `job resume` hint. Interrupted CLI runs exit `130` (`SIGINT`) or `143` (`SIGTERM`).
+- **Other local resumes.** Upload resumes run in the foreground locally; other non-import local resumes wait inline.
 
-| `pauseReason` | Exit | When to run `job resume <job-id>` |
-|---|---|---|
-| `USER_PAUSED` | `4` | Resume immediately. |
-| `DAILY_TRANSFER_CAP` | `3` | Wait for the 24-hour transfer window to reset. |
-| `SESSION_EXPIRED` | `4` | Resume to restart the Drive session. |
+Waited jobs classify non-clean stops by checking `SHARES_NOT_REVOKED` (or `completed` with `activeShareCount > 0`) first, then explicit `errorCode`, then legacy `pauseReason` values.
 
-`mv --to-pool`, `account evacuate`, `account remove`, `job resume`, and `import drive` wait by default and stream progress to stderr. For server-run jobs, use `--detach` over HTTP to return the `jobId` immediately.
+| Code | Field | Exit | Hint |
+|---|---|---|---|
+| `SHARES_NOT_REVOKED` (or `completed` with `activeShareCount > 0`) | `errorCode` / state | `4` | Run `job resume <job-id>` for completed or paused imports, or retry `job cancel <job-id>` if cancelled. |
+| `TRANSFER_QUOTA_EXCEEDED` | `errorCode` | `3` | Wait for the 24-hour transfer window to reset, then run `job resume <job-id>`. |
+| `DAILY_TRANSFER_CAP` | `errorCode` / `pauseReason` | `3` | Wait for the 24-hour transfer window to reset, then run `job resume <job-id>`. |
+| `TARGET_STORAGE_EXCEEDED`, `INSUFFICIENT_STORAGE` | `errorCode` / `pauseReason` | `3` | Add storage capacity or free space in the target pool, then resume. |
+| `DRIVE_RATE_LIMITED`, `SHARE_RATE_LIMITED`, `SHARING_RATE_LIMIT_EXCEEDED`, `SOURCE_QUOTA_EXCEEDED` | `errorCode` / `pauseReason` | `5` | Transient rate limit. Wait briefly or `retryAfterMs`, then resume. |
+| `SOURCE_AUTH_REQUIRED` | `errorCode` | `5` | Run `tsubasa import auth --source-auth "<cred.json>"` (add `--mode stream` for stream imports), then resume. |
+| `TARGET_AUTH_UNAVAILABLE`, `TARGET_UNAVAILABLE` | `errorCode` | `5` | Run `tsubasa auth check` to verify target accounts, then resume. |
+| `SOURCE_IDENTITY_MISMATCH` | `errorCode` | `4` | Re-authorize the original source account, then resume. |
+| `STREAM_FALLBACK_REQUIRED` | `errorCode` | `4` | Rerun with `--mode stream`. |
+| `SERVER_RESTART_RECOVERY`, `USER_PAUSED` | `errorCode` / `pauseReason` | `4` | Resume with `job resume <job-id>`. |
+| `SESSION_EXPIRED` | `pauseReason` | `4` | Resume with `job resume <job-id>`. |
 
 ## Downloads
 
@@ -178,7 +197,15 @@ If the local size or `mtimeMs` changes on resume, or the file shrinks mid-upload
 
 ## Transfer progress
 
-`upload` and `download` accept `--progress-interval <ms|s>`. The default is `1000ms` with `--json` and `150ms` on a terminal. Set `0` to suppress intermediate updates or `--quiet` to hide progress. Concurrent downloads share one terminal progress line.
+`upload`, `download`, `import drive`, and `job status --follow` accept `--progress-interval <ms|s>`. Bare numbers are milliseconds; add `s` for seconds, such as `--progress-interval 60s`.
+
+| Command | Default interval | Setting `0` |
+|---|---|---|
+| `upload`, `download` on TTY | `150ms` | Suppresses intermediate updates. |
+| `upload`, `download` with `--json` | `1000ms` | Suppresses intermediate updates. |
+| `import drive`, `job status --follow` | `1000ms` | Suppresses intermediate polling updates (`import drive` still prints its initial start event unless `--quiet`); polling stays at `1000ms`. |
+
+Pass `--quiet` to hide progress output. Concurrent downloads share one terminal progress line. `job resume` does not accept `--progress-interval`; for detachable HTTP jobs (excluding upload resumes), pass `--detach`, then run `job status <job-id> --follow --progress-interval <ms|s>`.
 
 With `--json`, read NDJSON events from stderr. Each queued file has a zero-based `queueIndex` and a `queueTotal` count. Events from different files can interleave.
 
@@ -202,9 +229,21 @@ The final JSON result on stdout depends on the selection.
 
 ## External Drive import
 
-`tsubasa import drive` reads external Google Drive trees with `--source-auth <cred.json>` and caches source OAuth tokens in `data/source-tokens/` outside `.oauths/`.
+Import an external Google Drive folder by authorizing the source account, previewing placement, and starting the job.
 
-The default `--mode copy` uses temporary folder-level reader shares. `--mode stream` uses the `drive.readonly` scope and less than 50 MB of RAM.
+```bash
+tsubasa import auth --source-auth cred.json
+tsubasa plan import-drive <folderIdOrUrl> --dest archive:/Imports --source-auth cred.json
+tsubasa import drive <folderIdOrUrl> --dest archive:/Imports --source-auth cred.json
+tsubasa import drive <folderIdOrUrl> --pool "Archive Pool" --dest /Imports --source-auth cred.json
+tsubasa import drive <folderIdOrUrl> --dest archive:/Imports --source-auth cred.json --detach --json
+```
+
+- **Authorize source (`import auth`).** Accepts `--source-auth <cred.json>`, `--mode copy|stream`, and `--no-browser`. Avoids `data/tsubasa.writer.lock` in `--local` mode unless a schema migration is required, and reuses valid cached tokens in `data/source-tokens/` outside `.oauths/` without opening a browser or emitting an authorization URL. For a new authorization, it prints the auth URL on stderr (or emits `source_auth_url` once under `--json`) before polling, even with `--quiet`.
+- **Preview placement (`plan import-drive`).** Checks packing and headroom without creating a job, sharing folders, or copying files; OAuth token refresh may still update the cache. Exits `0` even when `feasible` is `false`, so proceed only when `feasible` is `true`. `--items-limit` defaults to `20` (`0` for summary only), and output reports `feasible`, `canPack`, `packingStrategy`, `packingFailureReason`, `unplaceableCount`, `unplaceableBytes`, `skippedBytesByReason`, `totalSkippedBytes`, and `projectedAccountSummary`.
+- **Run import (`import drive`).** Waits by default, prints `jobId` right away unless `--quiet` is set, and polls with bounded transient retries. Pass `--detach` over HTTP to return `jobId` immediately (`--local --detach` exits `2`). Requests use `--idempotency-key` or an auto-generated UUID; after an interruption or pause, run `tsubasa job resume <job-id>` instead of rerunning `import drive`.
+- **Transfer modes.** `--mode copy` (default) uses temporary folder-level reader shares revoked best-effort on completion or pause; unrevoked leftovers keep `activeShareCount > 0` with a share warning (surfacing as `SHARES_NOT_REVOKED` when no primary error code takes precedence) and are retried by `job resume`, while loose files directly under My Drive root stream automatically. `--mode stream` uses the `drive.readonly` scope and 8 MiB resumable chunks.
+- **Manage tokens (`import tokens list|clear`).** Clearing cached tokens while an import is active or paused can trigger `SOURCE_AUTH_REQUIRED` on resume.
 
 ## Transport and locking
 
@@ -213,7 +252,7 @@ The default `--mode copy` uses temporary folder-level reader shares. `--mode str
 - **Standalone (`--local`).** Skips HTTP probing and runs in-process against SQLite and Drive. For `audit`, place `--local` before the command (`tsubasa --local audit`).
 - **Home override (`--home <dir>` or `TSUBASA_HOME`).** Sets the root for `data/`, `.oauths/`, and `extensions/`. Defaults to the package root from `import.meta.url`, never `process.cwd()`.
 - **Database backup.** `db backup` runs locally via a read-only SQLite snapshot without probing HTTP or taking the writer lock. It exits `2` if combined with `--server` or `TSUBASA_API_URL`, or if `<dest>` resolves to the active database.
-- **Outbox drain and warnings.** Before exiting, standalone writes drain newly queued `drive_outbox` rows for up to `30 s` unless `--no-wait-outbox` is passed. If the drain times out or leaves dead rows, stderr emits a warning unless `--quiet` is set: a warning line pointing to `tsubasa outbox list`, or an `outbox_drain_warning` NDJSON event with `timedOut`, `remaining`, `pending`, `failed`, and `dead` counts under `--json`.
+- **Outbox drain and warnings.** Before exiting, standalone writes drain newly queued `drive_outbox` rows for up to `30 s` unless `--no-wait-outbox` is passed or the command was interrupted. If the drain times out or leaves dead rows, stderr emits a warning unless `--quiet` is set: a warning line pointing to `tsubasa outbox list`, or an `outbox_drain_warning` NDJSON event with `timedOut`, `remaining`, `pending`, `failed`, and `dead` counts under `--json`.
 
 ### Writer lock
 

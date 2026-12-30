@@ -31,6 +31,8 @@ export interface PersistedTransferJob {
   kind: string;
   status: string;
   source: 'persisted';
+  errorCode: string | null;
+  phase: string | null;
   poolId: number | null;
   sourcePoolId: number | null;
   accountId: string | null;
@@ -83,8 +85,8 @@ export interface FormatPersistedTransferJobOptions {
   redactLocalPaths?: boolean;
 }
 
-const ALWAYS_REDACTED_METADATA_KEYS = ['driveSessionUri', 'sourceAuthPath', 'homeDir'] as const;
-const KNOWN_PATH_METADATA_KEYS = ['sourceAuthPath', 'localPath', 'homeDir'] as const;
+const ALWAYS_REDACTED_METADATA_KEYS = ['driveSessionUri', 'sourceAuthPath', 'homeDir', 'sourcePermissionId'] as const;
+const REDACTED_ERROR_KEYS = [...ALWAYS_REDACTED_METADATA_KEYS, 'localPath', 'credPath'] as const;
 const REDACTED_LOCAL_PATH = '[redacted local path]';
 
 const CREDENTIAL_NOT_FOUND_RE =
@@ -152,7 +154,7 @@ export function extractJobKnownLocalPaths(
       const parsed = JSON.parse(metadataJson) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         const record = parsed as Record<string, unknown>;
-        for (const key of KNOWN_PATH_METADATA_KEYS) {
+        for (const key of REDACTED_ERROR_KEYS) {
           if (typeof record[key] === 'string' && record[key].trim()) {
             rawPaths.push(record[key]);
           }
@@ -204,14 +206,16 @@ export function redactLocalPathsInError(
 
 function sanitizeJobMetadata(
   raw: Record<string, unknown>,
-  redactLocalPaths: boolean
+  knownPaths?: readonly string[]
 ): Record<string, unknown> {
   const sanitized: Record<string, unknown> = { ...raw };
-  for (const key of ALWAYS_REDACTED_METADATA_KEYS) {
+  for (const key of knownPaths ? REDACTED_ERROR_KEYS : ALWAYS_REDACTED_METADATA_KEYS) {
     delete sanitized[key];
   }
-  if (redactLocalPaths) {
-    delete sanitized.localPath;
+  if (knownPaths && Array.isArray(raw.warnings)) {
+    sanitized.warnings = raw.warnings.map((warning: unknown) =>
+      typeof warning === 'string' ? redactLocalPathsInError(warning, knownPaths) : warning
+    );
   }
   return sanitized;
 }
@@ -227,7 +231,7 @@ export function formatPersistedTransferJob(
     try {
       const parsed = JSON.parse(row.metadataJson) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        metadata = sanitizeJobMetadata(parsed as Record<string, unknown>, redactLocalPaths);
+        metadata = sanitizeJobMetadata(parsed as Record<string, unknown>, knownPaths);
       }
     } catch {
       metadata = null;
@@ -238,6 +242,8 @@ export function formatPersistedTransferJob(
     kind: row.kind,
     status: row.status,
     source: 'persisted',
+    errorCode: typeof metadata?.errorCode === 'string' ? metadata.errorCode : null,
+    phase: typeof metadata?.phase === 'string' ? metadata.phase : null,
     poolId: row.poolId,
     sourcePoolId: row.sourcePoolId,
     accountId: row.accountId,
@@ -296,22 +302,31 @@ export function getPersistedTransferJobBasic(jobId: string): TransferJobBasicRow
     .get(jobId) as TransferJobBasicRow | undefined;
 }
 
+function readTransferJobRow(jobId: string): TransferJobRow | undefined {
+  return sqlite.prepare(`SELECT ${SELECT_TRANSFER_JOB_COLUMNS} FROM transfer_jobs WHERE id = ?`)
+    .get(jobId) as TransferJobRow | undefined;
+}
+
+function readActiveShareCount(jobId: string): number {
+  return sqlite.prepare('SELECT COUNT(*) FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
+    .pluck().get(jobId) as number;
+}
+
+export function getPersistedTransferJobProgress(
+  jobId: string,
+  options?: FormatPersistedTransferJobOptions
+): Pick<TransferJobDetails, 'job' | 'activeShareCount'> | null {
+  const row = readTransferJobRow(jobId);
+  if (!row) return null;
+  return { job: formatPersistedTransferJob(row, options), activeShareCount: readActiveShareCount(jobId) };
+}
+
 export function getPersistedTransferJobDetails(
   jobId: string,
   options: { itemStatus?: string; itemsLimit: number; itemsOffset: number; redactLocalPaths?: boolean }
 ): TransferJobDetails | null {
-  const row = sqlite
-    .prepare(
-      `SELECT ${SELECT_TRANSFER_JOB_COLUMNS}
-       FROM transfer_jobs
-       WHERE id = ?
-       LIMIT 1`
-    )
-    .get(jobId) as TransferJobRow | undefined;
-
-  if (!row) {
-    return null;
-  }
+  const row = readTransferJobRow(jobId);
+  if (!row) return null;
 
   const countRows = sqlite
     .prepare(
@@ -340,11 +355,7 @@ export function getPersistedTransferJobDetails(
 
   const totalMatchingItems = options.itemStatus ? (itemSummary[options.itemStatus] ?? 0) : totalAllItems;
 
-  const activeSharesRow = sqlite
-    .prepare('SELECT COUNT(*) as cnt FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
-    .get(jobId) as { cnt: number } | undefined;
-
-  const items = sqlite
+  const items = options.itemsLimit === 0 ? [] : sqlite
     .prepare(
       `SELECT id, status, source_account_id as sourceAccountId, target_account_id as targetAccountId,
               source_file_id as sourceFileId, source_drive_file_id as sourceDriveFileId,
@@ -372,7 +383,7 @@ export function getPersistedTransferJobDetails(
   return {
     job: formatPersistedTransferJob(row, redactLocalPaths ? { redactLocalPaths: true } : undefined),
     itemSummary,
-    activeShareCount: Number(activeSharesRow?.cnt ?? 0),
+    activeShareCount: readActiveShareCount(jobId),
     itemsPagination: {
       limit: options.itemsLimit,
       offset: options.itemsOffset,

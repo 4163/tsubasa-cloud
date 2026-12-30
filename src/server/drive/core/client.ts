@@ -59,7 +59,10 @@ export function markAccountQuotaDecreased(
   recentDeletionUntilMs.set(accountId, Date.now() + scaleDriveDelayMs(cooldownMs));
 }
 
-export async function refreshAccountLiveQuota(accountId: string): Promise<number | null> {
+export async function refreshAccountLiveQuota(
+  accountId: string,
+  options?: { minimumUsageBytes?: number }
+): Promise<number | null> {
   if (!authPool.getRecord(accountId)?.authorized) {
     return null;
   }
@@ -102,6 +105,11 @@ export async function refreshAccountLiveQuota(accountId: string): Promise<number
     nextUsage = liveUsage;
   }
 
+  const minimumUsage = options?.minimumUsageBytes;
+  if (minimumUsage !== undefined && Number.isFinite(minimumUsage) && minimumUsage > 0) {
+    nextUsage = Math.max(nextUsage, minimumUsage);
+  }
+
   const liveLimit = storage?.limit ? Number(storage.limit) : NaN;
   const nextLimit =
     Number.isFinite(liveLimit) && liveLimit > 0 ? liveLimit : existing.quotaLimitBytes;
@@ -123,7 +131,7 @@ export function getDriveClient(clientOrId: string | OAuth2Client): drive_v3.Driv
     typeof clientOrId === 'string' ? authPool.getClient(clientOrId) : clientOrId;
 
   if (!authClient) {
-    throw new Error(`Account ${String(clientOrId)} not found in auth pool`);
+    throw new AccountAuthUnavailableError(String(clientOrId));
   }
 
   const endpoint = getDriveEndpointBaseUrl();

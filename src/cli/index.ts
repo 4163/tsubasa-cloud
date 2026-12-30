@@ -240,10 +240,49 @@ function renderHumanHelp(commandName?: string, subcommandName?: string): string 
   return `${lines.join('\n')}\n`;
 }
 
+function isMutatingJobCommand(
+  command: string,
+  subArgs: readonly string[],
+  flags: GlobalFlags
+): boolean {
+  if (flags.dryRun) {
+    return false;
+  }
+  const sub = subArgs[0];
+  return (
+    (command === 'import' && sub === 'drive') ||
+    (command === 'job' && (sub === 'resume' || sub === 'pause' || sub === 'cancel'))
+  );
+}
+
+function shouldAttachSignals(command: string, subArgs: readonly string[]): boolean {
+  const sub = subArgs[0];
+  return (
+    command === 'download' ||
+    (command === 'import' && (sub === 'drive' || sub === 'auth')) ||
+    (command === 'plan' && sub === 'import-drive') ||
+    (command === 'job' && sub === 'resume') ||
+    (command === 'job' && sub === 'status' && (subArgs.includes('--follow') || subArgs.includes('-f')))
+  );
+}
+
 function writeInterruptedOutput(
   flags: { json: boolean; quiet: boolean; showEmails: boolean },
-  exitCode: 130 | 143
+  exitCode: 130 | 143,
+  richErr?: CliError
 ): void {
+  if (richErr && (richErr.details !== null || richErr.hint !== null)) {
+    const formatted = formatCliError(richErr, { json: flags.json, showEmails: flags.showEmails });
+    if (flags.json) {
+      const envelope = toCliErrorEnvelope(richErr, { showEmails: flags.showEmails });
+      process.stderr.write(
+        `${JSON.stringify({ ok: false, error: { ...envelope.error, exitCode } })}\n`
+      );
+      return;
+    }
+    process.stderr.write(formatted.text);
+    return;
+  }
   if (flags.json) {
     const envelope = toCliErrorEnvelope(
       new CliError('INTERRUPTED', 'Interrupted.', { exitCode: EXIT_CODES.RUNTIME }),
@@ -299,7 +338,7 @@ async function main(): Promise<void> {
     }
 
     let signal: AbortSignal | undefined;
-    if (command === 'download') {
+    if (shouldAttachSignals(command, subArgs)) {
       const shutdownController = new AbortController();
       const handleSignal = (exitCode: 130 | 143) => {
         if (interruptedExitCode !== null) {
@@ -334,6 +373,7 @@ async function main(): Promise<void> {
             server: flags.server,
             local: flags.local,
             write: isWriteCommand(command, subArgs, flags),
+            recoverOrphanedJobs: isMutatingJobCommand(command, subArgs, flags),
             noWaitOutbox: flags.noWaitOutbox,
             json: flags.json,
             quiet: flags.quiet,
@@ -361,7 +401,8 @@ async function main(): Promise<void> {
     }
   } catch (err) {
     if (interruptedExitCode !== null) {
-      writeInterruptedOutput(flagsForErrors, interruptedExitCode);
+      const richErr = err instanceof CliError && err.code === 'INTERRUPTED' ? err : undefined;
+      writeInterruptedOutput(flagsForErrors, interruptedExitCode, richErr);
       process.exitCode = interruptedExitCode;
       return;
     }

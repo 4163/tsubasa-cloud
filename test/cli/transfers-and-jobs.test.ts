@@ -12,6 +12,7 @@ import { CliError, EXIT_CODES } from '../../src/cli/lib/errors.js';
 import {
   buildInlineJobFallback,
   classifyJobFailure,
+  pollJobUntilTerminal,
   runAndWaitJob,
 } from '../../src/cli/lib/jobWaiter.js';
 import { writeChunkToStream } from '../../src/cli/lib/streamWrite.js';
@@ -2188,7 +2189,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       '--json',
     ]);
     const pausedContract = assertJsonCliContract(pausedRes, { expectExitCode: 3 });
-    assert.equal(pausedContract.errorEnvelope?.error.code, 'TRANSFER_QUOTA_EXCEEDED');
+    assert.equal(pausedContract.errorEnvelope?.error.code, 'DAILY_TRANSFER_CAP');
     const pauseDetails = pausedContract.errorEnvelope?.error.details as {
       pauseReason?: string | null;
       status?: string;
@@ -3314,7 +3315,7 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       },
       {
         reason: 'USER_PAUSED',
-        code: 'CONFLICT',
+        code: 'USER_PAUSED',
         exitCode: EXIT_CODES.CONFLICT,
         hintRe: /job resume job-test.*to continue/,
       },
@@ -3423,5 +3424,942 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(details.totalBytes, payload.byteLength);
     assert.equal(details.resumeCommand, `tsubasa job resume ${details.jobId}`);
     assert.match(contract.errorEnvelope?.error.hint ?? '', new RegExp(`job resume ${details.jobId}`));
+  });
+
+  it('Slice 4: import auth reuses cache, stays off writer.lock in --local mode, and handles pending/failed sessions cleanly', async () => {
+    const ext = registerExternalSourceAccount('s4-auth-reuse@example.com');
+    const lockPath = path.join(env.homeDir, 'data', 'tsubasa.writer.lock');
+    const hadLock = fs.existsSync(lockPath);
+    const savedLock = hadLock ? fs.readFileSync(lockPath, 'utf8') : null;
+    try {
+      fs.writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, command: 'fake-holder', cwd: workDir, startedAt: Date.now() }),
+        'utf8'
+      );
+      const localRes = await runCli(
+        ['--local', 'import', 'auth', '--source-auth', ext.credPath, '--json'],
+        {
+          homeDir: env.homeDir,
+          env: {
+            TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+            TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+          },
+        }
+      );
+      const localContract = assertJsonCliContract<{
+        authorized: boolean;
+        reused: boolean;
+        cacheKey: string;
+      }>(localRes, { expectExitCode: 0 });
+      assert.equal(localContract.stdoutJson?.authorized, true);
+      assert.equal(localContract.stdoutJson?.reused, true);
+      assert.equal(
+        localContract.stdoutJson?.cacheKey,
+        getSourceTokenCacheKey(ext.handle.clientId, 'drive')
+      );
+    } finally {
+      if (hadLock && savedLock !== null) {
+        fs.writeFileSync(lockPath, savedLock, 'utf8');
+      } else if (fs.existsSync(lockPath)) {
+        fs.unlinkSync(lockPath);
+      }
+    }
+
+    const { default: http } = await import('node:http');
+    let pollCount = 0;
+    let mode: 'authorize' | 'expire' = 'authorize';
+    const authStub = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      const url = req.url ?? '/';
+      if (url === '/api/health') {
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: 'stub' }));
+        return;
+      }
+      if (req.method === 'GET' && url === '/api/pools') {
+        res.end(
+          JSON.stringify({
+            pools: [
+              {
+                id: 1,
+                name: 'Pool 1',
+                slug: 'pool-1',
+                sortOrder: 0,
+                driveFolderName: '.tsubasa-pool-1',
+                isSharePool: false,
+                accountCount: 0,
+                fileCount: 0,
+                totalBytes: 0,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/transfers/source-auth/start') {
+        pollCount = 0;
+        res.end(
+          JSON.stringify({
+            sessionId: 'sess-s4',
+            status: 'pending',
+            authUrl: 'https://accounts.example.test/oauth?state=abc',
+            reused: false,
+            cacheKey: 'drive_stub',
+            expiresAt: Date.now() + 60_000,
+          })
+        );
+        return;
+      }
+      if (req.method === 'GET' && url === '/api/transfers/source-auth/sess-s4') {
+        pollCount += 1;
+        if (pollCount < 2) {
+          res.end(
+            JSON.stringify({
+              sessionId: 'sess-s4',
+              status: 'pending',
+              cacheKey: 'drive_stub',
+              expiresAt: Date.now() + 60_000,
+              email: null,
+              sourcePermissionId: null,
+            })
+          );
+          return;
+        }
+        res.end(
+          JSON.stringify(
+            mode === 'authorize'
+              ? {
+                  sessionId: 'sess-s4',
+                  status: 'authorized',
+                  cacheKey: 'drive_stub',
+                  expiresAt: Date.now() + 60_000,
+                  email: 'pending@example.com',
+                  sourcePermissionId: 'perm-1',
+                }
+              : {
+                  sessionId: 'sess-s4',
+                  status: 'expired',
+                  cacheKey: 'drive_stub',
+                  expiresAt: Date.now() - 1000,
+                  email: null,
+                  sourcePermissionId: null,
+                  errorCode: 'SOURCE_AUTH_REQUIRED',
+                }
+          )
+        );
+        return;
+      }
+      res.writeHead(404).end(JSON.stringify({ error: 'Not found', code: 'NOT_FOUND' }));
+    });
+    await new Promise<void>((resolve) => authStub.listen(0, '127.0.0.1', () => resolve()));
+    const addr = authStub.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const stubUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const okRes = await runCli(
+        ['--server', stubUrl, 'import', 'auth', '--source-auth', ext.credPath, '--no-browser', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const okContract = assertJsonCliContract<{
+        authorized: boolean;
+        reused: boolean;
+        sessionId: string;
+      }>(okRes, { expectExitCode: 0 });
+      assert.equal(okContract.stdoutJson?.authorized, true);
+      assert.equal(okContract.stdoutJson?.reused, false);
+      assert.equal(okContract.stdoutJson?.sessionId, 'sess-s4');
+      assert.ok(getEventsByName(okContract.stderrRecords, 'source_auth_url').length >= 1);
+
+      mode = 'expire';
+      const expRes = await runCli(
+        ['--server', stubUrl, 'import', 'auth', '--source-auth', ext.credPath, '--no-browser', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const expContract = assertJsonCliContract(expRes, { expectExitCode: 5 });
+      assert.equal(expContract.errorEnvelope?.error.code, 'SOURCE_AUTH_REQUIRED');
+    } finally {
+      await new Promise<void>((resolve) => authStub.close(() => resolve()));
+    }
+  });
+
+  it('Slice 4: plan import-drive --items-limit surfaces packability, skipped bytes, and truncation', async () => {
+    registerAccount('s4-plan-dst', 's4-plan-dst@example.com');
+    const ext = registerExternalSourceAccount('s4-plan-src@example.com');
+    const folder = fakeDrive.seedFolder(ext.handle.email, { name: 'Slice4Plan' });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'a.bin',
+      parents: [folder.id],
+      content: makePatternBuffer(128, 3),
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'b.bin',
+      parents: [folder.id],
+      content: makePatternBuffer(256, 7),
+    });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'doc',
+      parents: [folder.id],
+      mimeType: 'application/vnd.google-apps.document',
+      content: Buffer.alloc(0),
+    });
+
+    const summaryOnly = await runCliHttp([
+      'plan',
+      'import-drive',
+      folder.id,
+      '--dest',
+      '/planned',
+      '--source-auth',
+      ext.credPath,
+      '--items-limit',
+      '0',
+      '--json',
+    ]);
+    const summaryContract = assertJsonCliContract<{
+      feasible: boolean;
+      canPack: boolean;
+      packingStrategy: string;
+      unplaceableCount: number;
+      unplaceableBytes: number;
+      skippedBytesByReason: Record<string, number>;
+      totalSkippedBytes: number;
+      projectedAccountSummary: Array<{ accountRef: string }>;
+      itemsLimit: number;
+      itemsTotal: number;
+      itemsTruncated: boolean;
+      items: unknown[];
+    }>(summaryOnly, { expectExitCode: 0 });
+    assert.equal(summaryContract.stdoutJson?.feasible, true);
+    assert.equal(summaryContract.stdoutJson?.canPack, true);
+    assert.ok(summaryContract.stdoutJson?.packingStrategy);
+    assert.equal(summaryContract.stdoutJson?.unplaceableCount, 0);
+    assert.equal(summaryContract.stdoutJson?.unplaceableBytes, 0);
+    assert.equal(summaryContract.stdoutJson?.itemsLimit, 0);
+    assert.equal(summaryContract.stdoutJson?.itemsTotal, 3);
+    assert.equal(summaryContract.stdoutJson?.itemsTruncated, true);
+    assert.deepEqual(summaryContract.stdoutJson?.items, []);
+    assert.equal(typeof summaryContract.stdoutJson?.totalSkippedBytes, 'number');
+    assert.ok(summaryContract.stdoutJson?.skippedBytesByReason);
+    assert.ok((summaryContract.stdoutJson?.projectedAccountSummary.length ?? 0) >= 1);
+
+    const bounded = await runCliHttp([
+      'plan',
+      'import-drive',
+      folder.id,
+      '--dest',
+      '/planned',
+      '--source-auth',
+      ext.credPath,
+      '--items-limit',
+      '1',
+    ]);
+    assert.equal(bounded.exitCode, 0, bounded.stderr);
+    assert.match(bounded.stdout, /FEASIBLE:\s+YES/);
+    assert.match(bounded.stdout, /Showing 1 of 3 item\(s\)/);
+  });
+
+  it('Slice 4: import drive starts async with idempotencyKey and polls summary in HTTP and --local modes', async () => {
+    registerAccount('s4-imp-dst', 's4-imp-dst@example.com');
+    const ext = registerExternalSourceAccount('s4-imp-src@example.com');
+    const folder = fakeDrive.seedFolder(ext.handle.email, { name: 'Slice4Import' });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'item.bin',
+      parents: [folder.id],
+      content: makePatternBuffer(512, 11),
+    });
+
+    const httpRes = await runCliHttp([
+      'import',
+      'drive',
+      folder.id,
+      '--dest',
+      '/s4-http',
+      '--source-auth',
+      ext.credPath,
+      '--idempotency-key',
+      's4-idem-http-1',
+      '--progress-interval',
+      '50',
+      '--json',
+    ]);
+    const httpContract = assertJsonCliContract<{
+      jobId: string;
+      status: string;
+      phase: string | null;
+      idempotencyKey: string;
+      completedItems: number;
+      activeShareCount: number;
+      warnings: string[];
+      copiedBytes: number;
+      streamedBytes: number;
+    }>(httpRes, { expectExitCode: 0 });
+    assert.equal(httpContract.stdoutJson?.status, 'completed');
+    assert.equal(httpContract.stdoutJson?.idempotencyKey, 's4-idem-http-1');
+    assert.equal(httpContract.stdoutJson?.completedItems, 1);
+    assert.equal(httpContract.stdoutJson?.activeShareCount, 0);
+    assert.ok(Array.isArray(httpContract.stdoutJson?.warnings));
+    assert.equal(httpContract.stdoutJson?.copiedBytes, 512);
+    assert.equal(httpContract.stdoutJson?.streamedBytes, 0);
+    const httpEvents = getEventsByName(httpContract.stderrRecords, 'import_progress');
+    assert.ok(httpEvents.length >= 1);
+    assert.equal(httpEvents[0].jobId, httpContract.stdoutJson?.jobId);
+
+    const { default: os } = await import('node:os');
+    const localHome = fs.mkdtempSync(path.join(os.tmpdir(), 'tsubasa-s4-local-'));
+    try {
+      const localDst = fakeDrive.addAccount({
+        accountId: 's4-local-dst',
+        email: 's4-local-dst@example.com',
+        quotaLimitBytes: QUOTA_15GB,
+      });
+      const localRoot = fakeDrive.seedFolder(localDst.email, {
+        name: '.tsubasa-pool-1',
+        parents: [localDst.rootFolderId],
+      });
+      const localOauth = path.join(localHome, '.oauths');
+      fs.mkdirSync(localOauth, { recursive: true });
+      fs.writeFileSync(
+        path.join(localOauth, `${localDst.accountId}.json`),
+        JSON.stringify({
+          installed: {
+            client_id: localDst.clientId,
+            client_secret: localDst.clientSecret,
+            redirect_uris: ['http://127.0.0.1/api/auth/callback'],
+          },
+        }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(localOauth, `${localDst.accountId}.tokens.json`),
+        JSON.stringify({
+          access_token: localDst.accessToken,
+          refresh_token: localDst.refreshToken,
+          expiry_date: Date.now() + 3_600_000,
+        }),
+        'utf8'
+      );
+      const localTokenPath = getSourceTokenPath(ext.handle.clientId, 'drive', localHome);
+      fs.mkdirSync(path.dirname(localTokenPath), { recursive: true });
+      fs.copyFileSync(
+        getSourceTokenPath(ext.handle.clientId, 'drive', env.homeDir),
+        localTokenPath
+      );
+
+      const localEnvVars = {
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      };
+      const initRes = await runCli(['--local', 'status', '--json'], {
+        homeDir: localHome,
+        env: localEnvVars,
+      });
+      assert.equal(initRes.exitCode, 0, initRes.stderr);
+      const { default: Database } = await import('better-sqlite3');
+      const localDb = new Database(path.join(localHome, 'data', 'tsubasa.db'));
+      try {
+        localDb
+          .prepare(
+            `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, sync_state)
+             VALUES (?, ?, ?, 1, ?, 0, ?, 'idle')`
+          )
+          .run(localDst.accountId, localDst.email, localDst.displayName, localDst.quotaLimitBytes, localRoot.id);
+      } finally {
+        localDb.close();
+      }
+
+      const localRes = await runCli(
+        [
+          '--local',
+          'import',
+          'drive',
+          folder.id,
+          '--dest',
+          '/s4-local',
+          '--source-auth',
+          ext.credPath,
+          '--idempotency-key',
+          's4-idem-local-1',
+          '--progress-interval',
+          '50',
+          '--json',
+        ],
+        { homeDir: localHome, env: localEnvVars }
+      );
+      const localContract = assertJsonCliContract<{
+        jobId: string;
+        status: string;
+        completedItems: number;
+        activeShareCount: number;
+      }>(localRes, { expectExitCode: 0 });
+      assert.equal(localContract.stdoutJson?.status, 'completed');
+      assert.equal(localContract.stdoutJson?.completedItems, 1);
+      assert.equal(localContract.stdoutJson?.activeShareCount, 0);
+      const localEvents = getEventsByName(localContract.stderrRecords, 'import_progress');
+      assert.ok(localEvents.length >= 1);
+      assert.equal(localEvents[0].jobId, localContract.stdoutJson?.jobId);
+    } finally {
+      fs.rmSync(localHome, { recursive: true, force: true });
+    }
+  });
+
+  it('Slice 4: job pause supports import_drive, and job status --follow exits nonzero on terminal failure/pause/cancel/unrevoked shares', async () => {
+    registerAccount('s4-job-dst', 's4-job-dst@example.com');
+    const ext = registerExternalSourceAccount('s4-job-src@example.com');
+    const insertJob = env.sqlite.prepare(
+      `INSERT INTO transfer_jobs
+        (id, kind, status, pool_id, mode, conflict_policy, total_items, completed_items, failed_items, skipped_items, total_bytes, transferred_bytes, pause_reason, last_error, metadata_json)
+       VALUES (?, 'import_drive', ?, 1, 'copy', 'skip', 2, ?, ?, 0, 200, 100, ?, ?, ?)`
+    );
+    insertJob.run(
+      's4-paused-imp',
+      'paused',
+      1,
+      0,
+      'USER_PAUSED',
+      null,
+      JSON.stringify({ phase: 'paused', errorCode: 'USER_PAUSED', warnings: ['warn-a'] })
+    );
+    insertJob.run(
+      's4-failed-imp',
+      'failed',
+      0,
+      1,
+      null,
+      'rate limit hit',
+      JSON.stringify({ phase: 'failed', errorCode: 'DRIVE_RATE_LIMITED', retryAfterMs: 2000 })
+    );
+    insertJob.run(
+      's4-cancel-imp',
+      'cancelled',
+      0,
+      0,
+      null,
+      null,
+      JSON.stringify({ phase: 'cancelled' })
+    );
+    insertJob.run(
+      's4-shares-imp',
+      'completed',
+      2,
+      0,
+      null,
+      null,
+      JSON.stringify({
+        phase: 'completed',
+        errorCode: 'SHARES_NOT_REVOKED',
+        sourceAuthPath: ext.credPath,
+        sourceScopeMode: 'drive',
+        sourceFolderId: 'missing-folder',
+        destPath: '/s4',
+        mode: 'copy',
+        conflictMode: 'skip',
+        scanCompleted: true,
+        warnings: ['1 temporary Drive share(s) could not be revoked'],
+      })
+    );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, created_at, revoked_at)
+         VALUES ('s4-shares-imp', 'missing-folder', 's4-job-dst', 'perm-1', unixepoch(), NULL)`
+      )
+      .run();
+
+    const dryPause = await runCliHttp(['job', 'pause', 's4-paused-imp', '--dry-run', '--json']);
+    assertJsonCliContract<{ action: string; kind: string }>(dryPause, { expectExitCode: 0 });
+
+    const pausedRes = await runCliHttp(['job', 'pause', 's4-paused-imp', '--json']);
+    const pausedContract = assertJsonCliContract<{
+      jobId: string;
+      status: string;
+      activeShareCount: number;
+      warnings: string[];
+    }>(pausedRes, { expectExitCode: 0 });
+    assert.equal(pausedContract.stdoutJson?.status, 'paused');
+    assert.equal(pausedContract.stdoutJson?.activeShareCount, 0);
+    assert.deepEqual(pausedContract.stdoutJson?.warnings, ['warn-a']);
+
+    const snap = await runCliHttp(['job', 'status', 's4-shares-imp', '--json']);
+    assertJsonCliContract<{ activeShareCount: number }>(snap, { expectExitCode: 0 });
+
+    const cases: Array<{ id: string; code: string; exitCode: number; hintRe: RegExp }> = [
+      { id: 's4-paused-imp', code: 'USER_PAUSED', exitCode: 4, hintRe: /job resume s4-paused-imp/ },
+      { id: 's4-failed-imp', code: 'DRIVE_RATE_LIMITED', exitCode: 5, hintRe: /job resume s4-failed-imp/ },
+      { id: 's4-cancel-imp', code: 'CONFLICT', exitCode: 4, hintRe: /.*/ },
+      { id: 's4-shares-imp', code: 'SHARES_NOT_REVOKED', exitCode: 4, hintRe: /job resume s4-shares-imp/ },
+    ];
+    for (const tc of cases) {
+      const followRes = await runCliHttp(['job', 'status', tc.id, '--follow', '--json']);
+      const followContract = assertJsonCliContract(followRes, { expectExitCode: tc.exitCode });
+      assert.equal(followContract.errorEnvelope?.error.code, tc.code);
+      if (tc.id !== 's4-cancel-imp') {
+        assert.match(followContract.errorEnvelope?.error.hint ?? '', tc.hintRe);
+      }
+    }
+
+    const resumeShares = await runCliHttp(['job', 'resume', 's4-shares-imp', '--json']);
+    const resumeContract = assertJsonCliContract(resumeShares, { expectExitCode: 0 });
+    assert.equal((resumeContract.stdoutJson as { activeShareCount?: number })?.activeShareCount, 0);
+  });
+
+  it('Slice 4: classifyJobFailure, transient poll retry, and HTTP vs --local Ctrl+C signal handling', async () => {
+    const structuredCases: Array<{
+      errorCode?: string;
+      status: string;
+      pauseReason?: string | null;
+      activeShareCount?: number;
+      expectedCode: string;
+      expectedExit: number;
+    }> = [
+      { status: 'paused', errorCode: 'DAILY_TRANSFER_CAP', expectedCode: 'DAILY_TRANSFER_CAP', expectedExit: 3 },
+      { status: 'paused', errorCode: 'TARGET_STORAGE_EXCEEDED', expectedCode: 'TARGET_STORAGE_EXCEEDED', expectedExit: 3 },
+      { status: 'failed', errorCode: 'INSUFFICIENT_STORAGE', expectedCode: 'INSUFFICIENT_STORAGE', expectedExit: 3 },
+      { status: 'paused', errorCode: 'DRIVE_RATE_LIMITED', expectedCode: 'DRIVE_RATE_LIMITED', expectedExit: 5 },
+      { status: 'paused', errorCode: 'SHARE_RATE_LIMITED', expectedCode: 'SHARE_RATE_LIMITED', expectedExit: 5 },
+      { status: 'failed', errorCode: 'SHARING_RATE_LIMIT_EXCEEDED', expectedCode: 'SHARING_RATE_LIMIT_EXCEEDED', expectedExit: 5 },
+      { status: 'failed', errorCode: 'SOURCE_QUOTA_EXCEEDED', expectedCode: 'SOURCE_QUOTA_EXCEEDED', expectedExit: 5 },
+      { status: 'failed', errorCode: 'SOURCE_AUTH_REQUIRED', expectedCode: 'SOURCE_AUTH_REQUIRED', expectedExit: 5 },
+      { status: 'failed', errorCode: 'SOURCE_IDENTITY_MISMATCH', expectedCode: 'SOURCE_IDENTITY_MISMATCH', expectedExit: 4 },
+      { status: 'failed', errorCode: 'STREAM_FALLBACK_REQUIRED', expectedCode: 'STREAM_FALLBACK_REQUIRED', expectedExit: 4 },
+      { status: 'paused', errorCode: 'SERVER_RESTART_RECOVERY', expectedCode: 'SERVER_RESTART_RECOVERY', expectedExit: 4 },
+      { status: 'paused', errorCode: 'USER_PAUSED', expectedCode: 'USER_PAUSED', expectedExit: 4 },
+      { status: 'completed', activeShareCount: 2, expectedCode: 'SHARES_NOT_REVOKED', expectedExit: 4 },
+    ];
+    for (const tc of structuredCases) {
+      assert.deepEqual(
+        classifyJobFailure({
+          jobId: 'cls-s4',
+          kind: 'import_drive',
+          status: tc.status,
+          errorCode: tc.errorCode,
+          pauseReason: tc.pauseReason,
+          activeShareCount: tc.activeShareCount,
+          totalItems: 1,
+          completedItems: tc.status === 'completed' ? 1 : 0,
+          failedItemsCount: tc.status === 'failed' ? 1 : 0,
+          totalBytes: 100,
+          transferredBytes: 0,
+        }),
+        { code: tc.expectedCode, exitCode: tc.expectedExit }
+      );
+    }
+
+    const noopStream = new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream;
+    const requestedUrls: string[] = [];
+    let transientCalls = 0;
+    const retryTransport = {
+      mode: 'http' as const,
+      serverUrl: 'http://127.0.0.1:9999',
+      homeDir: env.homeDir,
+      dbPath: env.dbPath,
+      oauthsDir: path.join(env.homeDir, '.oauths'),
+      dbFingerprint: 'fp',
+      request: async () => new Response(),
+      requestJson: async <T,>(url: string): Promise<T> => {
+        requestedUrls.push(url);
+        transientCalls += 1;
+        if (transientCalls <= 2) {
+          throw new CliError('SERVER_UNREACHABLE', 'temporary blip', { exitCode: EXIT_CODES.AUTH_UPSTREAM });
+        }
+        return {
+          job: {
+            id: 'poll-retry-1',
+            kind: 'import_drive',
+            status: 'completed',
+            poolId: 1,
+            totalItems: 1,
+            completedItems: 1,
+            failedItems: 0,
+            skippedItems: 0,
+            totalBytes: 10,
+            transferredBytes: 10,
+            pauseReason: null,
+            lastError: null,
+            metadata: { phase: 'completed' },
+            createdAt: 1,
+            updatedAt: 2,
+            completedAt: 2,
+          },
+          activeShareCount: 0,
+        } as T;
+      },
+      handleOAuthCallback: async () => { throw new Error('unused'); },
+      backupDatabase: async () => {},
+      close: async () => {},
+    };
+    const polled = await pollJobUntilTerminal(
+      { flags: { ...createDefaultGlobalFlags(), quiet: true }, transport: retryTransport, stdout: noopStream, stderr: noopStream, isTTY: false },
+      'poll-retry-1',
+      { pollIntervalMs: 1, pollRetryBaseMs: 1, pollRetryMaxMs: 2 }
+    );
+    assert.equal(polled.job.status, 'completed');
+    assert.ok(requestedUrls[0].includes('summary=1'));
+    assert.equal(requestedUrls.at(-1), '/api/jobs/poll-retry-1');
+
+    const failTransport = {
+      ...retryTransport,
+      requestJson: async () => {
+        throw new CliError('SERVER_UNREACHABLE', 'down', { exitCode: EXIT_CODES.AUTH_UPSTREAM });
+      },
+    };
+    await assert.rejects(
+      () =>
+        pollJobUntilTerminal(
+          { flags: { ...createDefaultGlobalFlags(), quiet: true }, transport: failTransport, stdout: noopStream, stderr: noopStream, isTTY: false },
+          'poll-fail-9',
+          { pollIntervalMs: 1, pollRetryLimit: 1, pollRetryBaseMs: 1, pollRetryMaxMs: 2 }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.match(err.message, /poll-fail-9/);
+        assert.match(err.hint ?? '', /job status poll-fail-9/);
+        return true;
+      }
+    );
+
+    let httpPauseCalls = 0;
+    const httpAbort = new AbortController();
+    httpAbort.abort();
+    await assert.rejects(
+      () =>
+        pollJobUntilTerminal(
+          {
+            flags: { ...createDefaultGlobalFlags(), quiet: true },
+            transport: {
+              ...retryTransport,
+              mode: 'http',
+              requestJson: async (url: string) => {
+                if (url.endsWith('/pause')) httpPauseCalls += 1;
+                throw new Error('should not be called');
+              },
+            },
+            stdout: noopStream,
+            stderr: noopStream,
+            isTTY: false,
+            signal: httpAbort.signal,
+          },
+          'sig-http-1',
+          { pollIntervalMs: 1 }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.code, 'INTERRUPTED');
+        assert.equal((err.details as { serverStillRunning?: boolean }).serverStillRunning, true);
+        assert.match(err.hint ?? '', /job status sig-http-1/);
+        return true;
+      }
+    );
+    assert.equal(httpPauseCalls, 0);
+
+    let localPauseCalls = 0;
+    const localAbort = new AbortController();
+    localAbort.abort();
+    await assert.rejects(
+      () =>
+        pollJobUntilTerminal(
+          {
+            flags: { ...createDefaultGlobalFlags(), quiet: true },
+            transport: {
+              ...retryTransport,
+              mode: 'local',
+              requestJson: async <T,>(url: string): Promise<T> => {
+                if (url === '/api/jobs/sig-local-1/pause') {
+                  localPauseCalls += 1;
+                  return {
+                    jobId: 'sig-local-1',
+                    status: 'paused',
+                    pauseReason: 'USER_PAUSED',
+                    activeShareCount: 1,
+                    warnings: ['share retry needed'],
+                  } as T;
+                }
+                throw new Error(`unexpected ${url}`);
+              },
+            },
+            stdout: noopStream,
+            stderr: noopStream,
+            isTTY: false,
+            signal: localAbort.signal,
+          },
+          'sig-local-1',
+          { pollIntervalMs: 1, pauseOnInterrupt: true }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.code, 'INTERRUPTED');
+        const details = err.details as { paused?: boolean; activeShareCount?: number };
+        assert.equal(details.paused, true);
+        assert.equal(details.activeShareCount, 1);
+        assert.match(err.hint ?? '', /job resume sig-local-1/);
+        return true;
+      }
+    );
+    assert.equal(localPauseCalls, 1);
+
+    let readOnlyLocalPauseCalls = 0;
+    const readOnlyAbort = new AbortController();
+    readOnlyAbort.abort();
+    await assert.rejects(
+      () =>
+        pollJobUntilTerminal(
+          {
+            flags: { ...createDefaultGlobalFlags(), quiet: true },
+            transport: {
+              ...retryTransport,
+              mode: 'local',
+              requestJson: async (url: string) => {
+                if (url.endsWith('/pause')) readOnlyLocalPauseCalls += 1;
+                throw new Error(`unexpected ${url}`);
+              },
+            },
+            stdout: noopStream,
+            stderr: noopStream,
+            isTTY: false,
+            signal: readOnlyAbort.signal,
+          },
+          'sig-local-ro-1',
+          { pollIntervalMs: 1, pauseOnInterrupt: false }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.code, 'INTERRUPTED');
+        const details = err.details as { paused?: boolean; serverStillRunning?: boolean };
+        assert.equal(details.paused, false);
+        assert.equal(details.serverStillRunning, false);
+        assert.match(err.hint ?? '', /job status sig-local-ro-1 --items-limit 0/);
+        return true;
+      }
+    );
+    assert.equal(readOnlyLocalPauseCalls, 0);
+
+    assert.deepEqual(
+      classifyJobFailure({
+        jobId: 'legacy-up',
+        kind: 'import_drive',
+        status: 'paused',
+        pauseReason: 'USER_PAUSED',
+        totalItems: 1,
+        completedItems: 0,
+        failedItemsCount: 0,
+        totalBytes: 100,
+        transferredBytes: 0,
+      }),
+      { code: 'USER_PAUSED', exitCode: EXIT_CODES.CONFLICT }
+    );
+    assert.deepEqual(
+      classifyJobFailure({
+        jobId: 'target-unavail',
+        kind: 'import_drive',
+        status: 'failed',
+        errorCode: 'TARGET_UNAVAILABLE',
+        totalItems: 1,
+        completedItems: 0,
+        failedItemsCount: 1,
+        totalBytes: 100,
+        transferredBytes: 0,
+      }),
+      { code: 'TARGET_UNAVAILABLE', exitCode: EXIT_CODES.AUTH_UPSTREAM }
+    );
+
+    const stderrChunks: string[] = [];
+    const captureStderr = new Writable({
+      write(chunk, _enc, cb) {
+        stderrChunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    }) as unknown as NodeJS.WriteStream;
+    let pollHits = 0;
+    const pollTimestamps: number[] = [];
+    const zeroIntervalRes = await pollJobUntilTerminal(
+      {
+        flags: { ...createDefaultGlobalFlags(), json: true },
+        transport: {
+          ...retryTransport,
+          requestJson: async <T,>(): Promise<T> => {
+            pollHits += 1;
+            pollTimestamps.push(Date.now());
+            const status = pollHits === 1 ? 'running' : 'completed';
+            return {
+              job: {
+                id: 'zero-iv-1',
+                kind: 'import_drive',
+                status,
+                poolId: 1,
+                totalItems: 1,
+                completedItems: status === 'completed' ? 1 : 0,
+                failedItems: 0,
+                skippedItems: 0,
+                totalBytes: 10,
+                transferredBytes: status === 'completed' ? 10 : 0,
+                pauseReason: null,
+                lastError: null,
+                metadata: { phase: status === 'completed' ? 'completed' : 'transferring' },
+                createdAt: 1,
+                updatedAt: 2,
+                completedAt: status === 'completed' ? 2 : null,
+              },
+              activeShareCount: 0,
+            } as T;
+          },
+        },
+        stdout: noopStream,
+        stderr: captureStderr,
+        isTTY: false,
+      },
+      'zero-iv-1',
+      { pollIntervalMs: 0 }
+    );
+    assert.equal(zeroIntervalRes.job.status, 'completed');
+    assert.equal(stderrChunks.join(''), '');
+    assert.ok(pollTimestamps.length >= 2);
+    assert.ok(
+      pollTimestamps[1] - pollTimestamps[0] >= 850,
+      `Expected --progress-interval 0 to wait ~1000ms instead of tight-looping (delta=${pollTimestamps[1] - pollTimestamps[0]}ms)`
+    );
+  });
+
+  it('Fix Slice D: --quiet --no-browser --json emits authUrl, quotes spaces in hints, and exits promptly on interrupted --local import auth', async () => {
+    const spacedDir = path.join(workDir, 'dir with spaces');
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const spacedCred = path.join(spacedDir, 'source creds.json');
+    const uncachedHandle = fakeDrive.addAccount({
+      accountId: 's4d-uncached',
+      email: 's4d-uncached@example.com',
+      quotaLimitBytes: QUOTA_15GB,
+    });
+    fs.writeFileSync(
+      spacedCred,
+      JSON.stringify({
+        installed: {
+          client_id: uncachedHandle.clientId,
+          client_secret: uncachedHandle.clientSecret,
+          redirect_uris: ['http://127.0.0.1'],
+        },
+      }),
+      'utf8'
+    );
+
+    const { default: http } = await import('node:http');
+    const stub = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      const url = req.url ?? '/';
+      if (url === '/api/health') {
+        res.end(JSON.stringify({ service: 'tsubasa-backend', dbFingerprint: 'stub' }));
+        return;
+      }
+      if (req.method === 'GET' && url === '/api/pools') {
+        res.end(
+          JSON.stringify({
+            pools: [
+              {
+                id: 1,
+                name: 'Pool 1',
+                slug: 'pool-1',
+                sortOrder: 0,
+                driveFolderName: '.tsubasa-pool-1',
+                isSharePool: false,
+                accountCount: 0,
+                fileCount: 0,
+                totalBytes: 0,
+              },
+            ],
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/transfers/source-auth/start') {
+        res.end(
+          JSON.stringify({
+            sessionId: 'sess-quiet',
+            status: 'pending',
+            authUrl: 'https://accounts.example.test/oauth?quiet=1',
+            reused: false,
+            cacheKey: 'drive_quiet',
+            expiresAt: Date.now() + 60_000,
+          })
+        );
+        return;
+      }
+      if (req.method === 'GET' && url === '/api/transfers/source-auth/sess-quiet') {
+        res.end(
+          JSON.stringify({
+            sessionId: 'sess-quiet',
+            status: 'expired',
+            cacheKey: 'drive_quiet',
+            expiresAt: Date.now() - 1000,
+            email: null,
+            sourcePermissionId: null,
+            errorCode: 'SOURCE_AUTH_REQUIRED',
+          })
+        );
+        return;
+      }
+      if (req.method === 'POST' && url === '/api/transfers/import-drive/plan') {
+        res.writeHead(401).end(
+          JSON.stringify({ error: 'Source auth needed', code: 'SOURCE_AUTH_REQUIRED' })
+        );
+        return;
+      }
+      res.writeHead(404).end(JSON.stringify({ error: 'Not found', code: 'NOT_FOUND' }));
+    });
+    await new Promise<void>((resolve) => stub.listen(0, '127.0.0.1', () => resolve()));
+    const addr = stub.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const stubUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const quietAuth = await runCli(
+        ['--server', stubUrl, '--quiet', 'import', 'auth', '--source-auth', spacedCred, '--no-browser', '--json'],
+        { homeDir: env.homeDir }
+      );
+      const quietContract = assertJsonCliContract(quietAuth, { expectExitCode: 5 });
+      const authEvents = getEventsByName(quietContract.stderrRecords, 'source_auth_url');
+      assert.equal(authEvents.length, 1);
+      assert.equal(authEvents[0].authUrl, 'https://accounts.example.test/oauth?quiet=1');
+      assert.ok(
+        (quietContract.errorEnvelope?.error.hint ?? '').includes(`"${spacedCred}"`),
+        `Expected quoted credential path in hint, got: ${quietContract.errorEnvelope?.error.hint}`
+      );
+
+      const planAuth = await runCli(
+        ['--server', stubUrl, 'plan', 'import-drive', 'folder123', '--dest', '/x', '--source-auth', spacedCred, '--json'],
+        { homeDir: env.homeDir }
+      );
+      const planContract = assertJsonCliContract(planAuth, { expectExitCode: 5 });
+      assert.ok(
+        (planContract.errorEnvelope?.error.hint ?? '').includes(`"${spacedCred}"`),
+        `Expected quoted credential path in plan hint, got: ${planContract.errorEnvelope?.error.hint}`
+      );
+    } finally {
+      await new Promise<void>((resolve) => stub.close(() => resolve()));
+    }
+
+    const spawned = spawnCli(
+      ['--local', 'import', 'auth', '--source-auth', spacedCred, '--no-browser', '--json'],
+      {
+        homeDir: env.homeDir,
+        env: {
+          TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+          TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+        },
+      }
+    );
+    const startMs = Date.now();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for source_auth_url')), 10_000);
+      spawned.child.stderr?.on('data', (chunk: Buffer) => {
+        if (chunk.toString('utf8').includes('source_auth_url')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      spawned.child.once('exit', (code) => {
+        clearTimeout(timer);
+        reject(new Error(`CLI exited early with code ${code} before source_auth_url`));
+      });
+    });
+    spawned.child.kill('SIGTERM');
+    const exitRes = await withCliTimeout(spawned.waitForExit(), 8_000, 'Timed out waiting for --local import auth to exit after SIGTERM');
+    const elapsedMs = Date.now() - startMs;
+    assert.ok(elapsedMs < 8_000, `Expected prompt exit after SIGTERM, took ${elapsedMs}ms`);
+    assert.notEqual(exitRes.exitCode, 0);
   });
 });

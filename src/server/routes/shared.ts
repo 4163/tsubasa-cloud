@@ -26,6 +26,12 @@ import {
   UploadJobStateError,
   UploadOwnerMismatchError,
   UploadSessionExpiredError,
+  ImportDriveError,
+  ServerShuttingDownError,
+  classifyImportDriveError,
+  getDriveErrorStatus,
+  getDriveErrorReason,
+  AccountAuthUnavailableError,
 } from '../drive/index.js';
 import { isRemoteRequest } from '../lan.js';
 import {
@@ -125,7 +131,22 @@ function remoteSafeErrorMessage(c: Context, message: string): string {
   return isRemoteRequest(c) ? (redactLocalPathsInError(message) ?? message) : message;
 }
 
-export function mapDomainErrorToResponse(c: Context, err: unknown) {
+export function mapDomainErrorToResponse(c: Context, err: unknown, options?: { sourceImport?: boolean }) {
+  if (err instanceof AccountAuthUnavailableError) {
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code,
+      ...(err.hint ? { hint: err.hint } : {}) }, 401);
+  }
+  if (err instanceof ServerShuttingDownError) {
+    return c.json({ error: err.message, code: err.code }, 503);
+  }
+  if (err instanceof ImportDriveError) {
+    return c.json({
+      error: remoteSafeErrorMessage(c, err.message),
+      code: err.code,
+      details: { ...err.details, ...(err.retryAfterMs !== undefined ? { retryAfterMs: err.retryAfterMs } : {}) },
+      ...(err.hint ? { hint: err.hint } : {}),
+    }, err.httpStatus as UnofficialStatusCode);
+  }
   if (err instanceof SharePoolReadOnlyError) {
     return c.json(sharePoolReadOnlyError(remoteSafeErrorMessage(c, err.message)), 403);
   }
@@ -153,6 +174,12 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
     return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'EXCEEDS_CEILING' }, 400);
   }
   if (err instanceof InsufficientStorageError) {
+    if (err.reason === 'DAILY_TRANSFER_CAP') {
+      return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.reason }, 429);
+    }
+    if (err.reason === 'TARGET_UNAVAILABLE') {
+      return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.reason }, 503);
+    }
     return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'INSUFFICIENT_STORAGE' }, 507);
   }
   if (err instanceof AccountPoolLockedError) {
@@ -168,12 +195,37 @@ export function mapDomainErrorToResponse(c: Context, err: unknown) {
   ) {
     return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'VALIDATION_ERROR' }, 400);
   }
+  if (err instanceof Error && /^(?:Source (?:OAuth )?credential file|Invalid JSON in source OAuth credential file)/.test(err.message)) {
+    return c.json({ error: remoteSafeErrorMessage(c, err.message), code: 'VALIDATION_ERROR' }, 400);
+  }
+  const status = getDriveErrorStatus(err);
+  const importCode = options?.sourceImport ? classifyImportDriveError(err, 'source') : null;
+  if (importCode) {
+    return mapDomainErrorToResponse(c, new ImportDriveError(importCode, err instanceof Error ? err.message : String(err), {
+      ...(status === 503 && importCode === 'UPSTREAM_ERROR' ? { httpStatus: 503 } : {}),
+    }));
+  }
+  if (getDriveErrorReason(err) === 'storageQuotaExceeded') {
+    return c.json({ error: remoteSafeErrorMessage(c, err instanceof Error ? err.message : String(err)),
+      code: 'INSUFFICIENT_STORAGE' }, 507);
+  }
+  if (status !== null) {
+    const message = remoteSafeErrorMessage(c, err instanceof Error ? err.message : String(err));
+    if (status === 400) return c.json({ error: message, code: 'VALIDATION_ERROR' }, 400);
+    if (status === 401) return c.json({ error: message, code: 'AUTH_ERROR' }, 401);
+    if (status === 403) return c.json({ error: message, code: 'AUTH_ERROR' }, 403);
+    if (status === 404) return c.json({ error: message, code: 'NOT_FOUND' }, 404);
+    if (status === 409) return c.json({ error: message, code: 'CONFLICT' }, 409);
+    if (status === 429) return c.json({ error: message, code: 'DRIVE_RATE_LIMITED' }, 429);
+    if (status === 507) return c.json({ error: message, code: 'INSUFFICIENT_STORAGE' }, 507);
+    if (status >= 500) return c.json({ error: message, code: 'UPSTREAM_ERROR' }, status === 503 ? 503 : 502);
+  }
   console.error('[server] Unhandled route error:', err instanceof Error ? (err.stack ?? err.message) : err);
   const rawMessage = err instanceof Error ? err.message : String(err);
   return c.json({ error: remoteSafeErrorMessage(c, rawMessage) }, 500);
 }
 
-export function mapTransferError(c: Context, err: unknown) {
+export function mapTransferError(c: Context, err: unknown, options?: { sourceImport?: boolean }) {
   if (err instanceof UploadOwnerMismatchError) {
     return c.json({ error: err.message, code: 'INSTANCE_NOT_ACTIVE' }, 409);
   }
@@ -203,7 +255,7 @@ export function mapTransferError(c: Context, err: unknown) {
   if (err instanceof UploadIntegrityError) {
     return c.json({ error: remoteSafeErrorMessage(c, err.message), code: err.code }, 502);
   }
-  return mapDomainErrorToResponse(c, err);
+  return mapDomainErrorToResponse(c, err, options);
 }
 
 export function isAccountInSharePool(accountId: string): boolean {

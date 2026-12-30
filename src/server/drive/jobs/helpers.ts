@@ -9,6 +9,7 @@ import {
   getDriveErrorStatus,
   isCopiedFileIntegrityValid,
   isDriveNotFoundError,
+  isRetryableDriveError,
   ItemConflictError,
   runBoundedConcurrency,
   normalizeMd5,
@@ -23,8 +24,329 @@ import { deleteDriveFileWithOutboxFallback, enqueueDriveOutbox, scheduleOutboxDr
 export const INTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500] as const;
 export const EXTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500, 4_000] as const;
 
-export function sleepMs(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+const folderAclQueues = new Map<string, Promise<void>>();
+const inFlightFolderShares = new Map<string, Promise<string>>();
+const reusedPreExistingShares = new Map<string, Map<string, string>>();
+const ownedAclMutationsByJob = new Map<string, Set<Promise<void>>>();
+
+const PENDING_SHARE_PERMISSION_PREFIX = 'pending:';
+
+const SUFFICIENT_READER_ROLES = new Set([
+  'reader',
+  'commenter',
+  'writer',
+  'fileOrganizer',
+  'organizer',
+  'owner',
+]);
+
+function formatPendingSharePermissionId(targetAccountEmail: string): string {
+  return `${PENDING_SHARE_PERMISSION_PREFIX}${targetAccountEmail.toLowerCase().trim()}`;
+}
+
+function isPendingSharePermissionId(permissionId: string): boolean {
+  return permissionId.startsWith(PENDING_SHARE_PERMISSION_PREFIX);
+}
+
+function extractPendingShareEmail(permissionId: string): string {
+  return permissionId.slice(PENDING_SHARE_PERMISSION_PREFIX.length);
+}
+
+export function resetJobHelpersStateForTests(): void {
+  folderAclQueues.clear();
+  inFlightFolderShares.clear();
+  reusedPreExistingShares.clear();
+  ownedAclMutationsByJob.clear();
+}
+
+function trackOwnedAclMutation(jobId: string, task: Promise<unknown>): void {
+  let set = ownedAclMutationsByJob.get(jobId);
+  if (!set) {
+    set = new Set();
+    ownedAclMutationsByJob.set(jobId, set);
+  }
+  const settled = task.then(
+    () => undefined,
+    () => undefined
+  );
+  set.add(settled);
+  void settled.finally(() => {
+    const current = ownedAclMutationsByJob.get(jobId);
+    if (!current) return;
+    current.delete(settled);
+    if (current.size === 0) {
+      ownedAclMutationsByJob.delete(jobId);
+    }
+  });
+}
+
+function deletePendingShareRow(
+  jobId: string,
+  sourceFolderId: string,
+  targetAccountId: string,
+  permissionId: string
+): void {
+  sqlite
+    .prepare(
+      `DELETE FROM transfer_job_shares
+       WHERE job_id = ? AND source_folder_id = ? AND target_account_id = ? AND permission_id = ?`
+    )
+    .run(jobId, sourceFolderId, targetAccountId, permissionId);
+}
+
+function replacePendingShareWithRealPermission(params: {
+  jobId: string;
+  sourceFolderId: string;
+  targetAccountId: string;
+  pendingPermissionId: string;
+  realPermissionId: string;
+  sourceAccountId: string | null;
+}): void {
+  sqlite.transaction(() => {
+    deletePendingShareRow(
+      params.jobId,
+      params.sourceFolderId,
+      params.targetAccountId,
+      params.pendingPermissionId
+    );
+    recordTransferJobShare({
+      jobId: params.jobId,
+      sourceFolderId: params.sourceFolderId,
+      targetAccountId: params.targetAccountId,
+      permissionId: params.realPermissionId,
+      sourceAccountId: params.sourceAccountId,
+    });
+  }).immediate();
+}
+
+async function findExistingDirectUserPermission(params: {
+  sourceDrive: drive_v3.Drive;
+  sourceFolderId: string;
+  targetAccountEmail: string;
+  supportsAllDrives: boolean;
+  signal?: AbortSignal;
+}): Promise<string | null> {
+  const normalizedTarget = params.targetAccountEmail.toLowerCase().trim();
+  let pageToken: string | undefined;
+
+  do {
+    params.signal?.throwIfAborted();
+    const res = await withDriveRetry(
+      () =>
+        params.sourceDrive.permissions.list(
+          {
+            fileId: params.sourceFolderId,
+            supportsAllDrives: params.supportsAllDrives,
+            pageSize: 100,
+            pageToken,
+            fields: 'nextPageToken, permissions(id, emailAddress, type, role)',
+          },
+          { signal: params.signal }
+        ),
+      {
+        signal: params.signal,
+        label: 'jobs.listFolderPermissions',
+      }
+    );
+
+    const permissions = res.data.permissions ?? [];
+    for (const perm of permissions) {
+      if (
+        perm.id &&
+        perm.type === 'user' &&
+        typeof perm.emailAddress === 'string' &&
+        perm.emailAddress.toLowerCase().trim() === normalizedTarget &&
+        typeof perm.role === 'string' &&
+        SUFFICIENT_READER_ROLES.has(perm.role)
+      ) {
+        return perm.id;
+      }
+    }
+    pageToken = res.data.nextPageToken ?? undefined;
+  } while (pageToken);
+
+  return null;
+}
+
+export async function awaitOwnedAclMutations(
+  jobId: string,
+  sourceDrive?: drive_v3.Drive | null,
+  cleanupSignal?: AbortSignal
+): Promise<void> {
+  while (true) {
+    const activeSet = ownedAclMutationsByJob.get(jobId);
+    if (!activeSet || activeSet.size === 0) {
+      break;
+    }
+    const batch = Array.from(activeSet);
+    if (cleanupSignal) {
+      try {
+        await awaitWithOptionalSignal(Promise.allSettled(batch), cleanupSignal);
+      } catch {
+        break;
+      }
+    } else {
+      await Promise.allSettled(batch);
+    }
+  }
+
+  const pendingRows = sqlite
+    .prepare(
+      `SELECT source_folder_id as sourceFolderId,
+              target_account_id as targetAccountId,
+              permission_id as permissionId,
+              source_account_id as sourceAccountId
+       FROM transfer_job_shares
+       WHERE job_id = ? AND revoked_at IS NULL AND permission_id LIKE 'pending:%'`
+    )
+    .all(jobId) as UnrevokedJobShareRow[];
+
+  if (pendingRows.length > 0 && !cleanupSignal?.aborted) {
+    for (const row of pendingRows) {
+      if (cleanupSignal?.aborted) {
+        break;
+      }
+      const driveSource = row.sourceAccountId ? getDriveClient(row.sourceAccountId) : sourceDrive;
+      if (!driveSource) {
+        continue;
+      }
+      const targetEmail = extractPendingShareEmail(row.permissionId);
+      if (!targetEmail) {
+        continue;
+      }
+      try {
+        await serializeFolderAclMutation(row.sourceFolderId, async () => {
+          if (cleanupSignal?.aborted) {
+            return;
+          }
+          const resolvedPermissionId = await findExistingDirectUserPermission({
+            sourceDrive: driveSource,
+            sourceFolderId: row.sourceFolderId,
+            targetAccountEmail: targetEmail,
+            supportsAllDrives: row.sourceAccountId === null,
+            signal: cleanupSignal,
+          });
+          if (resolvedPermissionId) {
+            replacePendingShareWithRealPermission({
+              jobId,
+              sourceFolderId: row.sourceFolderId,
+              targetAccountId: row.targetAccountId,
+              pendingPermissionId: row.permissionId,
+              realPermissionId: resolvedPermissionId,
+              sourceAccountId: row.sourceAccountId,
+            });
+          } else {
+            deletePendingShareRow(jobId, row.sourceFolderId, row.targetAccountId, row.permissionId);
+          }
+        });
+      } catch {
+      }
+    }
+  }
+
+  reusedPreExistingShares.delete(jobId);
+}
+
+export function serializeFolderAclMutation<T>(
+  sourceFolderId: string,
+  fn: () => Promise<T>
+): Promise<T> {
+  const previous = folderAclQueues.get(sourceFolderId) ?? Promise.resolve();
+  let releaseTail!: () => void;
+  const currentTail = new Promise<void>((resolve) => {
+    releaseTail = resolve;
+  });
+  const chained = previous.then(() => currentTail);
+  folderAclQueues.set(sourceFolderId, chained);
+
+  return previous
+    .catch(() => {})
+    .then(fn)
+    .finally(() => {
+      releaseTail();
+      if (folderAclQueues.get(sourceFolderId) === chained) {
+        folderAclQueues.delete(sourceFolderId);
+      }
+    });
+}
+
+export function sleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function awaitWithOptionalSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+export function recordTransferJobShare(params: {
+  jobId: string;
+  sourceFolderId: string;
+  targetAccountId: string;
+  permissionId: string;
+  sourceAccountId: string | null;
+}): void {
+  sqlite
+    .prepare(
+      `INSERT INTO transfer_job_shares (
+        job_id, source_folder_id, target_account_id, permission_id, source_account_id, revoked_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, NULL, unixepoch())
+      ON CONFLICT(job_id, source_folder_id, target_account_id, permission_id)
+      DO UPDATE SET
+        revoked_at = NULL,
+        source_account_id = excluded.source_account_id,
+        created_at = excluded.created_at`
+    )
+    .run(
+      params.jobId,
+      params.sourceFolderId,
+      params.targetAccountId,
+      params.permissionId,
+      params.sourceAccountId
+    );
+}
+
+export function countActiveJobShares(jobId: string): number {
+  const row = sqlite
+    .prepare('SELECT COUNT(*) as cnt FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
+    .get(jobId) as { cnt: number } | undefined;
+  return Number(row?.cnt ?? 0);
 }
 
 async function ensureTransferJobFolderShare(params: {
@@ -35,6 +357,8 @@ async function ensureTransferJobFolderShare(params: {
   targetAccountId: string;
   targetAccountEmail: string;
   supportsAllDrives: boolean;
+  signal?: AbortSignal;
+  retrySharingRateLimit?: boolean;
 }): Promise<string> {
   const {
     jobId,
@@ -44,48 +368,143 @@ async function ensureTransferJobFolderShare(params: {
     targetAccountId,
     targetAccountEmail,
     supportsAllDrives,
+    signal,
+    retrySharingRateLimit,
   } = params;
 
-  const existing = sqlite
-    .prepare(
-      `SELECT permission_id as permissionId
-       FROM transfer_job_shares
-       WHERE job_id = ? AND source_folder_id = ? AND target_account_id = ? AND revoked_at IS NULL
-       LIMIT 1`
-    )
-    .get(jobId, sourceFolderId, targetAccountId) as { permissionId: string } | undefined;
+  signal?.throwIfAborted();
 
+  const findActive = () =>
+    sqlite
+      .prepare(
+        `SELECT permission_id as permissionId
+         FROM transfer_job_shares
+         WHERE job_id = ? AND source_folder_id = ? AND target_account_id = ?
+           AND revoked_at IS NULL AND permission_id NOT LIKE 'pending:%'
+         LIMIT 1`
+      )
+      .get(jobId, sourceFolderId, targetAccountId) as { permissionId: string } | undefined;
+
+  const existing = findActive();
   if (existing) {
     return existing.permissionId;
   }
 
-  const shareRes = await withDriveRetry(() =>
-    sourceDrive.permissions.create({
-      fileId: sourceFolderId,
-      sendNotificationEmail: false,
-      supportsAllDrives,
-      requestBody: {
-        role: 'reader',
-        type: 'user',
-        emailAddress: targetAccountEmail,
-      },
-    })
-  );
-
-  const permissionId = shareRes.data.id;
-  if (!permissionId) {
-    throw new Error(`Google Drive did not return a permission ID when sharing folder ${sourceFolderId}`);
+  const pairKey = `${sourceFolderId}\0${targetAccountId}`;
+  const reusedForJob = reusedPreExistingShares.get(jobId)?.get(pairKey);
+  if (reusedForJob) {
+    return reusedForJob;
   }
 
-  sqlite
-    .prepare(
-      `INSERT OR IGNORE INTO transfer_job_shares (
-        job_id, source_folder_id, target_account_id, permission_id, source_account_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, unixepoch())`
-    )
-    .run(jobId, sourceFolderId, targetAccountId, permissionId, sourceAccountId);
+  const shareKey = `${jobId}\0${sourceFolderId}\0${targetAccountId}`;
+  const inFlight = inFlightFolderShares.get(shareKey);
+  if (inFlight) {
+    return awaitWithOptionalSignal(inFlight, signal);
+  }
 
-  return permissionId;
+  const task = serializeFolderAclMutation(sourceFolderId, async () => {
+    signal?.throwIfAborted();
+    const rechecked = findActive();
+    if (rechecked) {
+      return rechecked.permissionId;
+    }
+
+    const recheckedReused = reusedPreExistingShares.get(jobId)?.get(pairKey);
+    if (recheckedReused) {
+      return recheckedReused;
+    }
+
+    if (sourceAccountId === null) {
+      const preExistingPermId = await findExistingDirectUserPermission({
+        sourceDrive,
+        sourceFolderId,
+        targetAccountEmail,
+        supportsAllDrives,
+        signal,
+      });
+      if (preExistingPermId) {
+        let map = reusedPreExistingShares.get(jobId);
+        if (!map) {
+          map = new Map();
+          reusedPreExistingShares.set(jobId, map);
+        }
+        map.set(pairKey, preExistingPermId);
+        return preExistingPermId;
+      }
+    }
+
+    const pendingPermissionId = formatPendingSharePermissionId(targetAccountEmail);
+    let createAttempts = 0;
+    try {
+      recordTransferJobShare({
+        jobId,
+        sourceFolderId,
+        targetAccountId,
+        permissionId: pendingPermissionId,
+        sourceAccountId,
+      });
+
+      const shareRes = await withDriveRetry(
+        () => {
+          createAttempts += 1;
+          return sourceDrive.permissions.create(
+            {
+              fileId: sourceFolderId,
+              sendNotificationEmail: false,
+              supportsAllDrives,
+              requestBody: {
+                role: 'reader',
+                type: 'user',
+                emailAddress: targetAccountEmail,
+              },
+            },
+            { signal }
+          );
+        },
+        {
+          signal,
+          retrySharingRateLimit,
+          label: 'jobs.ensureTransferJobFolderShare',
+        }
+      );
+
+      const permissionId = shareRes.data.id;
+      if (!permissionId) {
+        throw new Error(`Google Drive did not return a permission ID when sharing folder ${sourceFolderId}`);
+      }
+
+      replacePendingShareWithRealPermission({
+        jobId,
+        sourceFolderId,
+        targetAccountId,
+        pendingPermissionId,
+        realPermissionId: permissionId,
+        sourceAccountId,
+      });
+
+      return permissionId;
+    } catch (err) {
+      const status = getDriveErrorStatus(err);
+      const isAmbiguous =
+        createAttempts > 1 ||
+        (createAttempts === 1 &&
+          (Boolean(signal?.aborted) || status === null || (status >= 500 && status <= 599)));
+      if (!isAmbiguous) {
+        deletePendingShareRow(jobId, sourceFolderId, targetAccountId, pendingPermissionId);
+      }
+      throw err;
+    }
+  });
+
+  trackOwnedAclMutation(jobId, task);
+  inFlightFolderShares.set(shareKey, task);
+  try {
+    return await awaitWithOptionalSignal(task, signal);
+  } finally {
+    if (inFlightFolderShares.get(shareKey) === task) {
+      inFlightFolderShares.delete(shareKey);
+    }
+  }
 }
 
 export async function ensureFolderShareForJob(params: {
@@ -94,6 +513,7 @@ export async function ensureFolderShareForJob(params: {
   sourceFolderId: string;
   targetAccountId: string;
   targetAccountEmail: string;
+  signal?: AbortSignal;
 }): Promise<string> {
   return ensureTransferJobFolderShare({
     ...params,
@@ -108,11 +528,14 @@ export async function ensureExternalFolderShareForJob(params: {
   sourceFolderId: string;
   targetAccountId: string;
   targetAccountEmail: string;
+  signal?: AbortSignal;
+  retrySharingRateLimit?: boolean;
 }): Promise<string> {
   return ensureTransferJobFolderShare({
     ...params,
     sourceAccountId: null,
     supportsAllDrives: true,
+    retrySharingRateLimit: params.retrySharingRateLimit ?? true,
   });
 }
 
@@ -127,9 +550,22 @@ async function revokeTransferJobShares(params: {
   jobId: string;
   scope: 'internal' | 'external';
   externalDrive?: drive_v3.Drive | null;
+  targetAccountId?: string;
+  sourceFolderId?: string;
+  signal?: AbortSignal;
 }): Promise<{ revokedCount: number; failedCount: number }> {
   const scopeFilter =
     params.scope === 'internal' ? 'AND source_account_id IS NOT NULL' : 'AND source_account_id IS NULL';
+  const extraClauses: string[] = [];
+  const queryParams: unknown[] = [params.jobId];
+  if (params.targetAccountId) {
+    extraClauses.push('AND target_account_id = ?');
+    queryParams.push(params.targetAccountId);
+  }
+  if (params.sourceFolderId) {
+    extraClauses.push('AND source_folder_id = ?');
+    queryParams.push(params.sourceFolderId);
+  }
 
   const shares = sqlite
     .prepare(
@@ -138,9 +574,9 @@ async function revokeTransferJobShares(params: {
               permission_id as permissionId,
               source_account_id as sourceAccountId
        FROM transfer_job_shares
-       WHERE job_id = ? AND revoked_at IS NULL ${scopeFilter}`
+       WHERE job_id = ? AND revoked_at IS NULL ${scopeFilter} ${extraClauses.join(' ')}`
     )
-    .all(params.jobId) as UnrevokedJobShareRow[];
+    .all(...queryParams) as UnrevokedJobShareRow[];
 
   if (shares.length === 0) {
     return { revokedCount: 0, failedCount: 0 };
@@ -162,32 +598,100 @@ async function revokeTransferJobShares(params: {
      WHERE job_id = ? AND source_folder_id = ? AND target_account_id = ? AND permission_id = ?`
   );
 
-  for (const share of shares) {
+  for (let i = 0; i < shares.length; i++) {
+    const share = shares[i];
+    if (params.signal?.aborted) {
+      failedCount += shares.length - i;
+      break;
+    }
     try {
       const driveSource = share.sourceAccountId ? getDriveClient(share.sourceAccountId) : params.externalDrive;
       if (!driveSource) {
         failedCount += 1;
         continue;
       }
-      await withDriveRetry(() =>
-        driveSource.permissions.delete({
-          fileId: share.sourceFolderId,
-          permissionId: share.permissionId,
-          supportsAllDrives,
-        })
+
+      if (isPendingSharePermissionId(share.permissionId)) {
+        const targetEmail = extractPendingShareEmail(share.permissionId);
+        const resolved = await serializeFolderAclMutation(share.sourceFolderId, async () => {
+          const existingPermId = targetEmail
+            ? await findExistingDirectUserPermission({
+                sourceDrive: driveSource,
+                sourceFolderId: share.sourceFolderId,
+                targetAccountEmail: targetEmail,
+                supportsAllDrives,
+                signal: params.signal,
+              })
+            : null;
+          if (!existingPermId) {
+            deletePendingShareRow(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
+            return 'cleared' as const;
+          }
+          replacePendingShareWithRealPermission({
+            jobId: params.jobId,
+            sourceFolderId: share.sourceFolderId,
+            targetAccountId: share.targetAccountId,
+            pendingPermissionId: share.permissionId,
+            realPermissionId: existingPermId,
+            sourceAccountId: share.sourceAccountId,
+          });
+          try {
+            await withDriveRetry(
+              () =>
+                driveSource.permissions.delete(
+                  {
+                    fileId: share.sourceFolderId,
+                    permissionId: existingPermId,
+                    supportsAllDrives,
+                  },
+                  { signal: params.signal }
+                ),
+              { signal: params.signal, label: 'jobs.revokeTransferJobShares' }
+            );
+            markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, existingPermId);
+            return 'revoked' as const;
+          } catch (delErr) {
+            if (isDriveNotFoundError(delErr)) {
+              markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, existingPermId);
+              return 'revoked' as const;
+            }
+            throw delErr;
+          }
+        });
+        if (resolved === 'cleared' || resolved === 'revoked') {
+          revokedCount += 1;
+        }
+        continue;
+      }
+
+      await serializeFolderAclMutation(share.sourceFolderId, () =>
+        withDriveRetry(
+          () =>
+            driveSource.permissions.delete(
+              {
+                fileId: share.sourceFolderId,
+                permissionId: share.permissionId,
+                supportsAllDrives,
+              },
+              { signal: params.signal }
+            ),
+          { signal: params.signal, label: 'jobs.revokeTransferJobShares' }
+        )
       );
       markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
       revokedCount += 1;
     } catch (err) {
-      if (isDriveNotFoundError(err)) {
+      if (isDriveNotFoundError(err) && !isPendingSharePermissionId(share.permissionId)) {
         markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
         revokedCount += 1;
       } else {
         failedCount += 1;
-        console.warn(
-          `Failed to revoke ${warnLabel} ${share.permissionId} on folder ${share.sourceFolderId} (job ${params.jobId}):`,
-          err
-        );
+        if (!params.signal?.aborted) {
+          console.warn(
+            `Failed to revoke ${warnLabel} ${share.permissionId} on folder ${share.sourceFolderId} (job ${params.jobId}):`,
+            err
+          );
+        }
       }
     }
   }
@@ -232,9 +736,27 @@ export async function revokeJobShares(jobId: string): Promise<{ revokedCount: nu
 
 export async function revokeExternalImportJobShares(
   jobId: string,
-  sourceDrive: drive_v3.Drive | null
+  sourceDrive: drive_v3.Drive | null,
+  signal?: AbortSignal
 ): Promise<{ revokedCount: number; failedCount: number }> {
-  return revokeTransferJobShares({ jobId, scope: 'external', externalDrive: sourceDrive });
+  return revokeTransferJobShares({ jobId, scope: 'external', externalDrive: sourceDrive, signal });
+}
+
+export async function revokeExternalImportJobSharesForTarget(params: {
+  jobId: string;
+  sourceDrive: drive_v3.Drive;
+  targetAccountId: string;
+  sourceFolderId?: string;
+  signal?: AbortSignal;
+}): Promise<{ revokedCount: number; failedCount: number }> {
+  return revokeTransferJobShares({
+    jobId: params.jobId,
+    scope: 'external',
+    externalDrive: params.sourceDrive,
+    targetAccountId: params.targetAccountId,
+    sourceFolderId: params.sourceFolderId,
+    signal: params.signal,
+  });
 }
 
 export async function copyDriveFileWithAclRetry(params: {
@@ -245,28 +767,46 @@ export async function copyDriveFileWithAclRetry(params: {
   appProperties: Record<string, string>;
   supportsAllDrives?: boolean;
   backoffMs?: readonly number[];
+  signal?: AbortSignal;
+  findExistingBeforeRetry?: () => Promise<{ id: string; size: number | null; md5Checksum: string | null } | null>;
+  cleanupDuplicatesAfterRetry?: (keepDriveFileId: string) => Promise<void>;
 }): Promise<{ id: string; size: number | null; md5Checksum: string | null }> {
   const supportsAllDrives = params.supportsAllDrives ?? false;
   const backoffMs = params.backoffMs ?? INTERNAL_ACL_PROPAGATION_BACKOFF_MS;
-  let lastErr: unknown;
+  const signal = params.signal;
+  const maxRetryableAttempts = 5;
+  let aclAttempt = 0;
+  let retryableAttempt = 0;
+  let sawAmbiguousError = false;
 
-  for (let attempt = 0; attempt <= backoffMs.length; attempt += 1) {
+  for (;;) {
+    signal?.throwIfAborted();
     try {
-      const res = await withDriveRetry(() =>
-        params.driveTarget.files.copy({
-          fileId: params.sourceDriveFileId,
-          requestBody: {
-            name: params.destFileName,
-            parents: [params.targetRemoteFolderId],
-            appProperties: params.appProperties,
+      const executeCopy = () =>
+        params.driveTarget.files.copy(
+          {
+            fileId: params.sourceDriveFileId,
+            requestBody: {
+              name: params.destFileName,
+              parents: [params.targetRemoteFolderId],
+              appProperties: params.appProperties,
+            },
+            fields: 'id, name, size, md5Checksum',
+            supportsAllDrives,
           },
-          fields: 'id, name, size, md5Checksum',
-          supportsAllDrives,
-        })
-      );
+          { signal }
+        );
+
+      const res = params.findExistingBeforeRetry
+        ? await executeCopy()
+        : await withDriveRetry(executeCopy, { signal, label: 'jobs.copyDriveFile' });
+
       const id = res.data.id;
       if (!id) {
         throw new Error('Google Drive copy returned an empty file ID');
+      }
+      if (sawAmbiguousError && params.cleanupDuplicatesAfterRetry) {
+        await params.cleanupDuplicatesAfterRetry(id).catch(() => {});
       }
       const parsedSize = res.data.size !== undefined && res.data.size !== null ? Number(res.data.size) : null;
       return {
@@ -275,17 +815,32 @@ export async function copyDriveFileWithAclRetry(params: {
         md5Checksum: res.data.md5Checksum ? res.data.md5Checksum.toLowerCase() : null,
       };
     } catch (err) {
-      lastErr = err;
+      if (signal?.aborted) {
+        throw err;
+      }
       const status = getDriveErrorStatus(err);
-      if (status === 404 && attempt < backoffMs.length) {
-        await sleepMs(scaleDriveDelayMs(backoffMs[attempt]));
+      if (status === 404 && aclAttempt < backoffMs.length) {
+        await sleepMs(scaleDriveDelayMs(backoffMs[aclAttempt]), signal);
+        aclAttempt += 1;
+        continue;
+      }
+      if (params.findExistingBeforeRetry && isRetryableDriveError(err) && retryableAttempt < maxRetryableAttempts) {
+        const delayMs = scaleDriveDelayMs(Math.round(500 * Math.pow(2, retryableAttempt) * (0.75 + Math.random() * 0.5)));
+        await sleepMs(delayMs, signal);
+        const isAmbiguous = status === null || (status >= 500 && status <= 599);
+        if (isAmbiguous) {
+          sawAmbiguousError = true;
+          const existing = await params.findExistingBeforeRetry();
+          if (existing) {
+            return existing;
+          }
+        }
+        retryableAttempt += 1;
         continue;
       }
       throw err;
     }
   }
-
-  throw lastErr;
 }
 
 export async function preserveCopiedTrash(
@@ -369,8 +924,10 @@ export async function prepareCopyRecovery(
   }[],
   poolId: number
 ) {
-  const pendingByAccount = new Map<string, string[]>();
+  const pendingByAccount = new Map<string, Array<{ id: string; sizeBytes: number }>>();
   const holds = new Map<string, CapacityRelease>();
+  const observedExcessRemainingByAccount = new Map<string, number>();
+  const refreshedAccounts = new Set<string>();
   const releaseItem = (itemId: string) => {
     holds.get(itemId)?.();
     holds.delete(itemId);
@@ -384,24 +941,65 @@ export async function prepareCopyRecovery(
     for (const item of items) {
       const { targetAccountId, sizeBytes } = item;
       if (!targetAccountId || (!item.destDriveFileId && !item.attempts)) continue;
-      let ids = pendingByAccount.get(targetAccountId);
-      if (!ids) {
+      let entries = pendingByAccount.get(targetAccountId);
+      if (!entries) {
         if (!isEligibleJobTarget(targetAccountId, poolId)) continue;
-        ids = [];
-        pendingByAccount.set(targetAccountId, ids);
+        entries = [];
+        pendingByAccount.set(targetAccountId, entries);
       }
-      ids.push(item.id);
+      entries.push({ id: item.id, sizeBytes });
       holds.set(item.id, reserveAccountCapacity(targetAccountId, sizeBytes, sizeBytes));
     }
-    await runBoundedConcurrency([...pendingByAccount], 4, async ([accountId, ids]) => {
+    const accountQuotaStmt = sqlite.prepare(
+      'SELECT quota_used_bytes as quotaUsedBytes FROM accounts WHERE id = ? LIMIT 1'
+    );
+    const committedFilesStmt = sqlite.prepare(
+      'SELECT COALESCE(SUM(size_bytes), 0) as totalBytes FROM files WHERE account_id = ?'
+    );
+    await runBoundedConcurrency([...pendingByAccount], 4, async ([accountId, entries]) => {
       try {
-        if (await refreshAccountLiveQuota(accountId) === null) return;
-        for (const id of ids) releaseItem(id);
+        const accRow = accountQuotaStmt.get(accountId) as { quotaUsedBytes: number } | undefined;
+        const committedRow = committedFilesStmt.get(accountId) as { totalBytes: number } | undefined;
+        const committedBytes = Number(committedRow?.totalBytes ?? 0);
+        const minimumUsageBytes = Math.max(Number(accRow?.quotaUsedBytes ?? 0), committedBytes);
+        const observed = await refreshAccountLiveQuota(accountId, { minimumUsageBytes });
+        if (observed === null) return;
+        refreshedAccounts.add(accountId);
+        const observedExcess = Math.max(0, observed - committedBytes);
+        observedExcessRemainingByAccount.set(accountId, observedExcess);
+
+        let remainingExcess = observedExcess;
+        for (const entry of entries) {
+          if (remainingExcess <= 0) break;
+          if (remainingExcess >= entry.sizeBytes) {
+            releaseItem(entry.id);
+            remainingExcess -= entry.sizeBytes;
+          } else {
+            const uncoveredBytes = entry.sizeBytes - remainingExcess;
+            releaseItem(entry.id);
+            holds.set(entry.id, reserveAccountCapacity(accountId, uncoveredBytes, uncoveredBytes));
+            remainingExcess = 0;
+          }
+        }
       } catch (err) {
         console.warn(`Could not refresh Drive quota for ${accountId} during copy recovery:`, err);
       }
     });
-    return { releaseItem, releaseAll, hasHold: (itemId: string) => holds.has(itemId) };
+    const consumeAdoptedQuotaDelta = (accountId: string, itemId: string, sizeBytes: number): number => {
+      if (!refreshedAccounts.has(accountId)) {
+        return holds.has(itemId) ? sizeBytes : 0;
+      }
+      const excess = observedExcessRemainingByAccount.get(accountId) ?? 0;
+      const covered = Math.min(excess, sizeBytes);
+      observedExcessRemainingByAccount.set(accountId, excess - covered);
+      return sizeBytes - covered;
+    };
+    return {
+      releaseItem,
+      releaseAll,
+      hasHold: (itemId: string) => holds.has(itemId),
+      consumeAdoptedQuotaDelta,
+    };
   } catch (err) {
     releaseAll();
     throw err;
@@ -417,29 +1015,39 @@ export async function findOrVerifyExistingRemoteCopy(params: {
   targetPoolId: number;
   parentDir: string;
   virtualId: string;
+  importItemKey?: string;
+  targetRemoteFolderId?: string;
   existingDestDriveFileId: string | null;
   previousAttempts: number;
   expectedSizeBytes: number;
   expectedHash: string | null;
   expectedTrashed?: boolean;
+  requireObservedMetadata?: boolean;
+  signal?: AbortSignal;
   contextLabel: string;
 }): Promise<CopyCrossAccountResult | null> {
-  const { targetAccountId, targetPoolId } = params;
-  if ((!params.existingDestDriveFileId && params.previousAttempts <= 0)
+  const { targetAccountId, targetPoolId, signal } = params;
+  if ((!params.existingDestDriveFileId && params.previousAttempts <= 0 && !params.importItemKey)
       || !isEligibleJobTarget(targetAccountId, targetPoolId)) return null;
 
   const pendingDeletes = getPendingOutboxDeleteDriveIds(targetAccountId);
   const driveTarget = getDriveClient(targetAccountId);
   const expectedTrashed = params.expectedTrashed ?? false;
+  const requireObservedMetadata = params.requireObservedMetadata ?? false;
 
   const inspectById = async (fileId: string): Promise<CopyCrossAccountResult | null> => {
     try {
-      const res = await withDriveRetry(() =>
-        driveTarget.files.get({
-          fileId,
-          fields: 'id, size, md5Checksum, trashed',
-          supportsAllDrives: false,
-        })
+      const res = await withDriveRetry(
+        () =>
+          driveTarget.files.get(
+            {
+              fileId,
+              fields: 'id, size, md5Checksum, trashed',
+              supportsAllDrives: false,
+            },
+            { signal }
+          ),
+        { signal }
       );
       const id = res.data.id;
       if (!id) {
@@ -458,6 +1066,7 @@ export async function findOrVerifyExistingRemoteCopy(params: {
           expectedHash: params.expectedHash,
           actualSize,
           actualMd5,
+          requireObservedMetadata,
         })
       ) {
         await cleanupUnreferencedJobCopy(driveTarget, {
@@ -487,25 +1096,44 @@ export async function findOrVerifyExistingRemoteCopy(params: {
     }
   }
 
-  if (params.previousAttempts <= 0) {
+  if (params.previousAttempts <= 0 && !params.importItemKey) {
     return null;
   }
 
-  const root = await getAccountRootFolderId(targetAccountId);
-  const folderId = await ensureRemoteFolderHierarchy(driveTarget, root, params.parentDir);
+  const folderId =
+    params.targetRemoteFolderId ??
+    (await ensureRemoteFolderHierarchy(
+      driveTarget,
+      await getAccountRootFolderId(targetAccountId),
+      params.parentDir
+    ));
   const escapedParent = folderId.replace(/'/g, "\\'");
-  const escapedVirtualId = params.virtualId.replace(/'/g, "\\'");
-  const listRes = await withDriveRetry(() =>
-    driveTarget.files.list({
-      q: `'${escapedParent}' in parents and appProperties has { key='tsubasa_virtual_id' and value='${escapedVirtualId}' }${expectedTrashed ? '' : ' and trashed = false'}`,
-      spaces: 'drive',
-      fields: 'files(id, size, md5Checksum, trashed)',
-      pageSize: 10,
-      supportsAllDrives: false,
-    })
-  );
+  const queryCandidates = async (propKey: string, propVal: string) => {
+    const escapedVal = propVal.replace(/'/g, "\\'");
+    const listRes = await withDriveRetry(
+      () =>
+        driveTarget.files.list(
+          {
+            q: `'${escapedParent}' in parents and appProperties has { key='${propKey}' and value='${escapedVal}' }${expectedTrashed ? '' : ' and trashed = false'}`,
+            spaces: 'drive',
+            fields: 'files(id, size, md5Checksum, trashed)',
+            pageSize: 10,
+            supportsAllDrives: false,
+          },
+          { signal }
+        ),
+      { signal }
+    );
+    return listRes.data.files ?? [];
+  };
 
-  const candidates = listRes.data.files ?? [];
+  let candidates = params.importItemKey
+    ? await queryCandidates('tsubasa_import_item_key', params.importItemKey)
+    : [];
+  if (candidates.length === 0 && params.previousAttempts > 0) {
+    candidates = await queryCandidates('tsubasa_virtual_id', params.virtualId);
+  }
+
   let matched: CopyCrossAccountResult | null = null;
   for (const cand of candidates) {
     if (!cand.id || pendingDeletes.has(cand.id)) continue;
@@ -517,6 +1145,7 @@ export async function findOrVerifyExistingRemoteCopy(params: {
       expectedHash: params.expectedHash,
       actualSize,
       actualMd5,
+      requireObservedMetadata,
     });
 
     if (valid && !matched) {

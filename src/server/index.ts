@@ -126,9 +126,9 @@ export async function startTsubasaServer(
   const [
     { sqlite },
     { initializeDatabase },
-    { createApp, resolveLanFrontend },
+    { createApp, resolveLanFrontend, quiesceActiveJobsForShutdown },
     { authPool, hydratePool1Startup, stopOutboxWorker, recoverOrphanedTransferJobsOnStartup,
-      startUploadJobSweeper, stopUploadJobSweeper },
+      startUploadJobSweeper, stopUploadJobSweeper, openTransferAdmission },
   ] = loadedModules;
 
   const lan: LanAccess = new LanAccess(async () => {
@@ -165,6 +165,7 @@ export async function startTsubasaServer(
 
   try {
     initializeDatabase();
+    openTransferAdmission();
   } catch (err) {
     cleanupResources();
     throw err;
@@ -248,49 +249,54 @@ export async function startTsubasaServer(
       return closePromise;
     }
 
-    closePromise = new Promise<void>((resolve) => {
-      lan.stop();
-      stopUploadJobSweeper();
-      for (const { signal, handler } of signalHandlers) {
-        process.off(signal, handler);
-      }
-      signalHandlers = [];
-      server.off('error', onRuntimeError);
-
-      try {
-        authPool.stopWatching();
-      } catch {
-      }
-      try {
-        stopOutboxWorker();
-      } catch {
-      }
-
-      let finalized = false;
-      const finalize = () => {
-        if (finalized) {
-          return;
+    closePromise = (async () => {
+      await quiesceActiveJobsForShutdown().catch((err: unknown) => {
+        console.error('Transfer shutdown quiescence failed:', err);
+      });
+      await new Promise<void>((resolve) => {
+        lan.stop();
+        stopUploadJobSweeper();
+        for (const { signal, handler } of signalHandlers) {
+          process.off(signal, handler);
         }
-        finalized = true;
-        clearTimeout(forceCloseTimer);
-        cleanupResources();
-        resolve();
-      };
+        signalHandlers = [];
+        server.off('error', onRuntimeError);
 
-      const forceCloseTimer = setTimeout(finalize, 5000);
-      forceCloseTimer.unref();
-
-      try {
-        if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
-          server.closeIdleConnections();
+        try {
+          authPool.stopWatching();
+        } catch {
         }
-        server.close(() => {
+        try {
+          stopOutboxWorker();
+        } catch {
+        }
+
+        let finalized = false;
+        const finalize = () => {
+          if (finalized) {
+            return;
+          }
+          finalized = true;
+          clearTimeout(forceCloseTimer);
+          cleanupResources();
+          resolve();
+        };
+
+        const forceCloseTimer = setTimeout(finalize, 5000);
+        forceCloseTimer.unref();
+
+        try {
+          if ('closeIdleConnections' in server && typeof server.closeIdleConnections === 'function') {
+            server.closeIdleConnections();
+          }
+          server.close(() => {
+            finalize();
+          });
+        } catch {
           finalize();
-        });
-      } catch {
-        finalize();
-      }
-    });
+        }
+      });
+    })();
 
     return closePromise;
   };

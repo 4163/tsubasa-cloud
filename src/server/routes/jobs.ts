@@ -12,6 +12,8 @@ import {
   resumeImportDriveJob,
   cancelUploadJob,
   pauseUploadJob,
+  pauseImportDriveJob,
+  isTransferAdmissionClosed,
   probeOrResumeUploadJob,
   type TrackedBackgroundJob,
   type TransferJobFailedItemSummary,
@@ -21,6 +23,7 @@ import {
   cancelGenericTransferJob,
   getPersistedTransferJobBasic,
   getPersistedTransferJobDetails,
+  getPersistedTransferJobProgress,
   listPersistedTransferJobs,
   redactLocalPathsInError,
 } from '../storage/transferJobs.js';
@@ -143,8 +146,23 @@ const router = new Hono()
 
     return c.json({ jobs });
   })
+  .use('/api/jobs/:id', async (c, next) => {
+    const jobId = c.req.param('id');
+    const redactLocalPaths = isRemoteRequest(c);
+    const summary = [c.req.query('summary'), c.req.query('summaryOnly')]
+      .some((value) => value === '1' || value === 'true');
+    if (c.req.method === 'GET' && summary) {
+      const progress = getPersistedTransferJobProgress(jobId, { redactLocalPaths });
+      if (progress) return c.json(progress, 200);
+      const live = listBackgroundJobs().find((bg) => bg.id === jobId);
+      if (live) return c.json({ job: serializeBackgroundJob(live, redactLocalPaths), activeShareCount: 0 }, 200);
+      return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+    }
+    await next();
+  })
   .get('/api/jobs/:id', (c) => {
     const jobId = c.req.param('id');
+    const redactLocalPaths = isRemoteRequest(c);
     const itemStatusFilter = c.req.query('itemStatus')?.trim() || undefined;
     const rawItemsLimit = c.req.query('itemsLimit');
     const rawItemsOffset = c.req.query('itemsOffset');
@@ -152,8 +170,8 @@ const router = new Hono()
     let itemsLimit = 100;
     if (rawItemsLimit !== undefined && rawItemsLimit !== '') {
       const parsed = Number(rawItemsLimit);
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        return c.json({ error: 'itemsLimit must be an integer between 1 and 500', code: 'VALIDATION_ERROR' }, 400);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 500) {
+        return c.json({ error: 'itemsLimit must be an integer between 0 and 500', code: 'VALIDATION_ERROR' }, 400);
       }
       itemsLimit = parsed;
     }
@@ -167,7 +185,6 @@ const router = new Hono()
       itemsOffset = parsed;
     }
 
-    const redactLocalPaths = isRemoteRequest(c);
     const details = getPersistedTransferJobDetails(jobId, {
       itemStatus: itemStatusFilter,
       itemsLimit,
@@ -176,7 +193,9 @@ const router = new Hono()
     });
 
     if (details) {
-      const diagnostics = readTransferJobDiagnostics(jobId, 50, { redactLocalPaths });
+      const failedLimit = itemsLimit === 0 || (itemStatusFilter === 'failed' && rawItemsLimit !== undefined)
+        ? itemsLimit : 50;
+      const diagnostics = readTransferJobDiagnostics(jobId, failedLimit, { redactLocalPaths });
 
       return c.json({
         job: details.job,
@@ -217,6 +236,14 @@ const router = new Hono()
     const job = getPersistedTransferJobBasic(jobId) ?? listBackgroundJobs().find((bg) => bg.id === jobId);
     if (!job) {
       return c.json({ error: `Job '${jobId}' not found`, code: 'NOT_FOUND' }, 404);
+    }
+    if (job.kind === 'import_drive') {
+      if (isBlockedRemoteImportJob(c, job.kind)) return c.json(IMPORT_DRIVE_LOOPBACK_ERROR, 403);
+      try {
+        return c.json(await pauseImportDriveJob(jobId), 200);
+      } catch (err) {
+        return mapTransferError(c, err, { sourceImport: true });
+      }
     }
     if (job.kind !== 'upload') {
       return c.json({ error: `Job '${jobId}' (${job.kind}) cannot be paused`, code: 'JOB_NOT_PAUSABLE' }, 409);
@@ -278,10 +305,13 @@ const router = new Hono()
 
       return c.json({ jobId, status: 'cancelled', ...shareRevoke }, 200);
     } catch (err) {
-      return mapTransferError(c, err);
+      return mapTransferError(c, err, { sourceImport: row.kind === 'import_drive' });
     }
   })
   .post('/api/jobs/:id/resume', async (c) => {
+    if (isTransferAdmissionClosed()) {
+      return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);
+    }
     const jobId = c.req.param('id');
     let body: Record<string, unknown> = {};
     try {
@@ -326,8 +356,8 @@ const router = new Hono()
         if (isBlockedRemoteImportJob(c, row.kind)) {
           return c.json(IMPORT_DRIVE_LOOPBACK_ERROR, 403);
         }
-        const result = await resumeImportDriveJob(jobId, wait);
-        return c.json(result, result.queued ? 202 : 200);
+        const result = await resumeImportDriveJob(jobId, { wait, interactive: false });
+        return c.json(result, wait ? 200 : 202);
       }
 
       return c.json(
@@ -338,7 +368,7 @@ const router = new Hono()
         400
       );
     } catch (err) {
-      return mapTransferError(c, err);
+      return mapTransferError(c, err, { sourceImport: row.kind === 'import_drive' });
     }
   });
 
