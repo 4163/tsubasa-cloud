@@ -16,6 +16,8 @@ import {
 } from '../../src/cli/lib/jobWaiter.js';
 import { writeChunkToStream } from '../../src/cli/lib/streamWrite.js';
 import { uploadLocalCandidates } from '../../src/cli/lib/uploadEngine.js';
+import { sanitizeWindowsName } from '../../src/cli/lib/downloadPlan.js';
+import { handleDownload } from '../../src/cli/commands/download.js';
 import { createCliTransport } from '../../src/cli/transport.js';
 import { MAX_SINGLE_FILE_BYTES, SAFETY_BUFFER_BYTES } from '../../src/shared/storageLimits.js';
 import type { StartedTsubasaServer } from '../../src/server/index.js';
@@ -23,6 +25,7 @@ import {
   assertJsonCliContract,
   runCli,
   spawnCli,
+  withCliTimeout,
   type CliRunResult,
 } from '../helpers/cliTestRunner.js';
 import {
@@ -386,6 +389,208 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     }
     return file;
   }
+
+  for (const mode of ['queue', 'zip'] as const) {
+    it(`aborts an active ${mode} download without admitting later work or losing recoverable bytes`, async () => {
+      const account = registerAccount(`abort-${mode}`, `abort-${mode}@example.com`);
+      const content = makePatternBuffer(256 * KIB);
+      const first = seedIndexedFile({ account, virtualPath: '/cancel/first.bin', content });
+      const later = seedIndexedFile({ account, virtualPath: '/cancel/later.bin', content: 'later' });
+      const directory = path.join(workDir, mode);
+      fs.mkdirSync(directory);
+      const destination = path.join(directory, mode === 'zip' ? 'keep.zip' : 'first.bin');
+      const prefix = content.subarray(0, 64 * KIB);
+      if (mode === 'queue') {
+        fs.writeFileSync(`${destination}.part`, prefix);
+        fs.writeFileSync(`${destination}.part.meta.json`, JSON.stringify({ ...first, poolId: 1 }));
+      } else {
+        fs.writeFileSync(destination, 'original-archive');
+      }
+      const barrier = fakeDrive.addBarrier({ method: 'GET', pathPrefix: `/drive/v3/files/${first.driveFileId}`, queryMatch: { alt: 'media' }, once: true });
+      const transport = await createCliTransport({ homeDir: env.homeDir, server: server.url, write: false });
+      const controller = new AbortController();
+      const interrupted = new CliError('INTERRUPTED', 'Interrupted.');
+      const ctx: CliContext = {
+        flags: { ...createDefaultGlobalFlags(), json: true, quiet: true }, transport,
+        stdout: process.stdout, stderr: process.stderr, isTTY: false, signal: controller.signal,
+      };
+      const args = mode === 'zip'
+        ? ['/cancel/first.bin', '/cancel/later.bin', '--zip', '-o', destination]
+        : ['/cancel/first.bin', '/cancel/later.bin', '--concurrency', '1', '-o', directory];
+      const pending = handleDownload(ctx, args);
+      pending.catch(() => {});
+      try {
+        await fakeDrive.waitForBarrierHit(barrier);
+        if (mode === 'zip') {
+          const deadline = Date.now() + 5000;
+          while (!fs.readdirSync(directory).some((name) => name.endsWith('.zip.tmp') && fs.statSync(path.join(directory, name)).size > 0)) {
+            assert.ok(Date.now() < deadline, 'ZIP did not write its streaming header');
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+        }
+        controller.abort(interrupted);
+        await assert.rejects(withCliTimeout(pending, 5_000, 'Download did not settle after cancellation'), (error) => error === interrupted);
+        assert.equal(fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${later.driveFileId}` }).filter((request) => request.query.alt === 'media').length, 0);
+        if (mode === 'queue') {
+          assert.deepEqual(fs.readFileSync(`${destination}.part`), prefix);
+          assert.equal(fs.existsSync(destination), false);
+        } else {
+          assert.equal(fs.readFileSync(destination, 'utf8'), 'original-archive');
+          assert.deepEqual(fs.readdirSync(directory), ['keep.zip']);
+        }
+      } finally {
+        controller.abort(interrupted);
+        fakeDrive.releaseBarrier(barrier);
+        await withCliTimeout(pending.catch(() => {}), 5_000, 'Cancelled download did not finish cleanup');
+        await transport.close();
+      }
+      if (mode === 'queue') {
+        assertJsonCliContract(await runCliHttp(['download', '/cancel/first.bin', destination, '--json']), { expectExitCode: 0 });
+        assert.deepEqual(fs.readFileSync(destination), content);
+        assert.equal(fs.existsSync(`${destination}.part`), false);
+      }
+    });
+  }
+
+  for (const [signal, exitCode] of [['SIGINT', 130], ['SIGTERM', 143]] as const) {
+    it(`interrupts a download subprocess with native ${signal} and resumes its saved prefix`, {
+      skip: process.platform === 'win32' ? 'Windows child.kill cannot deliver native POSIX signals; AbortController cancellation is covered separately.' : false,
+    }, async () => {
+      const account = registerAccount('native-signal', 'native-signal@example.com');
+      const content = makePatternBuffer(8 * MIB);
+      const file = seedIndexedFile({ account, virtualPath: '/native.bin', content });
+      const media = { method: 'GET', pathPrefix: `/drive/v3/files/${file.driveFileId}`, queryMatch: { alt: 'media' } };
+      fakeDrive.addFault({ ...media, abortSocket: 'midStream', once: true });
+      const destination = path.join(workDir, 'native.bin');
+      const child = spawnCli(['download', '/native.bin', destination, '--json'], {
+        homeDir: env.homeDir, apiUrl: server.url, driveEndpoint: fakeDrive.url, cwd: workDir,
+      });
+      let barrier: string | undefined;
+      try {
+        await child.waitForOutput('stderr', '"event":"download_retry"');
+        barrier = fakeDrive.addBarrier({ ...media, once: true });
+        await fakeDrive.waitForBarrierHit(barrier);
+        const prefix = fs.readFileSync(`${destination}.part`);
+        assert.ok(prefix.length > 0 && prefix.length < content.length);
+        assert.ok(child.kill(signal));
+        const contract = assertJsonCliContract(await child.waitForExit(10_000), { expectExitCode: exitCode });
+        assert.equal(contract.errorEnvelope?.error.code, 'INTERRUPTED');
+        assert.equal(fs.existsSync(destination), false);
+        assert.deepEqual(fs.readFileSync(`${destination}.part`), prefix);
+      } finally {
+        if (barrier) fakeDrive.releaseBarrier(barrier);
+        await child.terminate();
+      }
+      assertJsonCliContract(await runCliHttp(['download', '/native.bin', destination, '--json']), { expectExitCode: 0 });
+      assert.deepEqual(fs.readFileSync(destination), content);
+      assert.equal(fs.existsSync(`${destination}.part`), false);
+    });
+  }
+
+  for (const [label, names] of [
+    ['partial file', ['report', 'report.part']],
+    ['partial metadata', ['report', 'report.part.meta.json']],
+    ['case folding', ['Report', 'report']],
+  ] as const) {
+    it(`rejects ${label} download collisions before creating output`, {
+      skip: label === 'case folding' && process.platform !== 'win32' && process.platform !== 'darwin'
+        ? 'Destination case folding applies only on win32 and darwin.' : false,
+    }, async () => {
+      const account = registerAccount('collision-plan', 'collision-plan@example.com');
+      for (const [item, name] of names.entries()) {
+        seedIndexedFile({ account, virtualPath: `/collision/${item}/${name}`, content: `content-${item}` });
+      }
+      const output = path.join(workDir, 'collision');
+      const result = await runCliHttp(['download', ...names.map((name, item) => `/collision/${item}/${name}`), '-o', output, '--json']);
+      const contract = assertJsonCliContract(result, { expectExitCode: 4 });
+      assert.equal(contract.errorEnvelope?.error.code, 'CONFLICT');
+      assert.equal(fs.existsSync(output), false);
+    });
+  }
+
+  it('sanitizes Windows reserved stems, invalid characters and trailing punctuation', () => {
+    for (const [input, expected] of [
+      ['CON.txt', 'CON_.txt'], ['LPT9', 'LPT9_'], ['bad<>:"/\\|?*.txt', 'bad_________.txt'],
+      ['trailing. ', 'trailing'], ['. ', '_'], ['ordinary.txt', 'ordinary.txt'],
+    ]) assert.equal(sanitizeWindowsName(input), expected);
+  });
+
+  it('downloads unsafe Windows names into valid local destinations', {
+    skip: process.platform !== 'win32' ? 'Windows download filename mapping applies only on win32.' : false,
+  }, async () => {
+    const account = registerAccount('windows-names', 'windows-names@example.com');
+    const names = ['CON.txt', 'bad?.txt', 'trailing.'];
+    for (const name of names) seedIndexedFile({ account, virtualPath: `/${name}`, content: `bytes:${name}` });
+    const directory = path.join(workDir, 'windows-names');
+    assertJsonCliContract(await runCliHttp(['download', ...names.map((name) => `/${name}`), '-o', directory, '--json']), { expectExitCode: 0 });
+    assert.deepEqual(fs.readdirSync(directory).sort(), ['CON_.txt', 'bad_.txt', 'trailing'].sort());
+    for (const name of names) assert.equal(fs.readFileSync(path.join(directory, sanitizeWindowsName(name)), 'utf8'), `bytes:${name}`);
+  });
+
+  it('copies into an existing destination and merges cross-pool folders without dry-run mutation', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Archive')").run();
+    const source = registerAccount('copy-source', 'copy-source@example.com');
+    const target = registerAccount('copy-target', 'copy-target@example.com', { poolId: 2 });
+    seedAccountMoveFile({ account: source, virtualPath: '/incoming/a.txt', content: 'source-content' });
+    seedAccountMoveFile({ account: source, virtualPath: '/copies/existing.txt', content: 'existing' });
+    seedAccountMoveFile({ account: target, poolId: 2, virtualPath: '/merged/b.txt', content: 'target-content' });
+    const snapshot = () => ({
+      files: env.sqlite.prepare('SELECT id, pool_id, virtual_path, account_id, drive_file_id FROM files ORDER BY id').all(),
+      folders: env.sqlite.prepare('SELECT id, pool_id, virtual_path FROM folders ORDER BY id').all(),
+    });
+    const before = snapshot();
+    assertJsonCliContract(await runCliHttp(['--pool', 'pool-1', 'cp', '/incoming/a.txt', '/copies', '--dry-run', '--json']), { expectExitCode: 0 });
+    assert.deepEqual(snapshot(), before);
+    const missing = assertJsonCliContract(await runCliHttp(['--pool', 'pool-1', 'cp', '/incoming/a.txt', '/absent', '--json']), { expectExitCode: 6 });
+    assert.equal(missing.errorEnvelope?.error.code, 'NOT_FOUND');
+    assert.deepEqual(snapshot(), before);
+    assertJsonCliContract(await runCliHttp(['--pool', 'pool-1', 'cp', '/incoming/a.txt', '/copies', '--json']), { expectExitCode: 0 });
+    const copied = env.sqlite.prepare("SELECT drive_file_id FROM files WHERE pool_id = 1 AND virtual_path = '/copies/a.txt'").get() as { drive_file_id: string };
+    assert.ok(copied);
+    assert.equal(fakeDrive.getFile(copied.drive_file_id)?.content.toString(), 'source-content');
+    const beforeMove = snapshot();
+    const invalid = assertJsonCliContract(await runCliHttp(['mv', 'pool-1:/incoming/a.txt', 'archive:/merged', '--merge', '--json']), { expectExitCode: 2 });
+    assert.equal(invalid.errorEnvelope?.error.code, 'USAGE_ERROR');
+    assert.deepEqual(snapshot(), beforeMove);
+    assertJsonCliContract(await runCliHttp(['mv', 'pool-1:/incoming', 'archive:/merged', '--merge', '--dry-run', '--json']), { expectExitCode: 0 });
+    assert.deepEqual(snapshot(), beforeMove);
+    assertJsonCliContract(await runCliHttp(['mv', 'pool-1:/incoming', 'archive:/merged', '--merge', '--json']), { expectExitCode: 0 });
+    assert.deepEqual(env.sqlite.prepare('SELECT virtual_path FROM files WHERE pool_id = 2 ORDER BY virtual_path').all(), [
+      { virtual_path: '/merged/a.txt' }, { virtual_path: '/merged/b.txt' },
+    ]);
+    assert.equal(env.sqlite.prepare("SELECT id FROM files WHERE pool_id = 1 AND virtual_path = '/incoming/a.txt'").get(), undefined);
+    const moved = env.sqlite.prepare("SELECT drive_file_id FROM files WHERE pool_id = 2 AND virtual_path = '/merged/a.txt'").get() as { drive_file_id: string };
+    assert.equal(fakeDrive.getFile(moved.drive_file_id)?.content.toString(), 'source-content');
+  });
+
+  it('plans recursive uploads without writes and applies recursive conflict policies', async () => {
+    registerAccount('recursive-upload', 'recursive-upload@example.com');
+    const local = path.join(workDir, 'tree');
+    fs.mkdirSync(path.join(local, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(local, 'root.txt'), 'original');
+    fs.writeFileSync(path.join(local, 'nested', 'leaf.txt'), 'nested-content');
+    const rejected = assertJsonCliContract(await runCliHttp(['upload', local, '/remote', '--json']), { expectExitCode: 2 });
+    assert.equal(rejected.errorEnvelope?.error.code, 'USAGE_ERROR');
+    assert.deepEqual(env.sqlite.prepare('SELECT id FROM files').all(), []);
+    assert.equal(fakeDrive.getRequests().filter((request) => request.path.startsWith('/upload/')).length, 0);
+    const planned = assertJsonCliContract(await runCliHttp(['plan', 'upload', local, '/remote', '-r', '--json']), { expectExitCode: 0 });
+    assert.ok(planned.stdoutJson);
+    assert.deepEqual(env.sqlite.prepare('SELECT id FROM files').all(), []);
+    assert.deepEqual(env.sqlite.prepare('SELECT id FROM transfer_jobs').all(), []);
+    assert.equal(fakeDrive.getRequests().filter((request) => request.path.startsWith('/upload/')).length, 0);
+    assertJsonCliContract(await runCliHttp(['upload', local, '/remote', '--recursive', '--json']), { expectExitCode: 0 });
+    assert.deepEqual(env.sqlite.prepare('SELECT virtual_path FROM files ORDER BY virtual_path').all(), [
+      { virtual_path: '/remote/nested/leaf.txt' }, { virtual_path: '/remote/root.txt' },
+    ]);
+    const single = path.join(local, 'root.txt');
+    fs.writeFileSync(single, 'replacement');
+    for (const [mode, expectedCount] of [['skip', 2], ['keep_both', 3], ['replace', 3]] as const) {
+      assertJsonCliContract(await runCliHttp(['upload', single, '/remote/root.txt', '--conflict', mode, '--json']), { expectExitCode: 0 });
+      assert.equal((env.sqlite.prepare('SELECT count(*) AS count FROM files').get() as { count: number }).count, expectedCount);
+      const original = env.sqlite.prepare('SELECT size_bytes AS size FROM files WHERE virtual_path = ?').get('/remote/root.txt') as { size: number };
+      assert.equal(original.size, mode === 'replace' ? Buffer.byteLength('replacement') : Buffer.byteLength('original'));
+    }
+  });
 
   it('Bug #11: toZeroCopyUint8ArrayView returns a zero-copy view over Buffer and sliced subarrays', () => {
     const backing = Buffer.alloc(64);

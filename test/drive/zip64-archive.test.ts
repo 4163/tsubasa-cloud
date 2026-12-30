@@ -192,8 +192,10 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
   let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
+  let DownloadAuthError: typeof import('../../src/server/drive/transfers/downloadArchive.js').DownloadAuthError;
   let createDownloadArchiveTicket: typeof import('../../src/server/drive/transfers/downloadArchive.js').createDownloadArchiveTicket;
   let getDownloadArchiveTicket: typeof import('../../src/server/drive/transfers/downloadArchive.js').getDownloadArchiveTicket;
+  let getDownloadArchiveDebugSnapshot: typeof import('../../src/server/drive/transfers/downloadArchive.js').getDownloadArchiveDebugSnapshot;
   let openDownloadArchiveStream: typeof import('../../src/server/drive/transfers/downloadArchive.js').openDownloadArchiveStream;
   let calculateZipLayout: typeof import('../../src/server/drive/transfers/zipStream.js').calculateZipLayout;
   let createStreamingZip: typeof import('../../src/server/drive/transfers/zipStream.js').createStreamingZip;
@@ -222,8 +224,10 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     authPool = authMod.authPool;
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
     getDriveDebugState = debugMod.getDriveDebugState;
+    DownloadAuthError = archiveMod.DownloadAuthError;
     createDownloadArchiveTicket = archiveMod.createDownloadArchiveTicket;
     getDownloadArchiveTicket = archiveMod.getDownloadArchiveTicket;
+    getDownloadArchiveDebugSnapshot = archiveMod.getDownloadArchiveDebugSnapshot;
     openDownloadArchiveStream = archiveMod.openDownloadArchiveStream;
     calculateZipLayout = zipMod.calculateZipLayout;
     createStreamingZip = zipMod.createStreamingZip;
@@ -247,7 +251,15 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
     await fakeDrive?.close();
   });
 
-  function registerAccount(accountId: string, email: string, poolId = 1): FakeDriveAccountHandle {
+  function registerAccount(
+    accountId: string,
+    email: string,
+    poolIdOrOptions:
+      | number
+      | { poolId?: number; expiredAccessToken?: boolean; skipTokens?: boolean; skipOauthFiles?: boolean } = 1
+  ): FakeDriveAccountHandle {
+    const opts = typeof poolIdOrOptions === 'number' ? { poolId: poolIdOrOptions } : poolIdOrOptions;
+    const poolId = opts.poolId ?? 1;
     const handle = fakeDrive.addAccount({
       accountId,
       email,
@@ -256,26 +268,32 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
 
     const oauthDir = path.join(env.homeDir, '.oauths');
     fs.mkdirSync(oauthDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(oauthDir, `${accountId}.json`),
-      JSON.stringify({
-        installed: {
-          client_id: handle.clientId,
-          client_secret: handle.clientSecret,
-          redirect_uris: ['http://localhost:3001/api/auth/callback'],
-        },
-      }),
-      'utf8'
-    );
-    fs.writeFileSync(
-      path.join(oauthDir, `${accountId}.tokens.json`),
-      JSON.stringify({
-        access_token: handle.accessToken,
-        refresh_token: handle.refreshToken,
-        expiry_date: Date.now() + 3_600_000,
-      }),
-      'utf8'
-    );
+    if (!opts.skipOauthFiles) {
+      fs.writeFileSync(
+        path.join(oauthDir, `${accountId}.json`),
+        JSON.stringify({
+          installed: {
+            client_id: handle.clientId,
+            client_secret: handle.clientSecret,
+            redirect_uris: ['http://localhost:3001/api/auth/callback'],
+          },
+        }),
+        'utf8'
+      );
+      if (!opts.skipTokens) {
+        fs.writeFileSync(
+          path.join(oauthDir, `${accountId}.tokens.json`),
+          JSON.stringify({
+            access_token: handle.accessToken,
+            refresh_token: handle.refreshToken,
+            expiry_date: opts.expiredAccessToken
+              ? Date.now() - 60_000
+              : Date.now() + 3_600_000,
+          }),
+          'utf8'
+        );
+      }
+    }
 
     authPool.scan();
 
@@ -1093,6 +1111,208 @@ describe('S2-6: ZIP64 streaming and archive download', () => {
       } else {
         process.env.TSUBASA_DRIVE_RETRY_SCALE = prevScale;
       }
+    }
+  });
+
+  it('prevalidates download account auth before ticket issuance (401 AUTH_REQUIRED vs 502 UPSTREAM_ERROR)', async () => {
+    const missingAcc = registerAccount('acc-zip-missing-auth', 'zip-missing@example.com', {
+      skipOauthFiles: true,
+    });
+    const missingRemote = fakeDrive.seedFile(missingAcc.email, {
+      name: 'missing.bin',
+      parents: [missingAcc.rootFolderId],
+      content: Buffer.from('missing-auth'),
+    });
+    seedLocalFile({
+      id: 'f-missing-auth',
+      accountId: missingAcc.accountId,
+      driveFileId: missingRemote.id,
+      virtualPath: '/missing.bin',
+      sizeBytes: 12,
+    });
+    assert.equal(authPool.getRecord(missingAcc.accountId), undefined);
+
+    await assert.rejects(
+      () => createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-missing-auth' }]),
+      (err: unknown) =>
+        err instanceof DownloadAuthError &&
+        err.status === 401 &&
+        err.code === 'AUTH_REQUIRED' &&
+        /not authorized/i.test(err.message)
+    );
+    assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 0);
+
+    const unauthAcc = registerAccount('acc-zip-unauth', 'zip-unauth@example.com', {
+      skipTokens: true,
+    });
+    const unauthRemote = fakeDrive.seedFile(unauthAcc.email, {
+      name: 'unauth.bin',
+      parents: [unauthAcc.rootFolderId],
+      content: Buffer.from('unauth-record'),
+    });
+    seedLocalFile({
+      id: 'f-unauth',
+      accountId: unauthAcc.accountId,
+      driveFileId: unauthRemote.id,
+      virtualPath: '/unauth.bin',
+      sizeBytes: 13,
+    });
+    assert.equal(authPool.getRecord(unauthAcc.accountId)?.authorized, false);
+
+    await assert.rejects(
+      () => createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-unauth' }]),
+      (err: unknown) =>
+        err instanceof DownloadAuthError &&
+        err.status === 401 &&
+        err.code === 'AUTH_REQUIRED' &&
+        /not authorized/i.test(err.message)
+    );
+    assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 0);
+
+    const revokedAcc = registerAccount('acc-zip-revoked', 'zip-revoked@example.com', {
+      expiredAccessToken: true,
+    });
+    const revokedRemote = fakeDrive.seedFile(revokedAcc.email, {
+      name: 'revoked.bin',
+      parents: [revokedAcc.rootFolderId],
+      content: Buffer.from('revoked-token'),
+    });
+    seedLocalFile({
+      id: 'f-revoked',
+      accountId: revokedAcc.accountId,
+      driveFileId: revokedRemote.id,
+      virtualPath: '/revoked.bin',
+      sizeBytes: 13,
+    });
+    fakeDrive.revokeAccountTokens(revokedAcc.email);
+    fakeDrive.clearRequests();
+
+    await assert.rejects(
+      () => createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-revoked' }]),
+      (err: unknown) =>
+        err instanceof DownloadAuthError &&
+        err.status === 401 &&
+        err.code === 'AUTH_REQUIRED' &&
+        /expired or invalid/i.test(err.message)
+    );
+    assert.ok(fakeDrive.getRequests({ method: 'POST', pathPrefix: '/token' }).length >= 1);
+    assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 0);
+
+    const upstreamAcc = registerAccount('acc-zip-upstream', 'zip-upstream@example.com', {
+      expiredAccessToken: true,
+    });
+    const upstreamRemote = fakeDrive.seedFile(upstreamAcc.email, {
+      name: 'upstream.bin',
+      parents: [upstreamAcc.rootFolderId],
+      content: Buffer.from('upstream-fault'),
+    });
+    seedLocalFile({
+      id: 'f-upstream',
+      accountId: upstreamAcc.accountId,
+      driveFileId: upstreamRemote.id,
+      virtualPath: '/upstream.bin',
+      sizeBytes: 14,
+    });
+
+    const tokenFaultId = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: '/token',
+      status: 502,
+      reason: 'backendError',
+      message: 'OAuth token service unavailable',
+    });
+    fakeDrive.clearRequests();
+    try {
+      await assert.rejects(
+        () => createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-upstream' }]),
+        (err: unknown) =>
+          err instanceof DownloadAuthError &&
+          err.status === 502 &&
+          err.code === 'UPSTREAM_ERROR' &&
+          /Failed to validate Google Drive authorization/i.test(err.message)
+      );
+      assert.ok(fakeDrive.getRequests({ method: 'POST', pathPrefix: '/token' }).length >= 1);
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 0);
+    } finally {
+      fakeDrive.removeFault(tokenFaultId);
+    }
+  });
+
+  it('expires download archive tickets after 5m TTL and evicts oldest tickets FIFO at MAX_ACTIVE_TICKETS = 256', async () => {
+    const acc = registerAccount('acc-zip-tickets', 'zip-tickets@example.com');
+    const payload = Buffer.from('ticket-lifecycle-payload', 'utf8');
+    const remote = fakeDrive.seedFile(acc.email, {
+      name: 'ticket.bin',
+      parents: [acc.rootFolderId],
+      content: payload,
+    });
+    seedLocalFile({
+      id: 'f-ticket',
+      accountId: acc.accountId,
+      driveFileId: remote.id,
+      virtualPath: '/ticket.bin',
+      sizeBytes: payload.byteLength,
+    });
+
+    const TICKET_TTL_MS = 5 * 60 * 1000;
+    const MAX_ACTIVE_TICKETS = 256;
+    const realDateNow = Date.now;
+    const baseNow = realDateNow();
+    let fakeNow = baseNow;
+
+    Date.now = () => fakeNow;
+    try {
+      const t1 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+      fakeNow = baseNow + 60_000;
+      const t2 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+      const t3 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 3);
+      assert.equal(getDownloadArchiveDebugSnapshot().sweepTimerActive, true);
+
+      fakeNow = baseNow + TICKET_TTL_MS - 1;
+      const liveT1 = getDownloadArchiveTicket(t1.ticket);
+      assert.ok(liveT1);
+      assert.equal(liveT1.createdAtMs, baseNow);
+      assert.equal(liveT1.expiresAtMs, baseNow + TICKET_TTL_MS);
+
+      fakeNow = baseNow + TICKET_TTL_MS;
+      assert.equal(getDownloadArchiveTicket(t1.ticket), null);
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 2);
+      assert.ok(getDownloadArchiveTicket(t2.ticket));
+      assert.ok(getDownloadArchiveTicket(t3.ticket));
+
+      fakeNow = baseNow + 60_000 + TICKET_TTL_MS;
+      const t4 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, 1);
+      assert.equal(getDownloadArchiveTicket(t2.ticket), null);
+      assert.equal(getDownloadArchiveTicket(t3.ticket), null);
+      assert.ok(getDownloadArchiveTicket(t4.ticket));
+
+      fakeNow += TICKET_TTL_MS;
+      const issuedIds: string[] = [];
+      for (let i = 0; i < MAX_ACTIVE_TICKETS; i++) {
+        const created = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+        issuedIds.push(created.ticket);
+      }
+
+      assert.equal(getDownloadArchiveTicket(t4.ticket), null);
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, MAX_ACTIVE_TICKETS);
+      assert.ok(getDownloadArchiveTicket(issuedIds[0]));
+      assert.ok(getDownloadArchiveTicket(issuedIds[MAX_ACTIVE_TICKETS - 1]));
+
+      const t257 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+      const t258 = await createDownloadArchiveTicket(1, [{ kind: 'file', id: 'f-ticket' }]);
+
+      assert.equal(getDownloadArchiveDebugSnapshot().activeTicketCount, MAX_ACTIVE_TICKETS);
+      assert.equal(getDownloadArchiveTicket(issuedIds[0]), null);
+      assert.equal(getDownloadArchiveTicket(issuedIds[1]), null);
+      assert.ok(getDownloadArchiveTicket(issuedIds[2]));
+      assert.ok(getDownloadArchiveTicket(issuedIds[MAX_ACTIVE_TICKETS - 1]));
+      assert.ok(getDownloadArchiveTicket(t257.ticket));
+      assert.ok(getDownloadArchiveTicket(t258.ticket));
+    } finally {
+      Date.now = realDateNow;
     }
   });
 });

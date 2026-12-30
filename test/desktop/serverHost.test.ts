@@ -981,6 +981,135 @@ describe('S5-2: src/electron/serverHost.ts', () => {
         assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), false);
       }
     });
+
+    it('attaches via writer.lock port when preferredPort is occupied by an unrelated listener and keeps close() non-destructive', async () => {
+      const homeDir = allocTempDir('tsubasa-sh-occupied-lockattach-');
+      const expectedFp = computeDbFingerprint(resolveDbPath(homeDir));
+
+      let occupierHealthRequests = 0;
+      const occupier = trackStub(
+        await startStubHttpServer((req, res) => {
+          if (req.url === '/api/health') {
+            occupierHealthRequests += 1;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ service: 'other-service' }));
+        })
+      );
+
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        TSUBASA_HOME: homeDir,
+        PORT: '0',
+        TSUBASA_SERVE_STATIC: '0',
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.01',
+      };
+      delete childEnv.TSUBASA_DB_PATH;
+
+      const standalone = spawn(process.execPath, [DIST_SERVER_ENTRY], {
+        cwd: REPO_ROOT,
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+        env: childEnv,
+      });
+      activeChildren.add(standalone);
+
+      let stderr = '';
+      standalone.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+
+      try {
+        const ready = await raceWithTimeout(
+          new Promise<{ port: number; url: string }>((resolve, reject) => {
+            const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+              reject(
+                new Error(
+                  `Standalone exited early (code=${String(code)}, signal=${String(signal)}): ${stderr}`
+                )
+              );
+            };
+            const onMsg = (msg: unknown) => {
+              if (
+                msg &&
+                typeof msg === 'object' &&
+                (msg as { type?: unknown }).type === 'tsubasa-server-ready'
+              ) {
+                standalone.off('exit', onExit);
+                standalone.off('message', onMsg);
+                resolve(msg as { port: number; url: string });
+              }
+            };
+            standalone.once('exit', onExit);
+            standalone.on('message', onMsg);
+          }),
+          15_000,
+          'standalone tsubasa-server-ready'
+        );
+
+        assert.notEqual(ready.port, occupier.port);
+        const initialLock = readWriterLock(resolveWriterLockPath(homeDir));
+        assert.ok(initialLock !== null);
+        assert.equal(initialLock.port, ready.port);
+        assert.equal(initialLock.pid, standalone.pid);
+
+        await withTempEnv(
+          { TSUBASA_DB_PATH: undefined, TSUBASA_RENDERER_URL: undefined },
+          async () => {
+            const handle = trackHandle(
+              await startServerHost({
+                isPackaged: false,
+                homeDir,
+                packageRoot: REPO_ROOT,
+                preferredPort: occupier.port,
+              })
+            );
+            let handleClosed = false;
+            try {
+              assert.equal(occupierHealthRequests >= 1, true);
+              assert.equal(handle.mode, 'attached');
+              assert.equal(handle.port, ready.port);
+              assert.equal(handle.serverUrl, ready.url);
+              assert.equal(typeof handle.revalidate, 'function');
+              await handle.revalidate!();
+
+              await closeHandle(handle);
+              handleClosed = true;
+
+              assert.equal(standalone.exitCode, null);
+              assert.equal(standalone.signalCode, null);
+
+              const stillAliveRes = await fetch(`${ready.url}/api/health`);
+              assert.equal(stillAliveRes.status, 200);
+              const stillAliveBody = (await stillAliveRes.json()) as {
+                service: string;
+                dbFingerprint: string;
+              };
+              assert.equal(stillAliveBody.service, 'tsubasa-backend');
+              assert.equal(stillAliveBody.dbFingerprint, expectedFp);
+
+              const lockAfterClose = readWriterLock(resolveWriterLockPath(homeDir));
+              assert.ok(lockAfterClose !== null);
+              assert.equal(lockAfterClose.pid, standalone.pid);
+              assert.equal(lockAfterClose.port, ready.port);
+            } finally {
+              if (!handleClosed) {
+                await closeHandle(handle);
+              }
+            }
+          }
+        );
+      } finally {
+        await closeStub(occupier);
+        if (standalone.exitCode === null && standalone.signalCode === null) {
+          standalone.send({ type: 'tsubasa-server-shutdown' });
+          const code = await waitForChildExit(standalone, 10_000);
+          assert.equal(code, 0);
+        }
+        activeChildren.delete(standalone);
+        assert.equal(fs.existsSync(resolveWriterLockPath(homeDir)), false);
+      }
+    });
   });
 
   describe('probe timeout clamping, spawned shutdown races, and packaged TSUBASA_DB_PATH parity', () => {

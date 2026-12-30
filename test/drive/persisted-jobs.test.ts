@@ -62,6 +62,9 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let rebalanceFile: typeof import('../../src/server/drive/jobs/rebalance.js').rebalanceFile;
   let rebalanceFilesBatch: typeof import('../../src/server/drive/jobs/rebalance.js').rebalanceFilesBatch;
   let prepareRebalanceBatch: typeof import('../../src/server/drive/jobs/rebalance.js').prepareRebalanceBatch;
+  let planAccountRebalance: typeof import('../../src/server/drive/jobs/rebalance.js').planAccountRebalance;
+  let executeAutoRebalance: typeof import('../../src/server/drive/jobs/rebalance.js').executeAutoRebalance;
+  let getActiveRebalanceAccountsSnapshot: typeof import('../../src/server/drive/jobs/rebalance.js').getActiveRebalanceAccountsSnapshot;
   let executeShare: typeof import('../../src/server/drive/share/execute.js').executeShare;
   let copyDriveFileCrossAccount: typeof import('../../src/server/drive/core/crossAccountCopy.js').copyDriveFileCrossAccount;
   let listPendingTempPermissions: typeof import('../../src/server/drive/core/crossAccountCopy.js').listPendingTempPermissions;
@@ -162,6 +165,9 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     rebalanceFile = rebalanceMod.rebalanceFile;
     rebalanceFilesBatch = rebalanceMod.rebalanceFilesBatch;
     prepareRebalanceBatch = rebalanceMod.prepareRebalanceBatch;
+    planAccountRebalance = rebalanceMod.planAccountRebalance;
+    executeAutoRebalance = rebalanceMod.executeAutoRebalance;
+    getActiveRebalanceAccountsSnapshot = rebalanceMod.getActiveRebalanceAccountsSnapshot;
     executeShare = shareMod.executeShare;
     copyDriveFileCrossAccount = copyCrossMod.copyDriveFileCrossAccount;
     listPendingTempPermissions = copyCrossMod.listPendingTempPermissions;
@@ -2026,6 +2032,290 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     const drained = await drainOutbox({ timeoutMs: 5_000 });
     assert.equal(drained.drained, true);
     assert.equal(fakeDrive.getFile(bigFile.driveFileId), undefined);
+  });
+
+  it('planAccountRebalance & executeAutoRebalance: enforces usable-limit boundary, descending size selection, headroom + 24h transfer filtering, and multi-target grouping', async () => {
+    await assert.rejects(
+      () => planAccountRebalance('missing-reb-acc'),
+      /Account missing-reb-acc not found/
+    );
+    await assert.rejects(
+      () => executeAutoRebalance('missing-reb-acc'),
+      /Source account missing-reb-acc not found/
+    );
+
+    const exactBoundary = registerAccount('auto-boundary', 'auto-boundary@example.com', {
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 512 * MIB,
+    });
+    assert.equal(await planAccountRebalance(exactBoundary.accountId), null);
+    assert.deepEqual(await executeAutoRebalance(exactBoundary.accountId), []);
+
+    const emptyOver = registerAccount('auto-empty-over', 'auto-empty-over@example.com', {
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 600 * MIB,
+    });
+    const emptyPlan = await planAccountRebalance(emptyOver.accountId);
+    assert.ok(emptyPlan);
+    assert.equal(emptyPlan.excessBytes, 88 * MIB);
+    assert.deepEqual(emptyPlan.candidateFiles, []);
+    assert.deepEqual(await executeAutoRebalance(emptyOver.accountId), []);
+
+    createPool(2, 'RebalancePool2', 'rebalance-pool-2');
+    const src = registerAccount('auto-src', 'auto-src@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 50 * MIB,
+    });
+    const dstOtherPool = registerAccount('auto-dst-pool2', 'auto-dst-pool2@example.com', {
+      poolId: 2,
+      quotaLimitBytes: QUOTA_15GB,
+      quotaUsedBytes: 0,
+    });
+    const dstDisabled = registerAccount('auto-dst-disabled', 'auto-dst-disabled@example.com', {
+      poolId: 1,
+      quotaLimitBytes: QUOTA_15GB,
+      quotaUsedBytes: 0,
+    });
+    env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(dstDisabled.accountId);
+
+    const dstDailyCapped = registerAccount('auto-dst-daily', 'auto-dst-daily@example.com', {
+      poolId: 1,
+      quotaLimitBytes: QUOTA_15GB,
+      quotaUsedBytes: 0,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
+         VALUES ('auto-daily-cap', ?, 'upload', ?, ?)`
+      )
+      .run(dstDailyCapped.accountId, DAILY_CAP_750GB - 50 * MIB, Date.now());
+
+    const dstA = registerAccount('auto-dst-a', 'auto-dst-a@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 292 * MIB,
+    });
+    const dstB = registerAccount('auto-dst-b', 'auto-dst-b@example.com', {
+      poolId: 1,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 352 * MIB,
+    });
+
+    const fTiny = seedManagedFile({
+      id: 'auto-f-tiny',
+      account: src,
+      virtualPath: '/auto/tiny.bin',
+      content: 'tiny-payload',
+      sizeOverride: 20 * MIB,
+    });
+    const fC = seedManagedFile({
+      id: 'auto-f-c',
+      account: src,
+      virtualPath: '/auto/c.bin',
+      content: 'c-payload',
+      sizeOverride: 60 * MIB,
+    });
+    const fB = seedManagedFile({
+      id: 'auto-f-b',
+      account: src,
+      virtualPath: '/auto/b.bin',
+      content: 'b-payload',
+      sizeOverride: 120 * MIB,
+    });
+    const fA = seedManagedFile({
+      id: 'auto-f-a',
+      account: src,
+      virtualPath: '/auto/a.bin',
+      content: 'a-payload',
+      sizeOverride: 150 * MIB,
+    });
+    const fHuge = seedManagedFile({
+      id: 'auto-f-huge',
+      account: src,
+      virtualPath: '/auto/huge.bin',
+      content: 'huge-payload',
+      sizeOverride: 400 * MIB,
+    });
+
+    const plan = await planAccountRebalance(src.accountId);
+    assert.ok(plan);
+    assert.equal(plan.sourceAccountId, src.accountId);
+    assert.equal(plan.excessBytes, 288 * MIB);
+    assert.deepEqual(
+      plan.candidateFiles.map((f) => f.id),
+      ['auto-f-huge', 'auto-f-a', 'auto-f-b', 'auto-f-c', 'auto-f-tiny']
+    );
+
+    const moved = await executeAutoRebalance(src.accountId);
+    assert.equal(moved.length, 3);
+    const movedById = new Map(moved.map((r) => [r.fileId, r]));
+    assert.equal(movedById.get('auto-f-a')?.targetAccountId, dstA.accountId);
+    assert.equal(movedById.get('auto-f-c')?.targetAccountId, dstA.accountId);
+    assert.equal(movedById.get('auto-f-b')?.targetAccountId, dstB.accountId);
+    assert.equal(movedById.get('auto-f-a')?.bytesMoved, 150 * MIB);
+    assert.equal(movedById.get('auto-f-c')?.bytesMoved, 60 * MIB);
+    assert.equal(movedById.get('auto-f-b')?.bytesMoved, 120 * MIB);
+
+    const fileRows = new Map(
+      (
+        env.sqlite
+          .prepare('SELECT id, account_id, drive_file_id FROM files WHERE id LIKE ?')
+          .all('auto-f-%') as Array<{ id: string; account_id: string; drive_file_id: string }>
+      ).map((row) => [row.id, row])
+    );
+    assert.equal(fileRows.get('auto-f-a')?.account_id, dstA.accountId);
+    assert.equal(fileRows.get('auto-f-c')?.account_id, dstA.accountId);
+    assert.equal(fileRows.get('auto-f-b')?.account_id, dstB.accountId);
+    assert.equal(fileRows.get('auto-f-huge')?.account_id, src.accountId);
+    assert.equal(fileRows.get('auto-f-tiny')?.account_id, src.accountId);
+    assert.equal(fileRows.get('auto-f-a')?.drive_file_id, movedById.get('auto-f-a')?.newDriveFileId);
+    assert.equal(fileRows.get('auto-f-c')?.drive_file_id, movedById.get('auto-f-c')?.newDriveFileId);
+    assert.equal(fileRows.get('auto-f-b')?.drive_file_id, movedById.get('auto-f-b')?.newDriveFileId);
+
+    const readQuota = (id: string) =>
+      (env.sqlite.prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?').get(id) as { quota_used_bytes: number })
+        .quota_used_bytes;
+    assert.equal(readQuota(src.accountId), 470 * MIB);
+    assert.equal(readQuota(dstA.accountId), 502 * MIB);
+    assert.equal(readQuota(dstB.accountId), 472 * MIB);
+    assert.equal(readQuota(dstDailyCapped.accountId), 0);
+    assert.equal(readQuota(dstDisabled.accountId), 0);
+    assert.equal(readQuota(dstOtherPool.accountId), 0);
+    assert.equal(await planAccountRebalance(src.accountId), null);
+
+    assert.equal(fakeDrive.getFile(fA.driveFileId), undefined);
+    assert.equal(fakeDrive.getFile(fB.driveFileId), undefined);
+    assert.equal(fakeDrive.getFile(fC.driveFileId), undefined);
+    assert.ok(fakeDrive.getFile(fHuge.driveFileId));
+    assert.ok(fakeDrive.getFile(fTiny.driveFileId));
+    assert.ok(fakeDrive.getFile(movedById.get('auto-f-a')!.newDriveFileId));
+    assert.ok(fakeDrive.getFile(movedById.get('auto-f-b')!.newDriveFileId));
+    assert.ok(fakeDrive.getFile(movedById.get('auto-f-c')!.newDriveFileId));
+    assert.deepEqual(getActiveRebalanceAccountsSnapshot(), []);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+  });
+
+  it('executeAutoRebalance: propagates single target error directly, wraps multi-target failures in AggregateError, and cleans up failed copies and locks', async () => {
+    const singleSrc = registerAccount('auto-err1-src', 'auto-err1-src@example.com', {
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 400 * MIB,
+    });
+    const singleDst = registerAccount('auto-err1-dst', 'auto-err1-dst@example.com', {
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 0,
+    });
+    const singleFile = seedManagedFile({
+      id: 'auto-err1-f',
+      account: singleSrc,
+      virtualPath: '/err1/bad.bin',
+      content: 'single-target-corrupt',
+      sizeOverride: 200 * MIB,
+    });
+    fakeDrive.mutateFile(singleSrc.email, singleFile.driveFileId, {
+      md5Checksum: '00000000000000000000000000000000',
+    });
+
+    await assert.rejects(
+      () => executeAutoRebalance(singleSrc.accountId),
+      (err: unknown) =>
+        err instanceof Error &&
+        !(err instanceof AggregateError) &&
+        /verification failed/i.test(err.message)
+    );
+
+    const nonFolderFilesFor = (email: string) =>
+      fakeDrive
+        .getState()
+        .files.filter(
+          (f) => f.ownerEmail === email && f.mimeType !== 'application/vnd.google-apps.folder' && !f.trashed
+        );
+    assert.equal(nonFolderFilesFor(singleDst.email).length, 0);
+    assert.equal(
+      (env.sqlite.prepare('SELECT account_id FROM files WHERE id = ?').get('auto-err1-f') as { account_id: string })
+        .account_id,
+      singleSrc.accountId
+    );
+    assert.deepEqual(getActiveRebalanceAccountsSnapshot(), []);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
+
+    createPool(3, 'RebalanceErrPool', 'rebalance-err-pool');
+    const aggSrc = registerAccount('auto-agg-src', 'auto-agg-src@example.com', {
+      poolId: 3,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 420 * MIB,
+    });
+    const aggDst1 = registerAccount('auto-agg-dst1', 'auto-agg-dst1@example.com', {
+      poolId: 3,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 312 * MIB,
+    });
+    const aggDst2 = registerAccount('auto-agg-dst2', 'auto-agg-dst2@example.com', {
+      poolId: 3,
+      quotaLimitBytes: 1 * GIB,
+      quotaUsedBytes: 332 * MIB,
+    });
+
+    const aggF1 = seedManagedFile({
+      id: 'auto-agg-f1',
+      account: aggSrc,
+      poolId: 3,
+      virtualPath: '/agg/one.bin',
+      content: 'agg-corrupt-one',
+      sizeOverride: 150 * MIB,
+    });
+    const aggF2 = seedManagedFile({
+      id: 'auto-agg-f2',
+      account: aggSrc,
+      poolId: 3,
+      virtualPath: '/agg/two.bin',
+      content: 'agg-fault-two',
+      sizeOverride: 120 * MIB,
+    });
+
+    fakeDrive.mutateFile(aggSrc.email, aggF1.driveFileId, {
+      md5Checksum: '11111111111111111111111111111111',
+    });
+    const copyFaultId = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${aggF2.driveFileId}/copy`,
+      account: aggDst2.email,
+      status: 403,
+      reason: 'forbidden',
+      message: 'target2 copy forbidden',
+    });
+
+    try {
+      await assert.rejects(
+        () => executeAutoRebalance(aggSrc.accountId),
+        (err: unknown) => {
+          if (!(err instanceof AggregateError)) return false;
+          if (!/Auto-rebalance failed for 2 target account\(s\)/.test(err.message)) return false;
+          if (err.errors.length !== 2) return false;
+          const messages = err.errors.map((e) => (e instanceof Error ? e.message : String(e)));
+          return (
+            messages.some((m) => /verification failed/i.test(m)) &&
+            messages.some((m) => /target2 copy forbidden/i.test(m))
+          );
+        }
+      );
+    } finally {
+      fakeDrive.removeFault(copyFaultId);
+    }
+
+    assert.equal(nonFolderFilesFor(aggDst1.email).length, 0);
+    assert.equal(nonFolderFilesFor(aggDst2.email).length, 0);
+    assert.deepEqual(
+      env.sqlite
+        .prepare('SELECT id, account_id FROM files WHERE id IN (?, ?) ORDER BY id')
+        .all('auto-agg-f1', 'auto-agg-f2'),
+      [
+        { id: 'auto-agg-f1', account_id: aggSrc.accountId },
+        { id: 'auto-agg-f2', account_id: aggSrc.accountId },
+      ]
+    );
+    assert.deepEqual(getActiveRebalanceAccountsSnapshot(), []);
+    assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
   });
 
   it('share: Finding #20 commits SQLite before granting anyone:reader and rolls back files, permissions, and switched accounts on failure', async () => {

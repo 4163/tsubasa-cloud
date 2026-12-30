@@ -19,6 +19,7 @@ const SYNC_DEMO_SCRIPT = path.join(REPO_ROOT, 'scripts', 'sync-demo.mjs');
 const DEMO_IFRAME_SELECTOR = 'iframe[title="Tsubasa~ Cloud interactive demo"]';
 const SITE_THEME_STORAGE_KEY = 'tsubasa-site-theme';
 const DEMO_THEME_STORAGE_KEY = 'tsubasa-demo-theme-choice';
+const EMBEDDED_THEME_STORAGE_KEY = 'tsubasa-demo-embedded-theme';
 
 interface ReadyMessageRecord {
   origin: string;
@@ -39,10 +40,20 @@ interface DemoReadyProbeState {
   coverRemovedAt: number | null;
 }
 
+interface DemoFallbackProbeState {
+  readyCount: number;
+  readyReceivedAt: number | null;
+  blockedReadyCount: number;
+  iframeLoadAt: number | null;
+  coverSeenAt: number | null;
+  coverRemovedAt: number | null;
+}
+
 interface ThemeSyncMessageRecord {
   theme: string;
   sameOrigin: boolean;
   sourceIsParent: boolean;
+  coverPresentOnSync?: boolean;
 }
 
 interface ThemeButtonProbeWindow extends Window {
@@ -51,6 +62,7 @@ interface ThemeButtonProbeWindow extends Window {
 
 interface InstrumentedHostWindow extends Window {
   __tsubasaSiteReadyProbe?: DemoReadyProbeState;
+  __tsubasaSiteFallbackProbe?: DemoFallbackProbeState;
 }
 
 interface InstrumentedDemoWindow extends Window {
@@ -95,6 +107,87 @@ async function waitForEmbeddedDemoReady(page: Page, guard: PageErrorGuard): Prom
     })
   );
   return frame;
+}
+
+async function installDemoFallbackProbe(page: Page, blockReady: boolean): Promise<void> {
+  await page.addInitScript(
+    ({ iframeSelector, siteKey, demoKey, embeddedKey, shouldBlockReady }) => {
+      if (window.self !== window.top) return;
+
+      localStorage.setItem(siteKey, 'light');
+      localStorage.setItem(demoKey, 'light');
+      localStorage.removeItem(embeddedKey);
+
+      const state: DemoFallbackProbeState = {
+        readyCount: 0,
+        readyReceivedAt: null,
+        blockedReadyCount: 0,
+        iframeLoadAt: null,
+        coverSeenAt: null,
+        coverRemovedAt: null,
+      };
+      (window as InstrumentedHostWindow).__tsubasaSiteFallbackProbe = state;
+
+      window.addEventListener(
+        'message',
+        (event: MessageEvent) => {
+          if (event.origin !== window.location.origin) return;
+          const iframe = document.querySelector<HTMLIFrameElement>(iframeSelector);
+          if (!iframe || event.source !== iframe.contentWindow) return;
+          const data = event.data as { type?: unknown } | null;
+          if (!data || data.type !== 'tsubasa:demo-ready') return;
+
+          if (shouldBlockReady) {
+            state.blockedReadyCount += 1;
+            event.stopImmediatePropagation();
+            return;
+          }
+          state.readyCount += 1;
+          if (state.readyReceivedAt === null) {
+            state.readyReceivedAt = performance.now();
+          }
+        },
+        true
+      );
+
+      let iframeBound = false;
+      let sawCover = false;
+      const inspectDom = () => {
+        if (!iframeBound) {
+          const iframe = document.querySelector<HTMLIFrameElement>(iframeSelector);
+          if (iframe) {
+            iframeBound = true;
+            iframe.addEventListener(
+              'load',
+              () => {
+                state.iframeLoadAt = performance.now();
+              },
+              { once: true }
+            );
+          }
+        }
+        const cover = document.querySelector('[data-demo-cover]');
+        if (cover) {
+          if (!sawCover) {
+            sawCover = true;
+            state.coverSeenAt = performance.now();
+          }
+        } else if (sawCover && state.coverRemovedAt === null) {
+          state.coverRemovedAt = performance.now();
+        }
+      };
+
+      const observer = new MutationObserver(inspectDom);
+      observer.observe(document, { childList: true, subtree: true });
+    },
+    {
+      iframeSelector: DEMO_IFRAME_SELECTOR,
+      siteKey: SITE_THEME_STORAGE_KEY,
+      demoKey: DEMO_THEME_STORAGE_KEY,
+      embeddedKey: EMBEDDED_THEME_STORAGE_KEY,
+      shouldBlockReady: blockReady,
+    }
+  );
 }
 
 async function expectThemeToggleRest(page: Page, theme: 'light' | 'dark') {
@@ -547,6 +640,176 @@ test.describe('S5-6: Site preview and synced demo iframe smoke', () => {
 
         guard.assertNoErrors();
       } finally {
+        guard.dispose();
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('unmounts [data-demo-cover] via READY_FALLBACK_MS when tsubasa:demo-ready never arrives', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: 'light',
+    });
+    try {
+      const page = await context.newPage();
+      const guard = attachPageErrorGuards(page);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      try {
+        await installDemoFallbackProbe(page, true);
+        await page.route('**/demo/index.html', async (route) => {
+          await pending;
+          await route.continue();
+        });
+
+        await guard.race(page.goto(`${requirePreviewOrigin()}/`, { waitUntil: 'domcontentloaded' }));
+        await guard.race(expect(page.locator('[data-demo-cover]')).toHaveCount(1));
+
+        release();
+        const frame = await waitForEmbeddedDemoReady(page, guard);
+        await guard.race(expect(frame.locator('[role="grid"]').first()).toBeVisible());
+
+        await guard.race(
+          page.waitForFunction(() => {
+            const probe = (window as InstrumentedHostWindow).__tsubasaSiteFallbackProbe;
+            return Boolean(
+              probe &&
+                probe.blockedReadyCount >= 1 &&
+                probe.iframeLoadAt !== null &&
+                probe.coverRemovedAt !== null
+            );
+          })
+        );
+
+        const probe = await page.evaluate(() => {
+          const state = (window as InstrumentedHostWindow).__tsubasaSiteFallbackProbe;
+          if (!state) {
+            throw new Error('Demo fallback probe was not installed on host window.');
+          }
+          return state;
+        });
+
+        expect(probe.blockedReadyCount).toBeGreaterThanOrEqual(1);
+        expect(probe.coverSeenAt).not.toBeNull();
+        expect(
+          probe.coverRemovedAt! - probe.iframeLoadAt!,
+          `Demo fallback probe snapshot: ${JSON.stringify(probe)}`
+        ).toBeGreaterThanOrEqual(200);
+
+        guard.assertNoErrors();
+      } finally {
+        release();
+        guard.dispose();
+      }
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('unmounts [data-demo-cover] via READY_FALLBACK_MS when queued tsubasa:site-theme-sync receives no ack', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme: 'light',
+    });
+    try {
+      const page = await context.newPage();
+      const guard = attachPageErrorGuards(page);
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      try {
+        await installDemoFallbackProbe(page, false);
+        const noAckDemoHtml = [
+          '<!doctype html>',
+          '<html lang="en"><body><main>No-ack demo iframe</main><script>',
+          'window.__tsubasaThemeSyncMessages = [];',
+          'window.addEventListener("message", (event) => {',
+          '  const data = event.data;',
+          '  if (!data || data.type !== "tsubasa:site-theme-sync" || typeof data.theme !== "string") return;',
+          '  window.__tsubasaThemeSyncMessages.push({',
+          '    theme: data.theme,',
+          '    sameOrigin: event.origin === window.location.origin,',
+          '    sourceIsParent: event.source === window.parent,',
+          '    coverPresentOnSync: Boolean(window.parent.document.querySelector("[data-demo-cover]")),',
+          '  });',
+          '});',
+          'window.parent.postMessage({ type: "tsubasa:demo-ready" }, window.location.origin);',
+          '</script></body></html>',
+        ].join('');
+        await page.route('**/demo/index.html', async (route) => {
+          await pending;
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: noAckDemoHtml,
+          });
+        });
+
+        await guard.race(page.goto(`${requirePreviewOrigin()}/`, { waitUntil: 'domcontentloaded' }));
+        await guard.race(expect(page.locator('[data-demo-cover]')).toHaveCount(1));
+        await guard.race(expect(page.locator('[data-demo-window]')).toHaveAttribute('data-demo-theme', 'light'));
+
+        await page.getByRole('button', { name: 'Switch to dark theme' }).click();
+        await guard.race(expect(page.locator('[data-demo-window]')).toHaveAttribute('data-demo-theme', 'dark'));
+        await guard.race(expect(page.locator('[data-demo-cover]')).toHaveAttribute('data-demo-theme', 'dark'));
+        await guard.race(expect(page.locator('[data-demo-cover]')).toHaveCount(1));
+
+        release();
+        await guard.race(expect(page.locator('[data-demo-cover]')).toHaveCount(0));
+        const frame = await getDemoFrame(page);
+        await guard.race(expect(frame.getByText('No-ack demo iframe')).toBeVisible());
+
+        await guard.race(
+          page.waitForFunction(() => {
+            const probe = (window as InstrumentedHostWindow).__tsubasaSiteFallbackProbe;
+            return Boolean(
+              probe &&
+                probe.readyCount >= 1 &&
+                probe.iframeLoadAt !== null &&
+                probe.readyReceivedAt !== null &&
+                probe.coverRemovedAt !== null
+            );
+          })
+        );
+
+        const probe = await page.evaluate(() => {
+          const state = (window as InstrumentedHostWindow).__tsubasaSiteFallbackProbe;
+          if (!state) {
+            throw new Error('Demo fallback probe was not installed on host window.');
+          }
+          return state;
+        });
+
+        const syncMessages = await frame.evaluate(
+          () => (window as InstrumentedDemoWindow).__tsubasaThemeSyncMessages ?? []
+        );
+        expect(syncMessages).toContainEqual({
+          theme: 'dark',
+          sameOrigin: true,
+          sourceIsParent: true,
+          coverPresentOnSync: true,
+        });
+
+        const fallbackArmedAt = Math.min(probe.iframeLoadAt!, probe.readyReceivedAt!);
+        expect(probe.readyCount).toBeGreaterThanOrEqual(1);
+        expect(probe.coverSeenAt).not.toBeNull();
+        expect(
+          probe.coverRemovedAt! - fallbackArmedAt,
+          `Demo fallback probe snapshot: ${JSON.stringify(probe)}`
+        ).toBeGreaterThanOrEqual(200);
+
+        guard.assertNoErrors();
+      } finally {
+        release();
         guard.dispose();
       }
     } finally {

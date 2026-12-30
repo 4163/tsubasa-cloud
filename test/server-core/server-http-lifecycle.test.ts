@@ -645,12 +645,14 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
           for await (const event of stream) {
             assert.equal(event.type, 'start');
             await fakeDrive.waitForBarrierHit(barrier, 5_000);
+            assert.equal(env.buildDebugState().serverCore.inFlightAccountReservations[dstId], 16);
             break;
           }
         } finally {
           fakeDrive.releaseBarrier(barrier);
           await waitForIdle(() => env.buildDebugState().drive.activeRebalanceAccounts);
         }
+        assert.deepEqual(env.buildDebugState().serverCore.inFlightAccountReservations, {});
       } finally {
         await server.close();
       }

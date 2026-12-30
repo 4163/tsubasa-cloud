@@ -68,12 +68,28 @@ async function readStreamBytes(stream: ReadableStream<Uint8Array>): Promise<Buff
   return Buffer.concat(chunks);
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs: number,
+  description: string
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Timed out waiting for condition: ${description}`);
+}
+
 describe('S2-5: Resumable upload and streaming transfer', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
 
   let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
+  let getDriveDebugState: typeof import('../../src/server/drive/debugState.js').getDriveDebugState;
   let executeVerifiedSmallUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').executeVerifiedSmallUpload;
   let initChunkedResumableUpload: typeof import('../../src/server/drive/transfers/resumableUpload.js').initChunkedResumableUpload;
   let uploadResumableChunk: typeof import('../../src/server/drive/transfers/resumableUpload.js').uploadResumableChunk;
@@ -123,6 +139,7 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
 
     authPool = authMod.authPool;
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
+    getDriveDebugState = debugMod.getDriveDebugState;
     executeVerifiedSmallUpload = resumableMod.executeVerifiedSmallUpload;
     initChunkedResumableUpload = resumableMod.initChunkedResumableUpload;
     uploadResumableChunk = resumableMod.uploadResumableChunk;
@@ -2084,22 +2101,69 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       'non-rate-limit 403 must not be retried'
     );
 
-    fakeDrive.addFault({
-      method: 'GET',
-      pathPrefix: `/drive/v3/files/${remote.id}`,
-      once: true,
-      status: 429,
-      retryAfter: 30,
-    });
+    const prevScale = process.env.TSUBASA_DRIVE_RETRY_SCALE;
+    process.env.TSUBASA_DRIVE_RETRY_SCALE = '1';
     const ac = new AbortController();
-    const startMs = Date.now();
-    const abortTimer = setTimeout(() => ac.abort(new Error('client cancelled download')), 40);
-    await assert.rejects(
-      getStreamingDownload('dl-file-1', 1, { signal: ac.signal }),
-      /client cancelled download/
-    );
-    clearTimeout(abortTimer);
-    assert.ok(Date.now() - startMs < 1000, 'aborted download retry must settle immediately');
+    let retryFaultId: string | undefined;
+    let downloadPromise: ReturnType<typeof getStreamingDownload> | undefined;
+    try {
+      fakeDrive.clearRequests();
+      const priorErrorCount = getDriveDebugState().recentDriveErrors.length;
+      retryFaultId = fakeDrive.addFault({
+        method: 'GET',
+        pathPrefix: `/drive/v3/files/${remote.id}`,
+        once: true,
+        status: 429,
+        retryAfter: 30,
+      });
+      downloadPromise = getStreamingDownload('dl-file-1', 1, { signal: ac.signal });
+      void downloadPromise.catch(() => {});
+
+      await waitForCondition(
+        () =>
+          getDriveDebugState()
+            .recentDriveErrors.slice(priorErrorCount)
+            .some(
+              (e) =>
+                e.operation === 'drive.mediaDownload' &&
+                e.willRetry === true &&
+                (e.delayMs ?? 0) >= 20_000
+            ),
+        3_000,
+        'withDriveRetry to enter unscaled 30s Retry-After backoff'
+      );
+
+      const abortStartMs = performance.now();
+      ac.abort(new Error('client cancelled download'));
+      await assert.rejects(downloadPromise, /client cancelled download/);
+      const abortElapsedMs = performance.now() - abortStartMs;
+
+      assert.ok(
+        abortElapsedMs < 500,
+        `aborted download retry must settle immediately, took ${Math.round(abortElapsedMs)}ms`
+      );
+      assert.equal(
+        fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${remote.id}` }).length,
+        1,
+        'no retry attempt may fire after AbortSignal aborts'
+      );
+    } finally {
+      if (!ac.signal.aborted) {
+        ac.abort(new Error('cleanup aborted download retry'));
+      }
+      if (retryFaultId !== undefined) {
+        fakeDrive.removeFault(retryFaultId);
+      }
+      await downloadPromise?.then(
+        (res) => res.stream.cancel().catch(() => {}),
+        () => {}
+      );
+      if (prevScale === undefined) {
+        delete process.env.TSUBASA_DRIVE_RETRY_SCALE;
+      } else {
+        process.env.TSUBASA_DRIVE_RETRY_SCALE = prevScale;
+      }
+    }
   });
 
   it('rejects browser chunk, probe, pause and cancel requests against an active CLI reservation', async () => {
@@ -2399,6 +2463,107 @@ describe('S2-5: Resumable upload and streaming transfer', () => {
       stopUploadJobSweeper();
       await cancelUploadJob(idleInit.jobId).catch(() => {});
       await cancelUploadJob(activeInit.jobId).catch(() => {});
+    }
+  });
+
+  it('sweeps DB-only stale running upload rows without pausing fresh or in-memory reserved neighbors', async () => {
+    const acc = registerAccount('sweep-db-acc', 'sweep-db@example.com');
+    const total = 2 * KIB_256;
+    const idleTimeoutMs = 5 * 60_000;
+    const nowMs = Date.now();
+    const cutoffEpochSec = Math.floor((nowMs - idleTimeoutMs) / 1000);
+
+    const seedDbOnlyRunningUpload = (jobId: string, virtualPath: string, updatedAtSec: number) => {
+      const fileName = path.posix.basename(virtualPath);
+      const driveSessionUri = `${fakeDrive.url}/upload/drive/v3/files?uploadType=resumable&upload_id=db-only-${jobId}`;
+      const metadataJson = JSON.stringify({
+        fileId: `file-${jobId}`,
+        virtualPath,
+        fileName,
+        mimeType: 'application/octet-stream',
+        localPath: null,
+        sizeBytes: total,
+        mtimeMs: null,
+        chunkSizeBytes: KIB_256,
+        conflictMode: 'reject',
+        remoteParentFolderId: acc.rootFolderId,
+        driveSessionUri,
+        expectedMd5: null,
+        recordedTransferBytes: 0,
+      });
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (
+            id, kind, status, pool_id, account_id, conflict_policy, mode,
+            total_items, completed_items, failed_items, skipped_items,
+            total_bytes, transferred_bytes, metadata_json, created_at, updated_at
+          ) VALUES (?, 'upload', 'running', 1, ?, 'reject', 'chunked', 1, 0, 0, 0, ?, 0, ?, ?, ?)`
+        )
+        .run(jobId, acc.accountId, total, metadataJson, updatedAtSec, updatedAtSec);
+
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_job_items (
+            id, job_id, status, target_account_id, local_path, virtual_path, file_name,
+            mime_type, size_bytes, transferred_bytes, mtime_ms, expected_hash,
+            drive_session_uri, transfer_mode, created_at, updated_at
+          ) VALUES (?, ?, 'running', ?, NULL, ?, ?, 'application/octet-stream', ?, 0, NULL, NULL, ?, 'chunked', ?, ?)`
+        )
+        .run(`item-${jobId}`, jobId, acc.accountId, virtualPath, fileName, total, driveSessionUri, updatedAtSec, updatedAtSec);
+    };
+
+    seedDbOnlyRunningUpload('db-stale-job', '/db-stale.bin', cutoffEpochSec);
+    seedDbOnlyRunningUpload('db-fresh-job', '/db-fresh.bin', cutoffEpochSec + 60);
+
+    const liveReservedInit = await initChunkedResumableUpload({
+      virtualPath: '/live-reserved.bin',
+      sizeBytes: total,
+      ownerInstanceId: 'live-owner',
+    });
+    assert.equal(liveReservedInit.skipped, false);
+
+    try {
+      env.sqlite
+        .prepare('UPDATE transfer_jobs SET updated_at = ? WHERE id = ?')
+        .run(cutoffEpochSec - 10, liveReservedInit.jobId);
+
+      assert.deepEqual(
+        Object.keys(getResumableUploadDebugSnapshot().activeUploadReservations),
+        [liveReservedInit.jobId]
+      );
+
+      const swept = await sweepStaleRunningUploadJobs({ nowMs, idleTimeoutMs });
+      assert.deepEqual(swept.pausedJobIds, ['db-stale-job']);
+
+      const readJobState = env.sqlite.prepare(
+        'SELECT status, pause_reason, last_error FROM transfer_jobs WHERE id = ?'
+      );
+      assert.deepEqual(readJobState.get('db-stale-job'), {
+        status: 'paused',
+        pause_reason: 'UPLOAD_IDLE_TIMEOUT',
+        last_error: 'Paused after upload inactivity timeout.',
+      });
+      assert.deepEqual(
+        env.sqlite.prepare('SELECT status FROM transfer_job_items WHERE job_id = ?').get('db-stale-job'),
+        { status: 'paused' }
+      );
+      assert.deepEqual(readJobState.get('db-fresh-job'), {
+        status: 'running',
+        pause_reason: null,
+        last_error: null,
+      });
+      assert.deepEqual(readJobState.get(liveReservedInit.jobId), {
+        status: 'running',
+        pause_reason: null,
+        last_error: null,
+      });
+      assert.deepEqual(
+        Object.keys(getResumableUploadDebugSnapshot().activeUploadReservations),
+        [liveReservedInit.jobId]
+      );
+    } finally {
+      await cancelUploadJob(liveReservedInit.jobId).catch(() => {});
     }
   });
 

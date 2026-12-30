@@ -486,6 +486,139 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     );
   });
 
+  function markPending(accountId: string, driveFileId: string): void {
+    const inserted = env.sqlite.prepare(`
+      INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id)
+      SELECT account_id, drive_file_id, virtual_path, id FROM files WHERE account_id = ? AND drive_file_id = ?
+    `).run(accountId, driveFileId);
+    assert.equal(inserted.changes, 1);
+    pendingAppPropertyDriveIds.add(driveFileId);
+  }
+
+  function duplicateState(driveFileId: string, accountId = 'acc-1') {
+    return {
+      file: env.sqlite.prepare('SELECT * FROM files WHERE account_id = ? AND drive_file_id = ?').get(accountId, driveFileId),
+      pending: env.sqlite.prepare('SELECT * FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ?')
+        .get(accountId, driveFileId),
+    };
+  }
+
+  function cachedConflictIds() {
+    const entry = discrepancyCache.get('acc-1');
+    assert.ok(entry);
+    return entry.report.conflicts.map((item) => item.driveFileId);
+  }
+
+  async function seedDuplicates(ids: string[]) {
+    stopOutboxWorker();
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    for (const id of ids) {
+      const localId = `local-${id}`;
+      const name = `${id}.txt`;
+      const hash = md5Hex(id);
+      const original = fakeDrive.seedFile('acc-1', { name, parents: [poolRootId], content: id });
+      seedLocalFile({
+        id: `original-${id}`, accountId: 'acc-1', driveFileId: original.id,
+        virtualPath: `/${name}`, sizeBytes: id.length, hash,
+      });
+      fakeDrive.seedFile('acc-1', {
+        id, name, parents: [poolRootId], content: id,
+        appProperties: {
+          tsubasa_managed: 'true', tsubasa_virtual_id: localId, tsubasa_checksum: hash,
+          tsubasa_virtual_path: `/old-${name}`, tsubasa_folder_path: '/', unrelated: 'keep',
+        },
+      });
+      seedLocalFile({
+        id: localId, accountId: 'acc-1', driveFileId: id, virtualPath: `/old-${name}`, sizeBytes: id.length, hash,
+      });
+      markPending('acc-1', id);
+    }
+    const report = await scanAccountDiscrepancies('acc-1', true);
+    assert.deepEqual(report.conflicts.filter((item) => item.isExactDuplicate).map((item) => item.driveFileId), ids);
+    assert.deepEqual(cachedConflictIds(), ids);
+  }
+
+  function assertDeduplicated(id: string): void {
+    const remote = getFakeFile(id);
+    assert.ok(remote);
+    assert.equal(remote.trashed, true);
+    assert.deepEqual(remote.appProperties, { unrelated: 'keep' });
+    assert.deepEqual(duplicateState(id), { file: undefined, pending: undefined });
+    assert.equal(pendingAppPropertyDriveIds.has(id), false);
+    assert.ok(env.sqlite.prepare('SELECT 1 FROM files WHERE id = ?').get(`original-${id}`));
+  }
+
+  it('deduplicate trashes the duplicate and clears records only for the selected account', async () => {
+    const driveFileId = 'duplicate';
+    registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+    seedLocalFile({ id: 'other', accountId: 'acc-2', driveFileId, virtualPath: '/other.txt' });
+    const report = await scanAccountDiscrepancies('acc-2', true);
+    assert.deepEqual(report.missingRemote.map((item) => item.driveFileId), [driveFileId]);
+    markPending('acc-2', driveFileId);
+    const other = duplicateState(driveFileId, 'acc-2');
+    await seedDuplicates([driveFileId, 'untouched']);
+
+    assert.deepEqual(await resolvePathConflict('acc-1', driveFileId, 'deduplicate'), {
+      resolution: 'deduplicate', accountId: 'acc-1', driveFileId,
+    });
+    assertDeduplicated(driveFileId);
+    assert.deepEqual(cachedConflictIds(), ['untouched']);
+    assert.deepEqual(duplicateState(driveFileId, 'acc-2'), other);
+    assert.deepEqual(discrepancyCache.get('acc-2')?.report.missingRemote.map((item) => item.driveFileId), [driveFileId]);
+  });
+
+  function rejectDuplicateTrash(id: string) {
+    return fakeDrive.addFault({
+      account: 'acc-1', method: 'PATCH', pathPrefix: `/drive/v3/files/${id}`,
+      status: 400, message: 'Duplicate trash rejected',
+    });
+  }
+
+  function snapshotDuplicate(id: string) {
+    const remote = getFakeFile(id);
+    assert.ok(remote);
+    const local = duplicateState(id);
+    assert.ok(local.file && local.pending);
+    assert.ok(pendingAppPropertyDriveIds.has(id));
+    return { ...local, trashed: remote.trashed, appProperties: { ...remote.appProperties } };
+  }
+
+  it('deduplicate preserves the file, pending sync and conflict when Drive rejects trash', async () => {
+    await seedDuplicates(['duplicate']);
+    const before = snapshotDuplicate('duplicate');
+    const fault = rejectDuplicateTrash('duplicate');
+    try {
+      await assert.rejects(resolvePathConflict('acc-1', 'duplicate', 'deduplicate'), /Duplicate trash rejected/);
+      assert.deepEqual(snapshotDuplicate('duplicate'), before);
+      assert.deepEqual(cachedConflictIds(), ['duplicate']);
+    } finally {
+      fakeDrive.removeFault(fault);
+    }
+  });
+
+  it('batch deduplicate deletes only files that Drive successfully trashed', async () => {
+    const ids = ['first', 'middle', 'third'];
+    await seedDuplicates(ids);
+    const before = snapshotDuplicate('middle');
+    const fault = rejectDuplicateTrash('middle');
+    try {
+      const result = await resolvePathConflictsBatch('acc-1', ids.map((driveFileId) => ({ driveFileId })), 'deduplicate');
+      assert.equal(result.resolvedCount, 2);
+      assert.equal(result.failedCount, 1);
+      assert.deepEqual(result.results, [
+        { driveFileId: 'first', success: true },
+        { driveFileId: 'middle', success: false, error: 'Duplicate trash rejected' },
+        { driveFileId: 'third', success: true },
+      ]);
+      assertDeduplicated('first');
+      assertDeduplicated('third');
+      assert.deepEqual(snapshotDuplicate('middle'), before);
+      assert.deepEqual(cachedConflictIds(), ['middle']);
+    } finally {
+      fakeDrive.removeFault(fault);
+    }
+  });
+
   for (const changedState of ['removed', 'moved', 'replaced'] as const) {
     it(`rejects an expected indexed target that was ${changedState} before replacement`, async () => {
       const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');

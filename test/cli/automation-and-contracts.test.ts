@@ -153,6 +153,127 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     return handle;
   }
 
+  it('scopes duplicate groups and refreshes quota while auth diagnostics remain read-only', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Archive')").run();
+    seedAccount('diagnostic-main', 'diagnostic-main@example.com');
+    seedAccount('diagnostic-archive', 'diagnostic-archive@example.com', 2);
+    for (const poolId of [1, 2]) {
+      for (const index of [0, 1]) {
+        env.sqlite.prepare('INSERT INTO files (id, pool_id, virtual_path, name, size_bytes, hash, account_id, drive_file_id) VALUES (?, ?, ?, ?, 3, ?, ?, ?)')
+          .run(`duplicate-${poolId}-${index}`, poolId, `/file-${index}`, `file-${index}`, 'same-hash', poolId === 1 ? 'diagnostic-main' : 'diagnostic-archive', `remote-${poolId}-${index}`);
+      }
+    }
+    env.sqlite.prepare("UPDATE accounts SET quota_used_bytes = 12345 WHERE id = 'diagnostic-main'").run();
+    const server = await env.startServer();
+    const run = async (args: string[]) => assertJsonCliContract(await runCli(['--server', server.url, ...args, '--json'], { homeDir: env.homeDir }), { expectExitCode: 0 });
+    try {
+      const dupes = await run(['--pool', 'pool-1', 'dupes', '--by', 'hash']);
+      assert.equal(dupes.stdoutJson?.groupCount, 1);
+      assert.equal(dupes.stdoutJson?.duplicateFileCount, 2);
+      const indexed = await run(['account', 'quota', 'diagnostic-main']);
+      assert.equal(indexed.stdoutJson?.quotaUsedBytes, 12345);
+      assert.equal(indexed.stdoutJson?.refreshed, false);
+      const refreshed = await run(['account', 'quota', 'diagnostic-main', '--refresh']);
+      assert.equal(refreshed.stdoutJson?.quotaUsedBytes, 0);
+      assert.equal(refreshed.stdoutJson?.refreshed, true);
+      assert.deepEqual(env.sqlite.prepare("SELECT quota_used_bytes FROM accounts WHERE id = 'diagnostic-main'").get(), { quota_used_bytes: 0 });
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      const snapshot = () => Object.fromEntries(fs.readdirSync(oauthDir).sort().map((name) => [name, fs.readFileSync(path.join(oauthDir, name), 'utf8')]));
+      const before = snapshot();
+      const checked = await run(['auth', 'check', 'diagnostic-main']);
+      const accounts = checked.stdoutJson?.accounts as Array<{ status: string; hasCredentialFile: boolean; hasTokenFile: boolean }>;
+      assert.equal(accounts.length, 1);
+      assert.equal(accounts[0].status, 'ok');
+      assert.equal(accounts[0].hasCredentialFile, true);
+      assert.equal(accounts[0].hasTokenFile, true);
+      assert.deepEqual(snapshot(), before);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('retries only the selected accounts outbox and leaves dry runs unchanged', async () => {
+    seedAccount('retry-selected', 'retry-selected@example.com');
+    seedAccount('retry-other', 'retry-other@example.com');
+    const server = await env.startServer();
+    const snapshot = () => env.sqlite.prepare('SELECT id, status, attempts, next_retry_at, last_error FROM drive_outbox ORDER BY id').all();
+    const run = async (args: string[]) => assertJsonCliContract(await runCli(['--server', server.url, 'outbox', 'retry', '--account', 'retry-selected', ...args, '--json'], { homeDir: env.homeDir }), { expectExitCode: 0 });
+    try {
+      const { stopOutboxWorker } = await import('../../src/server/drive/outbox/worker.js');
+      stopOutboxWorker();
+      for (const account of ['retry-selected', 'retry-other']) {
+        env.sqlite.prepare("INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status, attempts, next_retry_at, last_error) VALUES (?, ?, 1, 'file_delete', '{}', 'dead', 9, 9999999999999, 'failed')").run(account, account);
+      }
+      const before = snapshot();
+      await run(['--dry-run']);
+      assert.deepEqual(snapshot(), before);
+      const retried = await run([]);
+      assert.equal(retried.stdoutJson?.retriedCount, 1);
+      assert.deepEqual(snapshot(), [
+        { id: 'retry-other', status: 'dead', attempts: 9, next_retry_at: 9999999999999, last_error: 'failed' },
+        { id: 'retry-selected', status: 'pending', attempts: 0, next_retry_at: 0, last_error: null },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('scopes stored share links and redacts identities unless explicitly requested', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Archive')").run();
+    seedAccount('links-main', SECRET_EMAIL);
+    seedAccount('links-archive', 'archive@example.com', 2);
+    const server = await env.startServer();
+    const run = (args: string[]) => runCli(['--server', server.url, ...args, '--json'], { homeDir: env.homeDir });
+    try {
+      const empty = assertJsonCliContract(await run(['share', 'list']), { expectExitCode: 0 });
+      assert.deepEqual(empty.stdoutJson?.links, []);
+      for (const [id, poolId, account] of [['main', 1, 'links-main'], ['archive', 2, 'links-archive']] as const) {
+        env.sqlite.prepare('INSERT INTO folders (id, pool_id, virtual_path, name) VALUES (?, ?, ?, ?)').run(`batch-${id}`, poolId, `/${id}`, id);
+        env.sqlite.prepare('INSERT INTO share_links (id, pool_id, batch_folder_name, account_id, drive_folder_id, web_view_link) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(id, poolId, id, account, `folder-${id}`, `https://drive.google.com/drive/folders/${id}`);
+      }
+      const masked = await run(['--pool', 'pool-1', 'share', 'list']);
+      const contract = assertJsonCliContract<{ links: Array<{ batchFolderName: string; accountEmail: string }> }>(masked, { expectExitCode: 0 });
+      assert.ok(contract.stdoutJson);
+      assert.deepEqual(contract.stdoutJson.links.map((link) => link.batchFolderName), ['main']);
+      assert.equal((masked.stdout + masked.stderr).includes(SECRET_EMAIL), false);
+      const visible = assertJsonCliContract<{ links: Array<{ accountEmail: string }> }>(await run(['--pool', 'pool-1', '--show-emails', 'share', 'list']), { expectExitCode: 0 });
+      assert.equal(visible.stdoutJson?.links[0].accountEmail, SECRET_EMAIL);
+      const archive = assertJsonCliContract<{ links: Array<{ batchFolderName: string }> }>(await run(['--pool', 'archive', 'share', 'list']), { expectExitCode: 0 });
+      assert.deepEqual(archive.stdoutJson?.links.map((link) => link.batchFolderName), ['archive']);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('persists account toggles and pool renames while dry runs preserve their state', async () => {
+    seedAccount('toggle-account', 'toggle@example.com');
+    const server = await env.startServer();
+    const run = async (args: string[]) => assertJsonCliContract(await runCli(['--server', server.url, ...args, '--json'], { homeDir: env.homeDir }), { expectExitCode: 0 });
+    try {
+      await run(['account', 'disable', 'toggle-account', '--dry-run']);
+      assert.deepEqual(env.sqlite.prepare("SELECT is_disabled FROM accounts WHERE id = 'toggle-account'").get(), { is_disabled: 0 });
+      await run(['account', 'disable', 'toggle-account']);
+      assert.deepEqual(env.sqlite.prepare("SELECT is_disabled FROM accounts WHERE id = 'toggle-account'").get(), { is_disabled: 1 });
+      await run(['account', 'enable', 'toggle-account', '--dry-run']);
+      assert.deepEqual(env.sqlite.prepare("SELECT is_disabled FROM accounts WHERE id = 'toggle-account'").get(), { is_disabled: 1 });
+      await run(['account', 'enable', 'toggle-account']);
+      assert.deepEqual(env.sqlite.prepare("SELECT is_disabled FROM accounts WHERE id = 'toggle-account'").get(), { is_disabled: 0 });
+      const before = env.sqlite.prepare('SELECT name, slug FROM pools WHERE id = 1').get();
+      await run(['pool', 'rename', 'pool-1', 'Renamed', '--slug', 'renamed', '--dry-run']);
+      assert.deepEqual(env.sqlite.prepare('SELECT name, slug FROM pools WHERE id = 1').get(), before);
+      await run(['pool', 'rename', 'pool-1', 'Renamed', '--slug', 'renamed']);
+      assert.deepEqual(env.sqlite.prepare('SELECT name, slug FROM pools WHERE id = 1').get(), { name: 'Renamed', slug: 'renamed' });
+      const shown = await run(['pool', 'show', 'renamed']);
+      const pool = shown.stdoutJson?.pool as { name: string; slug: string; id: number };
+      assert.equal(pool.name, 'Renamed');
+      assert.equal(pool.slug, 'renamed');
+      assert.equal(pool.id, 1);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('tsubasa export: HTTP vs --local JSON/JSONL parity, --fields _type + null fill, RFC 4180 CSV, --trashed, and redaction', async () => {
     const acc = seedAccount('acc_export_1', SECRET_EMAIL, 1);
 

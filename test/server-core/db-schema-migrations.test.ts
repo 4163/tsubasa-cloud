@@ -659,6 +659,38 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       ]);
     });
 
+    it('rolls back atomically without advancing user_version when multiple legacy Share Pools exist', () => {
+      env.sqlite.pragma('user_version = 5');
+      env.sqlite.exec('DROP INDEX IF EXISTS accounts_pool_idx;');
+      env.sqlite
+        .prepare(
+          `INSERT INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
+           VALUES (2, 'Legacy Share A', 'legacy-share-a', 0, '_Tsubasa~ Legacy Share A', 1),
+                  (3, 'Legacy Share B', 'legacy-share-b', 0, '_Tsubasa~ Legacy Share B', 1)`
+        )
+        .run();
+
+      assert.throws(() => initMod.initializeDatabase(), /multiple legacy share pools/i);
+
+      assert.equal(Number(env.sqlite.pragma('user_version', { simple: true })), 5);
+      assert.equal(Number(env.sqlite.pragma('foreign_keys', { simple: true })), 1);
+      assert.equal(
+        env.sqlite
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'accounts_pool_idx'")
+          .get(),
+        undefined
+      );
+
+      const rows = env.sqlite
+        .prepare('SELECT id, slug, is_share_pool as isSharePool FROM pools ORDER BY id')
+        .all();
+      assert.deepEqual(rows, [
+        { id: 1, slug: 'pool-1', isSharePool: 0 },
+        { id: 2, slug: 'legacy-share-a', isSharePool: 1 },
+        { id: 3, slug: 'legacy-share-b', isSharePool: 1 },
+      ]);
+    });
+
     it('resolves duplicate slugs and pre-existing pools_slug_idx share-slug conflicts cleanly', () => {
       env.sqlite.pragma('user_version = 5');
       env.sqlite.exec('DROP INDEX IF EXISTS pools_slug_idx;');

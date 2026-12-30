@@ -1638,16 +1638,31 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     const loserBody = (await loserRes.json()) as { code?: string };
     assert.equal(loserBody.code, 'ACCOUNT_BUSY');
 
+    const waitForRebalanceAfterUnlock = async (fileId: string, targetAccountId: string): Promise<void> => {
+      const deadline = Date.now() + 5_000;
+      while (true) {
+        const res = await demoFetch('/api/sync/rebalance/file', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fileId, targetAccountId }),
+        });
+        if (res.status === 200) {
+          return;
+        }
+        const body = (await res.json()) as { code?: string; error?: string };
+        if (res.status === 409 && body.code === 'ACCOUNT_BUSY' && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          continue;
+        }
+        assert.fail(
+          `Expected account lock to release with 200, got ${res.status} (${body.code ?? body.error ?? 'unknown'})`
+        );
+      }
+    };
+
     winnerController.abort();
     await winnerRes.body?.cancel();
-    await new Promise((resolve) => setTimeout(resolve, 40));
-
-    const followUpRes = await demoFetch('/api/sync/rebalance/file', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileId: acc1Files[0].id, targetAccountId: 'demo-acc-2' }),
-    });
-    assert.equal(followUpRes.status, 200, 'Account lock must be released after stream abort/cancel');
+    await waitForRebalanceAfterUnlock(acc1Files[0].id, 'demo-acc-2');
 
     await resetDemoState();
     const uploadProgress = Promise.withResolvers<void>();
@@ -1678,6 +1693,69 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       false,
       'Stale upload must not commit after resetDemoState'
     );
+
+    const streamResetState = await loadDemoState();
+    const streamFiles = streamResetState.files.filter(
+      (f) => f.poolId === 1 && !f.isTrashed && f.accountId === 'demo-acc-1'
+    );
+    assert.ok(streamFiles.length >= 2, 'Expected at least 2 active files on demo-acc-1 after reset');
+
+    const streamRes = await demoFetch('/api/sync/rebalance/batch/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileIds: [streamFiles[0].id, streamFiles[1].id],
+        targetAccountId: 'demo-acc-2',
+      }),
+    });
+    assert.equal(streamRes.status, 200);
+    assert.ok(streamRes.body, 'Expected readable stream body for rebalance batch stream');
+
+    const reader = streamRes.body.getReader();
+    const decoder = new TextDecoder();
+    let streamOutput = '';
+    try {
+      while (!streamOutput.includes('\n')) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        streamOutput += decoder.decode(value, { stream: true });
+      }
+      const firstLine = streamOutput.split('\n')[0] ?? '';
+      const firstEvent = JSON.parse(firstLine) as { type?: string };
+      assert.equal(firstEvent.type, 'start');
+
+      await resetDemoState();
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        streamOutput += decoder.decode(value, { stream: true });
+      }
+      streamOutput += decoder.decode();
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+
+    const events = streamOutput
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { type?: string; movedCount?: number });
+    const completeEvent = events.find((event) => event.type === 'complete');
+    assert.equal(completeEvent, undefined, 'Reset-aborted rebalance stream must not emit complete');
+
+    const stateAfterStreamReset = await loadDemoState();
+    for (const file of streamFiles.slice(0, 2)) {
+      const liveFile = stateAfterStreamReset.files.find((f) => f.id === file.id);
+      assert.equal(
+        liveFile?.accountId,
+        'demo-acc-1',
+        `Stale rebalance stream must not move ${file.id} after resetDemoState`
+      );
+    }
+
+    await waitForRebalanceAfterUnlock(streamFiles[0].id, 'demo-acc-2');
   });
 
   it('enforces V4 atomic folder move staging and ancestor-file collision checks across move, copy, createFolder, upload, and restore', async () => {

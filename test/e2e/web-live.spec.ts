@@ -648,6 +648,82 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     });
   }
 
+  async function withLiveWorkspace(page: Page, run: (guard: PageErrorGuard) => Promise<void>) {
+    const guard = attachPageErrorGuards(page);
+    try {
+      await page.setViewportSize(DESKTOP_VIEWPORT);
+      await guard.race(page.goto(requireRuntime().server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await run(guard);
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  }
+
+  test('without Web Locks a native channel probe blocks a second tab until lease expiry', async ({ context }) => {
+    const rt = requireRuntime();
+    seedBrowserPoolAccount('fallback', 'fallback@example.com', 'Fallback');
+    await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
+    const owner = await context.newPage();
+    await withLiveWorkspace(owner, async () => {
+      const leaseKey = 'tsubasa-active-instance-lock';
+      const lease = await owner.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), leaseKey);
+      expect(lease).toMatchObject({ ownerKind: 'browser', instanceId: expect.any(String), updatedAt: expect.any(Number) });
+      const active = async () => (await fetchDebugState()).serverCore.activeInstanceLease;
+      expect(await active()).toMatchObject({ instanceId: lease.instanceId });
+      const monitor = await owner.evaluateHandle(() => {
+        const channel = new BroadcastChannel('tsubasa-instance-channel');
+        const messages: unknown[] = [];
+        channel.onmessage = event => messages.push(event.data);
+        return { messages, close: () => channel.close() };
+      });
+      const second = await context.newPage();
+      const guard = attachPageErrorGuards(second);
+      const claims: string[] = [];
+      second.on('request', req => {
+        if (req.url().endsWith('/api/instance/claim')) claims.push(req.postDataJSON().instanceId);
+      });
+      try {
+        await guard.race(second.goto(rt.server.url));
+        const blocked = second.getByRole('dialog').filter({ hasText: 'Tsubasa~ Cloud is already open' });
+        await expect(blocked).toBeVisible();
+        await expect.poll(() => monitor.evaluate(m => m.messages)).toEqual([
+          { type: 'PING', instanceId: expect.any(String) },
+          { type: 'PONG', instanceId: lease.instanceId, ownerKind: 'browser' },
+        ]);
+        expect(await active()).toMatchObject({ instanceId: lease.instanceId });
+        expect(claims).toEqual([]);
+        await monitor.evaluate(m => m.close());
+        await owner.close();
+        await expect.poll(active).toBeNull();
+        expect(await second.evaluate(key => localStorage.getItem(key), leaseKey)).toBeNull();
+        const retry = blocked.getByRole('button', { name: 'Retry', exact: true });
+        const restoreLease = (updatedAt: number) => second.evaluate(({ leaseKey, lease, updatedAt }) => {
+          localStorage.setItem(leaseKey, JSON.stringify({ ...lease, updatedAt }));
+        }, { leaseKey, lease, updatedAt });
+        await restoreLease(Date.now());
+        await guard.race(second.reload());
+        await expect(blocked).toBeVisible();
+        expect(claims).toEqual([]);
+        await restoreLease(0);
+        await retry.click();
+        await waitForWorkspaceIdle(second, { errorGuard: guard });
+        await expect(blocked).toHaveCount(0);
+        expect(claims).toHaveLength(1);
+        expect(claims[0]).not.toBe(lease.instanceId);
+        expect(await active()).toMatchObject({ instanceId: claims[0], ownerKind: 'browser' });
+        expect(await second.evaluate(key => JSON.parse(localStorage.getItem(key) ?? 'null'), leaseKey))
+          .toMatchObject({ instanceId: claims[0] });
+        guard.assertNoErrors();
+      } finally {
+        guard.dispose();
+        await monitor.dispose();
+        await second.close();
+      }
+    });
+  });
+
   test('409 heartbeat preemption transitions active browser tab to TabBlockedModal', async ({
     browser,
   }) => {
@@ -902,6 +978,111 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
+  test('External Changes accepts a remote file and keeps it out of subsequent scans', async ({ page }) => {
+    const { fakeDrive, env } = requireRuntime();
+    const account = seedBrowserPoolAccount('external', 'external@example.com', 'External');
+    const content = Buffer.from('added directly to Drive');
+    const remote = fakeDrive.seedFile(account.handle.email, {
+      name: 'accepted.txt', parents: [account.handle.rootFolderId], content,
+    });
+    const other = fakeDrive.seedFile(account.handle.email, {
+      name: 'pending.txt', parents: [account.handle.rootFolderId], content: Buffer.from('pending'),
+    });
+    await withLiveWorkspace(page, async guard => {
+      const changes = page.getByRole('button', { name: 'Changes', exact: true });
+      const drawer = page.getByRole('dialog', { name: 'External modifications' });
+      const open = async () => {
+        const scanned = watchResponse(page, res => res.url().endsWith('/api/sync/external-changes/external'));
+        await changes.click();
+        const response = await guard.race(scanned);
+        expect(response.status()).toBe(200);
+        const report = await response.json() as { unindexed: { driveFileId: string }[] };
+        return report.unindexed.map(item => item.driveFileId).sort();
+      };
+      expect(await open()).toEqual([remote.id, other.id].sort());
+      await drawer.getByRole('button', { name: 'Review individually' }).click();
+      const item = drawer.locator('div').filter({ hasText: remote.name, hasNotText: other.name });
+      const accepted = watchResponse(page, res => res.url().endsWith('/api/sync/resolve/accept'));
+      await item.getByRole('button', { name: 'Accept into Tsubasa', exact: true }).click();
+      const response = await guard.race(accepted);
+      expect(response.status()).toBe(200);
+      expect(response.request().postDataJSON()).toMatchObject({
+        accountId: account.id, driveFileId: remote.id, targetVirtualPath: '/accepted.txt',
+      });
+      const { id } = await response.json() as { id: string };
+      expect(env.sqlite.prepare('SELECT id, account_id, virtual_path, hash, size_bytes FROM files WHERE drive_file_id = ?').all(remote.id))
+        .toEqual([{ id, account_id: account.id, virtual_path: '/accepted.txt', hash: crypto.createHash('md5').update(content).digest('hex'), size_bytes: content.length }]);
+      await expect.poll(() => fakeDrive.getFile(remote.id)?.appProperties.tsubasa_virtual_id).toBe(id);
+      expect(fakeDrive.getFile(remote.id)?.content.equals(content)).toBe(true);
+      await drawer.getByRole('button', { name: 'Close drawer' }).click();
+      await expect(drawer).toBeHidden();
+      await expect(page.getByRole('row').filter({ hasText: remote.name })).toBeVisible();
+      expect(await open()).toEqual([other.id]);
+      await expect(drawer).toContainText(other.name);
+      await expect(drawer).not.toContainText(remote.name);
+    });
+  });
+
+  test('Share wizard persists the displayed Drive link and public copy across reload', async ({ page }) => {
+    const { fakeDrive, env } = requireRuntime();
+    const source = seedBrowserPoolAccount('share-source', 'source@example.com', 'Source');
+    const donor = seedBrowserPoolAccount('share-donor', 'donor@example.com', 'Donor');
+    const content = Buffer.from('share this file');
+    const file = seedSyncedFile({ id: 'share-file', driveFileId: 'drv-share', account: source, virtualPath: '/share.txt', content });
+    await withLiveWorkspace(page, async guard => {
+      const modal = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+      const watch = (action: string) => watchResponse(page, res =>
+        res.request().method() === 'POST' && res.url().endsWith('/api/share/' + action));
+      const inspection = watch('inspect');
+      await page.getByRole('button', { name: 'Share file share.txt', exact: true }).click();
+      expect((await guard.race(inspection)).status()).toBe(200);
+      await expect(modal.getByRole('listbox', { name: 'Select empty drives for Share Pool' })).toContainText('Donor');
+      const validation = watch('validate');
+      await modal.getByRole('button', { name: 'Auto-select', exact: true }).click();
+      const validated = await guard.race(validation);
+      expect(validated.status()).toBe(200);
+      expect(await validated.json()).toMatchObject({ valid: true });
+      const execution = watch('execute');
+      await modal.getByRole('button', { name: 'Share', exact: true }).click();
+      const response = await guard.race(execution);
+      expect(response.status()).toBe(200);
+      expect(response.request().postDataJSON()).toEqual({
+        sourcePoolId: 1, items: [{ kind: 'file', id: file.id }], selectedAccountIds: [donor.id],
+      });
+      const { sharePoolId, batchFolderName, links } = await response.json() as import('../../src/client/types.js').ShareExecuteResult;
+      expect(links).toHaveLength(1);
+      const folderId = links[0].rootFolderId;
+      const href = new URL('/drive/folders/' + folderId, 'https://drive.google.com').href;
+      expect(links[0]).toMatchObject({ accountId: donor.id, webViewLink: href });
+      await expect(modal.getByRole('textbox', { name: 'Share link for donor@example.com' })).toHaveValue(href);
+      const persisted = () => env.sqlite.prepare(
+        'SELECT pool_id, account_id, drive_folder_id, web_view_link, files_count, bytes_allocated FROM share_links'
+      ).all();
+      const expected = [{ pool_id: sharePoolId, account_id: donor.id, drive_folder_id: folderId,
+        web_view_link: href, files_count: 1, bytes_allocated: content.length }];
+      expect(persisted()).toEqual(expected);
+      expect(env.sqlite.prepare('SELECT pool_id FROM accounts WHERE id = ?').get(donor.id)).toEqual({ pool_id: sharePoolId });
+      const copies = env.sqlite.prepare('SELECT drive_file_id FROM files WHERE pool_id = ? AND account_id = ?').all(sharePoolId, donor.id) as { drive_file_id: string }[];
+      expect(copies).toHaveLength(1);
+      expect(copies[0].drive_file_id).not.toBe(file.driveFileId);
+      expect(fakeDrive.getFile(copies[0].drive_file_id)?.content.equals(content)).toBe(true);
+      expect(fakeDrive.getFile(folderId)?.permissions).toContainEqual(expect.objectContaining({ type: 'anyone', role: 'reader' }));
+      await modal.getByRole('button', { name: 'Done', exact: true }).click();
+      await expect(modal).toBeHidden();
+      const copyLink = page.getByRole('button', { name: 'Copy share link for this folder', exact: true });
+      await expect(copyLink).toBeVisible();
+      const loaded = watchResponse(page, res => res.url().endsWith('/api/share/links?poolId=' + sharePoolId));
+      await guard.race(page.reload());
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      const reloaded = await guard.race(loaded);
+      expect(reloaded.status()).toBe(200);
+      expect(await reloaded.json()).toMatchObject({ links: [{ accountId: donor.id, webViewLink: href, batchFolderName }] });
+      await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toContainText(batchFolderName);
+      await expect(copyLink).toBeVisible();
+      expect(persisted()).toEqual(expected);
+    });
+  });
+
   test('single-file download and archive ZIP download ticket stream exact bytes without gzip buffering', async ({
     browser,
   }) => {
@@ -1108,6 +1289,100 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     } finally {
       guard?.dispose();
       await context.close();
+    }
+  });
+
+  test('hiding the desktop pauses a chunked upload before lease release and allows resume', async ({ page, context }) => {
+    const { server, env, fakeDrive } = requireRuntime();
+    const account = seedAuthorizedAccount('tray-upload', 'tray@example.com', 'Tray Upload');
+    const payload = Buffer.alloc(17 * 1024 * 1024, 0x43);
+    const proof = await createDesktopSessionProof(server.url);
+    const release = Promise.withResolvers<void>();
+    const chunkRule = { method: 'PUT', pathPrefix: '/upload/drive/v3/files', queryMatch: { uploadType: 'resumable' }, once: true };
+    try {
+      await context.route('**/api/instance/*', async route => {
+        const request = route.request();
+        if (request.url().endsWith('/release')) await release.promise;
+        await route.continue({ headers: { ...request.headers(), 'x-tsubasa-electron-proof': proof } });
+      });
+      await installMockDesktopBridge(context, { isElevated: false });
+      await withLiveWorkspace(page, async guard => {
+        const setVisible = (visible: boolean) => page.evaluate(value => {
+          if (!window.__setMockUiVisible) throw new Error('Desktop visibility bridge unavailable');
+          window.__setMockUiVisible(value);
+        }, visible);
+        await page.locator('input[type="file"][multiple]:not([webkitdirectory])').setInputFiles({
+          name: 'tray.bin', mimeType: 'application/octet-stream', buffer: payload,
+        });
+        const drawer = page.getByRole('dialog', { name: 'Upload files' });
+        const first = fakeDrive.addBarrier(chunkRule);
+        const init = watchResponse(page, res => res.url().endsWith('/api/transfers/upload') && res.request().method() === 'POST');
+        await drawer.getByRole('button', { name: 'Start upload' }).click();
+        const created = await guard.race(init);
+        expect(created.status()).toBe(201);
+        const { jobId } = await created.json() as { jobId: string };
+        await guard.race(fakeDrive.waitForBarrierHit(first, 10_000));
+        const second = fakeDrive.addBarrier(chunkRule);
+        const chunk = () => watchResponse(page, res => res.url().includes(`/api/transfers/${jobId}/chunk`) && res.request().method() === 'PUT');
+        const committed = chunk();
+        fakeDrive.releaseBarrier(first);
+        const offsetBytes = 8 * 1024 * 1024;
+        expect(await (await guard.race(committed)).json()).toMatchObject({ offsetBytes });
+        await guard.race(fakeDrive.waitForBarrierHit(second, 10_000));
+        const reservations = async () => {
+          const state = await fetchDebugState();
+          return {
+            accounts: state.serverCore.inFlightAccountReservations,
+            paths: state.drive.inFlightUploadPaths,
+            jobs: state.drive.activeUploadReservations,
+          };
+        };
+        expect(await reservations()).toEqual({
+          accounts: { [account.id]: payload.length }, paths: ['1:/tray.bin'], jobs: { [jobId]: '1:/tray.bin' },
+        });
+        const released = watchResponse(page, res => res.url().endsWith('/api/instance/release'));
+        await setVisible(false);
+        await expect(page.getByRole('dialog', { name: 'Restoring workspace access' })).toBeVisible();
+        const hiddenDrawer = page.locator('dialog[open][aria-label="Upload files"]');
+        await expect(hiddenDrawer.getByText('Paused', { exact: true })).toHaveCount(1);
+        expect((await fetchDebugState()).serverCore.activeInstanceLease?.ownerKind).toBe('electron');
+        release.resolve();
+        expect(await (await guard.race(released)).json()).toEqual({ released: true });
+        expect(env.sqlite.prepare('SELECT status, transferred_bytes FROM transfer_jobs WHERE id = ?').get(jobId))
+          .toEqual({ status: 'paused', transferred_bytes: offsetBytes });
+        await expect.poll(reservations).toEqual({ accounts: {}, paths: [], jobs: {} });
+        fakeDrive.releaseBarrier(second);
+        await expect.poll(async () => (await fetchDebugState()).serverCore.activeInstanceLease).toBeNull();
+        await setVisible(true);
+        const resume = drawer.getByRole('button', { name: 'Resume tray.bin', exact: true });
+        await expect(resume).toBeEnabled();
+        await expect(drawer.getByText('Paused', { exact: true })).toBeVisible();
+        const probe = watchResponse(page, res => res.url().includes(`/api/transfers/${jobId}/probe`));
+        const resumed = chunk();
+        await resume.click();
+        const probeResponse = await guard.race(probe);
+        expect(probeResponse.status()).toBe(200);
+        const position = (await probeResponse.json() as { offsetBytes: number }).offsetBytes;
+        expect(position).toBeGreaterThanOrEqual(offsetBytes);
+        expect(position).toBeLessThan(payload.length);
+        const progress = await guard.race(resumed);
+        expect(progress.status()).toBe(200);
+        expect((await progress.json()).offsetBytes).toBeGreaterThan(position);
+        await expect(drawer.getByText('Complete', { exact: true })).toBeVisible({ timeout: 15_000 });
+        await expect(drawer.getByRole('alert')).toHaveCount(0);
+        const files = env.sqlite.prepare('SELECT drive_file_id, size_bytes, hash FROM files WHERE virtual_path = ?').all('/tray.bin') as { drive_file_id: string }[];
+        expect(files).toEqual([{ drive_file_id: expect.any(String), size_bytes: payload.length, hash: crypto.createHash('md5').update(payload).digest('hex') }]);
+        expect(fakeDrive.getFile(files[0].drive_file_id)?.content.equals(payload)).toBe(true);
+        await expect.poll(reservations).toEqual({ accounts: {}, paths: [], jobs: {} });
+      });
+    } finally {
+      release.resolve();
+      fakeDrive.releaseAllBarriers();
+      try {
+        await page.close();
+      } finally {
+        await deleteDesktopSessionProof(server.url, proof);
+      }
     }
   });
 
@@ -1438,6 +1713,117 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       guard?.dispose();
       await context.close();
     }
+  });
+
+  async function stopFirstAccount(page: Page, action: 'move' | 'remove', accounts: SeededAccount[], destination?: number) {
+    const move = action === 'move';
+    await page.getByRole('button', { name: 'Select', exact: true }).click();
+    for (const account of accounts) {
+      await page.getByRole('checkbox', { name: 'Select ' + account.handle.displayName, exact: true }).click();
+    }
+    const bar = page.getByRole('region', { name: 'Bulk account actions' });
+    await bar.getByRole('button', { name: move ? 'Move pool' : 'Remove', exact: true }).click();
+    const modal = page.getByRole('dialog', { name: move ? 'Move accounts to pool' : 'Remove accounts', exact: true });
+    const button = (name: string) => modal.getByRole('button', { name, exact: true });
+    const row = (account: SeededAccount) => modal.getByRole('listitem').filter({ hasText: account.handle.email });
+    if (move) await modal.getByRole('combobox', { name: 'Destination pool' }).selectOption(String(destination));
+    const requests: string[] = [];
+    const endpoint = move ? 'pool' : 'evacuate';
+    const firstPath = '/api/accounts/' + accounts[0].id + '/' + endpoint;
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (request.method() === 'POST' && /^\/api\/accounts\/[^/]+\/(pool|evacuate)$/.test(path)) requests.push(path);
+    });
+    const gate = Promise.withResolvers<void>();
+    await page.route('**' + firstPath, async route => {
+      await gate.promise;
+      await route.continue();
+    }, { times: 1 });
+    try {
+      await button(`${move ? 'Move' : 'Remove'} ${accounts.length} accounts`).click();
+      await expect.poll(() => requests).toEqual([firstPath]);
+      if (move) {
+        await expect(button('Close')).toBeHidden();
+        await page.keyboard.press('Escape');
+        await expect(modal).toBeVisible();
+      }
+      await button('Stop after current').click();
+      await expect(button('Stopping after current')).toBeDisabled();
+    } finally {
+      gate.resolve();
+    }
+    await expect(button('Close')).toBeEnabled({ timeout: 20_000 });
+    await expect(row(accounts[0])).toContainText(move ? 'Moved' : 'Removed');
+    for (const account of accounts.slice(1)) await expect(row(account)).toContainText('Not started');
+    expect(requests).toEqual([firstPath]);
+    return { modal, button, row, requests };
+  }
+
+  test('bulk move stops after one account and leaves later accounts in the source pool', async ({ page }) => {
+    const { server, env } = requireRuntime();
+    const accounts = [
+      seedBrowserPoolAccount('move-a', 'move-a@example.com', 'Move A'),
+      seedBrowserPoolAccount('move-b', 'move-b@example.com', 'Move B'),
+    ];
+    const created = await page.request.post(server.url + '/api/pools', { data: { name: 'Move destination' } });
+    expect(created.status()).toBe(201);
+    const destination = await created.json() as { id: number };
+    await withLiveWorkspace(page, async () => {
+      const { modal, button } = await stopFirstAccount(page, 'move', accounts, destination.id);
+      await expect(button('Continue remaining')).toHaveCount(0);
+      await expect(button('Retry failed')).toHaveCount(0);
+      expect(env.sqlite.prepare('SELECT id, pool_id FROM accounts ORDER BY id').all()).toEqual([
+        { id: accounts[0].id, pool_id: destination.id }, { id: accounts[1].id, pool_id: 1 },
+      ]);
+      await button('Close').click();
+      await expect(modal).toBeHidden();
+    });
+  });
+
+  test('bulk removal stops, continues waiting accounts and retries only the failed account', async ({ page }) => {
+    const { server, env, fakeDrive } = requireRuntime();
+    const accounts = ['a', 'b', 'c'].map(id => seedBrowserPoolAccount('remove-' + id, 'remove-' + id + '@example.com', 'Remove ' + id));
+    const receiver = seedBrowserPoolAccount('receiver', 'receiver@example.com', 'Receiver');
+    const content = Buffer.from('retry evacuation');
+    seedSyncedFile({ id: 'retry-file', account: accounts[1], driveFileId: 'drv-retry', virtualPath: '/retry.txt', content });
+    const remaining = () => env.sqlite.prepare('SELECT id FROM accounts ORDER BY id').pluck().all();
+    const receiverAction = async (action: 'disable' | 'enable') => {
+      const response = await page.request.post(server.url + '/api/accounts/receiver/' + action);
+      expect(response.status()).toBe(200);
+    };
+    await withLiveWorkspace(page, async () => {
+      const { modal, button, row, requests } = await stopFirstAccount(page, 'remove', accounts);
+      expect(remaining()).toEqual(['receiver', 'remove-b', 'remove-c']);
+      const plans: string[] = [];
+      page.on('request', request => {
+        const match = new URL(request.url()).pathname.match(/^\/api\/accounts\/([^/]+)\/evacuate\/plan$/);
+        if (match) plans.push(match[1]);
+      });
+      await receiverAction('disable');
+      await button('Continue remaining').click();
+      await expect(row(accounts[1])).toContainText(/Failed:/);
+      await expect(row(accounts[2])).toContainText('Not started');
+      await expect(button('Retry failed')).toBeEnabled();
+      expect(plans).toEqual(['remove-b']);
+      expect(requests).toEqual(['/api/accounts/remove-a/evacuate']);
+      await receiverAction('enable');
+      await button('Retry failed').click();
+      await expect(row(accounts[1])).toContainText('Removed', { timeout: 20_000 });
+      await expect(row(accounts[2])).toContainText('Not started');
+      await expect(button('Continue remaining')).toBeEnabled();
+      await expect(button('Retry failed')).toHaveCount(0);
+      expect(plans).toEqual(['remove-b', 'remove-b']);
+      expect(requests).toEqual(['/api/accounts/remove-a/evacuate', '/api/accounts/remove-b/evacuate']);
+      expect(remaining()).toEqual(['receiver', 'remove-c']);
+      await button('Continue remaining').click();
+      await expect(modal).toBeHidden({ timeout: 20_000 });
+      expect(plans).toEqual(['remove-b', 'remove-b', 'remove-c']);
+      expect(requests).toEqual(accounts.map(account => '/api/accounts/' + account.id + '/evacuate'));
+      expect(remaining()).toEqual([receiver.id]);
+      const file = env.sqlite.prepare('SELECT account_id, drive_file_id FROM files WHERE id = ?').get('retry-file') as { drive_file_id: string };
+      expect(file).toMatchObject({ account_id: receiver.id });
+      expect(fakeDrive.getFile(file.drive_file_id)?.content.equals(content)).toBe(true);
+    });
   });
 
   test('bulk removal blocks zero receivers and tracks queued 202 evacuation while excluding every selected receiver', async ({ browser }) => {

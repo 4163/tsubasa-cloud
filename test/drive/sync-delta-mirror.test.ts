@@ -1006,6 +1006,99 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     assert.equal(updatedSiblingRow?.size_bytes, Buffer.byteLength(updatedExternalContent));
   });
 
+  it('checkpoints a suppressed first page and replays its external edit before the queued rename arrives on page two', async () => {
+    const accountId = 'acc-paged';
+    const { poolRootId } = registerPoolAccount(accountId, 'paged@example.com');
+    const target = fakeDrive.seedFile(accountId, {
+      name: 'target.txt', parents: [poolRootId], content: 'original',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'paged-target' },
+    });
+    const sibling = fakeDrive.seedFile(accountId, {
+      name: 'sibling.txt', parents: [poolRootId], content: 'initial',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'paged-sibling' },
+    });
+    await runColdReconciliation(accountId);
+    const initialToken = getAccountSyncState(accountId).last_sync_token;
+    assert.ok(initialToken);
+    const secondPageToken = String(Number(initialToken) + 1000);
+    const edit = 'external content edit';
+    const localFile = (id: string) => {
+      const row = listLocalFiles(accountId).find((file) => file.drive_file_id === id);
+      assert.ok(row);
+      return row;
+    };
+
+    async function syncWithPageTwoHeld(checkPageOne: () => void) {
+      const barrier = fakeDrive.addBarrier({
+        account: accountId, method: 'GET', pathPrefix: '/drive/v3/changes',
+        queryMatch: { pageToken: secondPageToken }, once: true,
+      });
+      const sync = runIncrementalSync(accountId);
+      try {
+        const reachedPageTwo = await Promise.race([
+          fakeDrive.waitForBarrierHit(barrier).then(() => true),
+          sync.then(() => false),
+        ]);
+        assert.ok(reachedPageTwo, 'Delta finished before requesting page two');
+        checkPageOne();
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+        await sync;
+      }
+      return sync;
+    }
+
+    const { renameItem } = await import('../../src/server/drive/operations/crud.js');
+    stopOutboxWorker();
+    try {
+      await renameItem('file', 'paged-target', 'renamed.txt');
+      fakeDrive.mutateFile(accountId, target.id, { content: edit });
+      for (let i = 1; i <= 1000; i++) {
+        fakeDrive.mutateFile(accountId, sibling.id, { sizeBytes: i });
+      }
+      env.sqlite.exec(`
+        CREATE TEMP TABLE delta_checkpoints (account_id TEXT, token TEXT);
+        CREATE TEMP TRIGGER record_delta_checkpoint AFTER UPDATE OF last_sync_token ON accounts
+        BEGIN
+          INSERT INTO delta_checkpoints VALUES (NEW.id, NEW.last_sync_token);
+        END;
+      `);
+      const held = await syncWithPageTwoHeld(() => {
+        assert.deepEqual(env.sqlite.prepare('SELECT * FROM delta_checkpoints').all(), [
+          { account_id: accountId, token: initialToken },
+        ]);
+        assert.deepEqual(getAccountSyncState(accountId), { sync_state: 'syncing', last_sync_token: initialToken });
+        assert.equal(localFile(target.id).size_bytes, Buffer.byteLength('original'));
+        assert.equal(localFile(target.id).virtual_path, '/renamed.txt');
+        assert.equal(localFile(sibling.id).size_bytes, 999);
+      });
+      assert.equal(held.changesProcessed, 1001);
+      assert.equal(held.newToken, initialToken);
+      assert.deepEqual(getAccountSyncState(accountId), { sync_state: 'idle', last_sync_token: initialToken });
+      assert.equal(localFile(sibling.id).size_bytes, 1000);
+
+      startOutboxWorker();
+      const drain = await drainOutbox({ timeoutMs: 5_000 });
+      stopOutboxWorker();
+      assert.equal(drain.drained, true);
+      assert.equal(drain.dead, 0);
+      assert.equal(fakeDrive.getFile(target.id)?.name, 'renamed.txt');
+      assert.equal(localFile(target.id).size_bytes, Buffer.byteLength('original'));
+
+      const replay = await syncWithPageTwoHeld(() => {
+        assert.equal(getAccountSyncState(accountId).last_sync_token, secondPageToken);
+        assert.equal(localFile(target.id).size_bytes, Buffer.byteLength(edit));
+      });
+      assert.ok(Number(replay.newToken) > Number(secondPageToken));
+      assert.deepEqual(getAccountSyncState(accountId), { sync_state: 'idle', last_sync_token: replay.newToken });
+      assert.equal(localFile(target.id).virtual_path, '/renamed.txt');
+      assert.equal(localFile(target.id).size_bytes, Buffer.byteLength(edit));
+    } finally {
+      stopOutboxWorker();
+      env.sqlite.exec('DROP TRIGGER IF EXISTS temp.record_delta_checkpoint; DROP TABLE IF EXISTS temp.delta_checkpoints');
+    }
+  });
+
   it('does not wipe appProperties or SQLite row for a concurrent upload into a newly mirrored folder during cold sync', async () => {
     const { handle, poolRootId } = registerPoolAccount('acc-barrier', 'barrier@example.com');
 

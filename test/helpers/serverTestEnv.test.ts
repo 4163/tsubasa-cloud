@@ -326,6 +326,104 @@ describe('serverTestEnv and server core contracts', () => {
     assert.equal(fs.existsSync(lockPath), false);
   });
 
+  it('closes unclosed tracked servers and treats repeated cleanup() calls as a no-op', async () => {
+    const repoRoot = getPackageRootDir();
+    const serverTestEnvUrl = pathToFileURL(path.join(repoRoot, 'test', 'helpers', 'serverTestEnv.ts')).href;
+    const pathsUrl = pathToFileURL(path.join(repoRoot, 'src', 'server', 'paths.ts')).href;
+    const sentinelKey = 'TSUBASA_CLEANUP_SENTINEL';
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, [sentinelKey]: 'original-value' };
+    const tempHome = createTempHomeDir('tsubasa-cleanup-test-');
+
+    const script = `
+      import fs from 'node:fs';
+      import net from 'node:net';
+      const { createServerTestEnv } = await import(${JSON.stringify(serverTestEnvUrl)});
+      const { resolveWriterLockPath, resolveTsubasaHome } = await import(${JSON.stringify(pathsUrl)});
+
+      const childEnv = await createServerTestEnv({
+        homeDir: ${JSON.stringify(tempHome)},
+        env: { ${sentinelKey}: 'overridden-value' },
+      });
+      const lockPath = resolveWriterLockPath(childEnv.homeDir);
+      let lockExistsWhileOpen = false;
+      let overrideInside = '';
+      let homeInside = '';
+      let serverPort = 0;
+      try {
+        const server = await childEnv.startServer();
+        serverPort = server.port;
+        lockExistsWhileOpen = fs.existsSync(lockPath);
+        overrideInside = process.env[${JSON.stringify(sentinelKey)}] ?? '';
+        homeInside = resolveTsubasaHome();
+      } finally {
+        await childEnv.cleanup();
+      }
+
+      const portRefused = await new Promise((resolve) => {
+        const socket = net.connect({ host: '127.0.0.1', port: serverPort });
+        socket.once('connect', () => {
+          socket.destroy();
+          resolve(false);
+        });
+        socket.once('error', (err) => {
+          resolve(err && err.code === 'ECONNREFUSED');
+        });
+      });
+
+      await childEnv.cleanup();
+
+      console.log(JSON.stringify({
+        lockExistsWhileOpen,
+        overrideInside,
+        homeInside,
+        homeDir: childEnv.homeDir,
+        homeExistsAfter: fs.existsSync(childEnv.homeDir),
+        lockExistsAfter: fs.existsSync(lockPath),
+        sqliteOpenAfter: childEnv.sqlite.open,
+        portRefused,
+        envAfter: process.env[${JSON.stringify(sentinelKey)}],
+        homeAfter: resolveTsubasaHome(),
+      }));
+    `;
+
+    try {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', script],
+        { cwd: repoRoot, env: childEnv, timeout: 45_000, killSignal: 'SIGKILL' }
+      );
+
+      const lastLine = stdout.trim().split(/\r?\n/).pop() ?? '';
+      const result = JSON.parse(lastLine) as {
+        lockExistsWhileOpen: boolean;
+        overrideInside: string;
+        homeInside: string;
+        homeDir: string;
+        homeExistsAfter: boolean;
+        lockExistsAfter: boolean;
+        sqliteOpenAfter: boolean;
+        portRefused: boolean;
+        envAfter: string;
+        homeAfter: string;
+      };
+
+      assert.equal(result.lockExistsWhileOpen, true);
+      assert.equal(result.overrideInside, 'overridden-value');
+      assert.equal(result.homeInside, result.homeDir);
+      assert.equal(result.homeDir, tempHome);
+      assert.equal(result.homeExistsAfter, false);
+      assert.equal(result.lockExistsAfter, false);
+      assert.equal(result.sqliteOpenAfter, false);
+      assert.equal(result.portRefused, true);
+      assert.equal(result.envAfter, 'original-value');
+      assert.notEqual(result.homeAfter, result.homeDir);
+    } finally {
+      if (fs.existsSync(tempHome)) {
+        await removeTempDir(tempHome);
+      }
+    }
+  });
+
   it('logs full stack trace on HTTP 500 in mapDomainErrorToResponse', async () => {
     const app = new Hono().get('/boom', (c) => {
       return mapDomainErrorToResponse(c, new Error('boom-500'));

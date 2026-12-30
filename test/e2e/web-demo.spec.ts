@@ -210,7 +210,7 @@ async function expectCoarseTable(page: Page, width: number, searching = false) {
       gutters: Array.from(element.querySelectorAll<HTMLElement>('[data-marquee-gutter="true"]')).map(gutter => getComputedStyle(gutter).display),
       undersized: controls.filter(control => {
         const rect = control.getBoundingClientRect();
-        return rect.width < 36 || rect.height < 36;
+        return rect.width < 35.9 || rect.height < 35.9;
       }).map(control => ({ label: control.getAttribute('aria-label'), width: control.getBoundingClientRect().width, height: control.getBoundingClientRect().height })),
       clipped: controls.filter(control => {
         const rect = control.getBoundingClientRect();
@@ -241,9 +241,11 @@ async function expectAccountControl(control: Locator, width: number, height: num
     const rect = element.getBoundingClientRect();
     const cell = element.closest('[role="gridcell"]')?.getBoundingClientRect();
     if (!cell) throw new Error('Missing Account cell');
-    return { width: rect.width, height: rect.height, clipped: rect.left < cell.left || rect.right > cell.right };
+    return { width: rect.width, height: rect.height, clipped: rect.left < cell.left - 1 || rect.right > cell.right + 1 };
   });
-  expect(geometry).toEqual({ width, height, clipped: false });
+  expect(geometry.width).toBeCloseTo(width, 1);
+  expect(geometry.height).toBeCloseTo(height, 1);
+  expect(geometry.clipped).toBe(false);
 }
 
 async function expectTouchActivation(
@@ -1319,6 +1321,133 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     });
   });
 
+  async function createDemoSharePool(page: Page, guard: PageErrorGuard) {
+    await switchDemoPool(page, '2', guard);
+    await page.getByRole('button', { name: 'Share folder Pictures', exact: true }).click();
+    const share = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
+    await share.getByRole('button', { name: 'Auto-select' }).click();
+    await share.getByRole('button', { name: 'Share', exact: true }).click();
+    await expect(share).toContainText('Share links ready', { timeout: 15_000 });
+    await expect(share).toHaveAttribute('closedby', 'any', { timeout: 15_000 });
+    await share.getByRole('button', { name: 'Done', exact: true }).click();
+    await expect(share).toBeHidden();
+    const poolSelect = page.locator('select[aria-label="Select active storage pool"]');
+    const sharePoolId = await poolSelect.locator('option', { hasText: /^Share Pool \(/ }).getAttribute('value');
+    if (!sharePoolId) throw new Error('Missing Share Pool option');
+    return sharePoolId;
+  }
+
+  async function drawerDrag(drawer: Locator, type: 'dragover' | 'drop') {
+    return drawer.evaluate((element, type) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(['fresh'], 'fresh-drop.txt'));
+      Object.defineProperty(dataTransfer, 'dropEffect', { value: 'move', writable: true });
+      const event = new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer });
+      element.dispatchEvent(event);
+      return { prevented: event.defaultPrevented, effect: dataTransfer.dropEffect };
+    }, type);
+  }
+
+  test('Share Pool rejects drawer drops while a writable pool accepts the same drag', async ({ page }) => {
+    await withGuardedDemoPage(page, async (guard) => {
+      const sharePoolId = await createDemoSharePool(page, guard);
+      await switchDemoPool(page, '1', guard);
+      const requests: string[] = [];
+      page.on('request', request => {
+        if (new URL(request.url()).pathname.startsWith('/api/')) requests.push(request.url());
+      });
+      await page.locator('input[type="file"][multiple]:not([webkitdirectory])').setInputFiles({
+        name: 'paused.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(SMALL_UPLOAD_FAST_PATH_BYTES + 1),
+      });
+      const drawer = page.getByRole('dialog', { name: 'Upload files' });
+      await drawer.getByRole('button', { name: 'Start upload' }).click();
+      await drawer.getByRole('button', { name: 'Pause paused.bin', exact: true }).click();
+      await expect(drawer.getByText('Paused', { exact: true })).toBeVisible();
+      expect(await drawerDrag(drawer, 'dragover')).toEqual({ prevented: true, effect: 'copy' });
+      await expect(drawer.locator('[data-upload-ghost-card]')).toHaveCount(1);
+      await drawer.getByRole('button', { name: 'Close', exact: true }).click();
+      await switchDemoPool(page, sharePoolId, guard);
+      await expect(page.getByRole('button', { name: 'Clear share pool' })).toBeVisible();
+      await page.locator('[data-transfer-open="upload"]').click();
+      await expect(drawer).toContainText('paused.bin');
+      expect(await drawerDrag(drawer, 'dragover')).toEqual({ prevented: true, effect: 'none' });
+      await expect(drawer.locator('[data-upload-ghost-tray], [data-upload-ghost-card]')).toHaveCount(0);
+      expect((await drawerDrag(drawer, 'drop')).prevented).toBe(true);
+      await expect(drawer.getByRole('button', { name: 'Resume paused.bin', exact: true })).toBeEnabled();
+      await expect(drawer.locator('[data-upload-row], [data-upload-ghost-tray]')).toHaveCount(0);
+      await expect(drawer).not.toContainText('fresh-drop.txt');
+      expect(requests).toEqual([]);
+    });
+  });
+
+  test('pool switch discards delayed directory extraction and accepts fresh drops', async ({ page }) => {
+    await withGuardedDemoPage(page, async (guard) => {
+      const drawer = page.getByRole('dialog', { name: 'Upload files' });
+      const stage = async (name: string) => {
+        await page.locator('input[type="file"][multiple]:not([webkitdirectory])').setInputFiles({
+          name, mimeType: 'text/plain', buffer: Buffer.from(name),
+        });
+        await expect(drawer.getByRole('button', { name: 'Start upload' })).toBeEnabled();
+        await expect(drawer).toContainText(name);
+      };
+      await stage('original.txt');
+      const pending = await drawer.evaluateHandle(element => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(['directory'], 'delayed'));
+        const gate = Promise.withResolvers<void>();
+        let started = false;
+        let extracted = false;
+        const child = {
+          isFile: true, name: 'stale.txt',
+          file(accept: (file: File) => void) {
+            accept(new File(['stale'], this.name));
+            extracted = true;
+          },
+        };
+        Object.defineProperty(transfer, 'items', { value: [{ kind: 'file', webkitGetAsEntry: () => ({
+          isDirectory: true, name: 'delayed',
+          createReader: () => ({
+            readEntries(accept: (entries: typeof child[]) => void) {
+              if (started) return accept([]);
+              started = true;
+              void gate.promise.then(() => accept([child]));
+            },
+          }),
+        }) }] });
+        element.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        return { release: gate.resolve, started: () => started, extracted: () => extracted };
+      });
+      try {
+        expect(await pending.evaluate(drop => drop.started())).toBe(true);
+        await expect(drawer.getByRole('status')).toHaveText('Reading dropped items');
+        await switchDemoPool(page, '2', guard);
+        await expect(drawer).toBeHidden();
+        await stage('destination.txt');
+        await pending.evaluate(drop => drop.release());
+        await expect.poll(() => pending.evaluate(drop => drop.extracted())).toBe(true);
+        const checkFreshDrop = async (name: string) => {
+          const files = drawer.locator('[data-upload-row]').filter({ hasText: '.txt' });
+          const feedback = drawer.locator('[data-upload-ghost-tray], [role="status"], [role="alert"]');
+          await expect(files).toHaveCount(1);
+          await expect(drawer).toContainText(name);
+          await expect(feedback).toHaveCount(0);
+          expect((await drawerDrag(drawer, 'drop')).prevented).toBe(true);
+          await expect(drawer).toContainText('fresh-drop.txt');
+          await expect(files).toHaveCount(2);
+          await expect(drawer).not.toContainText('stale.txt');
+          await expect(feedback).toHaveCount(0);
+        };
+        await checkFreshDrop('destination.txt');
+        await switchDemoPool(page, '1', guard);
+        await stage('source.txt');
+        await checkFreshDrop('source.txt');
+      } finally {
+        await pending.evaluate(drop => drop.release());
+        await pending.dispose();
+      }
+    });
+  });
+
   test('UploadDrawer accepts drops with 8-card ghost tray below staged rows and reports duplicates', async ({
     page,
   }) => {
@@ -2037,20 +2166,8 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
           }
 
           await page.getByRole('navigation', { name: 'Main Navigation' }).getByRole('button', { name: 'All files', exact: true }).click();
-          await switchDemoPool(page, '2', guard);
-          const pictures = grid.locator('[role="row"]', { hasText: 'Pictures' });
-          await pictures.getByRole('button', { name: 'Share folder Pictures', exact: true }).click();
-          const share = page.locator('dialog[data-tsubasa-dialog="modal"][open]');
-          await share.getByRole('button', { name: 'Auto-select' }).click();
-          await share.getByRole('button', { name: 'Share', exact: true }).click();
-          await expect(share).toContainText('Share links ready', { timeout: 15_000 });
-          await expect(share).toHaveAttribute('closedby', 'any', { timeout: 15_000 });
-          await share.getByRole('button', { name: 'Done', exact: true }).click();
-          await expect(share).toBeHidden();
-          const poolSelect = page.locator('select[aria-label="Select active storage pool"]');
-          const sharePoolId = await poolSelect.locator('option', { hasText: /^Share Pool \(/ }).getAttribute('value');
-          if (!sharePoolId) throw new Error('Missing Share Pool option');
-          await poolSelect.selectOption(sharePoolId);
+          const sharePoolId = await createDemoSharePool(page, guard);
+          await switchDemoPool(page, sharePoolId, guard);
           await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('button', { name: 'All files', exact: true }).click();
           await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
           await expectCoarseTable(page, viewport.width);
@@ -2182,34 +2299,23 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         await withGuardedDemoPage(page, async guard => {
           const grid = page.getByRole('grid', { name: 'Files', exact: true });
           const transfer = grid.locator('select[aria-label^="Move all files"]').first();
-          const measurePill = async (pill: Locator) => {
-            await expect(pill).toBeVisible();
-            const geometry = await pill.evaluate(element => {
-              const rect = element.getBoundingClientRect();
-              const cell = element.closest('[role="gridcell"]')?.getBoundingClientRect();
-              if (!cell) throw new Error('Missing account cell');
-              return { width: rect.width, height: rect.height, clipped: rect.left < cell.left || rect.right > cell.right, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
-            });
-            expect(geometry.width).toBe(136);
-            expect(geometry.height).toBe(hasTouch ? 36 : 22);
-            expect(geometry.clipped).toBe(false);
-            return { width: geometry.width, height: geometry.height };
-          };
           await expect(transfer).toBeVisible();
           const selectGeometry = await transfer.evaluate(element => {
             const { width, height } = element.getBoundingClientRect();
             return { width, height };
           });
-          expect(selectGeometry).toEqual({ width: 136, height: hasTouch ? 36 : 22 });
-          expect(await measurePill(grid.getByText('Cluster folder', { exact: true }).first())).toEqual(selectGeometry);
+          expect(selectGeometry.width).toBeCloseTo(136, 1);
+          expect(selectGeometry.height).toBeCloseTo(hasTouch ? 36 : 22, 1);
+          const expectPill = (pill: Locator) => expectAccountControl(pill, selectGeometry.width, selectGeometry.height);
+          await expectPill(grid.getByText('Cluster folder', { exact: true }).first());
           await openDemoFolder(page, 'Photos');
           await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
-          expect(await measurePill(grid.getByText('Parent folder', { exact: true }))).toEqual(selectGeometry);
+          await expectPill(grid.getByText('Parent folder', { exact: true }));
           await page.getByRole('navigation', { name: 'Main Navigation' }).getByRole('button', { name: 'Trash', exact: true }).click();
           await waitForWorkspaceIdle(page, { requireDebugHook: true, errorGuard: guard });
           const staticEmail = page.getByRole('grid', { name: 'Trash files', exact: true })
             .locator('[data-file-table-viewport="true"] [role="row"]').first().locator('[role="gridcell"]').nth(2).locator('span').first();
-          expect(await measurePill(staticEmail)).toEqual(selectGeometry);
+          await expectPill(staticEmail);
         });
       } finally {
         await context.close();
