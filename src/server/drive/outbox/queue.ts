@@ -4,6 +4,7 @@ import type Database from 'better-sqlite3';
 import { sqlite } from '../../db/index.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { listBackgroundJobs, type TrackedBackgroundJob } from '../core/backgroundJobs.js';
+import { isMutationLocked } from '../core/localIndex.js';
 import { normalizeFolderPath } from '../core/pathHelpers.js';
 import { isSharePoolId } from '../core/poolRegistry.js';
 
@@ -277,6 +278,7 @@ let cachedStmts: {
   flushFailedForAccount: SqliteStmt;
   selectDuePendingDriveSync: SqliteStmt;
   selectPendingDriveSyncIdsForAccount: SqliteStmt;
+  selectPendingSyncRowDeadline: SqliteStmt;
   markPendingDriveSyncFailed: SqliteStmt;
   selectActiveFileByDriveId: SqliteStmt;
   hasPendingOutboxForDriveFile: SqliteStmt;
@@ -406,6 +408,12 @@ export function getStmts() {
     ),
     selectPendingDriveSyncIdsForAccount: sqlite.prepare(
       `SELECT drive_file_id FROM pending_drive_sync WHERE account_id = ?`
+    ),
+    selectPendingSyncRowDeadline: sqlite.prepare(
+      `SELECT next_retry_at
+       FROM pending_drive_sync
+       WHERE account_id = ? AND drive_file_id = ? AND attempts < ?
+       LIMIT 1`
     ),
     markPendingDriveSyncFailed: sqlite.prepare(
       `UPDATE pending_drive_sync
@@ -783,6 +791,7 @@ export function getNextActionableRetryAt(minRowId?: number): number | null {
   }
   const pendingSync = getStmts().selectPendingSyncDeadlines.all(MAX_OUTBOX_ATTEMPTS) as Array<{ account_id: string; drive_file_id: string; next_retry_at: number }>;
   for (const row of pendingSync) {
+    if (isMutationLocked(row.account_id, row.drive_file_id)) continue;
     const prerequisite = prerequisitesByAccount.get(row.account_id)?.get(row.drive_file_id);
     includeDeadline(prerequisite === undefined ? row.next_retry_at : prerequisite);
   }

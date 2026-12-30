@@ -1023,6 +1023,94 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     });
   });
 
+  test('External Changes identifies both Drive copies and promotes the accepted target before Trash', async ({ page }) => {
+    const { fakeDrive } = requireRuntime();
+    const account = seedBrowserPoolAccount('copies', 'copies@example.com', 'Copies');
+    const shared = { name: 'same.wav', parents: [account.handle.rootFolderId], content: 'matching audio' };
+    const primary = fakeDrive.seedFile(account.handle.email, {
+      ...shared, id: 'drive-primary', modifiedTime: '2026-10-28T16:02:31.534Z',
+    });
+    const extra = fakeDrive.seedFile(account.handle.email, {
+      ...shared, id: 'drive-duplicate', modifiedTime: '2026-10-28T16:02:26.983Z',
+    });
+    fakeDrive.seedFile(account.handle.email, { ...shared, name: 'other.wav' });
+
+    await withLiveWorkspace(page, async guard => {
+      const drawer = page.getByRole('dialog', { name: 'External modifications' });
+      await page.getByRole('button', { name: 'Changes', exact: true }).click();
+      await expect(drawer.getByText('Both in copies@example.com')).toBeVisible();
+      await expect(drawer).toContainText('only the extra copy to Google Drive Trash');
+      for (const file of [primary, extra]) {
+        const link = drawer.getByRole('link', { name: new RegExp(file.id) });
+        await expect(link).toHaveAttribute('href',
+          `https://drive.google.com/file/d/${file.id}/view?authuser=copies%40example.com`);
+        await expect(link).toHaveAttribute('title', file.id);
+        await expect(link).toContainText(file.id.slice(-6));
+      }
+      await expect(drawer.getByText(/:02:31/)).toBeVisible();
+      await expect(drawer.getByText(/:02:26/)).toBeVisible();
+      await page.setViewportSize(MOBILE_VIEWPORT);
+      await expect(drawer.getByText('Kept', { exact: true })).toBeVisible();
+      await expect(drawer.getByText('Extra', { exact: true })).toBeVisible();
+      expect(await drawer.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+      const accepted = watchResponse(page, res => res.url().endsWith('/api/sync/resolve/accept-all'));
+      await drawer.getByRole('button', { name: 'Accept all 2 files' }).click();
+      const response = await guard.race(accepted);
+      expect(response.status()).toBe(200);
+      expect(response.request().postDataJSON().conflictTargetDriveFileIds).toEqual([primary.id]);
+      const { promotedTargets } = await response.json() as { promotedTargets: { fileId: string }[] };
+      expect(promotedTargets).toHaveLength(1);
+      await expect(drawer.getByText('In pool', { exact: true })).toBeVisible();
+      await expect(drawer.getByText(/:02:31/)).not.toContainText('Indexed');
+      await expect.poll(() => fakeDrive.getFile(primary.id)?.appProperties.tsubasa_virtual_id)
+        .toBe(promotedTargets[0].fileId);
+      const trash = watchResponse(page, res => res.url().endsWith('/api/sync/resolve/conflict'));
+      await drawer.getByRole('button', { name: 'Trash duplicate', exact: true }).click();
+      const resolved = await guard.race(trash);
+      expect(resolved.request().postDataJSON()).toMatchObject({
+        driveFileId: extra.id, requireExactMatch: true, resolution: 'deduplicate',
+        expectedTarget: {
+          source: 'indexed', fileId: promotedTargets[0].fileId, driveFileId: primary.id, accountId: account.id,
+        },
+      });
+      expect(resolved.status()).toBe(200);
+      expect(fakeDrive.getFile(primary.id)?.trashed).toBe(false);
+      expect(fakeDrive.getFile(extra.id)?.trashed).toBe(true);
+    });
+  });
+
+  test('External Changes keeps touch targets for both Drive copies separate on desktop and mobile', async ({ browser }) => {
+    const { fakeDrive } = requireRuntime();
+    const account = seedBrowserPoolAccount('touch-copies', 'touch-copies@example.com', 'Touch copies');
+    for (const id of ['touch-copy-a', 'touch-copy-b']) {
+      fakeDrive.seedFile(account.handle.email, {
+        id, name: 'same.wav', parents: [account.handle.rootFolderId], content: 'matching audio',
+      });
+    }
+    const context = await browser.newContext({ hasTouch: true });
+    try {
+      const page = await context.newPage();
+      await withLiveWorkspace(page, async () => {
+        await page.getByRole('button', { name: 'Changes', exact: true }).tap();
+        const drawer = page.getByRole('dialog', { name: 'External modifications' });
+        const links = drawer.getByRole('link', { name: /touch-copy-[ab]/ });
+        await expect(links).toHaveCount(2);
+        for (const viewport of [DESKTOP_VIEWPORT, MOBILE_VIEWPORT]) {
+          await page.setViewportSize(viewport);
+          const [kept, extra] = await links.evaluateAll((elements) => elements.map((element) => {
+            const { top, bottom, height } = element.getBoundingClientRect();
+            return { top, bottom, height };
+          }));
+          expect(kept.height).toBeGreaterThanOrEqual(36);
+          expect(extra.height).toBeGreaterThanOrEqual(36);
+          expect(kept.bottom).toBeLessThanOrEqual(extra.top);
+        }
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
   test('Share wizard persists the displayed Drive link and public copy across reload', async ({ page }) => {
     const { fakeDrive, env } = requireRuntime();
     const source = seedBrowserPoolAccount('share-source', 'source@example.com', 'Source');

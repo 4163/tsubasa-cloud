@@ -551,9 +551,15 @@ async function dispatchDemoRequest(
     if (typeof body.accountId !== 'string') {
       throw new DemoHttpError(400, 'accountId required');
     }
+    const targets = body.conflictTargetDriveFileIds;
+    if (targets !== undefined && (!Array.isArray(targets) ||
+      targets.some((id) => typeof id !== 'string' || !id.trim()))) {
+      return jsonResponse({ error: 'conflictTargetDriveFileIds must be an array of non-empty strings' }, 400);
+    }
     return jsonResponse(
       await handleAcceptAllExternalFiles({
         accountId: body.accountId,
+        conflictTargetDriveFileIds: targets,
         items: Array.isArray(body.items)
           ? (body.items as Parameters<typeof handleAcceptAllExternalFiles>[0]['items'])
           : undefined,
@@ -596,9 +602,13 @@ async function dispatchDemoRequest(
     if (body.expectedTarget !== undefined && !isExpectedConflictTarget(body.expectedTarget)) {
       return jsonResponse({ error: 'Invalid expected conflict target' }, 400);
     }
+    if (body.requireExactMatch !== undefined && typeof body.requireExactMatch !== 'boolean') {
+      return jsonResponse({ error: 'requireExactMatch must be a boolean' }, 400);
+    }
     return jsonResponse(
       await handleResolveConflict({
         expectedTarget: body.expectedTarget,
+        requireExactMatch: body.requireExactMatch,
         accountId: body.accountId,
         driveFileId: body.driveFileId,
         resolution: body.resolution,
@@ -617,10 +627,26 @@ async function dispatchDemoRequest(
     ) {
       throw new DemoHttpError(400, 'accountId, items, and valid resolution required');
     }
+    const items: Parameters<typeof handleResolveConflictsBatch>[0]['items'] = [];
+    for (const raw of body.items) {
+      if (!raw || typeof raw !== 'object') return jsonResponse({ error: 'Invalid item in items array' }, 400);
+      const item = raw as Record<string, unknown>;
+      if (typeof item.driveFileId !== 'string') {
+        return jsonResponse({ error: 'Each item requires driveFileId (string)' }, 400);
+      }
+      if (item.expectedTarget !== undefined && !isExpectedConflictTarget(item.expectedTarget)) {
+        return jsonResponse({ error: 'Invalid expected conflict target' }, 400);
+      }
+      items.push({
+        driveFileId: item.driveFileId,
+        targetVirtualPath: typeof item.targetVirtualPath === 'string' ? item.targetVirtualPath : undefined,
+        expectedTarget: item.expectedTarget,
+      });
+    }
     return jsonResponse(
       await handleResolveConflictsBatch({
         accountId: body.accountId,
-        items: body.items as Array<{ driveFileId: string; targetVirtualPath?: string }>,
+        items,
         resolution: body.resolution,
       })
     );

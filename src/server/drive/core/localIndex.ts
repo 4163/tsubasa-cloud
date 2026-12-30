@@ -8,6 +8,112 @@ export function formatFolderId(poolId: number, virtualPath: string): string {
 
 export const pendingAppPropertyDriveIds = new Set<string>();
 
+const activeMutationLocks = new Set<string>();
+const activeKeptRefCounts = new Map<string, number>();
+const inFlightMetadataStamps = new Map<string, Set<Promise<void>>>();
+
+type MutationLockReleaseListener = (accountId: string, driveFileId: string) => void;
+const mutationLockReleaseListeners = new Set<MutationLockReleaseListener>();
+
+export function registerMutationLockReleaseListener(
+  listener: MutationLockReleaseListener
+): () => void {
+  mutationLockReleaseListeners.add(listener);
+  return () => {
+    mutationLockReleaseListeners.delete(listener);
+  };
+}
+
+function formatDriveFileLockKey(accountId: string, driveFileId: string): string {
+  return `${accountId}:${driveFileId}`;
+}
+
+export function isMutationLocked(accountId: string, driveFileId: string): boolean {
+  return activeMutationLocks.has(formatDriveFileLockKey(accountId, driveFileId));
+}
+
+export function tryAcquireMutationLock(accountId: string, driveFileId: string): string | null {
+  const key = formatDriveFileLockKey(accountId, driveFileId);
+  if (activeMutationLocks.has(key) || (activeKeptRefCounts.get(key) ?? 0) > 0) {
+    return null;
+  }
+  activeMutationLocks.add(key);
+  return key;
+}
+
+export function releaseMutationLock(key: string | null): void {
+  if (!key) return;
+  if (!activeMutationLocks.delete(key)) return;
+  const sepIndex = key.indexOf(':');
+  if (sepIndex <= 0) return;
+  const accountId = key.slice(0, sepIndex);
+  const driveFileId = key.slice(sepIndex + 1);
+  for (const listener of mutationLockReleaseListeners) {
+    listener(accountId, driveFileId);
+  }
+}
+
+export function tryAcquireKeptLock(accountId: string, driveFileId: string): string | null {
+  const key = formatDriveFileLockKey(accountId, driveFileId);
+  if (activeMutationLocks.has(key)) {
+    return null;
+  }
+  activeKeptRefCounts.set(key, (activeKeptRefCounts.get(key) ?? 0) + 1);
+  return key;
+}
+
+export function releaseKeptLock(key: string | null): void {
+  if (!key) return;
+  const next = (activeKeptRefCounts.get(key) ?? 0) - 1;
+  if (next <= 0) {
+    activeKeptRefCounts.delete(key);
+  } else {
+    activeKeptRefCounts.set(key, next);
+  }
+}
+
+export function trackInFlightMetadataStamp<T>(
+  accountId: string,
+  driveFileId: string,
+  task: () => Promise<T>
+): Promise<T> {
+  const key = formatDriveFileLockKey(accountId, driveFileId);
+  let active = inFlightMetadataStamps.get(key);
+  if (!active) {
+    active = new Set();
+    inFlightMetadataStamps.set(key, active);
+  }
+  const resultPromise = task();
+  const settledPromise = resultPromise.then(
+    () => undefined,
+    () => undefined
+  );
+  active.add(settledPromise);
+  void settledPromise.finally(() => {
+    const current = inFlightMetadataStamps.get(key);
+    if (!current) return;
+    current.delete(settledPromise);
+    if (current.size === 0) {
+      inFlightMetadataStamps.delete(key);
+    }
+  });
+  return resultPromise;
+}
+
+export async function waitForInFlightMetadataStamps(
+  accountId: string,
+  driveFileId: string
+): Promise<void> {
+  const key = formatDriveFileLockKey(accountId, driveFileId);
+  while (true) {
+    const active = inFlightMetadataStamps.get(key);
+    if (!active || active.size === 0) {
+      return;
+    }
+    await Promise.allSettled(Array.from(active));
+  }
+}
+
 const inFlightUploadPaths = new Map<string, string>();
 
 export function hasInFlightUploadPath(poolId: number, virtualPath: string): boolean {
@@ -334,6 +440,9 @@ export function upsertFileRecord(f: DiscoveredFile): 'indexed' | 'conflict' {
 
 export function resetLocalIndexStateForTests(): void {
   pendingAppPropertyDriveIds.clear();
+  activeMutationLocks.clear();
+  activeKeptRefCounts.clear();
+  inFlightMetadataStamps.clear();
   inFlightUploadPaths.clear();
   _insertFolderStmt = null;
   _upsertFileStmt = null;

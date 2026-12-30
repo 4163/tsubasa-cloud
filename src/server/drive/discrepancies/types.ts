@@ -34,6 +34,7 @@ export interface PathConflictDiscrepancy {
     sizeBytes: number;
     hash: string | null;
     updatedAt: string | null;
+    updatedAtSource?: 'drive' | 'index';
   };
 }
 

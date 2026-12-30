@@ -1,6 +1,6 @@
 import React from 'react';
 import * as stylex from '@stylexjs/stylex';
-import { colors, spacing, radius, typography, motion } from '../../tokens.stylex.js';
+import { colors, layout, spacing, radius, typography, motion } from '../../tokens.stylex.js';
 import { IconAlertTriangle, FileTypeIcon, IconFolderFilled } from '../../primitives/Icons.js';
 import { DrawerSectionHeader, DrawerButton, drawerStyles } from '../../primitives/DrawerPrimitives.js';
 import { formatBytes } from '../../utils/format.js';
@@ -177,13 +177,58 @@ const styles = stylex.create({
   conflictCompareRow: {
     display: 'grid',
     gridTemplateColumns: {
-      default: '64px minmax(0, 1fr) auto',
+      default: '72px minmax(0, 1fr) auto',
       '@media (max-width: 768px)': 'minmax(0, 1fr) auto',
     },
     alignItems: 'center',
     gap: spacing.space2,
     rowGap: spacing.space1,
     fontVariantNumeric: 'tabular-nums',
+  },
+  sameAccountRow: {
+    gridTemplateColumns: {
+      default: '72px minmax(0, 1fr) auto auto',
+      '@media (max-width: 768px)': 'minmax(0, 1fr) auto auto',
+    },
+  },
+  crossAccountDetails: {
+    gridColumn: {
+      default: '2 / -1',
+      '@media (max-width: 768px)': '1 / -1',
+    },
+    display: 'flex',
+    alignItems: 'center',
+    gap: spacing.space4,
+    flexWrap: 'wrap',
+  },
+  conflictTimestamp: {
+    fontSize: typography.fontSizeMeta,
+    color: colors.secondaryText,
+    overflowWrap: 'anywhere',
+    lineHeight: typography.lineHeightBody,
+  },
+  conflictDriveId: {
+    fontFamily: typography.fontFamilyMono,
+    fontSize: typography.fontSizeMeta,
+    whiteSpace: 'nowrap',
+    color: colors.secondaryText,
+  },
+  conflictDriveLink: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    color: colors.brandAccent,
+    textDecorationLine: 'none',
+    '@media (hover: hover) and (pointer: fine)': {
+      ':hover': {
+        textDecorationLine: 'underline',
+      },
+    },
+    '@media (pointer: coarse)': {
+      minHeight: layout.tableRowActionSizeCoarse,
+      ':active': {
+        textDecorationLine: 'underline',
+      },
+    },
   },
   conflictOriginTag: {
     fontSize: typography.fontSizeBadge,
@@ -315,6 +360,59 @@ const styles = stylex.create({
   },
 });
 
+const conflictDate = new Intl.DateTimeFormat(undefined, {
+  year: 'numeric', month: 'short', day: 'numeric',
+  hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+});
+
+function ConflictCopyRow({
+  label, email, id, timestamp, indexed, sizeBytes, sameAccount,
+}: {
+  label: string;
+  email: string;
+  id: string;
+  timestamp: string | null;
+  indexed?: boolean;
+  sizeBytes: number;
+  sameAccount: boolean;
+}) {
+  const date = timestamp ? Date.parse(timestamp) : NaN;
+  const shortId = `…${id.slice(-6)}`;
+  const details = (
+    <>
+      <span {...stylex.props(styles.conflictTimestamp)}>
+        {Number.isFinite(date) ? `${indexed ? 'Indexed ' : ''}${conflictDate.format(date)}` : 'No date'}
+      </span>
+      {__DEMO_MODE__ ? (
+        <span {...stylex.props(styles.conflictDriveId)} title={id}>{shortId}</span>
+      ) : (
+        <a
+          {...stylex.props(styles.conflictDriveId, styles.conflictDriveLink)}
+          href={`https://drive.google.com/file/d/${encodeURIComponent(id)}/view?authuser=${encodeURIComponent(email)}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          title={id}
+          aria-label={`View ${label} file in Google Drive, ${email}, ID ${id}`}
+        >
+          {shortId} ↗
+        </a>
+      )}
+    </>
+  );
+  return (
+    <div {...stylex.props(styles.conflictCompareRow, sameAccount && styles.sameAccountRow)}>
+      <span {...stylex.props(styles.conflictOriginTag)}>{label}</span>
+      {sameAccount ? details : (
+        <span {...stylex.props(styles.conflictAccountEmail)} onMouseEnter={syncOverflowTitle}>
+          {email}
+        </span>
+      )}
+      <span {...stylex.props(styles.conflictSizeText)}>{formatBytes(sizeBytes)}</span>
+      {!sameAccount && <div {...stylex.props(styles.crossAccountDetails)}>{details}</div>}
+    </div>
+  );
+}
+
 export interface DiscrepancyDisplayRowProps {
   row: ExternalChangesDisplayRow;
   report: DiscrepancyReport | null;
@@ -433,8 +531,8 @@ export function DiscrepancyDisplayRow({
         <div {...stylex.props(styles.sectionSubBar, drawerStyles.insetX)}>
           <p {...stylex.props(styles.cardDesc)}>
             {allUnindexedConflicts
-              ? 'Multiple files in this Drive folder resolve to the same path.'
-              : 'These files share the same path as another file in this pool or Drive folder.'}
+              ? 'Google Drive has separate files sharing the same path in this folder. Trashing a duplicate moves only the extra copy to Google Drive Trash. The other copy stays.'
+              : 'These files share a path with another file in this pool or Drive folder. Trashing a duplicate moves only the extra copy to Google Drive Trash. The other copy stays.'}
           </p>
           {row.conflictCount > 1 && report?.conflicts && (
             <div {...stylex.props(styles.batchActionsBar)}>
@@ -444,7 +542,7 @@ export function DiscrepancyDisplayRow({
                   onClick={() => onBatchResolveConflicts(exactDuplicates, 'deduplicate')}
                   disabled={isLocked}
                 >
-                  Remove {row.exactDuplicateCount} identical duplicates
+                  Trash {row.exactDuplicateCount} duplicates
                 </DrawerButton>
               )}
               <DrawerButton
@@ -462,6 +560,10 @@ export function DiscrepancyDisplayRow({
     case 'conflict-item': {
       const { item } = row;
       const isUnindexedConflict = item.conflictSource === 'unindexed';
+      const existing = item.existingFile;
+      const sameAccount = existing.accountEmail === item.accountEmail;
+      const indexedTime = existing.updatedAtSource === 'index' ||
+        (existing.updatedAtSource === undefined && !isUnindexedConflict);
       return (
         <div {...stylex.props(styles.card, drawerStyles.insetX, styles.cardConflict)}>
           <div {...stylex.props(styles.fileHeaderRow)}>
@@ -488,29 +590,31 @@ export function DiscrepancyDisplayRow({
           </div>
 
           <div {...stylex.props(styles.conflictCompareBox)}>
-            <div {...stylex.props(styles.conflictCompareRow)}>
-              <span {...stylex.props(styles.conflictOriginTag)}>
-                {isUnindexedConflict ? 'Pending copy' : 'In pool'}
-              </span>
+            {sameAccount && (
               <span
-                {...stylex.props(styles.conflictAccountEmail)}
+                {...stylex.props(styles.conflictAccountEmail, styles.conflictTimestamp)}
                 onMouseEnter={syncOverflowTitle}
               >
-                {item.existingFile.accountEmail}
+                Both in {item.accountEmail}
               </span>
-              <span {...stylex.props(styles.conflictSizeText)}>
-                {formatBytes(item.existingFile.sizeBytes)}
-              </span>
-            </div>
-            <div {...stylex.props(styles.conflictCompareRow)}>
-              <span {...stylex.props(styles.conflictOriginTag)}>
-                {isUnindexedConflict ? 'Duplicate' : 'This drive'}
-              </span>
-              <span {...stylex.props(styles.conflictAccountEmail)} onMouseEnter={syncOverflowTitle}>
-                {item.accountEmail}
-              </span>
-              <span {...stylex.props(styles.conflictSizeText)}>{formatBytes(item.sizeBytes)}</span>
-            </div>
+            )}
+            <ConflictCopyRow
+              label={isUnindexedConflict ? (item.isExactDuplicate ? 'Kept' : 'Copy 1') : 'In pool'}
+              email={existing.accountEmail}
+              id={existing.driveFileId}
+              timestamp={existing.updatedAt}
+              indexed={indexedTime}
+              sizeBytes={existing.sizeBytes}
+              sameAccount={sameAccount}
+            />
+            <ConflictCopyRow
+              label={isUnindexedConflict ? (item.isExactDuplicate ? 'Extra' : 'Copy 2') : 'Incoming'}
+              email={item.accountEmail}
+              id={item.driveFileId}
+              timestamp={item.modifiedTime}
+              sizeBytes={item.sizeBytes}
+              sameAccount={sameAccount}
+            />
           </div>
 
           <div {...stylex.props(styles.actionsRow)}>
@@ -521,7 +625,7 @@ export function DiscrepancyDisplayRow({
                   onClick={() => onResolveConflict(item, 'deduplicate')}
                   disabled={isLocked}
                 >
-                  Remove duplicate
+                  Trash duplicate
                 </DrawerButton>
                 <DrawerButton
                   variant="secondary"
@@ -535,7 +639,7 @@ export function DiscrepancyDisplayRow({
                   onClick={() => onResolveConflict(item, 'replace_existing')}
                   disabled={isLocked}
                 >
-                  {isUnindexedConflict ? 'Use this copy' : 'Use drive copy'}
+                  {isUnindexedConflict ? 'Use extra copy' : 'Use drive copy'}
                 </DrawerButton>
                 <DrawerButton
                   variant="secondary"
@@ -560,14 +664,14 @@ export function DiscrepancyDisplayRow({
                   onClick={() => onResolveConflict(item, 'replace_existing')}
                   disabled={isLocked}
                 >
-                  {isUnindexedConflict ? 'Use this copy' : 'Replace pool'}
+                  {isUnindexedConflict ? 'Use copy 2' : 'Replace pool'}
                 </DrawerButton>
                 <DrawerButton
                   variant="secondary"
                   onClick={() => onResolveConflict(item, 'deduplicate')}
                   disabled={isLocked}
                 >
-                  Discard copy
+                  Trash copy
                 </DrawerButton>
                 <DrawerButton
                   variant="secondary"

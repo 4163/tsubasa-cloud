@@ -102,7 +102,14 @@ export interface PathConflictItem {
     sizeBytes: number;
     hash: string | null;
     updatedAt: string | null;
+    updatedAtSource?: 'drive' | 'index';
   };
+}
+
+export interface PromotedTarget {
+  driveFileId: string;
+  fileId: string;
+  virtualPath: string;
 }
 
 export interface DiscrepancyReport {

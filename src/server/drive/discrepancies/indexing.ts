@@ -22,11 +22,19 @@ import {
   extractFolderPaths,
   upsertFileStmt,
   pendingAppPropertyDriveIds,
+  isMutationLocked,
+  tryAcquireMutationLock,
+  releaseMutationLock,
+  tryAcquireKeptLock,
+  releaseKeptLock,
+  trackInFlightMetadataStamp,
+  waitForInFlightMetadataStamps,
 } from '../core/localIndex.js';
 import { displaceTrashedFileAtPath } from '../operations/db.js';
 import { scheduleOutboxDrain } from '../outbox/worker.js';
 import {
   bumpScanGeneration,
+  invalidateDiscrepancyCache,
   removeDriveIdFromCachedReport,
 } from './cache.js';
 import type { AppPropertyStamp, CommitIndexedFileParams } from './types.js';
@@ -35,7 +43,35 @@ export const DRIVE_BATCH_CONCURRENCY = 10;
 const PENDING_SYNC_RETRY_DELAY_MS = 60_000;
 const PENDING_SYNC_GRACE_WINDOW_MS = 30_000;
 
+export function acquireMutationLock(accountId: string, driveFileId: string): string {
+  const key = tryAcquireMutationLock(accountId, driveFileId);
+  if (!key) {
+    throw new ItemConflictError('This file is already being resolved. Retry after it finishes.');
+  }
+  return key;
+}
+
+export function acquireKeptLock(accountId: string, driveFileId: string): string {
+  const key = tryAcquireKeptLock(accountId, driveFileId);
+  if (!key) {
+    throw new ItemConflictError('The kept copy is currently being resolved. Retry after it finishes.');
+  }
+  return key;
+}
+
+export { releaseMutationLock, releaseKeptLock };
+
 type SqliteStmt = Database.Statement<unknown[], unknown>;
+
+let _selectPendingDriveSyncStmt: SqliteStmt | null = null;
+function getSelectPendingDriveSyncStmt(): SqliteStmt {
+  if (!_selectPendingDriveSyncStmt) {
+    _selectPendingDriveSyncStmt = sqlite.prepare(
+      'SELECT 1 FROM pending_drive_sync WHERE account_id = ? AND drive_file_id = ? LIMIT 1'
+    );
+  }
+  return _selectPendingDriveSyncStmt;
+}
 
 let _upsertPendingDriveSyncStmt: SqliteStmt | null = null;
 function getUpsertPendingDriveSyncStmt(): SqliteStmt {
@@ -116,6 +152,7 @@ export function clearPendingDriveSync(accountId: string, driveFileId: string): v
 }
 
 export function resetDiscrepancyIndexingStmtsForTests(): void {
+  _selectPendingDriveSyncStmt = null;
   _upsertPendingDriveSyncStmt = null;
   _markPendingDriveSyncFailedStmt = null;
   _selectActiveByPathStmt = null;
@@ -230,38 +267,65 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
   try {
     const drive = getDriveClient(accountId);
     await runBoundedConcurrency(stamps, DRIVE_BATCH_CONCURRENCY, async (stamp) => {
-      try {
-        await withDriveRetry(() =>
-          drive.files.update({
-            fileId: stamp.driveFileId,
-            requestBody: {
-              appProperties: buildTsubasaAppProperties({
-                virtualId: stamp.fileId,
-              }),
-            },
-            supportsAllDrives: false,
-          })
-        );
-        deletePendingDriveSyncRow(accountId, stamp.driveFileId);
-      } catch (err) {
-        if (isDriveNotFoundError(err)) {
-          deletePendingDriveSyncRow(accountId, stamp.driveFileId);
-          return;
-        }
-        anyFailed = true;
-        const message = formatDriveErrorMessage(err);
-        if (sqlite.open) {
-          getMarkPendingDriveSyncFailedStmt().run(
-            message,
-            Date.now() + retryDelayMs,
-            accountId,
-            stamp.driveFileId
-          );
-        }
-        console.warn(`Failed to stamp appProperties on ${stamp.driveFileId} (${accountId}):`, err);
-      } finally {
+      const shouldSkipStamp = (): boolean =>
+        isMutationLocked(accountId, stamp.driveFileId) ||
+        !sqlite.open ||
+        !getSelectPendingDriveSyncStmt().get(accountId, stamp.driveFileId);
+
+      if (shouldSkipStamp()) {
         pendingAppPropertyDriveIds.delete(stamp.driveFileId);
+        return;
       }
+
+      await trackInFlightMetadataStamp(accountId, stamp.driveFileId, async () => {
+        try {
+          let skipped = false;
+          await withDriveRetry(async () => {
+            if (shouldSkipStamp()) {
+              skipped = true;
+              return;
+            }
+            await drive.files.update(
+              {
+                fileId: stamp.driveFileId,
+                requestBody: {
+                  appProperties: buildTsubasaAppProperties({
+                    virtualId: stamp.fileId,
+                  }),
+                },
+                supportsAllDrives: false,
+              },
+              { retry: false }
+            );
+          });
+          if (!skipped && sqlite.open) {
+            deletePendingDriveSyncRow(accountId, stamp.driveFileId);
+          }
+        } catch (err) {
+          if (isDriveNotFoundError(err)) {
+            if (sqlite.open) {
+              deletePendingDriveSyncRow(accountId, stamp.driveFileId);
+            }
+            return;
+          }
+          if (shouldSkipStamp()) {
+            return;
+          }
+          anyFailed = true;
+          const message = formatDriveErrorMessage(err);
+          if (sqlite.open) {
+            getMarkPendingDriveSyncFailedStmt().run(
+              message,
+              Date.now() + retryDelayMs,
+              accountId,
+              stamp.driveFileId
+            );
+          }
+          console.warn(`Failed to stamp appProperties on ${stamp.driveFileId} (${accountId}):`, err);
+        } finally {
+          pendingAppPropertyDriveIds.delete(stamp.driveFileId);
+        }
+      });
     });
     if (anyFailed) {
       scheduleOutboxDrain(retryDelayMs);
@@ -283,46 +347,59 @@ export async function stampAcceptedAppProperties(accountId: string, stamps: AppP
 }
 
 export async function performEjectFileToDriveRoot(accountId: string, driveFileId: string): Promise<void> {
-  const account = await db.query.accounts.findFirst({
-    where: eq(accounts.id, accountId),
-  });
+  let lockKey: string | null = null;
+  try {
+    lockKey = acquireMutationLock(accountId, driveFileId);
+    const account = await db.query.accounts.findFirst({
+      where: eq(accounts.id, accountId),
+    });
 
-  if (!account || !account.rootFolderId) {
-    throw new Error(`Account ${accountId} does not have a registered root folder`);
+    if (!account || !account.rootFolderId) {
+      throw new Error(`Account ${accountId} does not have a registered root folder`);
+    }
+
+    const drive = getDriveClient(accountId);
+
+    const fileRes = await withDriveRetry(() =>
+      drive.files.get({
+        fileId: driveFileId,
+        fields: 'parents',
+        supportsAllDrives: false,
+      })
+    );
+    const currentParents = fileRes.data.parents || [];
+    const removableParents = currentParents.filter((parentId) => parentId !== 'root');
+    const removeParents =
+      removableParents.length > 0
+        ? removableParents.join(',')
+        : currentParents.includes('root')
+          ? undefined
+          : account.rootFolderId;
+
+    await waitForInFlightMetadataStamps(accountId, driveFileId);
+
+    await withDriveRetry(() =>
+      drive.files.update({
+        fileId: driveFileId,
+        addParents: 'root',
+        ...(removeParents ? { removeParents } : {}),
+        requestBody: {
+          appProperties: getClearedAppPropertiesRequest(),
+        },
+        supportsAllDrives: false,
+      })
+    );
+
+    await db.delete(files).where(and(eq(files.driveFileId, driveFileId), eq(files.accountId, accountId)));
+    clearPendingDriveSync(accountId, driveFileId);
+    removeDriveIdFromCachedReport(accountId, driveFileId);
+    bumpScanGeneration(accountId);
+  } catch (err) {
+    if (err instanceof ItemConflictError) {
+      invalidateDiscrepancyCache(accountId);
+    }
+    throw err;
+  } finally {
+    releaseMutationLock(lockKey);
   }
-
-  const drive = getDriveClient(accountId);
-
-  const fileRes = await withDriveRetry(() =>
-    drive.files.get({
-      fileId: driveFileId,
-      fields: 'parents',
-      supportsAllDrives: false,
-    })
-  );
-  const currentParents = fileRes.data.parents || [];
-  const removableParents = currentParents.filter((parentId) => parentId !== 'root');
-  const removeParents =
-    removableParents.length > 0
-      ? removableParents.join(',')
-      : currentParents.includes('root')
-        ? undefined
-        : account.rootFolderId;
-
-  await withDriveRetry(() =>
-    drive.files.update({
-      fileId: driveFileId,
-      addParents: 'root',
-      ...(removeParents ? { removeParents } : {}),
-      requestBody: {
-        appProperties: getClearedAppPropertiesRequest(),
-      },
-      supportsAllDrives: false,
-    })
-  );
-
-  await db.delete(files).where(and(eq(files.driveFileId, driveFileId), eq(files.accountId, accountId)));
-  clearPendingDriveSync(accountId, driveFileId);
-  removeDriveIdFromCachedReport(accountId, driveFileId);
-  bumpScanGeneration(accountId);
 }

@@ -188,6 +188,7 @@ export async function resolveRemoteParentPath(
   options?: {
     visiting?: Set<string>;
     cacheGeneration?: number;
+    bypassGlobalCache?: boolean;
   }
 ): Promise<{ isInsidePool: boolean; path: string }> {
   if (parentFolderId === rootFolderId) {
@@ -199,10 +200,12 @@ export async function resolveRemoteParentPath(
     return cached ? { isInsidePool: true, path: cached } : { isInsidePool: false, path: '/' };
   }
 
-  const cachedByDriveId = getCachedVirtualPathByDriveId(rootFolderId, parentFolderId);
-  if (cachedByDriveId) {
-    cache.set(parentFolderId, cachedByDriveId);
-    return { isInsidePool: true, path: cachedByDriveId };
+  if (!options?.bypassGlobalCache) {
+    const cachedByDriveId = getCachedVirtualPathByDriveId(rootFolderId, parentFolderId);
+    if (cachedByDriveId) {
+      cache.set(parentFolderId, cachedByDriveId);
+      return { isInsidePool: true, path: cachedByDriveId };
+    }
   }
 
   const visiting = options?.visiting ?? new Set<string>();
@@ -223,7 +226,8 @@ export async function resolveRemoteParentPath(
     );
 
     const folder = res.data;
-    if (!folder.id || !folder.name || folder.trashed || !folder.parents?.length) {
+    const isTrashed = options?.bypassGlobalCache ? folder.trashed !== false : Boolean(folder.trashed);
+    if (!folder.id || !folder.name || isTrashed || !folder.parents?.length) {
       cache.set(parentFolderId, null);
       return { isInsidePool: false, path: '/' };
     }
@@ -233,7 +237,7 @@ export async function resolveRemoteParentPath(
       rootFolderId,
       folder.parents[0],
       cache,
-      { visiting, cacheGeneration }
+      { visiting, cacheGeneration, bypassGlobalCache: options?.bypassGlobalCache }
     );
 
     if (!parentResult.isInsidePool) {
@@ -245,7 +249,9 @@ export async function resolveRemoteParentPath(
       parentResult.path === '/' ? `/${folder.name}` : `${parentResult.path}/${folder.name}`
     );
 
-    setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId, cacheGeneration);
+    if (!options?.bypassGlobalCache) {
+      setCachedRemoteFolder(rootFolderId, computedPath, parentFolderId, cacheGeneration);
+    }
     cache.set(parentFolderId, computedPath);
 
     return { isInsidePool: true, path: computedPath };

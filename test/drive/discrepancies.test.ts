@@ -40,13 +40,17 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let MAX_SINGLE_FILE_BYTES: number;
   let ItemConflictError: typeof import('../../src/server/drive/core/errors.js').ItemConflictError;
+  let evaluateLiveDriveContentMatch: typeof import('../../src/server/drive/core/errors.js').evaluateLiveDriveContentMatch;
+  let setCachedRemoteFolder: typeof import('../../src/server/drive/core/mirror.js').setCachedRemoteFolder;
   let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/core/localIndex.js').pendingAppPropertyDriveIds;
   let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
   let scanAccountDiscrepancies: typeof import('../../src/server/drive/discrepancies/scan.js').scanAccountDiscrepancies;
   let acceptExternalFile: typeof import('../../src/server/drive/discrepancies/actions.js').acceptExternalFile;
+  let acceptAllExternalFiles: typeof import('../../src/server/drive/discrepancies/actions.js').acceptAllExternalFiles;
   let ejectFileToDriveRoot: typeof import('../../src/server/drive/discrepancies/actions.js').ejectFileToDriveRoot;
   let resolvePathConflict: typeof import('../../src/server/drive/discrepancies/conflicts.js').resolvePathConflict;
   let resolvePathConflictsBatch: typeof import('../../src/server/drive/discrepancies/conflicts.js').resolvePathConflictsBatch;
+  let createApp: typeof import('../../src/server/app.js').createApp;
   let executeStreamingUpload: typeof import('../../src/server/drive/transfers/streaming.js').executeStreamingUpload;
   let drainOutbox: typeof import('../../src/server/drive/outbox/worker.js').drainOutbox;
   let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
@@ -67,6 +71,7 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       debugMod,
       storageMod,
       errorsMod,
+      mirrorMod,
       syncMod,
       cacheMod,
       scanMod,
@@ -74,11 +79,13 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       conflictsMod,
       transferMod,
       outboxMod,
+      appMod,
     ] = await Promise.all([
       import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
       import('../../src/server/storage/index.js'),
       import('../../src/server/drive/core/errors.js'),
+      import('../../src/server/drive/core/mirror.js'),
       import('../../src/server/drive/core/localIndex.js'),
       import('../../src/server/drive/discrepancies/cache.js'),
       import('../../src/server/drive/discrepancies/scan.js'),
@@ -86,16 +93,20 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       import('../../src/server/drive/discrepancies/conflicts.js'),
       import('../../src/server/drive/transfers/streaming.js'),
       import('../../src/server/drive/outbox/worker.js'),
+      import('../../src/server/app.js'),
     ]);
 
     authPool = authMod.authPool;
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
     MAX_SINGLE_FILE_BYTES = storageMod.MAX_SINGLE_FILE_BYTES;
     ItemConflictError = errorsMod.ItemConflictError;
+    evaluateLiveDriveContentMatch = errorsMod.evaluateLiveDriveContentMatch;
+    setCachedRemoteFolder = mirrorMod.setCachedRemoteFolder;
     pendingAppPropertyDriveIds = syncMod.pendingAppPropertyDriveIds;
     discrepancyCache = cacheMod.discrepancyCache;
     scanAccountDiscrepancies = scanMod.scanAccountDiscrepancies;
     acceptExternalFile = detectorMod.acceptExternalFile;
+    acceptAllExternalFiles = detectorMod.acceptAllExternalFiles;
     ejectFileToDriveRoot = detectorMod.ejectFileToDriveRoot;
     resolvePathConflict = conflictsMod.resolvePathConflict;
     resolvePathConflictsBatch = conflictsMod.resolvePathConflictsBatch;
@@ -103,6 +114,7 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     drainOutbox = outboxMod.drainOutbox;
     stopOutboxWorker = outboxMod.stopOutboxWorker;
     startOutboxWorker = outboxMod.startOutboxWorker;
+    createApp = appMod.createApp;
   });
 
   beforeEach(() => {
@@ -1448,5 +1460,1951 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
         .get('acc-1', goneFastId);
       return row === undefined && !pendingAppPropertyDriveIds.has(goneFastId);
     });
+  });
+
+  it('sets updatedAtSource provenance and prevents Google Workspace or hashless files from being exact duplicates', async () => {
+    assert.equal(
+      evaluateLiveDriveContentMatch(
+        { size: '0', mimeType: 'application/vnd.google-apps.document', md5Checksum: md5Hex('') },
+        { size: '0', mimeType: 'application/vnd.google-apps.document', md5Checksum: md5Hex('') }
+      ),
+      'unverified'
+    );
+    assert.equal(
+      evaluateLiveDriveContentMatch(
+        { size: '0', mimeType: 'application/octet-stream', md5Checksum: null, sha256Checksum: null },
+        { size: '0', mimeType: 'application/octet-stream', md5Checksum: null, sha256Checksum: null }
+      ),
+      'unverified'
+    );
+    assert.equal(
+      evaluateLiveDriveContentMatch(
+        { size: '0', mimeType: 'application/octet-stream', md5Checksum: md5Hex('') },
+        { size: '0', mimeType: 'application/octet-stream', md5Checksum: md5Hex('') }
+      ),
+      'identical'
+    );
+    assert.equal(
+      evaluateLiveDriveContentMatch(
+        { size: '12', mimeType: 'text/plain', md5Checksum: md5Hex('same'), sha256Checksum: 'aaa' },
+        { size: '12', mimeType: 'text/plain', md5Checksum: md5Hex('same'), sha256Checksum: 'bbb' }
+      ),
+      'different'
+    );
+    assert.equal(
+      evaluateLiveDriveContentMatch(
+        { size: '12', mimeType: 'text/plain', sha256Checksum: 'abc123' },
+        { size: '12', mimeType: 'text/plain', sha256Checksum: 'ABC123' }
+      ),
+      'identical'
+    );
+
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const indexedBase = fakeDrive.seedFile('acc-1', {
+      id: 'drv-idx-base',
+      name: 'indexed-exact.bin',
+      parents: [poolRootId],
+      content: 'exact-payload',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-idx-base' },
+    });
+    seedLocalFile({
+      id: 'f-idx-base',
+      accountId: 'acc-1',
+      driveFileId: indexedBase.id,
+      virtualPath: '/indexed-exact.bin',
+      sizeBytes: 'exact-payload'.length,
+      hash: md5Hex('exact-payload'),
+    });
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-idx-dup',
+      name: 'indexed-exact.bin',
+      parents: [poolRootId],
+      content: 'exact-payload',
+    });
+
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-gdoc-1',
+      name: 'notes',
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [poolRootId],
+      content: '',
+      modifiedTime: '2026-04-02T00:00:00.000Z',
+    });
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-gdoc-2',
+      name: 'notes',
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [poolRootId],
+      content: '',
+      modifiedTime: '2026-04-01T00:00:00.000Z',
+    });
+
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-zero-1',
+      name: 'empty.bin',
+      mimeType: 'application/octet-stream',
+      parents: [poolRootId],
+      content: '',
+      modifiedTime: '2026-04-02T00:00:00.000Z',
+    });
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-zero-2',
+      name: 'empty.bin',
+      mimeType: 'application/octet-stream',
+      parents: [poolRootId],
+      content: '',
+      modifiedTime: '2026-04-01T00:00:00.000Z',
+    });
+
+    const report = await scanAccountDiscrepancies('acc-1', true);
+    const byId = new Map(report.conflicts.map((c) => [c.driveFileId, c]));
+
+    assert.equal(byId.get('drv-idx-dup')?.isExactDuplicate, true);
+    assert.equal(byId.get('drv-idx-dup')?.existingFile.updatedAtSource, 'index');
+    assert.equal(byId.get('drv-gdoc-2')?.isExactDuplicate, false);
+    assert.equal(byId.get('drv-gdoc-2')?.existingFile.updatedAtSource, 'drive');
+    assert.equal(byId.get('drv-zero-2')?.isExactDuplicate, true);
+    assert.equal(byId.get('drv-zero-2')?.existingFile.updatedAtSource, 'drive');
+  });
+
+  it('promotes cached unindexed conflict targets on acceptExternalFile and acceptAllExternalFiles (warm and expired cache)', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const singlePrimary = fakeDrive.seedFile('acc-1', {
+      id: 'drv-single-pri',
+      name: 'single.wav',
+      parents: [poolRootId],
+      content: 'single-audio',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const singleDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-single-dup',
+      name: 'single.wav',
+      parents: [poolRootId],
+      content: 'single-audio',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+
+    const scan1 = await scanAccountDiscrepancies('acc-1', true);
+    const singleConflictBefore = scan1.conflicts.find((c) => c.driveFileId === singleDup.id);
+    assert.ok(singleConflictBefore);
+    assert.equal(singleConflictBefore.conflictSource, 'unindexed');
+    assert.equal(singleConflictBefore.existingFile.fileId, '');
+    assert.equal(singleConflictBefore.existingFile.updatedAt, '2026-10-28T16:02:31.000Z');
+    assert.equal(singleConflictBefore.existingFile.updatedAtSource, 'drive');
+
+    const acceptedSingle = await acceptExternalFile('acc-1', singlePrimary.id, '/single.wav');
+    const cachedAfterSingle = discrepancyCache.get('acc-1')?.report.conflicts.find((c) => c.driveFileId === singleDup.id);
+    assert.ok(cachedAfterSingle);
+    assert.equal(cachedAfterSingle.conflictSource, 'indexed');
+    assert.equal(cachedAfterSingle.existingFile.fileId, acceptedSingle.id);
+    assert.equal(cachedAfterSingle.existingFile.updatedAt, '2026-10-28T16:02:31.000Z');
+    assert.equal(cachedAfterSingle.existingFile.updatedAtSource, 'drive');
+
+    const replacedAfterSingle = await resolvePathConflict('acc-1', singleDup.id, 'replace_existing', '/single.wav', singlePrimary.id, {
+      source: 'indexed',
+      fileId: acceptedSingle.id,
+      accountId: 'acc-1',
+      driveFileId: singlePrimary.id,
+    });
+    assert.equal(replacedAfterSingle.replacedDriveFileId, singlePrimary.id);
+    assert.equal(getFakeFile(singlePrimary.id)?.trashed, true);
+
+    const bulkPrimary = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bulk-pri',
+      name: 'bulk.wav',
+      parents: [poolRootId],
+      content: 'bulk-audio',
+      modifiedTime: '2026-10-28T16:05:10.000Z',
+    });
+    const bulkDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bulk-dup',
+      name: 'bulk.wav',
+      parents: [poolRootId],
+      content: 'bulk-audio',
+      modifiedTime: '2026-10-28T16:05:01.000Z',
+    });
+
+    const scan2 = await scanAccountDiscrepancies('acc-1', true);
+    const bulkPrimaryItem = scan2.unindexed.find((u) => u.driveFileId === bulkPrimary.id);
+    assert.ok(bulkPrimaryItem);
+
+    discrepancyCache.delete('acc-1');
+    const bulkRes = await acceptAllExternalFiles('acc-1', [bulkPrimaryItem], [bulkPrimary.id]);
+    assert.equal(bulkRes.acceptedCount, 1);
+    assert.equal(bulkRes.skippedConflicts.length, 0);
+    assert.equal(bulkRes.promotedTargets.length, 1);
+    assert.equal(bulkRes.promotedTargets[0].driveFileId, bulkPrimary.id);
+    assert.equal(bulkRes.promotedTargets[0].virtualPath, '/bulk.wav');
+    assert.ok(bulkRes.promotedTargets[0].fileId.length > 0);
+
+    const replacedAfterBulk = await resolvePathConflict('acc-1', bulkDup.id, 'replace_existing', '/bulk.wav', bulkPrimary.id, {
+      source: 'indexed',
+      fileId: bulkRes.promotedTargets[0].fileId,
+      accountId: 'acc-1',
+      driveFileId: bulkPrimary.id,
+    });
+    assert.equal(replacedAfterBulk.replacedDriveFileId, bulkPrimary.id);
+    assert.equal(getFakeFile(bulkPrimary.id)?.trashed, true);
+  });
+
+  it('revalidates live Drive metadata on deduplicate for unindexed, cross-account indexed, modified-primary, duplicate folders, and requireExactMatch=false', async () => {
+    const { poolRootId: root1 } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const { poolRootId: root2 } = registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+
+    const assetsA = fakeDrive.seedFolder('acc-1', { name: 'assets', parents: [root1] });
+    const assetsB = fakeDrive.seedFolder('acc-1', { name: 'assets', parents: [root1] });
+    const dupFolderPrimary = fakeDrive.seedFile('acc-1', {
+      id: 'drv-dupfolder-pri',
+      name: 'same.wav',
+      parents: [assetsA.id],
+      content: 'dup-folder-bytes',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const dupFolderExtra = fakeDrive.seedFile('acc-1', {
+      id: 'drv-dupfolder-extra',
+      name: 'same.wav',
+      parents: [assetsB.id],
+      content: 'dup-folder-bytes',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+    const dupFolderScan = await scanAccountDiscrepancies('acc-1', true);
+    const dupFolderConflict = dupFolderScan.conflicts.find((c) => c.driveFileId === dupFolderExtra.id);
+    assert.ok(dupFolderConflict);
+    assert.equal(dupFolderConflict.conflictSource, 'unindexed');
+    assert.equal(dupFolderConflict.isExactDuplicate, true);
+    discrepancyCache.delete('acc-1');
+
+    await resolvePathConflict('acc-1', dupFolderExtra.id, 'deduplicate', '/assets/same.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: dupFolderPrimary.id,
+    });
+    assert.equal(getFakeFile(dupFolderExtra.id)?.trashed, true);
+    assert.equal(getFakeFile(dupFolderPrimary.id)?.trashed, false);
+
+    const crossKept = fakeDrive.seedFile('acc-2', {
+      id: 'drv-cross-kept',
+      name: 'cross.bin',
+      parents: [root2],
+      content: 'cross-account-identical',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-cross-kept' },
+    });
+    seedLocalFile({
+      id: 'f-cross-kept',
+      accountId: 'acc-2',
+      driveFileId: crossKept.id,
+      virtualPath: '/cross.bin',
+      sizeBytes: 'cross-account-identical'.length,
+      hash: md5Hex('cross-account-identical'),
+    });
+    const crossDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-cross-dup',
+      name: 'cross.bin',
+      parents: [root1],
+      content: 'cross-account-identical',
+    });
+
+    await resolvePathConflict('acc-1', crossDup.id, 'deduplicate', '/cross.bin', undefined, {
+      source: 'indexed',
+      fileId: 'f-cross-kept',
+      accountId: 'acc-2',
+      driveFileId: crossKept.id,
+    });
+    assert.equal(getFakeFile(crossDup.id)?.trashed, true);
+    assert.equal(getFakeFile(crossKept.id)?.trashed, false);
+
+    const modPrimary = fakeDrive.seedFile('acc-1', {
+      id: 'drv-mod-pri',
+      name: 'moved-pri.wav',
+      parents: [root1],
+      content: 'mod-primary-bytes',
+      modifiedTime: '2026-10-28T16:00:00.000Z',
+    });
+    seedLocalFile({
+      id: 'f-mod-pri',
+      accountId: 'acc-1',
+      driveFileId: modPrimary.id,
+      virtualPath: '/old-mod-pri.wav',
+      sizeBytes: 3,
+      hash: md5Hex('old'),
+    });
+    const modDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-mod-dup',
+      name: 'moved-pri.wav',
+      parents: [root1],
+      content: 'mod-primary-bytes',
+      modifiedTime: '2026-10-28T16:05:00.000Z',
+    });
+    await resolvePathConflict('acc-1', modDup.id, 'deduplicate', '/moved-pri.wav', undefined, {
+      source: 'unindexed',
+      fileId: 'f-mod-pri',
+      accountId: 'acc-1',
+      driveFileId: modPrimary.id,
+    });
+    assert.equal(getFakeFile(modDup.id)?.trashed, true);
+    assert.equal(getFakeFile(modPrimary.id)?.trashed, false);
+
+    const diffKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-diff-kept',
+      name: 'notes.gdoc',
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [root1],
+      content: 'v1',
+    });
+    const diffDiscard = fakeDrive.seedFile('acc-1', {
+      id: 'drv-diff-discard',
+      name: 'notes.gdoc',
+      mimeType: 'application/vnd.google-apps.document',
+      parents: [root1],
+      content: 'v2-longer',
+    });
+    await assert.rejects(
+      () =>
+        resolvePathConflict('acc-1', diffDiscard.id, 'deduplicate', '/notes.gdoc', undefined, {
+          source: 'unindexed',
+          fileId: '',
+          accountId: 'acc-1',
+          driveFileId: diffKept.id,
+        }),
+      ItemConflictError
+    );
+    assert.equal(getFakeFile(diffDiscard.id)?.trashed, false);
+
+    await resolvePathConflict(
+      'acc-1',
+      diffDiscard.id,
+      'deduplicate',
+      '/notes.gdoc',
+      undefined,
+      {
+        source: 'unindexed',
+        fileId: '',
+        accountId: 'acc-1',
+        driveFileId: diffKept.id,
+      },
+      false
+    );
+    assert.equal(getFakeFile(diffDiscard.id)?.trashed, true);
+    assert.equal(getFakeFile(diffKept.id)?.trashed, false);
+  });
+
+  it('refuses deduplicate with zero PATCH calls when kept copy is trashed, moved behind stale folder cache, hash-mismatched, hashless, or mutual in batch', async () => {
+    const { poolRootId: root1 } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const { poolRootId: root2 } = registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+
+    const movedFolder = fakeDrive.seedFolder('acc-1', { name: 'sub', parents: [root1] });
+    const keptMoved = fakeDrive.seedFile('acc-1', {
+      id: 'drv-kept-moved',
+      name: 'track.wav',
+      parents: [movedFolder.id],
+      content: 'same-audio',
+    });
+    const dupMoved = fakeDrive.seedFile('acc-1', {
+      id: 'drv-dup-moved',
+      name: 'track.wav',
+      parents: [movedFolder.id],
+      content: 'same-audio',
+    });
+    setCachedRemoteFolder(root1, '/sub', movedFolder.id);
+    fakeDrive.mutateFile('acc-1', movedFolder.id, { name: 'renamed-sub' });
+    fakeDrive.clearRequests();
+    await assert.rejects(
+      () =>
+        resolvePathConflict('acc-1', dupMoved.id, 'deduplicate', '/sub/track.wav', undefined, {
+          source: 'unindexed',
+          fileId: '',
+          accountId: 'acc-1',
+          driveFileId: keptMoved.id,
+        }),
+      ItemConflictError
+    );
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+
+    const staleHashKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-stale-kept',
+      name: 'hash.bin',
+      parents: [root1],
+      content: 'live-updated-bytes',
+      appProperties: { tsubasa_checksum: md5Hex('original-bytes') },
+    });
+    const staleHashDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-stale-dup',
+      name: 'hash.bin',
+      parents: [root1],
+      content: 'original-bytes',
+      appProperties: { tsubasa_checksum: md5Hex('original-bytes') },
+    });
+    fakeDrive.clearRequests();
+    await assert.rejects(
+      () =>
+        resolvePathConflict('acc-1', staleHashDup.id, 'deduplicate', '/hash.bin', undefined, {
+          source: 'unindexed',
+          fileId: '',
+          accountId: 'acc-1',
+          driveFileId: staleHashKept.id,
+        }),
+      ItemConflictError
+    );
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+
+    const crossKept = fakeDrive.seedFile('acc-2', {
+      id: 'drv-cross-trashed',
+      name: 'cross-gone.bin',
+      parents: [root2],
+      content: 'same-bytes',
+      trashed: true,
+    });
+    seedLocalFile({
+      id: 'f-cross-gone',
+      accountId: 'acc-2',
+      driveFileId: crossKept.id,
+      virtualPath: '/cross-gone.bin',
+      sizeBytes: 'same-bytes'.length,
+      hash: md5Hex('same-bytes'),
+    });
+    const crossDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-cross-orphan',
+      name: 'cross-gone.bin',
+      parents: [root1],
+      content: 'same-bytes',
+    });
+    fakeDrive.clearRequests();
+    await assert.rejects(
+      () =>
+        resolvePathConflict(
+          'acc-1',
+          crossDup.id,
+          'deduplicate',
+          '/cross-gone.bin',
+          undefined,
+          {
+            source: 'indexed',
+            fileId: 'f-cross-gone',
+            accountId: 'acc-2',
+            driveFileId: crossKept.id,
+          },
+          false
+        ),
+      ItemConflictError
+    );
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+
+    const hashlessKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-hashless-kept',
+      name: 'nohash.bin',
+      parents: [root1],
+      content: 'same-size',
+    });
+    const hashlessDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-hashless-dup',
+      name: 'nohash.bin',
+      parents: [root1],
+      content: 'same-size',
+    });
+    const omitFault = fakeDrive.addFault({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${hashlessDup.id}`,
+      status: 200,
+      body: {
+        id: hashlessDup.id,
+        name: 'nohash.bin',
+        size: String('same-size'.length),
+        mimeType: 'application/octet-stream',
+        parents: [root1],
+        trashed: false,
+      },
+    });
+    try {
+      fakeDrive.clearRequests();
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', hashlessDup.id, 'deduplicate', '/nohash.bin', undefined, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: hashlessKept.id,
+          }),
+        ItemConflictError
+      );
+      assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+    } finally {
+      fakeDrive.removeFault(omitFault);
+    }
+
+    const pairA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-mutual-a',
+      name: 'mutual.wav',
+      parents: [root1],
+      content: 'mutual-bytes',
+    });
+    const pairB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-mutual-b',
+      name: 'mutual.wav',
+      parents: [root1],
+      content: 'mutual-bytes',
+    });
+    const dupBatchKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-dupbatch-kept',
+      name: 'dupbatch.wav',
+      parents: [root1],
+      content: 'dupbatch-bytes',
+    });
+    const dupBatchExtra = fakeDrive.seedFile('acc-1', {
+      id: 'drv-dupbatch-extra',
+      name: 'dupbatch.wav',
+      parents: [root1],
+      content: 'dupbatch-bytes',
+    });
+    const chainA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-chain-a',
+      name: 'chain.wav',
+      parents: [root1],
+      content: 'chain-bytes',
+    });
+    const chainB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-chain-b',
+      name: 'chain.wav',
+      parents: [root1],
+      content: 'chain-bytes',
+    });
+    const chainC = fakeDrive.seedFile('acc-1', {
+      id: 'drv-chain-c',
+      name: 'chain.wav',
+      parents: [root1],
+      content: 'chain-bytes',
+    });
+    const validKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-valid-kept',
+      name: 'valid.wav',
+      parents: [root1],
+      content: 'valid-bytes',
+    });
+    const validDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-valid-dup',
+      name: 'valid.wav',
+      parents: [root1],
+      content: 'valid-bytes',
+    });
+
+    await scanAccountDiscrepancies('acc-1', true);
+    fakeDrive.clearRequests();
+    const batchRes = await resolvePathConflictsBatch(
+      'acc-1',
+      [
+        {
+          driveFileId: pairA.id,
+          targetVirtualPath: '/mutual.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: pairB.id },
+        },
+        {
+          driveFileId: pairB.id,
+          targetVirtualPath: '/mutual.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: pairA.id },
+        },
+        {
+          driveFileId: dupBatchExtra.id,
+          targetVirtualPath: '/dupbatch.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: dupBatchKept.id },
+        },
+        {
+          driveFileId: dupBatchExtra.id,
+          targetVirtualPath: '/dupbatch.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: dupBatchKept.id },
+        },
+        {
+          driveFileId: chainA.id,
+          targetVirtualPath: '/chain.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: chainB.id },
+        },
+        {
+          driveFileId: chainA.id,
+          targetVirtualPath: '/chain.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: chainB.id },
+        },
+        {
+          driveFileId: chainB.id,
+          targetVirtualPath: '/chain.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: chainC.id },
+        },
+        {
+          driveFileId: validDup.id,
+          targetVirtualPath: '/valid.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: validKept.id },
+        },
+      ],
+      'deduplicate'
+    );
+    assert.equal(batchRes.resolvedCount, 1);
+    assert.equal(batchRes.failedCount, 7);
+    assert.equal(batchRes.results[0].success, false);
+    assert.equal(batchRes.results[0].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[1].success, false);
+    assert.equal(batchRes.results[1].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[2].success, false);
+    assert.equal(batchRes.results[2].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[3].success, false);
+    assert.equal(batchRes.results[3].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[4].success, false);
+    assert.equal(batchRes.results[4].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[5].success, false);
+    assert.equal(batchRes.results[5].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[6].success, false);
+    assert.equal(batchRes.results[6].code, 'ITEM_EXISTS');
+    assert.equal(batchRes.results[7].success, true);
+    assert.equal(getFakeFile(pairA.id)?.trashed, false);
+    assert.equal(getFakeFile(pairB.id)?.trashed, false);
+    assert.equal(getFakeFile(dupBatchExtra.id)?.trashed, false);
+    assert.equal(getFakeFile(dupBatchKept.id)?.trashed, false);
+    assert.equal(getFakeFile(chainA.id)?.trashed, false);
+    assert.equal(getFakeFile(chainB.id)?.trashed, false);
+    assert.equal(getFakeFile(chainC.id)?.trashed, false);
+    assert.equal(getFakeFile(validDup.id)?.trashed, true);
+    assert.equal(getFakeFile(validKept.id)?.trashed, false);
+    assert.equal(discrepancyCache.get('acc-1'), undefined);
+  });
+
+  it('lists live Drive parent siblings on expired-cache keep_both, respects pagination and folders, and fails closed on incompleteSearch or per-parent errors', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const dirA = fakeDrive.seedFolder('acc-1', { name: 'dirA', parents: [poolRootId] });
+    const dirB = fakeDrive.seedFolder('acc-1', { name: 'dirB', parents: [poolRootId] });
+
+    fakeDrive.seedFile('acc-1', { id: 'drv-a-orig', name: 'song.wav', parents: [dirA.id], content: 'orig' });
+    const copyFile = fakeDrive.seedFile('acc-1', { id: 'drv-a-copy1', name: 'song (copy).wav', parents: [dirA.id], content: 'copy1' });
+    const copyFolder = fakeDrive.seedFolder('acc-1', { name: 'song (copy 2).wav', parents: [dirA.id] });
+    const incomingA = fakeDrive.seedFile('acc-1', { id: 'drv-a-inc', name: 'song.wav', parents: [dirA.id], content: 'incoming' });
+
+    const pagedPage1 = fakeDrive.addFault({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: `'${dirA.id}' in parents and trashed = false` },
+      once: true,
+      status: 200,
+      body: {
+        nextPageToken: 'page-2',
+        files: [{ id: copyFile.id, name: 'song (copy).wav', parents: [dirA.id] }],
+      },
+    });
+    const pagedPage2 = fakeDrive.addFault({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: `'${dirA.id}' in parents and trashed = false`, pageToken: 'page-2' },
+      once: true,
+      status: 200,
+      body: {
+        files: [{ id: copyFolder.id, name: 'song (copy 2).wav', parents: [dirA.id] }],
+      },
+    });
+
+    try {
+      discrepancyCache.delete('acc-1');
+      const singleRes = await resolvePathConflict('acc-1', incomingA.id, 'keep_both', '/dirA/song.wav');
+      assert.equal(singleRes.virtualPath, '/dirA/song (copy 3).wav');
+      assert.equal(getFakeFile(incomingA.id)?.name, 'song (copy 3).wav');
+    } finally {
+      fakeDrive.removeFault(pagedPage1);
+      fakeDrive.removeFault(pagedPage2);
+    }
+
+    const incomingInc = fakeDrive.seedFile('acc-1', { id: 'drv-inc-search', name: 'clip.wav', parents: [dirB.id], content: 'clip' });
+    const incompleteFault = fakeDrive.addFault({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: `'${dirB.id}' in parents and trashed = false` },
+      status: 200,
+      body: { incompleteSearch: true, files: [] },
+    });
+    try {
+      discrepancyCache.delete('acc-1');
+      fakeDrive.clearRequests();
+      await assert.rejects(
+        () => resolvePathConflict('acc-1', incomingInc.id, 'keep_both', '/dirB/clip.wav'),
+        ItemConflictError
+      );
+      assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+      assert.equal(getFakeFile(incomingInc.id)?.name, 'clip.wav');
+
+      const batchA = fakeDrive.seedFile('acc-1', { id: 'drv-batch-a', name: 'song.wav', parents: [dirA.id], content: 'ba' });
+      const batchB = fakeDrive.seedFile('acc-1', { id: 'drv-batch-b', name: 'clip.wav', parents: [dirB.id], content: 'bb' });
+      const batchRes = await resolvePathConflictsBatch(
+        'acc-1',
+        [
+          { driveFileId: batchA.id, targetVirtualPath: '/dirA/song.wav' },
+          { driveFileId: batchB.id, targetVirtualPath: '/dirB/clip.wav' },
+        ],
+        'keep_both'
+      );
+      assert.equal(batchRes.resolvedCount, 1);
+      assert.equal(batchRes.failedCount, 1);
+      assert.equal(batchRes.results[0].success, true);
+      assert.equal(batchRes.results[0].virtualPath, '/dirA/song (copy 4).wav');
+      assert.equal(batchRes.results[1].success, false);
+      assert.equal(batchRes.results[1].code, 'ITEM_EXISTS');
+      assert.equal(getFakeFile(batchB.id)?.name, 'clip.wav');
+    } finally {
+      fakeDrive.removeFault(incompleteFault);
+    }
+  });
+
+  it('validates new discrepancy route parameters and returns HTTP 409 on deduplicate divergence', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const app = createApp({ enableHttpLogger: false, enableCompress: false });
+
+    const badAcceptAll = await app.request('/api/sync/resolve/accept-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc-1', conflictTargetDriveFileIds: [''] }),
+    });
+    assert.equal(badAcceptAll.status, 400);
+
+    const badConflict = await app.request('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: 'acc-1',
+        driveFileId: 'drv-x',
+        resolution: 'deduplicate',
+        requireExactMatch: 'yes',
+      }),
+    });
+    assert.equal(badConflict.status, 400);
+
+    const badBatch = await app.request('/api/sync/resolve/conflicts-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: 'acc-1',
+        resolution: 'deduplicate',
+        items: [{ driveFileId: 'drv-x', expectedTarget: { source: 'bogus' } }],
+      }),
+    });
+    assert.equal(badBatch.status, 400);
+
+    const loneDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-http-lone',
+      name: 'alone.wav',
+      parents: [poolRootId],
+      content: 'only-copy',
+    });
+    const staleRes = await app.request('/api/sync/resolve/conflict', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: 'acc-1',
+        driveFileId: loneDup.id,
+        resolution: 'deduplicate',
+        targetVirtualPath: '/alone.wav',
+        expectedTarget: {
+          source: 'unindexed',
+          fileId: '',
+          accountId: 'acc-1',
+          driveFileId: 'drv-missing-kept',
+        },
+      }),
+    });
+    assert.equal(staleRes.status, 409);
+    const staleBody = (await staleRes.json()) as { code: string };
+    assert.equal(staleBody.code, 'ITEM_EXISTS');
+    assert.equal(getFakeFile(loneDup.id)?.trashed, false);
+  });
+
+  it('guards deduplicate against mid-validation local trash, retry divergence, and concurrent mutual trash while allowing shared kept targets', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+
+    for (const mode of ['single', 'batch'] as const) {
+      const kept = fakeDrive.seedFile('acc-1', {
+        id: `drv-race-kept-${mode}`,
+        name: `race-${mode}.wav`,
+        parents: [poolRootId],
+        content: 'race-audio',
+        appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: `f-race-kept-${mode}` },
+      });
+      seedLocalFile({
+        id: `f-race-kept-${mode}`,
+        accountId: 'acc-1',
+        driveFileId: kept.id,
+        virtualPath: `/race-${mode}.wav`,
+        sizeBytes: 'race-audio'.length,
+        hash: md5Hex('race-audio'),
+      });
+      const dup = fakeDrive.seedFile('acc-1', {
+        id: `drv-race-dup-${mode}`,
+        name: `race-${mode}.wav`,
+        parents: [poolRootId],
+        content: 'race-audio',
+      });
+
+      const expected = {
+        source: 'indexed' as const,
+        fileId: `f-race-kept-${mode}`,
+        accountId: 'acc-1',
+        driveFileId: kept.id,
+      };
+      const barrier = fakeDrive.addBarrier({
+        account: 'acc-1',
+        method: 'GET',
+        pathPrefix: `/drive/v3/files/${kept.id}`,
+        once: true,
+      });
+      fakeDrive.clearRequests();
+      const op =
+        mode === 'single'
+          ? resolvePathConflict('acc-1', dup.id, 'deduplicate', `/race-${mode}.wav`, undefined, expected).then(
+              () => ({ ok: true, code: undefined as string | undefined }),
+              (err) => ({ ok: false, code: err instanceof ItemConflictError ? 'ITEM_EXISTS' : 'OTHER' })
+            )
+          : resolvePathConflictsBatch(
+              'acc-1',
+              [{ driveFileId: dup.id, targetVirtualPath: `/race-${mode}.wav`, expectedTarget: expected }],
+              'deduplicate'
+            ).then((res) => ({ ok: res.resolvedCount === 1, code: res.results[0].code }));
+
+      try {
+        await fakeDrive.waitForBarrierHit(barrier);
+        env.sqlite.prepare('UPDATE files SET is_trashed = 1 WHERE id = ?').run(`f-race-kept-${mode}`);
+      } finally {
+        fakeDrive.releaseBarrier(barrier);
+      }
+      const outcome = await op;
+      assert.equal(outcome.ok, false);
+      assert.equal(outcome.code, 'ITEM_EXISTS');
+      assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+      assert.equal(getFakeFile(dup.id)?.trashed, false);
+    }
+
+    const retryKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-retry-kept',
+      name: 'retry-dedup.wav',
+      parents: [poolRootId],
+      content: 'identical-v1',
+    });
+    const retryDup = fakeDrive.seedFile('acc-1', {
+      id: 'drv-retry-dup',
+      name: 'retry-dedup.wav',
+      parents: [poolRootId],
+      content: 'identical-v1',
+    });
+    const patchFault = fakeDrive.addFault({
+      account: 'acc-1',
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${retryDup.id}`,
+      once: true,
+      status: 500,
+      message: 'Transient trash failure',
+    });
+    const patchBarrier = fakeDrive.addBarrier({
+      account: 'acc-1',
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${retryDup.id}`,
+      once: true,
+    });
+    const retryOp = resolvePathConflict('acc-1', retryDup.id, 'deduplicate', '/retry-dedup.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: retryKept.id,
+    });
+    try {
+      try {
+        await fakeDrive.waitForBarrierHit(patchBarrier);
+        fakeDrive.mutateFile('acc-1', retryKept.id, { content: 'changed-v2!!' });
+      } finally {
+        fakeDrive.releaseBarrier(patchBarrier);
+      }
+      await assert.rejects(() => retryOp, ItemConflictError);
+    } finally {
+      fakeDrive.removeFault(patchFault);
+    }
+    assert.equal(getFakeFile(retryDup.id)?.trashed, false);
+
+    const concA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-conc-a',
+      name: 'conc.wav',
+      parents: [poolRootId],
+      content: 'conc-bytes',
+    });
+    const concB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-conc-b',
+      name: 'conc.wav',
+      parents: [poolRootId],
+      content: 'conc-bytes',
+    });
+    const concBarrier = fakeDrive.addBarrier({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${concA.id}`,
+      once: true,
+    });
+    const req1 = resolvePathConflict('acc-1', concA.id, 'deduplicate', '/conc.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: concB.id,
+    });
+    let req2: Promise<unknown>;
+    try {
+      await fakeDrive.waitForBarrierHit(concBarrier);
+      req2 = resolvePathConflict('acc-1', concB.id, 'deduplicate', '/conc.wav', undefined, {
+        source: 'unindexed',
+        fileId: '',
+        accountId: 'acc-1',
+        driveFileId: concA.id,
+      });
+      await assert.rejects(() => req2, ItemConflictError);
+    } finally {
+      fakeDrive.releaseBarrier(concBarrier);
+    }
+    await req1;
+    assert.equal(getFakeFile(concA.id)?.trashed, true);
+    assert.equal(getFakeFile(concB.id)?.trashed, false);
+
+    const sharedPrimary = fakeDrive.seedFile('acc-1', {
+      id: 'drv-shared-pri',
+      name: 'triple.wav',
+      parents: [poolRootId],
+      content: 'triple-bytes',
+    });
+    const sharedDup1 = fakeDrive.seedFile('acc-1', {
+      id: 'drv-shared-dup1',
+      name: 'triple.wav',
+      parents: [poolRootId],
+      content: 'triple-bytes',
+    });
+    const sharedDup2 = fakeDrive.seedFile('acc-1', {
+      id: 'drv-shared-dup2',
+      name: 'triple.wav',
+      parents: [poolRootId],
+      content: 'triple-bytes',
+    });
+    const sharedBatch = await resolvePathConflictsBatch(
+      'acc-1',
+      [
+        {
+          driveFileId: sharedDup1.id,
+          targetVirtualPath: '/triple.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: sharedPrimary.id },
+        },
+        {
+          driveFileId: sharedDup2.id,
+          targetVirtualPath: '/triple.wav',
+          expectedTarget: { source: 'unindexed', fileId: '', accountId: 'acc-1', driveFileId: sharedPrimary.id },
+        },
+      ],
+      'deduplicate'
+    );
+    assert.equal(sharedBatch.resolvedCount, 2);
+    assert.equal(sharedBatch.failedCount, 0);
+    assert.equal(getFakeFile(sharedPrimary.id)?.trashed, false);
+    assert.equal(getFakeFile(sharedDup1.id)?.trashed, true);
+    assert.equal(getFakeFile(sharedDup2.id)?.trashed, true);
+  });
+
+  it('evaluates indexed conflict isExactDuplicate from live Drive metadata on both same-account and cross-account scans', async () => {
+    const { poolRootId: root1 } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const { poolRootId: root2 } = registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+
+    const sameKept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-live-same-kept',
+      name: 'same-live.bin',
+      parents: [root1],
+      content: 'aaaa-1111',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-live-same-kept' },
+    });
+    seedLocalFile({
+      id: 'f-live-same-kept',
+      accountId: 'acc-1',
+      driveFileId: sameKept.id,
+      virtualPath: '/same-live.bin',
+      sizeBytes: 'aaaa-1111'.length,
+      hash: md5Hex('aaaa-1111'),
+    });
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-live-same-dup',
+      name: 'same-live.bin',
+      parents: [root1],
+      content: 'aaaa-1111',
+    });
+
+    const crossKept = fakeDrive.seedFile('acc-2', {
+      id: 'drv-live-cross-kept',
+      name: 'cross-live.bin',
+      parents: [root2],
+      content: 'bbbb-2222',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-live-cross-kept' },
+    });
+    seedLocalFile({
+      id: 'f-live-cross-kept',
+      accountId: 'acc-2',
+      driveFileId: crossKept.id,
+      virtualPath: '/cross-live.bin',
+      sizeBytes: 'bbbb-2222'.length,
+      hash: md5Hex('bbbb-2222'),
+    });
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-live-cross-dup',
+      name: 'cross-live.bin',
+      parents: [root1],
+      content: 'bbbb-2222',
+    });
+
+    const initial = await scanAccountDiscrepancies('acc-1', true);
+    assert.equal(initial.conflicts.find((c) => c.driveFileId === 'drv-live-same-dup')?.isExactDuplicate, true);
+    assert.equal(initial.conflicts.find((c) => c.driveFileId === 'drv-live-cross-dup')?.isExactDuplicate, true);
+
+    fakeDrive.mutateFile('acc-1', sameKept.id, { content: 'zzzz-9999' });
+    fakeDrive.mutateFile('acc-2', crossKept.id, { content: 'yyyy-8888' });
+
+    const rescanned = await scanAccountDiscrepancies('acc-1', true);
+    assert.equal(rescanned.conflicts.find((c) => c.driveFileId === 'drv-live-same-dup')?.isExactDuplicate, false);
+    assert.equal(rescanned.conflicts.find((c) => c.driveFileId === 'drv-live-cross-dup')?.isExactDuplicate, false);
+  });
+
+  it('validates live parent, trashed state, and remote path on keep_both and reserves scanned folder names under warm cache', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-warm-orig',
+      name: 'warm.wav',
+      parents: [poolRootId],
+      content: 'warm-orig',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const warmDup1 = fakeDrive.seedFile('acc-1', {
+      id: 'drv-warm-dup1',
+      name: 'warm.wav',
+      parents: [poolRootId],
+      content: 'warm-dup1',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+    const warmDup2 = fakeDrive.seedFile('acc-1', {
+      id: 'drv-warm-dup2',
+      name: 'warm.wav',
+      parents: [poolRootId],
+      content: 'warm-dup2',
+      modifiedTime: '2026-10-28T16:02:20.000Z',
+    });
+    fakeDrive.seedFolder('acc-1', { name: 'warm (copy).wav', parents: [poolRootId] });
+
+    await scanAccountDiscrepancies('acc-1', true);
+    const singleWarm = await resolvePathConflict('acc-1', warmDup1.id, 'keep_both', '/warm.wav');
+    assert.equal(singleWarm.virtualPath, '/warm (copy 2).wav');
+    assert.equal(getFakeFile(warmDup1.id)?.name, 'warm (copy 2).wav');
+
+    const batchWarm = await resolvePathConflictsBatch(
+      'acc-1',
+      [{ driveFileId: warmDup2.id, targetVirtualPath: '/warm.wav' }],
+      'keep_both'
+    );
+    assert.equal(batchWarm.resolvedCount, 1);
+    assert.equal(batchWarm.results[0].virtualPath, '/warm (copy 3).wav');
+
+    const parentless = fakeDrive.seedFile('acc-1', {
+      id: 'drv-kb-parentless',
+      name: 'orphan.wav',
+      parents: [],
+      content: 'orphan',
+    });
+    const trashed = fakeDrive.seedFile('acc-1', {
+      id: 'drv-kb-trashed',
+      name: 'trashed.wav',
+      parents: [poolRootId],
+      content: 'trashed',
+      trashed: true,
+    });
+    const moved = fakeDrive.seedFile('acc-1', {
+      id: 'drv-kb-moved',
+      name: 'actual-name.wav',
+      parents: [poolRootId],
+      content: 'moved',
+    });
+
+    fakeDrive.clearRequests();
+    await assert.rejects(() => resolvePathConflict('acc-1', parentless.id, 'keep_both', '/orphan.wav'), ItemConflictError);
+    await assert.rejects(() => resolvePathConflict('acc-1', trashed.id, 'keep_both', '/trashed.wav'), ItemConflictError);
+    await assert.rejects(() => resolvePathConflict('acc-1', moved.id, 'keep_both', '/stale-name.wav'), ItemConflictError);
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+
+    const validKb = fakeDrive.seedFile('acc-1', {
+      id: 'drv-kb-valid',
+      name: 'good.wav',
+      parents: [poolRootId],
+      content: 'good',
+    });
+    fakeDrive.clearRequests();
+    const batchInvalid = await resolvePathConflictsBatch(
+      'acc-1',
+      [
+        { driveFileId: parentless.id, targetVirtualPath: '/orphan.wav' },
+        { driveFileId: trashed.id, targetVirtualPath: '/trashed.wav' },
+        { driveFileId: moved.id, targetVirtualPath: '/stale-name.wav' },
+        { driveFileId: validKb.id, targetVirtualPath: '/good.wav' },
+      ],
+      'keep_both'
+    );
+    assert.equal(batchInvalid.resolvedCount, 1);
+    assert.equal(batchInvalid.failedCount, 3);
+    assert.equal(batchInvalid.results[0].code, 'ITEM_EXISTS');
+    assert.equal(batchInvalid.results[1].code, 'ITEM_EXISTS');
+    assert.equal(batchInvalid.results[2].code, 'ITEM_EXISTS');
+    assert.equal(batchInvalid.results[3].success, true);
+    assert.equal(batchInvalid.results[3].virtualPath, '/good (copy).wav');
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(parentless.id), undefined);
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(trashed.id), undefined);
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(moved.id), undefined);
+  });
+
+  it('coordinates replace_existing with destructive locks and rejects stale trashed incoming files', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+
+    const copyA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-rep-race-a',
+      name: 'race-dup.wav',
+      parents: [poolRootId],
+      content: 'identical-race-bytes',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const copyB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-rep-race-b',
+      name: 'race-dup.wav',
+      parents: [poolRootId],
+      content: 'identical-race-bytes',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+    await scanAccountDiscrepancies('acc-1', true);
+
+    const dedupBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${copyB.id}`,
+      once: true,
+    });
+    const dedupPromise = resolvePathConflict('acc-1', copyB.id, 'deduplicate', '/race-dup.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: copyA.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(dedupBarrier);
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', copyB.id, 'replace_existing', '/race-dup.wav', copyA.id, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: copyA.id,
+          }),
+        ItemConflictError
+      );
+    } finally {
+      fakeDrive.releaseBarrier(dedupBarrier);
+    }
+    await dedupPromise;
+    assert.equal(getFakeFile(copyA.id)?.trashed, false);
+    assert.equal(getFakeFile(copyB.id)?.trashed, true);
+
+    fakeDrive.clearRequests();
+    await assert.rejects(
+      () =>
+        resolvePathConflict('acc-1', copyB.id, 'replace_existing', '/race-dup.wav', copyA.id, {
+          source: 'unindexed',
+          fileId: '',
+          accountId: 'acc-1',
+          driveFileId: copyA.id,
+        }),
+      ItemConflictError
+    );
+    assert.equal(fakeDrive.getRequests({ method: 'PATCH' }).length, 0);
+    assert.equal(getFakeFile(copyA.id)?.trashed, false);
+
+    const copyC = fakeDrive.seedFile('acc-1', {
+      id: 'drv-rep-rev-c',
+      name: 'reverse-race.wav',
+      parents: [poolRootId],
+      content: 'reverse-race-bytes',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const copyD = fakeDrive.seedFile('acc-1', {
+      id: 'drv-rep-rev-d',
+      name: 'reverse-race.wav',
+      parents: [poolRootId],
+      content: 'reverse-race-bytes',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+    await scanAccountDiscrepancies('acc-1', true);
+
+    const replaceBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${copyD.id}`,
+      once: true,
+    });
+    const replacePromise = resolvePathConflict('acc-1', copyD.id, 'replace_existing', '/reverse-race.wav', copyC.id, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: copyC.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(replaceBarrier);
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', copyD.id, 'deduplicate', '/reverse-race.wav', undefined, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: copyC.id,
+          }),
+        ItemConflictError
+      );
+    } finally {
+      fakeDrive.releaseBarrier(replaceBarrier);
+    }
+    const replaceResult = await replacePromise;
+    assert.equal(replaceResult.replacedDriveFileId, copyC.id);
+    assert.equal(getFakeFile(copyD.id)?.trashed, false);
+    assert.equal(getFakeFile(copyC.id)?.trashed, true);
+  });
+
+  it('locks batch keep_both across cold-cache sibling listing against concurrent deduplicate, replace_existing, and eject', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+
+    const copyA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bkb-a',
+      name: 'batch-lock.wav',
+      parents: [poolRootId],
+      content: 'batch-lock-bytes',
+    });
+    const copyB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bkb-b',
+      name: 'batch-lock.wav',
+      parents: [poolRootId],
+      content: 'batch-lock-bytes',
+    });
+    discrepancyCache.delete('acc-1');
+
+    const siblingListBarrier = fakeDrive.addBarrier({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: `'${poolRootId}' in parents and trashed = false` },
+      once: true,
+    });
+    const batchKeepBothPromise = resolvePathConflictsBatch(
+      'acc-1',
+      [{ driveFileId: copyB.id, targetVirtualPath: '/batch-lock.wav' }],
+      'keep_both'
+    );
+    try {
+      await fakeDrive.waitForBarrierHit(siblingListBarrier);
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', copyB.id, 'deduplicate', '/batch-lock.wav', undefined, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: copyA.id,
+          }),
+        ItemConflictError
+      );
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', copyA.id, 'replace_existing', '/batch-lock.wav', copyB.id, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: copyB.id,
+          }),
+        ItemConflictError
+      );
+      await assert.rejects(() => resolvePathConflict('acc-1', copyB.id, 'eject'), ItemConflictError);
+    } finally {
+      fakeDrive.releaseBarrier(siblingListBarrier);
+    }
+    const batchRes = await batchKeepBothPromise;
+    assert.equal(batchRes.resolvedCount, 1);
+    assert.equal(batchRes.results[0].virtualPath, '/batch-lock (copy).wav');
+    assert.equal(getFakeFile(copyB.id)?.trashed, false);
+    assert.equal(getFakeFile(copyA.id)?.trashed, false);
+
+    const revA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bkb-rev-a',
+      name: 'batch-rev.wav',
+      parents: [poolRootId],
+      content: 'batch-rev-bytes',
+    });
+    const revB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bkb-rev-b',
+      name: 'batch-rev.wav',
+      parents: [poolRootId],
+      content: 'batch-rev-bytes',
+    });
+    const revOther = fakeDrive.seedFile('acc-1', {
+      id: 'drv-bkb-rev-other',
+      name: 'batch-other.wav',
+      parents: [poolRootId],
+      content: 'batch-other-bytes',
+    });
+    await scanAccountDiscrepancies('acc-1', true);
+
+    const dedupBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${revB.id}`,
+      once: true,
+    });
+    const dedupPromise = resolvePathConflict('acc-1', revB.id, 'deduplicate', '/batch-rev.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: revA.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(dedupBarrier);
+      const concurrentBatch = await resolvePathConflictsBatch(
+        'acc-1',
+        [
+          { driveFileId: revB.id, targetVirtualPath: '/batch-rev.wav' },
+          { driveFileId: revOther.id, targetVirtualPath: '/batch-other.wav' },
+        ],
+        'keep_both'
+      );
+      assert.equal(concurrentBatch.resolvedCount, 1);
+      assert.equal(concurrentBatch.failedCount, 1);
+      assert.equal(concurrentBatch.results[0].success, false);
+      assert.equal(concurrentBatch.results[0].code, 'ITEM_EXISTS');
+      assert.equal(concurrentBatch.results[1].success, true);
+    } finally {
+      fakeDrive.releaseBarrier(dedupBarrier);
+    }
+    await dedupPromise;
+    assert.equal(getFakeFile(revB.id)?.trashed, true);
+    assert.equal(getFakeFile(revA.id)?.trashed, false);
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(revB.id), undefined);
+  });
+
+  it('prevents concurrent single keep_both and replace_existing from overwriting each other', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+
+    const copyA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-skb-a',
+      name: 'single-lock.wav',
+      parents: [poolRootId],
+      content: 'single-lock-a',
+    });
+    const copyB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-skb-b',
+      name: 'single-lock.wav',
+      parents: [poolRootId],
+      content: 'single-lock-b',
+    });
+
+    const targetGetBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${copyA.id}`,
+      once: true,
+    });
+    const replacePromise = resolvePathConflict('acc-1', copyB.id, 'replace_existing', '/single-lock.wav', copyA.id, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: copyA.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(targetGetBarrier);
+      await assert.rejects(
+        () => resolvePathConflict('acc-1', copyB.id, 'keep_both', '/single-lock.wav'),
+        ItemConflictError
+      );
+    } finally {
+      fakeDrive.releaseBarrier(targetGetBarrier);
+    }
+    const replaceRes = await replacePromise;
+    assert.equal(replaceRes.replacedDriveFileId, copyA.id);
+    assert.equal(getFakeFile(copyA.id)?.trashed, true);
+    assert.equal(getFakeFile(copyB.id)?.trashed, false);
+    assert.equal(getFakeFile(copyB.id)?.name, 'single-lock.wav');
+
+    const revA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-skb-rev-a',
+      name: 'single-rev.wav',
+      parents: [poolRootId],
+      content: 'single-rev-a',
+    });
+    const revB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-skb-rev-b',
+      name: 'single-rev.wav',
+      parents: [poolRootId],
+      content: 'single-rev-b',
+    });
+    await scanAccountDiscrepancies('acc-1', true);
+
+    const keepBothPatchBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${revB.id}`,
+      once: true,
+    });
+    const keepBothPromise = resolvePathConflict('acc-1', revB.id, 'keep_both', '/single-rev.wav');
+    try {
+      await fakeDrive.waitForBarrierHit(keepBothPatchBarrier);
+      await assert.rejects(
+        () =>
+          resolvePathConflict('acc-1', revB.id, 'replace_existing', '/single-rev.wav', revA.id, {
+            source: 'unindexed',
+            fileId: '',
+            accountId: 'acc-1',
+            driveFileId: revA.id,
+          }),
+        ItemConflictError
+      );
+    } finally {
+      fakeDrive.releaseBarrier(keepBothPatchBarrier);
+    }
+    const keepBothRes = await keepBothPromise;
+    assert.equal(keepBothRes.virtualPath, '/single-rev (copy).wav');
+    assert.equal(getFakeFile(revB.id)?.trashed, false);
+    assert.equal(getFakeFile(revA.id)?.trashed, false);
+  });
+
+  it('blocks move-to-root, eject-all, and accept routes while conflict mutation or kept locks are held', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const app = createApp({ enableHttpLogger: false, enableCompress: false });
+
+    const copyA = fakeDrive.seedFile('acc-1', {
+      id: 'drv-http-lock-a',
+      name: 'http-lock.wav',
+      parents: [poolRootId],
+      content: 'http-lock-bytes',
+    });
+    const copyB = fakeDrive.seedFile('acc-1', {
+      id: 'drv-http-lock-b',
+      name: 'http-lock.wav',
+      parents: [poolRootId],
+      content: 'http-lock-bytes',
+    });
+    discrepancyCache.delete('acc-1');
+
+    const siblingListBarrier = fakeDrive.addBarrier({
+      account: 'acc-1',
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: `'${poolRootId}' in parents and trashed = false` },
+      once: true,
+    });
+    const batchKeepBothPromise = resolvePathConflictsBatch(
+      'acc-1',
+      [{ driveFileId: copyB.id, targetVirtualPath: '/http-lock.wav' }],
+      'keep_both'
+    );
+    try {
+      await fakeDrive.waitForBarrierHit(siblingListBarrier);
+
+      const moveToRootRes = await app.request('/api/sync/resolve/move-to-root', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: 'acc-1', driveFileId: copyB.id }),
+      });
+      assert.equal(moveToRootRes.status, 409);
+      assert.equal(((await moveToRootRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+      const acceptRes = await app.request('/api/sync/resolve/accept', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: 'acc-1',
+          driveFileId: copyB.id,
+          virtualPath: '/http-lock.wav',
+          sizeBytes: 'http-lock-bytes'.length,
+        }),
+      });
+      assert.equal(acceptRes.status, 409);
+      assert.equal(((await acceptRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+      const acceptAllRes = await app.request('/api/sync/resolve/accept-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: 'acc-1',
+          items: [
+            {
+              driveFileId: copyB.id,
+              virtualPath: '/http-lock.wav',
+              sizeBytes: 'http-lock-bytes'.length,
+            },
+          ],
+        }),
+      });
+      assert.equal(acceptAllRes.status, 200);
+      const acceptAllBody = (await acceptAllRes.json()) as {
+        acceptedCount: number;
+        skippedConflicts: Array<{ driveFileId: string }>;
+      };
+      assert.equal(acceptAllBody.acceptedCount, 0);
+      assert.equal(acceptAllBody.skippedConflicts.length, 1);
+      assert.equal(acceptAllBody.skippedConflicts[0].driveFileId, copyB.id);
+    } finally {
+      fakeDrive.releaseBarrier(siblingListBarrier);
+    }
+    const batchRes = await batchKeepBothPromise;
+    assert.equal(batchRes.resolvedCount, 1);
+    assert.equal(batchRes.results[0].virtualPath, '/http-lock (copy).wav');
+    assert.deepEqual(getFakeFile(copyB.id)?.parents, [poolRootId]);
+    assert.equal(getFakeFile(copyB.id)?.trashed, false);
+    assert.equal(
+      (
+        env.sqlite
+          .prepare('SELECT virtual_path FROM files WHERE drive_file_id = ? AND is_trashed = 0')
+          .get(copyB.id) as { virtual_path: string } | undefined
+      )?.virtual_path,
+      '/http-lock (copy).wav'
+    );
+    assert.deepEqual(getFakeFile(copyA.id)?.parents, [poolRootId]);
+
+    const kept = fakeDrive.seedFile('acc-1', {
+      id: 'drv-eject-all-kept',
+      name: 'eject-race.wav',
+      parents: [poolRootId],
+      content: 'eject-race-bytes',
+      modifiedTime: '2026-10-28T16:02:31.000Z',
+    });
+    const extra = fakeDrive.seedFile('acc-1', {
+      id: 'drv-eject-all-extra',
+      name: 'eject-race.wav',
+      parents: [poolRootId],
+      content: 'eject-race-bytes',
+      modifiedTime: '2026-10-28T16:02:26.000Z',
+    });
+    await scanAccountDiscrepancies('acc-1', true);
+
+    const dedupPatchBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${extra.id}`,
+      once: true,
+    });
+    const dedupPromise = resolvePathConflict('acc-1', extra.id, 'deduplicate', '/eject-race.wav', undefined, {
+      source: 'unindexed',
+      fileId: '',
+      accountId: 'acc-1',
+      driveFileId: kept.id,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(dedupPatchBarrier);
+
+      const moveKeptRes = await app.request('/api/sync/resolve/move-to-root', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: 'acc-1', driveFileId: kept.id }),
+      });
+      assert.equal(moveKeptRes.status, 409);
+      assert.equal(((await moveKeptRes.json()) as { code?: string }).code, 'ITEM_EXISTS');
+
+      const ejectAllRes = await app.request('/api/sync/resolve/eject-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: 'acc-1' }),
+      });
+      assert.equal(ejectAllRes.status, 200);
+      const ejectAllBody = (await ejectAllRes.json()) as { ejectedCount: number; failedCount: number };
+      assert.equal(ejectAllBody.failedCount >= 1, true);
+      assert.deepEqual(getFakeFile(kept.id)?.parents, [poolRootId]);
+    } finally {
+      fakeDrive.releaseBarrier(dedupPatchBarrier);
+    }
+    await dedupPromise;
+    assert.equal(getFakeFile(extra.id)?.trashed, true);
+    assert.equal(getFakeFile(kept.id)?.trashed, false);
+    assert.deepEqual(getFakeFile(kept.id)?.parents, [poolRootId]);
+  });
+
+  it('blocks move-to-root during slow-path accept and serializes move-to-root after in-flight metadata stamps', async () => {
+    const { handle, poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const app = createApp({ enableHttpLogger: false, enableCompress: false });
+
+    const nestedFolder = fakeDrive.seedFolder('acc-1', { name: 'nested-accept', parents: [poolRootId] });
+    const slowFile = fakeDrive.seedFile('acc-1', {
+      id: 'drv-slow-accept',
+      name: 'slow.wav',
+      parents: [nestedFolder.id],
+      content: 'slow-accept-bytes',
+    });
+    discrepancyCache.delete('acc-1');
+
+    const parentGetBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${nestedFolder.id}`,
+      once: true,
+    });
+    const slowAcceptPromise = app.request('/api/sync/resolve/accept', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: 'acc-1', driveFileId: slowFile.id }),
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(parentGetBarrier);
+      const ejectDuringAccept = await app.request('/api/sync/resolve/move-to-root', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accountId: 'acc-1', driveFileId: slowFile.id }),
+      });
+      assert.equal(ejectDuringAccept.status, 409);
+      assert.equal(((await ejectDuringAccept.json()) as { code?: string }).code, 'ITEM_EXISTS');
+    } finally {
+      fakeDrive.releaseBarrier(parentGetBarrier);
+    }
+    const slowAcceptRes = await slowAcceptPromise;
+    assert.equal(slowAcceptRes.status, 200);
+    assert.deepEqual(getFakeFile(slowFile.id)?.parents, [nestedFolder.id]);
+    assert.equal(
+      (
+        env.sqlite
+          .prepare('SELECT virtual_path FROM files WHERE drive_file_id = ? AND is_trashed = 0')
+          .get(slowFile.id) as { virtual_path: string } | undefined
+      )?.virtual_path,
+      '/nested-accept/slow.wav'
+    );
+
+    const metadataOnlyPatchRegex = (fileId: string): string =>
+      `^/drive/v3/files/${fileId}\\?(?!.*(?:addParents|removeParents)=)`;
+
+    for (const mode of ['accept', 'accept-all'] as const) {
+      const stampFile = fakeDrive.seedFile('acc-1', {
+        id: `drv-stamp-race-${mode}`,
+        name: `stamp-${mode}.wav`,
+        parents: [poolRootId],
+        content: `stamp-bytes-${mode}`,
+      });
+      fakeDrive.clearRequests();
+      const stampPatchBarrier = fakeDrive.addBarrier({
+        method: 'PATCH',
+        pathRegex: metadataOnlyPatchRegex(stampFile.id),
+        once: true,
+      });
+
+      const acceptResponse =
+        mode === 'accept'
+          ? await app.request('/api/sync/resolve/accept', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                accountId: 'acc-1',
+                driveFileId: stampFile.id,
+                virtualPath: `/stamp-${mode}.wav`,
+                sizeBytes: `stamp-bytes-${mode}`.length,
+              }),
+            })
+          : await app.request('/api/sync/resolve/accept-all', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                accountId: 'acc-1',
+                items: [
+                  {
+                    driveFileId: stampFile.id,
+                    virtualPath: `/stamp-${mode}.wav`,
+                    sizeBytes: `stamp-bytes-${mode}`.length,
+                  },
+                ],
+              }),
+            });
+      assert.equal(acceptResponse.status, 200);
+
+      let ejectSettled = false;
+      let ejectPromise: Promise<Response>;
+      try {
+        await fakeDrive.waitForBarrierHit(stampPatchBarrier);
+        ejectPromise = Promise.resolve(
+          app.request('/api/sync/resolve/move-to-root', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: 'acc-1', driveFileId: stampFile.id }),
+          })
+        ).finally(() => {
+          ejectSettled = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(ejectSettled, false);
+        assert.equal(
+          fakeDrive.getState().barriers.find((b) => b.id === stampPatchBarrier)?.hitCount,
+          1
+        );
+        const movePatchesBeforeRelease = fakeDrive
+          .getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${stampFile.id}` })
+          .filter((req) => req.query.addParents === 'root');
+        assert.equal(movePatchesBeforeRelease.length, 0);
+      } finally {
+        fakeDrive.releaseBarrier(stampPatchBarrier);
+      }
+
+      const ejectRes = await ejectPromise;
+      assert.equal(ejectRes.status, 200);
+      const patchesAfter = fakeDrive.getRequests({
+        method: 'PATCH',
+        pathPrefix: `/drive/v3/files/${stampFile.id}`,
+      });
+      const stampPatches = patchesAfter.filter((req) => req.query.addParents === undefined);
+      const movePatches = patchesAfter.filter((req) => req.query.addParents === 'root');
+      assert.equal(stampPatches.length, 1);
+      assert.equal(movePatches.length, 1);
+      assert.ok(movePatches[0].seq > stampPatches[0].seq);
+
+      const remoteAfter = getFakeFile(stampFile.id);
+      assert.deepEqual(remoteAfter?.parents, [handle.rootFolderId]);
+      assert.equal(remoteAfter?.appProperties.tsubasa_managed, undefined);
+      assert.equal(remoteAfter?.appProperties.tsubasa_virtual_id, undefined);
+      assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(stampFile.id), undefined);
+      assert.equal(
+        env.sqlite.prepare('SELECT 1 FROM pending_drive_sync WHERE drive_file_id = ?').get(stampFile.id),
+        undefined
+      );
+    }
+
+    const { stampAcceptedAppProperties } = await import('../../src/server/drive/discrepancies/indexing.js');
+    const { getOutboxDebugSnapshot, runDrainCycle } = await import('../../src/server/drive/outbox/worker.js');
+
+    const overlapFile = fakeDrive.seedFile('acc-1', {
+      id: 'drv-stamp-overlap',
+      name: 'overlap.wav',
+      parents: [poolRootId],
+      content: 'overlap-bytes',
+    });
+    fakeDrive.clearRequests();
+    const delayFault = fakeDrive.addFault({
+      method: 'PATCH',
+      pathRegex: metadataOnlyPatchRegex(overlapFile.id),
+      once: true,
+      delayMs: 250,
+    });
+    try {
+      const acceptOverlap = await app.request('/api/sync/resolve/accept', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: 'acc-1',
+          driveFileId: overlapFile.id,
+          virtualPath: '/overlap.wav',
+          sizeBytes: 'overlap-bytes'.length,
+        }),
+      });
+      assert.equal(acceptOverlap.status, 200);
+      const acceptedOverlap = (await acceptOverlap.json()) as { id: string };
+
+      const waitDeadline = Date.now() + 2_000;
+      while (
+        fakeDrive.getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${overlapFile.id}` }).length < 1 &&
+        Date.now() < waitDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      assert.equal(
+        fakeDrive.getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${overlapFile.id}` }).length,
+        1
+      );
+
+      await stampAcceptedAppProperties('acc-1', [
+        { driveFileId: overlapFile.id, fileId: acceptedOverlap.id },
+      ]);
+
+      let overlapEjectSettled = false;
+      const ejectOverlapPromise = Promise.resolve(
+        app.request('/api/sync/resolve/move-to-root', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'acc-1', driveFileId: overlapFile.id }),
+        })
+      ).finally(() => {
+        overlapEjectSettled = true;
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      assert.equal(overlapEjectSettled, false);
+      assert.equal(
+        fakeDrive
+          .getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${overlapFile.id}` })
+          .filter((req) => req.query.addParents === 'root').length,
+        0
+      );
+
+      const ejectOverlapRes = await ejectOverlapPromise;
+      assert.equal(ejectOverlapRes.status, 200);
+
+      const overlapPatches = fakeDrive.getRequests({
+        method: 'PATCH',
+        pathPrefix: `/drive/v3/files/${overlapFile.id}`,
+      });
+      const overlapStampPatches = overlapPatches.filter((req) => req.query.addParents === undefined);
+      const overlapMovePatches = overlapPatches.filter((req) => req.query.addParents === 'root');
+      assert.equal(overlapStampPatches.length, 2);
+      assert.deepEqual(
+        overlapStampPatches.map((req) => req.status),
+        [200, 200]
+      );
+      assert.equal(overlapMovePatches.length, 1);
+      assert.ok(overlapMovePatches[0].seq > Math.max(...overlapStampPatches.map((req) => req.seq)));
+
+      const overlapRemoteAfter = getFakeFile(overlapFile.id);
+      assert.deepEqual(overlapRemoteAfter?.parents, [handle.rootFolderId]);
+      assert.equal(overlapRemoteAfter?.appProperties.tsubasa_managed, undefined);
+      assert.equal(overlapRemoteAfter?.appProperties.tsubasa_virtual_id, undefined);
+    } finally {
+      fakeDrive.removeFault(delayFault);
+    }
+
+    const outboxFile = fakeDrive.seedFile('acc-1', {
+      id: 'drv-outbox-stamp-race',
+      name: 'outbox-stamp.wav',
+      parents: [poolRootId],
+      content: 'outbox-stamp-bytes',
+    });
+    seedLocalFile({
+      id: 'file-outbox-stamp',
+      accountId: 'acc-1',
+      driveFileId: outboxFile.id,
+      virtualPath: '/outbox-stamp.wav',
+      sizeBytes: 'outbox-stamp-bytes'.length,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at)
+         VALUES (?, ?, ?, ?, 1, 'prior error', 0)`
+      )
+      .run('acc-1', outboxFile.id, '/outbox-stamp.wav', 'file-outbox-stamp');
+
+    fakeDrive.clearRequests();
+    const outboxBarrier = fakeDrive.addBarrier({
+      method: 'PATCH',
+      pathRegex: metadataOnlyPatchRegex(outboxFile.id),
+      once: true,
+    });
+    const drainPromise = drainOutbox({ timeoutMs: 5_000 });
+    let outboxEjectSettled = false;
+    let outboxEjectPromise: Promise<Response>;
+    try {
+      await fakeDrive.waitForBarrierHit(outboxBarrier);
+      outboxEjectPromise = Promise.resolve(
+        app.request('/api/sync/resolve/move-to-root', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId: 'acc-1', driveFileId: outboxFile.id }),
+        })
+      ).finally(() => {
+        outboxEjectSettled = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      assert.equal(outboxEjectSettled, false);
+      assert.equal(
+        fakeDrive.getState().barriers.find((b) => b.id === outboxBarrier)?.hitCount,
+        1
+      );
+      assert.equal(
+        fakeDrive
+          .getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${outboxFile.id}` })
+          .filter((req) => req.query.addParents === 'root').length,
+        0
+      );
+    } finally {
+      fakeDrive.releaseBarrier(outboxBarrier);
+    }
+    const [outboxEjectRes] = await Promise.all([outboxEjectPromise, drainPromise]);
+    assert.equal(outboxEjectRes.status, 200);
+    const outboxPatches = fakeDrive.getRequests({
+      method: 'PATCH',
+      pathPrefix: `/drive/v3/files/${outboxFile.id}`,
+    });
+    const outboxStampPatches = outboxPatches.filter((req) => req.query.addParents === undefined);
+    const outboxMovePatches = outboxPatches.filter((req) => req.query.addParents === 'root');
+    assert.equal(outboxStampPatches.length, 1);
+    assert.equal(outboxMovePatches.length, 1);
+    assert.ok(outboxMovePatches[0].seq > outboxStampPatches[0].seq);
+    const outboxRemoteAfter = getFakeFile(outboxFile.id);
+    assert.deepEqual(outboxRemoteAfter?.parents, [handle.rootFolderId]);
+    assert.equal(outboxRemoteAfter?.appProperties.tsubasa_managed, undefined);
+    assert.equal(outboxRemoteAfter?.appProperties.tsubasa_virtual_id, undefined);
+    assert.equal(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(outboxFile.id), undefined);
+    assert.equal(
+      env.sqlite.prepare('SELECT 1 FROM pending_drive_sync WHERE drive_file_id = ?').get(outboxFile.id),
+      undefined
+    );
+
+    const spinFile = fakeDrive.seedFile('acc-1', {
+      id: 'drv-eject-spin-403',
+      name: 'forbidden-wake.wav',
+      parents: [poolRootId],
+      content: 'forbidden-wake-bytes',
+    });
+    seedLocalFile({
+      id: 'file-eject-spin-403',
+      accountId: 'acc-1',
+      driveFileId: spinFile.id,
+      virtualPath: '/forbidden-wake.wav',
+      sizeBytes: 'forbidden-wake-bytes'.length,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO pending_drive_sync (account_id, drive_file_id, virtual_path, file_id, attempts, last_error, next_retry_at)
+         VALUES (?, ?, ?, ?, 0, NULL, 0)`
+      )
+      .run('acc-1', spinFile.id, '/forbidden-wake.wav', 'file-eject-spin-403');
+
+    startOutboxWorker();
+    fakeDrive.clearRequests();
+    const ejectGetBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${spinFile.id}`,
+      once: true,
+    });
+    const forbiddenFault = fakeDrive.addFault({
+      method: 'GET',
+      pathPrefix: `/drive/v3/files/${spinFile.id}`,
+      status: 403,
+      once: true,
+    });
+    let forbiddenRes: Response;
+    try {
+      let forbiddenPromise: Promise<Response>;
+      try {
+        forbiddenPromise = Promise.resolve(
+          app.request('/api/sync/resolve/move-to-root', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountId: 'acc-1', driveFileId: spinFile.id }),
+          })
+        );
+        await fakeDrive.waitForBarrierHit(ejectGetBarrier);
+
+        await stampAcceptedAppProperties('acc-1', [
+          { driveFileId: spinFile.id, fileId: 'file-eject-spin-403' },
+        ]);
+        await runDrainCycle();
+        assert.equal(getOutboxDebugSnapshot().drainTimerAt, null);
+        assert.equal(
+          fakeDrive.getRequests({ method: 'PATCH', pathPrefix: `/drive/v3/files/${spinFile.id}` }).length,
+          0
+        );
+      } finally {
+        fakeDrive.releaseBarrier(ejectGetBarrier);
+      }
+
+      forbiddenRes = await forbiddenPromise;
+    } finally {
+      fakeDrive.removeFault(forbiddenFault);
+    }
+    assert.equal(forbiddenRes.status >= 400, true);
+    assert.ok(env.sqlite.prepare('SELECT 1 FROM files WHERE drive_file_id = ?').get(spinFile.id));
+    assert.deepEqual(getFakeFile(spinFile.id)?.parents, [poolRootId]);
+
+    const wakeDeadline = Date.now() + 2_000;
+    while (
+      getFakeFile(spinFile.id)?.appProperties.tsubasa_managed !== 'true' &&
+      Date.now() < wakeDeadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(getFakeFile(spinFile.id)?.appProperties.tsubasa_managed, 'true');
+    assert.equal(getFakeFile(spinFile.id)?.appProperties.tsubasa_virtual_id, 'file-eject-spin-403');
+    assert.equal(
+      env.sqlite.prepare('SELECT 1 FROM pending_drive_sync WHERE drive_file_id = ?').get(spinFile.id),
+      undefined
+    );
   });
 });

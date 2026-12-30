@@ -11,16 +11,20 @@ import { resolveRemoteParentPath } from '../core/remoteTree.js';
 import { ItemConflictError, withDriveRetry, runBoundedConcurrency } from '../core/errors.js';
 import { normalizeVirtualPath } from '../../virtualPath.js';
 import { FileExceedsCeilingError, MAX_SINGLE_FILE_BYTES } from '../../storage/index.js';
-import { pendingAppPropertyDriveIds } from '../core/localIndex.js';
+import { isMutationLocked, pendingAppPropertyDriveIds } from '../core/localIndex.js';
 import {
   bumpScanGeneration,
   getCachedDiscrepancyReport,
+  getCachedUnindexedConflictTargetDriveIds,
   invalidateDiscrepancyCache,
+  promoteCachedConflictTarget,
   removeDriveIdFromCachedReport,
   findCachedDiscrepancyItem,
 } from './cache.js';
 import {
+  acquireMutationLock,
   clearPendingDriveSync,
+  releaseMutationLock,
   stampAcceptedAppProperties,
   commitIndexedFileTx,
   upsertIndexedFileInCurrentTx,
@@ -37,25 +41,29 @@ export async function acceptExternalFile(
   targetVirtualPath?: string,
   preScanned?: PreScannedExternalFile
 ): Promise<FileRecord> {
-  const account = await db.query.accounts.findFirst({ where: eq(accounts.id, accountId) });
-  const poolId = account?.poolId ?? 1;
+  let lockKey: string | null = null;
+  let committed: { driveFileId: string; fileId: string; virtualPath: string } | null = null;
 
-  const cachedItem = findCachedDiscrepancyItem(accountId, driveFileId);
-  const fastVirtualPath = targetVirtualPath ?? cachedItem?.virtualPath;
-  const fastSizeBytes = preScanned?.sizeBytes ?? cachedItem?.sizeBytes;
+  try {
+    lockKey = acquireMutationLock(accountId, driveFileId);
 
-  if (fastVirtualPath && fastSizeBytes !== undefined && Number.isFinite(fastSizeBytes)) {
-    if (fastSizeBytes > MAX_SINGLE_FILE_BYTES) {
-      throw new FileExceedsCeilingError(fastSizeBytes);
-    }
-    const virtualPath = normalizeVirtualPath(fastVirtualPath);
-    const fileName = path.posix.basename(virtualPath);
-    const mimeType = preScanned?.mimeType ?? cachedItem?.mimeType ?? 'application/octet-stream';
-    const hash = preScanned?.hash !== undefined ? preScanned.hash : (cachedItem?.hash ?? null);
+    const account = await db.query.accounts.findFirst({ where: eq(accounts.id, accountId) });
+    const poolId = account?.poolId ?? 1;
 
-    let committedFileId: string;
-    try {
-      committedFileId = commitIndexedFileTx({
+    const cachedItem = findCachedDiscrepancyItem(accountId, driveFileId);
+    const fastVirtualPath = targetVirtualPath ?? cachedItem?.virtualPath;
+    const fastSizeBytes = preScanned?.sizeBytes ?? cachedItem?.sizeBytes;
+
+    if (fastVirtualPath && fastSizeBytes !== undefined && Number.isFinite(fastSizeBytes)) {
+      if (fastSizeBytes > MAX_SINGLE_FILE_BYTES) {
+        throw new FileExceedsCeilingError(fastSizeBytes);
+      }
+      const virtualPath = normalizeVirtualPath(fastVirtualPath);
+      const fileName = path.posix.basename(virtualPath);
+      const mimeType = preScanned?.mimeType ?? cachedItem?.mimeType ?? 'application/octet-stream';
+      const hash = preScanned?.hash !== undefined ? preScanned.hash : (cachedItem?.hash ?? null);
+
+      const committedFileId = commitIndexedFileTx({
         poolId,
         accountId,
         driveFileId,
@@ -66,97 +74,99 @@ export async function acceptExternalFile(
         hash,
         markPendingDriveSync: true,
       });
-    } catch (err) {
-      if (err instanceof ItemConflictError) {
-        invalidateDiscrepancyCache(accountId);
-      }
-      throw err;
-    }
 
-    pendingAppPropertyDriveIds.add(driveFileId);
-    void stampAcceptedAppProperties(accountId, [
-      { driveFileId, fileId: committedFileId },
-    ]);
-    removeDriveIdFromCachedReport(accountId, driveFileId);
-    bumpScanGeneration(accountId);
-
-    const inserted = await db.query.files.findFirst({ where: eq(files.id, committedFileId) });
-    if (!inserted) {
-      throw new Error(`Failed to load accepted file ${committedFileId}`);
-    }
-    return inserted;
-  }
-
-  const drive = getDriveClient(accountId);
-  const fileRes = await withDriveRetry(() =>
-    drive.files.get({
-      fileId: driveFileId,
-      fields: 'id, name, size, mimeType, md5Checksum, parents, appProperties',
-      supportsAllDrives: false,
-    })
-  );
-
-  const remote = fileRes.data;
-  if (!remote.id || !remote.name) {
-    throw new Error(`File ${driveFileId} not found in Google Drive`);
-  }
-  const remoteId = remote.id;
-
-  let finalVirtualPath = targetVirtualPath;
-  if (!finalVirtualPath) {
-    if (account?.rootFolderId && remote.parents?.length) {
-      const parentCache = new Map<string, string | null>();
-      const parentResult = await resolveRemoteParentPath(
-        drive,
-        account.rootFolderId,
-        remote.parents[0],
-        parentCache
-      );
-      const parentFolderPath = parentResult.isInsidePool ? parentResult.path : '/';
-      finalVirtualPath = parentFolderPath === '/' ? `/${remote.name}` : `${parentFolderPath}/${remote.name}`;
+      promoteCachedConflictTarget(accountId, {
+        driveFileId,
+        fileId: committedFileId,
+        virtualPath,
+      });
+      removeDriveIdFromCachedReport(accountId, driveFileId);
+      bumpScanGeneration(accountId);
+      committed = { driveFileId, fileId: committedFileId, virtualPath };
     } else {
-      finalVirtualPath = `/${remote.name}`;
+      const drive = getDriveClient(accountId);
+      const fileRes = await withDriveRetry(() =>
+        drive.files.get({
+          fileId: driveFileId,
+          fields: 'id, name, size, mimeType, md5Checksum, parents, trashed, appProperties',
+          supportsAllDrives: false,
+        })
+      );
+
+      const remote = fileRes.data;
+      if (!remote.id || !remote.name) {
+        throw new Error(`File ${driveFileId} not found in Google Drive`);
+      }
+      if (remote.trashed === true) {
+        throw new ItemConflictError('This file was trashed in Google Drive. Scan again before accepting it.');
+      }
+      const remoteId = remote.id;
+
+      let finalVirtualPath = targetVirtualPath;
+      if (!finalVirtualPath) {
+        if (account?.rootFolderId && remote.parents?.length) {
+          const parentCache = new Map<string, string | null>();
+          const parentResult = await resolveRemoteParentPath(
+            drive,
+            account.rootFolderId,
+            remote.parents[0],
+            parentCache
+          );
+          const parentFolderPath = parentResult.isInsidePool ? parentResult.path : '/';
+          finalVirtualPath = parentFolderPath === '/' ? `/${remote.name}` : `${parentFolderPath}/${remote.name}`;
+        } else {
+          finalVirtualPath = `/${remote.name}`;
+        }
+      }
+
+      const sizeBytes = Number(remote.size || 0);
+      if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
+        throw new FileExceedsCeilingError(sizeBytes);
+      }
+      const virtualPath = normalizeVirtualPath(finalVirtualPath);
+      const fileName = path.posix.basename(virtualPath);
+      const mimeType = remote.mimeType || 'application/octet-stream';
+      const hash = remote.md5Checksum || null;
+
+      const committedFileId = commitIndexedFileTx({
+        poolId,
+        accountId,
+        driveFileId: remoteId,
+        virtualPath,
+        fileName,
+        sizeBytes,
+        mimeType,
+        hash,
+        preferredFileId: remote.appProperties?.tsubasa_virtual_id || undefined,
+        markPendingDriveSync: true,
+      });
+
+      promoteCachedConflictTarget(accountId, {
+        driveFileId: remoteId,
+        fileId: committedFileId,
+        virtualPath,
+      });
+      removeDriveIdFromCachedReport(accountId, driveFileId);
+      bumpScanGeneration(accountId);
+      committed = { driveFileId: remoteId, fileId: committedFileId, virtualPath };
     }
-  }
-
-  const sizeBytes = Number(remote.size || 0);
-  if (sizeBytes > MAX_SINGLE_FILE_BYTES) {
-    throw new FileExceedsCeilingError(sizeBytes);
-  }
-  const virtualPath = normalizeVirtualPath(finalVirtualPath);
-  const fileName = path.posix.basename(virtualPath);
-  const mimeType = remote.mimeType || 'application/octet-stream';
-  const hash = remote.md5Checksum || null;
-
-  let committedFileId: string;
-  try {
-    committedFileId = commitIndexedFileTx({
-      poolId,
-      accountId,
-      driveFileId: remoteId,
-      virtualPath,
-      fileName,
-      sizeBytes,
-      mimeType,
-      hash,
-      preferredFileId: remote.appProperties?.tsubasa_virtual_id || undefined,
-      markPendingDriveSync: true,
-    });
   } catch (err) {
     if (err instanceof ItemConflictError) {
       invalidateDiscrepancyCache(accountId);
     }
     throw err;
+  } finally {
+    releaseMutationLock(lockKey);
   }
 
-  pendingAppPropertyDriveIds.add(remoteId);
-  void stampAcceptedAppProperties(accountId, [{ driveFileId: remoteId, fileId: committedFileId }]);
-  removeDriveIdFromCachedReport(accountId, driveFileId);
-  bumpScanGeneration(accountId);
+  pendingAppPropertyDriveIds.add(committed.driveFileId);
+  void stampAcceptedAppProperties(accountId, [
+    { driveFileId: committed.driveFileId, fileId: committed.fileId },
+  ]);
 
-  const inserted = await db.query.files.findFirst({ where: eq(files.id, committedFileId) });
+  const inserted = await db.query.files.findFirst({ where: eq(files.id, committed.fileId) });
   if (!inserted) {
-    throw new Error(`Failed to load accepted file ${committedFileId}`);
+    throw new Error(`Failed to load accepted file ${committed.fileId}`);
   }
   return inserted;
 }
@@ -186,14 +196,22 @@ export interface SkippedAcceptConflict {
   reason: string;
 }
 
+export interface PromotedConflictTarget {
+  driveFileId: string;
+  fileId: string;
+  virtualPath: string;
+}
+
 export interface AcceptAllExternalFilesResult {
   acceptedCount: number;
   skippedConflicts: SkippedAcceptConflict[];
+  promotedTargets: PromotedConflictTarget[];
 }
 
 export async function acceptAllExternalFiles(
   accountId: string,
-  preScannedItems?: PreScannedBatchItem[]
+  preScannedItems?: PreScannedBatchItem[],
+  conflictTargetDriveFileIds?: string[]
 ): Promise<AcceptAllExternalFilesResult> {
   let items: Array<{
     driveFileId: string;
@@ -218,7 +236,7 @@ export async function acceptAllExternalFiles(
   }
 
   if (items.length === 0) {
-    return { acceptedCount: 0, skippedConflicts: [] };
+    return { acceptedCount: 0, skippedConflicts: [], promotedTargets: [] };
   }
 
   for (const item of items) {
@@ -230,17 +248,36 @@ export async function acceptAllExternalFiles(
   const account = await db.query.accounts.findFirst({ where: eq(accounts.id, accountId) });
   const poolId = account?.poolId ?? 1;
 
+  const promotionTargetIds = getCachedUnindexedConflictTargetDriveIds(accountId);
+  if (conflictTargetDriveFileIds) {
+    for (const driveId of conflictTargetDriveFileIds) {
+      if (driveId) {
+        promotionTargetIds.add(driveId);
+      }
+    }
+  }
+
   const stamps: AppPropertyStamp[] = [];
   const skippedConflicts: SkippedAcceptConflict[] = [];
+  const promotedTargets: PromotedConflictTarget[] = [];
   const ensuredFolders = new Set<string>();
 
   const applyAccept = sqlite.transaction(() => {
     stamps.length = 0;
     skippedConflicts.length = 0;
+    promotedTargets.length = 0;
     ensuredFolders.clear();
     const trashSuffix = `.trashed-${Date.now()}`;
     for (const item of items) {
       const virtualPath = normalizeVirtualPath(item.virtualPath);
+      if (isMutationLocked(accountId, item.driveFileId)) {
+        skippedConflicts.push({
+          driveFileId: item.driveFileId,
+          virtualPath,
+          reason: 'This file is already being resolved. Retry after it finishes.',
+        });
+        continue;
+      }
       try {
         const fileId = upsertIndexedFileInCurrentTx({
           poolId,
@@ -256,6 +293,9 @@ export async function acceptAllExternalFiles(
         });
 
         stamps.push({ driveFileId: item.driveFileId, fileId });
+        if (promotionTargetIds.has(item.driveFileId)) {
+          promotedTargets.push({ driveFileId: item.driveFileId, fileId, virtualPath });
+        }
       } catch (err) {
         if (err instanceof ItemConflictError) {
           skippedConflicts.push({
@@ -280,6 +320,9 @@ export async function acceptAllExternalFiles(
   } else {
     const cachedReport = getCachedDiscrepancyReport(accountId);
     if (cachedReport) {
+      for (const target of promotedTargets) {
+        promoteCachedConflictTarget(accountId, target);
+      }
       const acceptedSet = new Set(stamps.map((stamp) => stamp.driveFileId));
       cachedReport.unindexed = cachedReport.unindexed.filter((item) => !acceptedSet.has(item.driveFileId));
       cachedReport.modified = cachedReport.modified.filter((item) => !acceptedSet.has(item.driveFileId));
@@ -295,7 +338,7 @@ export async function acceptAllExternalFiles(
     void refreshAccountLiveQuota(accountId).catch(() => {});
   }
 
-  return { acceptedCount: stamps.length, skippedConflicts };
+  return { acceptedCount: stamps.length, skippedConflicts, promotedTargets };
 }
 
 export async function ejectFileToDriveRoot(accountId: string, driveFileId: string): Promise<void> {

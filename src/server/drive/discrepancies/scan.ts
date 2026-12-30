@@ -10,9 +10,11 @@ import { resolvePoolDriveFolderName } from '../core/poolRegistry.js';
 import { resolveRemoteFolderTree, resolveRemoteParentPath } from '../core/remoteTree.js';
 import {
   evaluateFileContentMatch,
+  evaluateLiveDriveContentMatch,
   isDriveNotFoundError,
   withDriveRetry,
   runBoundedConcurrency,
+  type LiveDriveContentMetadata,
 } from '../core/errors.js';
 import {
   getInFlightUploadPathsSnapshot,
@@ -59,7 +61,7 @@ export function resetDiscrepancyScanStmtsForTests(): void {
 interface ScanAcceptableCandidate {
   item: ExternalFileDiscrepancy;
   modifiedTime: string | null;
-  rawChecksums: Array<string | null | undefined>;
+  liveContent: LiveDriveContentMetadata;
   existingFileId: string | null;
 }
 
@@ -167,7 +169,14 @@ export async function scanAccountDiscrepancies(
     }
 
     const foundRemoteIds = new Set<string>();
+    const liveRemoteById = new Map<string, { virtualPath: string; content: LiveDriveContentMetadata }>();
     const conflicts: PathConflictDiscrepancy[] = [];
+    const indexedConflictEntries: Array<{
+      conflict: PathConflictDiscrepancy;
+      incomingLiveContent: LiveDriveContentMetadata;
+      occupantAccountId: string;
+      occupantDriveFileId: string;
+    }> = [];
     const acceptableCandidates: ScanAcceptableCandidate[] = [];
     const overCeiling: ExternalFileDiscrepancy[] = [];
 
@@ -222,6 +231,14 @@ export async function scanAccountDiscrepancies(
               const remoteHash =
                 remote.appProperties?.tsubasa_checksum || remote.md5Checksum || remote.sha256Checksum || null;
 
+              const liveContent: LiveDriveContentMetadata = {
+                size: remote.size,
+                mimeType: remote.mimeType,
+                md5Checksum: remote.md5Checksum,
+                sha256Checksum: remote.sha256Checksum,
+              };
+              liveRemoteById.set(remote.id, { virtualPath, content: liveContent });
+
               if (isOverCeiling) {
                 overCeiling.push({
                   driveFileId: remote.id,
@@ -242,15 +259,7 @@ export async function scanAccountDiscrepancies(
                 (occupantAtPath.driveFileId !== remote.id || occupantAtPath.accountId !== accountId)
               ) {
                 const ownerAcc = accountMap.get(occupantAtPath.accountId);
-                const isExactDuplicate =
-                  evaluateFileContentMatch(
-                    sizeBytes,
-                    rawChecksums,
-                    occupantAtPath.sizeBytes,
-                    occupantAtPath.hash
-                  ) === 'identical';
-
-                conflicts.push({
+                const conflict: PathConflictDiscrepancy = {
                   driveFileId: remote.id,
                   name: remote.name,
                   virtualPath,
@@ -263,7 +272,7 @@ export async function scanAccountDiscrepancies(
                   accountDisplayName: account.displayName,
                   discrepancyType: 'conflict',
                   conflictSource: 'indexed',
-                  isExactDuplicate,
+                  isExactDuplicate: false,
                   existingFile: {
                     fileId: occupantAtPath.id,
                     driveFileId: occupantAtPath.driveFileId,
@@ -273,7 +282,15 @@ export async function scanAccountDiscrepancies(
                     sizeBytes: occupantAtPath.sizeBytes,
                     hash: occupantAtPath.hash,
                     updatedAt: occupantAtPath.updatedAt ? new Date(occupantAtPath.updatedAt).toISOString() : null,
+                    updatedAtSource: 'index',
                   },
+                };
+                conflicts.push(conflict);
+                indexedConflictEntries.push({
+                  conflict,
+                  incomingLiveContent: liveContent,
+                  occupantAccountId: occupantAtPath.accountId,
+                  occupantDriveFileId: occupantAtPath.driveFileId,
                 });
                 continue;
               }
@@ -292,7 +309,7 @@ export async function scanAccountDiscrepancies(
                     discrepancyType: 'unindexed',
                   },
                   modifiedTime: remote.modifiedTime || null,
-                  rawChecksums,
+                  liveContent,
                   existingFileId: null,
                 });
               } else if (
@@ -318,7 +335,7 @@ export async function scanAccountDiscrepancies(
                     discrepancyType: 'modified',
                   },
                   modifiedTime: remote.modifiedTime || null,
-                  rawChecksums,
+                  liveContent,
                   existingFileId: existing.id,
                 });
               }
@@ -329,6 +346,104 @@ export async function scanAccountDiscrepancies(
         }
       })
     );
+
+    const crossAccountTargets = new Map<string, { accountId: string; driveFileId: string }>();
+    for (const entry of indexedConflictEntries) {
+      if (entry.occupantAccountId === accountId) continue;
+      const key = `${entry.occupantAccountId}:${entry.occupantDriveFileId}`;
+      if (!crossAccountTargets.has(key)) {
+        crossAccountTargets.set(key, {
+          accountId: entry.occupantAccountId,
+          driveFileId: entry.occupantDriveFileId,
+        });
+      }
+    }
+
+    const crossAccountLiveByKey = new Map<string, { virtualPath: string | null; content: LiveDriveContentMetadata } | null>();
+    if (crossAccountTargets.size > 0) {
+      const parentCachesByOwner = new Map<string, Map<string, string | null>>();
+      await runBoundedConcurrency(
+        Array.from(crossAccountTargets.entries()),
+        SCAN_CHUNK_CONCURRENCY,
+        async ([key, target]) => {
+          try {
+            const ownerAcc = accountMap.get(target.accountId);
+            if (!ownerAcc?.rootFolderId) {
+              crossAccountLiveByKey.set(key, null);
+              return;
+            }
+            const ownerDrive = getDriveClient(target.accountId);
+            const res = await withDriveRetry(() =>
+              ownerDrive.files.get({
+                fileId: target.driveFileId,
+                fields: 'id, name, size, mimeType, md5Checksum, sha256Checksum, parents, trashed',
+                supportsAllDrives: false,
+              })
+            );
+            const remote = res.data;
+            if (
+              remote.id !== target.driveFileId ||
+              !remote.name ||
+              remote.trashed !== false ||
+              !remote.parents?.length
+            ) {
+              crossAccountLiveByKey.set(key, null);
+              return;
+            }
+            let ownerParentCache = parentCachesByOwner.get(target.accountId);
+            if (!ownerParentCache) {
+              ownerParentCache = new Map<string, string | null>();
+              parentCachesByOwner.set(target.accountId, ownerParentCache);
+            }
+            let resolvedPath: string | null = null;
+            for (const parentId of remote.parents) {
+              const parentRes = await resolveRemoteParentPath(
+                ownerDrive,
+                ownerAcc.rootFolderId,
+                parentId,
+                ownerParentCache,
+                { bypassGlobalCache: true }
+              );
+              if (parentRes.isInsidePool) {
+                resolvedPath = normalizeVirtualPath(
+                  parentRes.path === '/' ? `/${remote.name}` : `${parentRes.path}/${remote.name}`
+                );
+                break;
+              }
+            }
+            crossAccountLiveByKey.set(key, {
+              virtualPath: resolvedPath,
+              content: {
+                size: remote.size,
+                mimeType: remote.mimeType,
+                md5Checksum: remote.md5Checksum,
+                sha256Checksum: remote.sha256Checksum,
+              },
+            });
+          } catch {
+            crossAccountLiveByKey.set(key, null);
+          }
+        }
+      );
+    }
+
+    for (const entry of indexedConflictEntries) {
+      if (entry.occupantAccountId === accountId) {
+        const live = liveRemoteById.get(entry.occupantDriveFileId);
+        entry.conflict.isExactDuplicate = Boolean(
+          live &&
+            live.virtualPath === entry.conflict.virtualPath &&
+            evaluateLiveDriveContentMatch(entry.incomingLiveContent, live.content) === 'identical'
+        );
+      } else {
+        const live = crossAccountLiveByKey.get(`${entry.occupantAccountId}:${entry.occupantDriveFileId}`);
+        entry.conflict.isExactDuplicate = Boolean(
+          live &&
+            live.virtualPath === entry.conflict.virtualPath &&
+            evaluateLiveDriveContentMatch(entry.incomingLiveContent, live.content) === 'identical'
+        );
+      }
+    }
 
     const pendingOutboxIds = new Set<string>([
       ...pendingOutboxIdsBefore,
@@ -418,12 +533,7 @@ export async function scanAccountDiscrepancies(
       for (let i = 1; i < group.length; i++) {
         const dup = group[i];
         const isExactDuplicate =
-          evaluateFileContentMatch(
-            dup.item.sizeBytes,
-            dup.rawChecksums,
-            primary.item.sizeBytes,
-            primary.item.hash
-          ) === 'identical';
+          evaluateLiveDriveContentMatch(dup.liveContent, primary.liveContent) === 'identical';
 
         filteredConflicts.push({
           driveFileId: dup.item.driveFileId,
@@ -448,6 +558,7 @@ export async function scanAccountDiscrepancies(
             sizeBytes: primary.item.sizeBytes,
             hash: primary.item.hash,
             updatedAt: primary.modifiedTime,
+            updatedAtSource: 'drive',
           },
         });
       }
@@ -542,8 +653,15 @@ export async function scanAccountDiscrepancies(
     };
 
     if ((scanGenerationByAccount.get(accountId) ?? 0) === startGen) {
+      const scannedFolderPaths = new Set<string>();
+      for (const folderPath of folderTree.folderPathById.values()) {
+        if (folderPath !== '/') {
+          scannedFolderPaths.add(normalizeVirtualPath(folderPath));
+        }
+      }
       discrepancyCache.set(accountId, {
         report,
+        folderPaths: scannedFolderPaths,
         expiresAt: Date.now() + DISCREPANCY_CACHE_TTL_MS,
       });
     }

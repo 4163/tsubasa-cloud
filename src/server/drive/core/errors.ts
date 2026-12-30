@@ -640,6 +640,67 @@ export function normalizeContentHash(raw?: string | null): string | null {
   return cleaned || null;
 }
 
+const GOOGLE_WORKSPACE_MIME_PREFIX = 'application/vnd.google-apps.';
+
+export function isGoogleWorkspaceMimeType(mimeType?: string | null): boolean {
+  return typeof mimeType === 'string' && mimeType.toLowerCase().startsWith(GOOGLE_WORKSPACE_MIME_PREFIX);
+}
+
+export interface LiveDriveContentMetadata {
+  size?: string | number | null;
+  mimeType?: string | null;
+  md5Checksum?: string | null;
+  sha256Checksum?: string | null;
+}
+
+function parseExplicitDriveSize(raw: string | number | null | undefined): number | null {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function evaluateLiveDriveContentMatch(
+  fileA: LiveDriveContentMetadata,
+  fileB: LiveDriveContentMetadata
+): FileContentMatchStatus {
+  if (isGoogleWorkspaceMimeType(fileA.mimeType) || isGoogleWorkspaceMimeType(fileB.mimeType)) {
+    return 'unverified';
+  }
+  const sizeA = parseExplicitDriveSize(fileA.size);
+  const sizeB = parseExplicitDriveSize(fileB.size);
+  if (sizeA === null || sizeB === null) {
+    return 'unverified';
+  }
+  if (sizeA !== sizeB) {
+    return 'different';
+  }
+
+  const md5A = normalizeContentHash(fileA.md5Checksum);
+  const md5B = normalizeContentHash(fileB.md5Checksum);
+  const sha256A = normalizeContentHash(fileA.sha256Checksum);
+  const sha256B = normalizeContentHash(fileB.sha256Checksum);
+
+  if (md5A && md5B && md5A !== md5B) {
+    return 'different';
+  }
+  if (sha256A && sha256B && sha256A !== sha256B) {
+    return 'different';
+  }
+
+  if ((md5A && md5B && md5A === md5B) || (sha256A && sha256B && sha256A === sha256B)) {
+    return 'identical';
+  }
+
+  return 'unverified';
+}
+
 const MD5_HEX_RE = /^[a-f0-9]{32}$/i;
 
 export function normalizeMd5(raw: string | null | undefined): string | null {

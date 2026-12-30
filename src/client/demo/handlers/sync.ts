@@ -4,6 +4,7 @@ import type {
   DiscrepancyReport,
   ExternalDiscrepancyItem,
   PathConflictItem,
+  PromotedTarget,
 } from '../../types.js';
 import { getParentDir, normalizeVirtualPath } from '../../utils/virtualPath.js';
 import type {
@@ -89,6 +90,15 @@ export async function handleSyncAccount(accountId: string) {
   };
 }
 
+function sameDemoContent(
+  a: Pick<ExternalDiscrepancyItem, 'sizeBytes' | 'mimeType' | 'hash'>,
+  b: Pick<ExternalDiscrepancyItem, 'sizeBytes' | 'mimeType' | 'hash'>
+): boolean {
+  return !a.mimeType.startsWith('application/vnd.google-apps.') &&
+    !b.mimeType.startsWith('application/vnd.google-apps.') &&
+    a.sizeBytes === b.sizeBytes && Boolean(a.hash && a.hash === b.hash);
+}
+
 function classifyDemoDiscrepancyReport(
   state: DemoDatabaseState,
   account: DemoAccountRecord,
@@ -126,9 +136,7 @@ function classifyDemoDiscrepancyReport(
       if (!seenConflictIds.has(item.driveFileId)) {
         seenConflictIds.add(item.driveFileId);
         const owner = accountById.get(indexedOccupant.accountId);
-        const isExactDuplicate =
-          item.sizeBytes === indexedOccupant.sizeBytes &&
-          Boolean(item.hash && indexedOccupant.hash && item.hash === indexedOccupant.hash);
+        const isExactDuplicate = sameDemoContent(item, indexedOccupant);
         conflicts.push({
           driveFileId: item.driveFileId,
           name: item.name,
@@ -152,6 +160,7 @@ function classifyDemoDiscrepancyReport(
             sizeBytes: indexedOccupant.sizeBytes,
             hash: indexedOccupant.hash,
             updatedAt: indexedOccupant.updatedAt,
+            updatedAtSource: 'index',
           },
         });
       }
@@ -162,9 +171,7 @@ function classifyDemoDiscrepancyReport(
     if (primary) {
       if (!seenConflictIds.has(item.driveFileId)) {
         seenConflictIds.add(item.driveFileId);
-        const isExactDuplicate =
-          item.sizeBytes === primary.sizeBytes &&
-          Boolean(item.hash && primary.hash && item.hash === primary.hash);
+        const isExactDuplicate = sameDemoContent(item, primary);
         conflicts.push({
           driveFileId: item.driveFileId,
           name: item.name,
@@ -180,7 +187,9 @@ function classifyDemoDiscrepancyReport(
           conflictSource: 'unindexed',
           isExactDuplicate,
           existingFile: {
-            fileId: '',
+            fileId: primary.discrepancyType === 'modified'
+              ? state.files.find((f) => f.accountId === account.id && f.driveFileId === primary.driveFileId)?.id ?? ''
+              : '',
             driveFileId: primary.driveFileId,
             accountId: primary.accountId,
             accountEmail: account.email,
@@ -188,6 +197,7 @@ function classifyDemoDiscrepancyReport(
             sizeBytes: primary.sizeBytes,
             hash: primary.hash,
             updatedAt: null,
+            updatedAtSource: 'drive',
           },
         });
       }
@@ -250,6 +260,51 @@ function stripDriveIdFromDiscrepancy(
     modified: report.modified.filter((m) => m.driveFileId !== driveFileId),
     overCeiling: report.overCeiling.filter((o) => o.driveFileId !== driveFileId),
     missingRemote: report.missingRemote.filter((m) => m.driveFileId !== driveFileId),
+  };
+}
+
+function applyDemoAcceptance(
+  stored: DemoDiscrepancyRecord | undefined,
+  report: DiscrepancyReport | null,
+  files: DemoFileRecord[],
+  requestedIds: string[] = []
+) {
+  const accepted = new Map(files.map((file) => [file.driveFileId, file]));
+  const targetIds = new Set(requestedIds);
+  const promoted = new Map<string, PathConflictItem>();
+  for (const item of report?.conflicts ?? []) {
+    if (accepted.has(item.driveFileId)) continue;
+    const existing = item.existingFile;
+    const file = accepted.get(existing.driveFileId);
+    if (item.conflictSource !== 'unindexed' || !file ||
+        file.accountId !== existing.accountId || file.virtualPath !== item.virtualPath) {
+      continue;
+    }
+    targetIds.add(file.driveFileId);
+    promoted.set(item.driveFileId, {
+      ...item,
+      conflictSource: 'indexed',
+      existingFile: { ...existing, fileId: file.id, updatedAtSource: existing.updatedAtSource ?? 'drive' },
+    });
+  }
+  const promotedTargets: PromotedTarget[] = [];
+  for (const driveFileId of targetIds) {
+    const file = accepted.get(driveFileId);
+    if (file) promotedTargets.push({ driveFileId, fileId: file.id, virtualPath: file.virtualPath });
+  }
+  if (!stored) return { nextDisc: null, promotedTargets };
+  const remaining = ({ driveFileId }: { driveFileId: string }) =>
+    !accepted.has(driveFileId) && !promoted.has(driveFileId);
+  return {
+    promotedTargets,
+    nextDisc: {
+      ...stored,
+      conflicts: [...stored.conflicts.filter(remaining), ...promoted.values()],
+      unindexed: stored.unindexed.filter(remaining),
+      modified: stored.modified.filter(remaining),
+      overCeiling: stored.overCeiling.filter(remaining),
+      missingRemote: stored.missingRemote.filter(remaining),
+    },
   };
 }
 
@@ -326,7 +381,9 @@ export async function handleAcceptExternalFile(input: {
       updatedAt: nowIso,
     };
 
-    const nextDisc = disc ? stripDriveIdFromDiscrepancy(disc, input.driveFileId) : null;
+    const nextDisc = disc ? applyDemoAcceptance(
+      disc, classifyDemoDiscrepancyReport(state, account, disc, disc.poolFolderName), [committedFile]
+    ).nextDisc : null;
     const sizeDelta = sizeBytes - (existingByDrive?.sizeBytes ?? 0);
     const updatedAccount: DemoAccountRecord | null =
       sizeDelta !== 0
@@ -356,6 +413,7 @@ export async function handleAcceptExternalFile(input: {
 
 export async function handleAcceptAllExternalFiles(input: {
   accountId: string;
+  conflictTargetDriveFileIds?: string[];
   items?: Array<{
     driveFileId: string;
     virtualPath: string;
@@ -373,6 +431,7 @@ export async function handleAcceptAllExternalFiles(input: {
     );
 
     const disc = state.discrepancies.find((d) => d.accountId === account.id);
+    const report = disc ? classifyDemoDiscrepancyReport(state, account, disc, disc.poolFolderName) : null;
     const items =
       input.items && input.items.length > 0
         ? input.items.map((it) => ({
@@ -382,12 +441,12 @@ export async function handleAcceptAllExternalFiles(input: {
             mimeType: it.mimeType || 'application/octet-stream',
             hash: it.hash ?? null,
           }))
-        : disc
-          ? [...disc.unindexed, ...disc.modified]
+        : report
+          ? [...report.unindexed, ...report.modified]
           : [];
 
     if (items.length === 0) {
-      return { acceptedCount: 0, skippedConflicts: [] };
+      return { acceptedCount: 0, skippedConflicts: [], promotedTargets: [] };
     }
 
     for (const item of items) {
@@ -406,7 +465,6 @@ export async function handleAcceptAllExternalFiles(input: {
     }
     const createdFolders: DemoFolderRecord[] = [];
     const committedFiles: DemoFileRecord[] = [];
-    const acceptedIds = new Set<string>();
     const skippedConflicts: Array<{ driveFileId: string; virtualPath: string; reason: string }> = [];
 
     let totalDelta = 0;
@@ -449,19 +507,11 @@ export async function handleAcceptAllExternalFiles(input: {
         createdAt: existingByDrive?.createdAt ?? nowIso,
         updatedAt: nowIso,
       });
-      acceptedIds.add(item.driveFileId);
     }
 
-    const nextDisc = disc
-      ? {
-          ...disc,
-          unindexed: disc.unindexed.filter((i) => !acceptedIds.has(i.driveFileId)),
-          modified: disc.modified.filter((i) => !acceptedIds.has(i.driveFileId)),
-          conflicts: disc.conflicts.filter((i) => !acceptedIds.has(i.driveFileId)),
-          overCeiling: disc.overCeiling.filter((i) => !acceptedIds.has(i.driveFileId)),
-          missingRemote: disc.missingRemote.filter((i) => !acceptedIds.has(i.driveFileId)),
-        }
-      : null;
+    const { nextDisc, promotedTargets } = applyDemoAcceptance(
+      disc, report, committedFiles, input.conflictTargetDriveFileIds
+    );
 
     const updatedAccount: DemoAccountRecord | null =
       totalDelta !== 0
@@ -486,7 +536,7 @@ export async function handleAcceptAllExternalFiles(input: {
       });
     }
 
-    return { acceptedCount: committedFiles.length, skippedConflicts };
+    return { acceptedCount: committedFiles.length, skippedConflicts, promotedTargets };
   });
 }
 
@@ -593,6 +643,50 @@ export async function handleRemoveMissing(accountId: string, driveFileId: string
   });
 }
 
+function staleDemoConflict(): never {
+  throw new DemoHttpError(409, 'The conflict changed. Review the updated copies before trying again.', 'ITEM_EXISTS');
+}
+
+function validateDemoTrash(
+  state: DemoDatabaseState,
+  account: DemoAccountRecord,
+  report: DiscrepancyReport | null,
+  conflict: PathConflictItem | undefined,
+  expected: ExpectedConflictTarget | undefined,
+  targetPath: string | undefined,
+  requireExactMatch = true
+) {
+  if (!conflict || conflict.accountId !== account.id ||
+      (targetPath !== undefined && normalizeVirtualPath(targetPath) !== conflict.virtualPath)) {
+    staleDemoConflict();
+  }
+  const kept = conflict.existingFile;
+  const source = conflict.conflictSource ?? 'indexed';
+  if (kept.driveFileId === conflict.driveFileId || (expected && (
+    expected.source !== source || expected.fileId !== kept.fileId ||
+    expected.accountId !== kept.accountId || expected.driveFileId !== kept.driveFileId
+  ))) staleDemoConflict();
+
+  const occupant = state.files.find((file) =>
+    file.poolId === account.poolId && !file.isTrashed && file.virtualPath === conflict.virtualPath);
+  const matchesTarget = (file: ExternalDiscrepancyItem) =>
+    file.driveFileId === kept.driveFileId && file.virtualPath === conflict.virtualPath;
+  const primary = source === 'indexed'
+    ? occupant
+    : report?.unindexed.find(matchesTarget) ?? report?.modified.find(matchesTarget);
+  if (!primary || primary.driveFileId !== kept.driveFileId || primary.accountId !== kept.accountId) {
+    staleDemoConflict();
+  }
+  if (source === 'indexed') {
+    if (occupant?.id !== kept.fileId) staleDemoConflict();
+  } else {
+    const indexed = state.files.find((file) => file.accountId === account.id && file.driveFileId === kept.driveFileId);
+    if (occupant || kept.accountId !== account.id || indexed?.isTrashed ||
+        (indexed?.id ?? '') !== kept.fileId) staleDemoConflict();
+  }
+  if (requireExactMatch && !sameDemoContent(conflict, primary)) staleDemoConflict();
+}
+
 export async function handleResolveConflict(input: {
   accountId: string;
   driveFileId: string;
@@ -600,6 +694,7 @@ export async function handleResolveConflict(input: {
   targetVirtualPath?: string;
   replacedDriveFileId?: string;
   expectedTarget?: ExpectedConflictTarget;
+  requireExactMatch?: boolean;
 }) {
   return withDemoWriteLock(async () => {
     const state = await loadDemoState();
@@ -631,6 +726,10 @@ export async function handleResolveConflict(input: {
     const nextDisc = disc ? stripDriveIdFromDiscrepancy(disc, input.driveFileId) : null;
     const nowIso = new Date().toISOString();
 
+    if (input.resolution === 'deduplicate') {
+      validateDemoTrash(state, account, classified, conflict, input.expectedTarget,
+        input.targetVirtualPath, input.requireExactMatch);
+    }
     if (input.resolution === 'eject' || input.resolution === 'deduplicate') {
       const updatedAccount: DemoAccountRecord | null =
         input.resolution === 'deduplicate' && prevSourceSizeBytes > 0
@@ -689,7 +788,7 @@ export async function handleResolveConflict(input: {
       state.files.filter((f) => f.poolId === account.poolId && !f.isTrashed).map((f) => f.virtualPath)
     );
     if (disc) {
-      for (const item of [...disc.unindexed, ...disc.modified, ...disc.conflicts]) {
+      for (const item of [...disc.unindexed, ...disc.modified, ...disc.conflicts, ...disc.overCeiling]) {
         if (item.driveFileId !== sourceMeta.driveFileId) {
           activePaths.add(normalizeVirtualPath(item.virtualPath));
         }
@@ -870,6 +969,28 @@ export async function handleResolveConflict(input: {
       updatedAt: nowIso,
     };
 
+    if (finalDisc) {
+      finalDisc.conflicts = finalDisc.conflicts.map((sibling) => {
+        if (sibling.virtualPath !== targetPath) return sibling;
+        return {
+          ...sibling,
+          conflictSource: 'indexed',
+          isExactDuplicate: sameDemoContent(sibling, newFile),
+          existingFile: {
+            fileId: newFile.id,
+            driveFileId: newFile.driveFileId,
+            accountId: account.id,
+            accountEmail: account.email,
+            accountDisplayName: account.displayName,
+            sizeBytes: newFile.sizeBytes,
+            hash: newFile.hash,
+            updatedAt: newFile.updatedAt,
+            updatedAtSource: 'index',
+          },
+        };
+      });
+    }
+
     const quotaDeltaByAccount = new Map<string, number>();
     if (replaced) {
       quotaDeltaByAccount.set(
@@ -921,7 +1042,7 @@ export async function handleResolveConflict(input: {
 
 export async function handleResolveConflictsBatch(input: {
   accountId: string;
-  items: Array<{ driveFileId: string; targetVirtualPath?: string }>;
+  items: Array<{ driveFileId: string; targetVirtualPath?: string; expectedTarget?: ExpectedConflictTarget }>;
   resolution: 'keep_both' | 'deduplicate';
 }) {
   const initialState = await loadDemoState();
@@ -936,12 +1057,29 @@ export async function handleResolveConflictsBatch(input: {
     success: boolean;
     virtualPath?: string;
     error?: string;
+    code?: string;
   }> = [];
   let failedCount = 0;
+  const incoming = new Set<string>();
+  const blocked = new Set<string>();
+  if (input.resolution === 'deduplicate') {
+    for (const item of input.items) {
+      if (incoming.has(item.driveFileId)) blocked.add(item.driveFileId);
+      incoming.add(item.driveFileId);
+    }
+    for (const item of input.items) {
+      if (item.expectedTarget && incoming.has(item.expectedTarget.driveFileId)) {
+        blocked.add(item.driveFileId);
+        blocked.add(item.expectedTarget.driveFileId);
+      }
+    }
+  }
 
   for (const item of input.items) {
     try {
+      if (blocked.has(item.driveFileId)) staleDemoConflict();
       const resolved = await handleResolveConflict({
+        expectedTarget: item.expectedTarget,
         accountId: input.accountId,
         driveFileId: item.driveFileId,
         resolution: input.resolution,
@@ -957,6 +1095,7 @@ export async function handleResolveConflictsBatch(input: {
       results.push({
         driveFileId: item.driveFileId,
         success: false,
+        ...(err instanceof DemoHttpError && err.code === 'ITEM_EXISTS' ? { code: err.code } : {}),
         error: err instanceof Error ? err.message : String(err),
       });
     }

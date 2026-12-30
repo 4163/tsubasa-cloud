@@ -3,6 +3,7 @@ import { client } from '../../api.js';
 import type {
   ExternalDiscrepancyItem,
   PathConflictItem,
+  PromotedTarget,
   DiscrepancyReport,
 } from '../../types.js';
 import {
@@ -41,6 +42,29 @@ export function countDiscrepancies(report: DiscrepancyReport | null | undefined)
     (report.modified?.length ?? 0) +
     (report.missingRemote?.length ?? 0)
   );
+}
+
+function expectedTargetFor(item: PathConflictItem) {
+  const { fileId, accountId, driveFileId } = item.existingFile;
+  return { source: item.conflictSource ?? 'indexed', fileId, accountId, driveFileId };
+}
+
+function promoteAcceptedTargets(report: DiscrepancyReport, targets: PromotedTarget[]) {
+  const byDriveId = new Map(targets.map((target) => [target.driveFileId, target]));
+  return report.conflicts.map((item): PathConflictItem => {
+    if (item.conflictSource !== 'unindexed' || item.existingFile.accountId !== report.accountId) return item;
+    const target = byDriveId.get(item.existingFile.driveFileId);
+    if (!target?.fileId || item.virtualPath !== target.virtualPath) return item;
+    return {
+      ...item,
+      conflictSource: 'indexed',
+      existingFile: {
+        ...item.existingFile,
+        fileId: target.fileId,
+        updatedAtSource: item.existingFile.updatedAtSource ?? 'drive',
+      },
+    };
+  });
 }
 
 export function useExternalChanges({
@@ -190,6 +214,16 @@ export function useExternalChanges({
     [report?.unindexed, report?.modified]
   );
 
+  const refreshAfterConflict = async (refreshFiles: boolean, fallback = report) => {
+    invalidateDiscrepancyReportCache(selectedAccount);
+    const rescanned = await scanAccount(selectedAccount, true);
+    await onResolved({
+      accountId: selectedAccount,
+      remainingCount: countDiscrepancies(rescanned ?? fallback),
+      refreshFiles,
+    });
+  };
+
   const handleAccept = async (item: ExternalDiscrepancyItem) => {
     setActiveActionId(item.driveFileId);
     try {
@@ -206,9 +240,14 @@ export function useExternalChanges({
       });
 
       if (res.ok) {
+        const accepted = await res.json();
+        if (!('id' in accepted)) throw new Error('Missing accepted file ID');
         const nextReport: DiscrepancyReport | null = report
           ? {
               ...report,
+              conflicts: promoteAcceptedTargets(report, [{
+                driveFileId: item.driveFileId, fileId: accepted.id, virtualPath: accepted.virtualPath,
+              }]),
               unindexed: report.unindexed.filter((i) => i.driveFileId !== item.driveFileId),
               modified: report.modified.filter((i) => i.driveFileId !== item.driveFileId),
               overCeiling: report.overCeiling.filter((i) => i.driveFileId !== item.driveFileId),
@@ -224,13 +263,7 @@ export function useExternalChanges({
       } else {
         const msg = await readResponseError(res, 'Failed to accept file');
         if (res.status === 409) {
-          invalidateDiscrepancyReportCache(selectedAccount);
-          const rescanned = await scanAccount(selectedAccount, true);
-          await onResolved({
-            accountId: selectedAccount,
-            remainingCount: countDiscrepancies(rescanned ?? report),
-            refreshFiles: false,
-          });
+          await refreshAfterConflict(false);
         }
         setStatusNotice(msg);
       }
@@ -251,6 +284,9 @@ export function useExternalChanges({
           ? await client.api.sync.resolve['accept-all'].$post({
               json: {
                 accountId: selectedAccount,
+                conflictTargetDriveFileIds: [...new Set(report?.conflicts
+                  .filter((item) => item.conflictSource === 'unindexed')
+                  .map((item) => item.existingFile.driveFileId))],
                 items: acceptableItems.map((i) => ({
                   driveFileId: i.driveFileId,
                   virtualPath: i.virtualPath,
@@ -281,13 +317,7 @@ export function useExternalChanges({
             : 0;
 
         if (action === 'accept-all' && skippedConflicts.length > 0) {
-          invalidateDiscrepancyReportCache(selectedAccount);
-          const rescanned = await scanAccount(selectedAccount, true);
-          await onResolved({
-            accountId: selectedAccount,
-            remainingCount: countDiscrepancies(rescanned ?? report),
-            refreshFiles: acceptedCount > 0,
-          });
+          await refreshAfterConflict(acceptedCount > 0);
           const conflictLabel =
             skippedConflicts.length === 1 ? 'path conflict' : 'path conflicts';
           setStatusNotice(
@@ -301,20 +331,23 @@ export function useExternalChanges({
           typeof data.failedCount === 'number' &&
           data.failedCount > 0
         ) {
-          invalidateDiscrepancyReportCache(selectedAccount);
-          const rescanned = await scanAccount(selectedAccount, true);
-          await onResolved({
-            accountId: selectedAccount,
-            remainingCount: countDiscrepancies(rescanned ?? report),
-            refreshFiles: false,
-          });
+          await refreshAfterConflict(false);
           setStatusNotice(
             `${data.failedCount.toLocaleString()} files could not be ejected. Check the server log.`
           );
         } else {
+          const targets = 'promotedTargets' in data && Array.isArray(data.promotedTargets)
+            ? data.promotedTargets : [];
+          const conflicts = report && action === 'accept-all'
+            ? promoteAcceptedTargets(report, targets) : report?.conflicts ?? [];
+          if (action === 'accept-all' && conflicts.some((item) => item.conflictSource === 'unindexed')) {
+            await refreshAfterConflict(acceptedCount > 0);
+            return;
+          }
           const nextReport: DiscrepancyReport | null = report
             ? {
                 ...report,
+                conflicts,
                 unindexed: [],
                 modified: [],
               }
@@ -332,13 +365,7 @@ export function useExternalChanges({
           action === 'accept-all' ? 'Failed to accept files' : 'Failed to eject files';
         const msg = await readResponseError(res, fallback);
         if (action === 'accept-all' && res.status === 409) {
-          invalidateDiscrepancyReportCache(selectedAccount);
-          const rescanned = await scanAccount(selectedAccount, true);
-          await onResolved({
-            accountId: selectedAccount,
-            remainingCount: countDiscrepancies(rescanned ?? report),
-            refreshFiles: false,
-          });
+          await refreshAfterConflict(false);
         }
         setStatusNotice(msg);
       }
@@ -472,17 +499,10 @@ export function useExternalChanges({
           driveFileId: item.driveFileId,
           resolution,
           targetVirtualPath: item.virtualPath,
-          ...(resolution === 'replace_existing'
-            ? {
-                replacedDriveFileId: item.existingFile.driveFileId,
-                expectedTarget: {
-                  source: item.conflictSource ?? 'indexed',
-                  fileId: item.existingFile.fileId,
-                  accountId: item.existingFile.accountId,
-                  driveFileId: item.existingFile.driveFileId,
-                },
-              }
-            : {}),
+          expectedTarget: resolution === 'replace_existing' || resolution === 'deduplicate'
+            ? expectedTargetFor(item) : undefined,
+          replacedDriveFileId: resolution === 'replace_existing' ? item.existingFile.driveFileId : undefined,
+          requireExactMatch: resolution === 'deduplicate' ? item.isExactDuplicate : undefined,
         },
       });
 
@@ -502,13 +522,7 @@ export function useExternalChanges({
             false);
 
         if (hasSiblingConflictsAtPath) {
-          invalidateDiscrepancyReportCache(selectedAccount);
-          const rescanned = await scanAccount(selectedAccount, true);
-          await onResolved({
-            accountId: selectedAccount,
-            remainingCount: countDiscrepancies(rescanned ?? report),
-            refreshFiles: true,
-          });
+          await refreshAfterConflict(true);
         } else {
           const nextReport: DiscrepancyReport | null = report
             ? {
@@ -531,7 +545,9 @@ export function useExternalChanges({
           });
         }
       } else {
-        setStatusNotice(await readResponseError(res, 'Failed to resolve conflict'));
+        const message = await readResponseError(res, 'Failed to resolve conflict');
+        if (res.status === 409) await refreshAfterConflict(false);
+        setStatusNotice(message);
       }
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : String(err));
@@ -554,26 +570,22 @@ export function useExternalChanges({
           items: items.map((i) => ({
             driveFileId: i.driveFileId,
             targetVirtualPath: i.virtualPath,
+            expectedTarget: resolution === 'deduplicate' ? expectedTargetFor(i) : undefined,
           })),
           resolution,
         },
       });
       if (res.ok) {
         const data = await res.json();
-        const results =
-          'results' in data && Array.isArray(data.results) ? data.results : null;
-        const succeededIds = results
-          ? new Set(
-              results
-                .filter((r) => r && r.success === true && typeof r.driveFileId === 'string')
-                .map((r) => r.driveFileId)
-            )
-          : new Set(items.map((i) => i.driveFileId));
-        const failedResults = results ? results.filter((r) => r && r.success !== true) : [];
-        const failedCount =
-          'failedCount' in data && typeof data.failedCount === 'number'
-            ? data.failedCount
-            : failedResults.length;
+        const results = 'results' in data && Array.isArray(data.results) ? data.results : [];
+        if (results.length !== items.length || results.some((r, i) => r.driveFileId !== items[i].driveFileId)) {
+          await refreshAfterConflict(true);
+          setStatusNotice('Some results were missing. Review the refreshed list before trying again.');
+          return;
+        }
+        const succeededIds = new Set(results.filter((r) => r.success === true).map((r) => r.driveFileId));
+        const failedResults = results.filter((r) => r.success !== true);
+        const failedCount = failedResults.length;
 
         const nextReport: DiscrepancyReport | null = report
           ? {
@@ -581,13 +593,18 @@ export function useExternalChanges({
               conflicts: report.conflicts.filter((c) => !succeededIds.has(c.driveFileId)),
             }
           : null;
-        if (nextReport) setDiscrepancyReportCache(selectedAccount, nextReport);
+        const refreshFiles = resolution === 'keep_both' && succeededIds.size > 0;
         setReport(nextReport);
-        await onResolved({
-          accountId: selectedAccount,
-          remainingCount: countDiscrepancies(nextReport),
-          refreshFiles: resolution === 'keep_both' && succeededIds.size > 0,
-        });
+        if (failedResults.some((r) => r.code === 'ITEM_EXISTS')) {
+          await refreshAfterConflict(refreshFiles, nextReport);
+        } else {
+          if (nextReport) setDiscrepancyReportCache(selectedAccount, nextReport);
+          await onResolved({
+            accountId: selectedAccount,
+            remainingCount: countDiscrepancies(nextReport),
+            refreshFiles,
+          });
+        }
         if (failedCount > 0) {
           const firstError = failedResults.find(
             (r) => typeof r.error === 'string' && r.error
@@ -599,7 +616,9 @@ export function useExternalChanges({
           );
         }
       } else {
-        setStatusNotice(await readResponseError(res, 'Failed to resolve conflicts'));
+        const message = await readResponseError(res, 'Failed to resolve conflicts');
+        if (res.status === 409) await refreshAfterConflict(false);
+        setStatusNotice(message);
       }
     } catch (err) {
       setStatusNotice(err instanceof Error ? err.message : String(err));

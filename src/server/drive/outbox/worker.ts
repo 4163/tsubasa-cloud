@@ -12,7 +12,12 @@ import {
   runBoundedConcurrency,
   withDriveRetry,
 } from '../core/errors.js';
-import { getDeletePendingDriveSyncStmt } from '../core/localIndex.js';
+import {
+  getDeletePendingDriveSyncStmt,
+  isMutationLocked,
+  registerMutationLockReleaseListener,
+  trackInFlightMetadataStamp,
+} from '../core/localIndex.js';
 import { deleteRemoteFileIgnoreNotFound, executeOutboxItem } from './executors.js';
 import {
   getBlockedOutboxTargetsSnapshot,
@@ -243,6 +248,9 @@ async function drainPendingDriveSync(): Promise<void> {
     if (workerStopped || !sqlite.open) {
       return;
     }
+    if (isMutationLocked(row.account_id, row.drive_file_id)) {
+      return;
+    }
     if (
       stmts.hasPendingOutboxForDriveFile.get(row.account_id, row.drive_file_id) ||
       getPendingIdsForAccount(row.account_id).has(row.drive_file_id)
@@ -260,18 +268,33 @@ async function drainPendingDriveSync(): Promise<void> {
 
     try {
       const drive = getDriveClient(row.account_id);
-      await withDriveRetry(() =>
-        drive.files.update({
-          fileId: row.drive_file_id,
-          requestBody: {
-            appProperties: buildTsubasaAppProperties({
-              virtualId: currentFile.id,
-            }),
-          },
-          supportsAllDrives: false,
+      let skipped = false;
+      await trackInFlightMetadataStamp(row.account_id, row.drive_file_id, () =>
+        withDriveRetry(async () => {
+          if (
+            workerStopped ||
+            !sqlite.open ||
+            isMutationLocked(row.account_id, row.drive_file_id) ||
+            !stmts.selectActiveFileByDriveId.get(row.account_id, row.drive_file_id)
+          ) {
+            skipped = true;
+            return;
+          }
+          await drive.files.update(
+            {
+              fileId: row.drive_file_id,
+              requestBody: {
+                appProperties: buildTsubasaAppProperties({
+                  virtualId: currentFile.id,
+                }),
+              },
+              supportsAllDrives: false,
+            },
+            { retry: false }
+          );
         })
       );
-      if (!sqlite.open) {
+      if (skipped || !sqlite.open) {
         return;
       }
       getDeletePendingDriveSyncStmt().run(row.account_id, row.drive_file_id);
@@ -281,6 +304,12 @@ async function drainPendingDriveSync(): Promise<void> {
       }
       if (isDriveNotFoundError(err)) {
         getDeletePendingDriveSyncStmt().run(row.account_id, row.drive_file_id);
+        return;
+      }
+      if (
+        isMutationLocked(row.account_id, row.drive_file_id) ||
+        !stmts.selectActiveFileByDriveId.get(row.account_id, row.drive_file_id)
+      ) {
         return;
       }
 
@@ -625,6 +654,21 @@ registerOutboxDrainTriggers({
       stopListeners.delete(listener);
     };
   },
+});
+
+registerMutationLockReleaseListener((accountId, driveFileId) => {
+  if (workerStopped || !sqlite.open) {
+    return;
+  }
+  const row = getStmts().selectPendingSyncRowDeadline.get(
+    accountId,
+    driveFileId,
+    MAX_OUTBOX_ATTEMPTS
+  ) as { next_retry_at: number } | undefined;
+  if (!row) {
+    return;
+  }
+  scheduleOutboxDrain(Math.max(0, row.next_retry_at - Date.now()));
 });
 
 export async function deleteDriveFileWithOutboxFallback(

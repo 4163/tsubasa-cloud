@@ -18,7 +18,7 @@ import { computeTransferStatsByAccount } from '../../src/client/demo/quota.js';
 import { allocateUniquePath } from '../../src/client/demo/handlers/shared.js';
 import { ROLLING_WINDOW_MS, SAFETY_BUFFER_BYTES } from '../../src/shared/storageLimits.js';
 import { readNdjsonEvents } from '../../src/client/utils/moveProgress.js';
-import type { AccountMoveProgressEvent } from '../../src/client/types.js';
+import type { AccountMoveProgressEvent, DiscrepancyReport } from '../../src/client/types.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
 
@@ -1316,6 +1316,92 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
       'GET /api/sync/external-changes/:accountId'
     );
   });
+
+  for (const action of ['accept', 'accept-all'] as const) {
+    it(`promotes stored and derived siblings after ${action} and rejects stale Trash targets`, async () => {
+      await resetDemoState();
+      const accountId = 'demo-acc-4';
+      const state = await loadDemoState();
+      const original = state.discrepancies.find((d) => d.accountId === accountId);
+      assert.ok(original);
+      const primary = { ...original.unindexed[0], driveFileId: 'primary' };
+      const extra = { ...primary, driveFileId: 'second' };
+      const different = { ...primary, driveFileId: 'third', hash: 'changed' };
+      const scan = async () => {
+        const response = await demoFetch(`/api/sync/external-changes/${accountId}`);
+        assert.equal(response.status, 200);
+        return await response.json() as DiscrepancyReport;
+      };
+      const resolve = (operation: string, body: Record<string, unknown>) =>
+        demoFetch(`/api/sync/resolve/${operation}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ accountId, ...body }),
+        });
+      await runStoreMutation(['discrepancies'], (tx) => {
+        tx.objectStore('discrepancies').put({
+          ...original, unindexed: [extra, primary, different], modified: [], missingRemote: [],
+        });
+      });
+      const before = await scan();
+      assert.deepEqual(before.unindexed.map((item) => item.driveFileId), [primary.driveFileId]);
+      assert.deepEqual(before.conflicts.map((item) => item.isExactDuplicate), [true, false]);
+      const [stored] = before.conflicts;
+      const modified = '2026-10-28T16:02:31.534Z';
+      stored.existingFile.updatedAt = modified;
+      await runStoreMutation(['discrepancies'], (tx) => {
+        tx.objectStore('discrepancies').put({
+          ...before, conflicts: [stored], unindexed: [primary, different],
+        });
+      });
+      const expected = { source: 'unindexed', accountId, fileId: '', driveFileId: primary.driveFileId };
+      const duplicate = { driveFileId: extra.driveFileId, targetVirtualPath: extra.virtualPath, expectedTarget: expected };
+      const accepted = await resolve(action, action === 'accept'
+        ? { driveFileId: primary.driveFileId }
+        : { conflictTargetDriveFileIds: [primary.driveFileId, 'missing'] });
+      assert.equal(accepted.status, 200);
+      const record = (await loadDemoState()).files.find((f) => f.driveFileId === primary.driveFileId);
+      assert.ok(record);
+      const body = await accepted.json();
+      if (action === 'accept') {
+        assert.equal(body.id, record.id);
+      } else {
+        assert.deepEqual(body, {
+          acceptedCount: 1, skippedConflicts: [],
+          promotedTargets: [{ driveFileId: primary.driveFileId, fileId: record.id, virtualPath: primary.virtualPath }],
+        });
+      }
+      const after = await scan();
+      assert.equal(after.unindexed.length, 0);
+      assert.deepEqual(after.conflicts.map((c) => [
+        c.driveFileId, c.conflictSource, c.existingFile.fileId, c.existingFile.updatedAtSource, c.existingFile.updatedAt,
+      ]), [
+        [extra.driveFileId, 'indexed', record.id, 'drive', modified],
+        [different.driveFileId, 'indexed', record.id, 'drive', null],
+      ]);
+      const stale = await resolve('conflict', { ...duplicate, resolution: 'deduplicate' });
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json()).code, 'ITEM_EXISTS');
+      const indexed = { ...expected, source: 'indexed', fileId: record.id };
+      const incoming = { ...duplicate, driveFileId: different.driveFileId, expectedTarget: indexed };
+      const batch = await resolve('conflicts-batch', {
+        resolution: 'deduplicate',
+        items: [{ ...duplicate, expectedTarget: indexed }, { ...incoming, requireExactMatch: false }],
+      });
+      assert.equal(batch.status, 200);
+      const result = await batch.json();
+      assert.equal(result.resolvedCount, 1);
+      assert.equal(result.failedCount, 1);
+      assert.equal(result.results[1].code, 'ITEM_EXISTS');
+      assert.deepEqual((await scan()).conflicts.map((c) => c.driveFileId), [different.driveFileId]);
+      const discard = await resolve('conflict', {
+        ...incoming, resolution: 'deduplicate', requireExactMatch: false,
+      });
+      assert.equal(discard.status, 200);
+      assert.deepEqual((await scan()).conflicts, []);
+      assert.ok((await loadDemoState()).files.some((file) => file.id === record.id && !file.isTrashed));
+    });
+  }
 
   it('enforces V1 conflict resolution guards, copy naming, quota accounting, batch validation, and V5 eject-all conflict preservation', async () => {
     await resetDemoState();

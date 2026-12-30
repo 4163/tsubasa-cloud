@@ -110,6 +110,7 @@ const router = new Hono()
         | {
             accountId: string;
             items?: PreScannedBatchItem[];
+            conflictTargetDriveFileIds?: string[];
           }
         | Response => {
         const body = value as Record<string, unknown>;
@@ -141,11 +142,21 @@ const router = new Hono()
             });
           }
         }
-        return { accountId: body.accountId, items };
+        let conflictTargetDriveFileIds: string[] | undefined;
+        if (body.conflictTargetDriveFileIds !== undefined) {
+          if (
+            !Array.isArray(body.conflictTargetDriveFileIds) ||
+            body.conflictTargetDriveFileIds.some((id) => typeof id !== 'string' || id.trim().length === 0)
+          ) {
+            return c.json({ error: 'conflictTargetDriveFileIds must be an array of non-empty strings' }, 400);
+          }
+          conflictTargetDriveFileIds = body.conflictTargetDriveFileIds as string[];
+        }
+        return { accountId: body.accountId, items, conflictTargetDriveFileIds };
       }
     ),
     async (c) => {
-      const { accountId, items } = c.req.valid('json');
+      const { accountId, items, conflictTargetDriveFileIds } = c.req.valid('json');
       if (isAccountInSharePool(accountId)) {
         return c.json(
           sharePoolReadOnlyError('External change resolution is disabled for Share Pool accounts'),
@@ -153,7 +164,7 @@ const router = new Hono()
         );
       }
       try {
-        const result = await acceptAllExternalFiles(accountId, items);
+        const result = await acceptAllExternalFiles(accountId, items, conflictTargetDriveFileIds);
         if (result.acceptedCount > 0) {
           bumpPoolRevision(getAccountPoolId(accountId));
         }
@@ -185,7 +196,7 @@ const router = new Hono()
         bumpPoolRevision(getAccountPoolId(accountId));
         return c.json(result);
       } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+        return mapDomainErrorToResponse(c, err);
       }
     }
   )
@@ -204,6 +215,7 @@ const router = new Hono()
             targetVirtualPath?: string;
             replacedDriveFileId?: string;
             expectedTarget?: ExpectedConflictTarget;
+            requireExactMatch?: boolean;
           }
         | Response => {
         const body = value as Record<string, unknown>;
@@ -227,11 +239,15 @@ const router = new Hono()
         if (body.expectedTarget !== undefined && !isExpectedConflictTarget(body.expectedTarget)) {
           return c.json({ error: 'Invalid expected conflict target' }, 400);
         }
+        if (body.requireExactMatch !== undefined && typeof body.requireExactMatch !== 'boolean') {
+          return c.json({ error: 'requireExactMatch must be a boolean' }, 400);
+        }
         return {
           accountId: body.accountId,
           driveFileId: body.driveFileId,
           resolution,
           expectedTarget: body.expectedTarget,
+          requireExactMatch: body.requireExactMatch,
           targetVirtualPath: typeof body.targetVirtualPath === 'string' ? body.targetVirtualPath : undefined,
           replacedDriveFileId:
             typeof body.replacedDriveFileId === 'string' ? body.replacedDriveFileId : undefined,
@@ -239,7 +255,7 @@ const router = new Hono()
       }
     ),
     async (c) => {
-      const { accountId, driveFileId, resolution, targetVirtualPath, replacedDriveFileId, expectedTarget } = c.req.valid('json');
+      const { accountId, driveFileId, resolution, targetVirtualPath, replacedDriveFileId, expectedTarget, requireExactMatch } = c.req.valid('json');
       if (isAccountInSharePool(accountId)) {
         return c.json(
           sharePoolReadOnlyError('Conflict resolution is disabled for Share Pool accounts'),
@@ -253,7 +269,8 @@ const router = new Hono()
           resolution,
           targetVirtualPath,
           replacedDriveFileId,
-          expectedTarget
+          expectedTarget,
+          requireExactMatch
         );
         bumpPoolRevision(getAccountPoolId(accountId));
         return c.json(res);
@@ -272,7 +289,7 @@ const router = new Hono()
       ):
         | {
             accountId: string;
-            items: Array<{ driveFileId: string; targetVirtualPath?: string }>;
+            items: Array<{ driveFileId: string; targetVirtualPath?: string; expectedTarget?: ExpectedConflictTarget }>;
             resolution: 'keep_both' | 'deduplicate';
           }
         | Response => {
@@ -290,7 +307,7 @@ const router = new Hono()
             400
           );
         }
-        const items: Array<{ driveFileId: string; targetVirtualPath?: string }> = [];
+        const items: Array<{ driveFileId: string; targetVirtualPath?: string; expectedTarget?: ExpectedConflictTarget }> = [];
         for (const raw of body.items) {
           if (!raw || typeof raw !== 'object') {
             return c.json({ error: 'Invalid item in items array' }, 400);
@@ -299,9 +316,13 @@ const router = new Hono()
           if (typeof rec.driveFileId !== 'string') {
             return c.json({ error: 'Each item requires driveFileId (string)' }, 400);
           }
+          if (rec.expectedTarget !== undefined && !isExpectedConflictTarget(rec.expectedTarget)) {
+            return c.json({ error: 'Invalid expected conflict target' }, 400);
+          }
           items.push({
             driveFileId: rec.driveFileId,
             targetVirtualPath: typeof rec.targetVirtualPath === 'string' ? rec.targetVirtualPath : undefined,
+            expectedTarget: rec.expectedTarget,
           });
         }
         return {
@@ -350,7 +371,7 @@ const router = new Hono()
         bumpPoolRevision(getAccountPoolId(accountId));
         return c.json({ success: true, accountId, driveFileId });
       } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+        return mapDomainErrorToResponse(c, err);
       }
     }
   )
