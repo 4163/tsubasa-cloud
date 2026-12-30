@@ -75,6 +75,7 @@
 .x1apnmdi{gap:var(--x1nvj1qz)}
 .xhc8a52{gap:var(--x1ysls47)}
 .xse43w1{gap:var(--xtmwld5)}
+.x17d9j0x{grid-column:2 / -1}
 .xe8uvvx{list-style:none}
 .x1a2a7pz{outline:none}
 .xysyzu8{overflow:auto}
@@ -243,7 +244,8 @@
 .xg0xf5m{grid-template-columns:16px 40px minmax(240px,3fr) 160px 110px 156px 154px}
 .x1o61qjw{grid-template-columns:1fr 1fr}
 .xklkhao{grid-template-columns:40px minmax(240px,3fr) 160px 110px 156px 154px}
-.x1fxebpu{grid-template-columns:64px minmax(0,1fr) auto}
+.xjhql22{grid-template-columns:72px minmax(0,1fr) auto auto}
+.x1h0et87{grid-template-columns:72px minmax(0,1fr) auto}
 .x19zeshf{grid-template-columns:minmax(0,1fr) auto 64px}
 .x1y6kg6s{grid-template-columns:var(--x4fy890)}
 .x1i4hrea{grid-template-columns:var(--xig4oul)}
@@ -289,6 +291,7 @@
 .x2b8uid{text-align:center}
 .xdpxx8g{text-align:left}
 .x1hr2gdg{text-align:right}
+.xkrqix3{text-decoration-line:none}
 .xbrixnn{text-overflow:clip}
 .xlyipyv{text-overflow:ellipsis}
 .xtvhhri{text-transform:uppercase}
@@ -381,6 +384,7 @@
 @media (max-width: 768px){.x9omuwm.x9omuwm{grid-template-columns:1fr 1fr}}
 @media (max-width: 768px){.x15hmo8h.x15hmo8h{grid-template-columns:36px minmax(0,1fr) auto}}
 @media (min-width: 600px){.x180hafp.x180hafp{grid-template-columns:64px minmax(0,1fr) 64px}}
+@media (max-width: 768px){.x1rrx2ug.x1rrx2ug{grid-template-columns:minmax(0,1fr) auto auto}}
 @media (max-width: 768px){.x1momfe4.x1momfe4{grid-template-columns:minmax(0,1fr) auto}}
 @media (max-width: 768px){.x1du4e9v.x1du4e9v{grid-template-columns:var(--x1gc77h5)}}
 @media (max-width: 768px){.x1cw82h.x1cw82h{justify-content:center}}
@@ -427,6 +431,8 @@
 @media (hover: hover) and (pointer: fine){.x4nz4yb.x4nz4yb:hover{color:var(--xefvvyc)}}
 @media (hover: hover) and (pointer: fine){.x1nmsys.x1nmsys:hover{color:var(--xx9mymx)}}
 @media (hover: hover) and (pointer: fine){.x12bbx2f.x12bbx2f:hover{color:var(--xyjnecu)}}
+@media (hover: hover) and (pointer: fine){.xod8dq3.xod8dq3:hover{text-decoration-line:underline}}
+@media (pointer: coarse){.xlf1zm4.xlf1zm4:active{text-decoration-line:underline}}
 @media (max-width: 768px){@media (max-width: 379px){.x1p2od31.x1p2od31.x1p2od31{grid-template-columns:var(--x12xdg29)}}}
 @media (pointer: coarse){@media (min-width: 1080px){.x19o1rxk.x19o1rxk.x19o1rxk{grid-template-columns:var(--xpqyhhc)}}}
 @media (pointer: coarse){@media (min-width: 1080px){.x1qtf23v.x1qtf23v.x1qtf23v{grid-template-columns:var(--xzs3xe3)}}}
