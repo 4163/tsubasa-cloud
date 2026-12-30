@@ -722,8 +722,9 @@ const server = http.createServer((req, res) => {
 
   if (req.method === 'GET' && url.pathname.startsWith('/images/')) {
     const rel = url.pathname.slice('/images/'.length).split('/').map(decodeURIComponent).join(path.sep);
-    const full = path.resolve(AUDIT_ROOT, rel);
-    if (!full.startsWith(path.resolve(AUDIT_ROOT)) || !fs.existsSync(full)) {
+    const resolvedRoot = path.resolve(AUDIT_ROOT);
+    const full = path.resolve(resolvedRoot, rel);
+    if (!full.startsWith(resolvedRoot + path.sep) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
       res.writeHead(404);
       res.end('Not found');
       return;

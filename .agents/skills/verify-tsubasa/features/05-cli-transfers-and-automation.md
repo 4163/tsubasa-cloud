@@ -26,7 +26,7 @@
 
 ## Driving it with Node subprocesses
 
-1. HTTP auto-discovery check: run `node dist/cli/index.js status --json` against the running `verify-env` server. Confirm exit `0`, single valid JSON object on stdout, `transport: "http"`, and masked emails (`v***1@e***.com`) by default.
+1. HTTP auto-discovery check: run `node dist/cli/index.js status --json` against the running `verify-env` server. Confirm exit `0`, single valid JSON object on stdout, `transport.mode === "http"`, and masked emails (`v***1@e***.com`) by default.
 2. Upload fast path and chunked path:
    - Upload a small file (`<= 5 MiB`) and a chunked file (`> 5 MiB`, e.g. `6 MiB`) with `--json`, plus a stdin upload (`upload - /stdin.bin --size <n> --json`).
    - Verify every stderr line parses as valid NDJSON and stdout parses as one JSON document with `ok !== false`.

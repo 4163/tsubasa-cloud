@@ -1396,6 +1396,11 @@ describe('S5-3: scripts/sync-demo.mjs contract checks', () => {
   it('verifies every path in CHROME_SOURCE_FILES and BACKDROP_FILE exists on disk', () => {
     const trackedPaths = [BACKDROP_FILE, ...CHROME_SOURCE_FILES];
     assert.ok(trackedPaths.length >= 2);
+    assert.equal(
+      CHROME_SOURCE_FILES.includes('src/client/features/sidebar/SidebarAccountSearch.tsx'),
+      true,
+      'CHROME_SOURCE_FILES must track SidebarAccountSearch.tsx for backdrop drift'
+    );
 
     for (const relPath of trackedPaths) {
       assert.equal(
@@ -2281,6 +2286,194 @@ describe('U3-V: scripts/check-guardrails.mjs Stage 2 no-unallowlisted-comment', 
     for (const violation of exceeded) {
       assert.equal(violation.rule, 'no-unallowlisted-comment');
       assert.match(violation.detail ?? '', /allowlist expects 1, found 2/i);
+    }
+  });
+});
+
+describe('frontend audit annotator and lint script coverage', () => {
+  it('serves images strictly inside AUDIT_ROOT and blocks sibling prefix traversal', async () => {
+    const workDir = allocTempDir('tsubasa-audit-server-');
+    const auditDir = path.join(workDir, 'audit');
+    const siblingDir = path.join(workDir, 'audit-secret');
+    const okBytes = Buffer.from('89504e470d0a1a0a0000000d49484452ok', 'utf8');
+    const secretBytes = Buffer.from('secret-sibling-bytes', 'utf8');
+    fs.mkdirSync(path.join(auditDir, 'valid'), { recursive: true });
+    fs.mkdirSync(siblingDir, { recursive: true });
+    fs.writeFileSync(path.join(auditDir, 'valid', 'ok.png'), okBytes);
+    fs.writeFileSync(path.join(siblingDir, 'secret.png'), secretBytes);
+
+    const portServer = http.createServer();
+    await new Promise<void>((resolve) => portServer.listen(0, '127.0.0.1', resolve));
+    const address = portServer.address();
+    assert.ok(address && typeof address !== 'string');
+    const port = address.port;
+    await new Promise<void>((resolve, reject) =>
+      portServer.close((err) => (err ? reject(err) : resolve()))
+    );
+
+    const auditServerPath = path.join(REPO_ROOT, '.agents', 'frontend-audit', 'server.mjs');
+    const child = trackChild(
+      spawn(process.execPath, [auditServerPath, '--dir', auditDir, '--port', String(port)], {
+        cwd: REPO_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    );
+
+    let stdout = '';
+    let stderr = '';
+    const readyLine = `Frontend audit annotator listening on http://localhost:${port}`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (fn: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          child.off('exit', onExit);
+          child.off('error', onError);
+          fn();
+        };
+        const onData = (chunk: Buffer | string) => {
+          stdout += chunk.toString();
+          if (stdout.includes(readyLine)) {
+            finish(resolve);
+          }
+        };
+        const onErrData = (chunk: Buffer | string) => {
+          stderr += chunk.toString();
+        };
+        const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+          finish(() =>
+            reject(new Error(`Audit server exited early (code=${String(code)}, signal=${String(signal)}): ${stderr}`))
+          );
+        };
+        const onError = (err: Error) => {
+          finish(() => reject(err));
+        };
+        const timer = setTimeout(() => {
+          finish(() => reject(new Error(`Timed out waiting for audit server. stdout=${stdout} stderr=${stderr}`)));
+        }, 10_000);
+
+        child.stdout?.on('data', onData);
+        child.stderr?.on('data', onErrData);
+        child.once('exit', onExit);
+        child.once('error', onError);
+      });
+
+      const rawGet = (rawPath: string) =>
+        new Promise<{ status: number; contentType: string | undefined; body: Buffer }>((resolve, reject) => {
+          const req = http.request(
+            { host: '127.0.0.1', port, method: 'GET', path: rawPath },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk: Buffer) => chunks.push(chunk));
+              res.on('end', () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  contentType: res.headers['content-type'],
+                  body: Buffer.concat(chunks),
+                });
+              });
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        });
+
+      const okRes = await rawGet('/images/valid/ok.png');
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.contentType, 'image/png');
+      assert.deepEqual(okRes.body, okBytes);
+
+      const siblingRes = await rawGet(`/images/${encodeURIComponent('../audit-secret/secret.png')}`);
+      assert.equal(siblingRes.status, 404);
+      assert.equal(siblingRes.body.toString('utf8'), 'Not found');
+
+      const rootRes = await rawGet('/images/');
+      assert.equal(rootRes.status, 404);
+      assert.equal(rootRes.body.toString('utf8'), 'Not found');
+
+      const dirRes = await rawGet('/images/valid/');
+      assert.equal(dirRes.status, 404);
+      assert.equal(dirRes.body.toString('utf8'), 'Not found');
+
+      const missingRes = await rawGet('/images/missing.png');
+      assert.equal(missingRes.status, 404);
+      assert.equal(missingRes.body.toString('utf8'), 'Not found');
+    } finally {
+      await terminateChildTree(child, { timeoutMs: 2000 });
+    }
+  });
+
+  it('runs package.json lint args against all added config/audit targets and tolerates an absent site directory', async () => {
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+      scripts?: { lint?: string };
+    };
+    const lintScript = pkg.scripts?.lint ?? '';
+    assert.ok(lintScript.startsWith('oxlint '), `Unexpected lint script: ${lintScript}`);
+    const lintArgs = lintScript.split(/\s+/).slice(1);
+    const oxlintBin = path.join(REPO_ROOT, 'node_modules', 'oxlint', 'bin', 'oxlint');
+    assert.equal(fs.existsSync(oxlintBin), true, `Missing oxlint binary at ${oxlintBin}`);
+
+    const oxlintConfig = fs.readFileSync(path.join(REPO_ROOT, '.oxlintrc.json'), 'utf8');
+    const addedTargets = [
+      'vite.config.ts',
+      'site/vite.config.ts',
+      'drizzle.config.ts',
+      '.dependency-cruiser.cjs',
+      '.agents/frontend-audit/server.mjs',
+    ] as const;
+
+    const writeValidFixture = (root: string, includeSite: boolean) => {
+      const files: Record<string, string> = {
+        '.oxlintrc.json': oxlintConfig,
+        'src/sample.ts': 'export const sample = 1;\n',
+        'scripts/sample.mjs': 'export const scriptSample = 1;\n',
+        'test/sample.ts': 'export const testSample = 1;\n',
+        'playwright.config.ts': 'export default {};\n',
+        'vite.config.ts': 'export default {};\n',
+        'drizzle.config.ts': 'export default {};\n',
+        '.dependency-cruiser.cjs': 'module.exports = {};\n',
+        '.agents/frontend-audit/server.mjs': 'export const auditServer = 1;\n',
+      };
+      if (includeSite) {
+        files['site/src/sample.ts'] = 'export const siteSample = 1;\n';
+        files['site/vite.config.ts'] = 'export default {};\n';
+      }
+      writeTree(root, files);
+    };
+
+    const absentSiteRoot = allocTempDir('tsubasa-oxlint-nosite-');
+    writeValidFixture(absentSiteRoot, false);
+    const absentSiteRes = await runNodeScript(oxlintBin, lintArgs, { cwd: absentSiteRoot });
+    assert.equal(
+      absentSiteRes.exitCode,
+      0,
+      `oxlint should pass when site/ is absent.\nstdout:\n${absentSiteRes.stdout}\nstderr:\n${absentSiteRes.stderr}`
+    );
+
+    const absentSiteBrokenRoot = allocTempDir('tsubasa-oxlint-nosite-broken-');
+    writeValidFixture(absentSiteBrokenRoot, false);
+    fs.writeFileSync(path.join(absentSiteBrokenRoot, 'vite.config.ts'), 'export const broken = ;\n', 'utf8');
+    const absentSiteBrokenRes = await runNodeScript(oxlintBin, lintArgs, { cwd: absentSiteBrokenRoot });
+    assert.notEqual(absentSiteBrokenRes.exitCode, 0);
+    assert.ok(
+      `${absentSiteBrokenRes.stdout}\n${absentSiteBrokenRes.stderr}`.replaceAll('\\', '/').includes('vite.config.ts'),
+      'oxlint must still scan root targets when site/ is absent'
+    );
+
+    for (const target of addedTargets) {
+      const targetRoot = allocTempDir('tsubasa-oxlint-target-');
+      writeValidFixture(targetRoot, true);
+      fs.writeFileSync(path.join(targetRoot, ...target.split('/')), 'export const broken = ;\n', 'utf8');
+      const res = await runNodeScript(oxlintBin, lintArgs, { cwd: targetRoot });
+      assert.notEqual(res.exitCode, 0, `Expected oxlint to fail on parse error in ${target}`);
+      const combined = `${res.stdout}\n${res.stderr}`.replaceAll('\\', '/');
+      assert.ok(
+        combined.includes(target),
+        `Expected oxlint diagnostics to mention ${target}.\nOutput:\n${combined}`
+      );
     }
   });
 });

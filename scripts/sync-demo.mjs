@@ -14,6 +14,7 @@ export const BACKDROP_FILE = 'src/client/shell/GhostWorkspaceBackdrop.tsx';
 export const CHROME_SOURCE_FILES = [
   'src/client/shell/App.tsx',
   'src/client/features/sidebar/Sidebar.tsx',
+  'src/client/features/sidebar/SidebarAccountSearch.tsx',
   'src/client/features/sidebar/SidebarPoolSection.tsx',
   'src/client/features/sidebar/SidebarAccountCard.tsx',
   'src/client/features/sidebar/AccountTransferGauge.tsx',

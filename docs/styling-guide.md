@@ -157,7 +157,7 @@ During external drags onto `UploadDrawer`:
 
 One blurred, non-interactive workspace shell backs duplicate-tab blocking, pairing, connection errors, and loopback `/lan` controls via `LanAccessModal`. It also backs the demo loading or reset placeholder in `src/client/demo/backdrop.ts`, which standard builds strip. The backdrop reuses `headerLayout`, `useActionPortalLayout`, `actionButtonStyles`, `AccountPill`, and `rowStyles` to match idle chrome, and mirrors the `Select` toggle chip from `Sidebar.tsx` and the bottom `Find accounts...` bar from `SidebarAccountSearch.tsx`.
 
-Leave the backdrop alone during work-in-progress UI edits, and align it once idle chrome settles or before running `npm run sync:demo`. `scripts/sync-demo.mjs` (`CHROME_SOURCE_FILES`) tracks drift for the shell, sidebar, and table chrome, but skips `SidebarAccountSearch.tsx`, so check the backdrop by hand when that file changes.
+Leave the backdrop alone during work-in-progress UI edits, and align it once idle chrome settles or before running `npm run sync:demo`. `scripts/sync-demo.mjs` (`CHROME_SOURCE_FILES`) tracks drift for the shell, sidebar, sidebar account search, and table chrome.
 
 ### Electron tray popup (`src/electron/trayMenu.ts`, `src/electron/trayMenuTemplate.ts`)
 
