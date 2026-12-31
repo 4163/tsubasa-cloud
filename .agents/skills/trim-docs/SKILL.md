@@ -36,18 +36,20 @@ Understand what each document is for and why it exists before judging any sectio
 1. **Assign one audience and purpose per doc.** Classify each file as user-facing, developer-facing, or agent-facing, and write a one-sentence purpose for it.
    - READMEs orient users or developers to install, run, and navigate a tool or project. They are not code walkthroughs, architecture specs, or module maps.
    - Technical docs and agent skills may keep complex invariants, limits, and procedures, but only when an agent or maintainer genuinely benefits from having them written down.
-2. **Trace git origin for living technical docs and skills.** Before trimming a technical doc or agent skill that has grown across many commits, inspect how it entered the repository. Check its introducing commit, commit message, and originating branch history:
+2. **Trace git origin for living technical docs and skills.** Before trimming a technical doc or agent skill that has grown across many commits, inspect how it entered the repository. Check its introducing commit, companion files, commit message, and first-parent history, plus any referenced design plan or archived spec under `.agents/historical*/` when the introducing commit cites one:
 
    ```bash
-   git log --all --decorate --diff-filter=A --follow -p -- <path>
-   git log --all --decorate --oneline -- <path>
+   git log --first-parent --decorate --diff-filter=A --follow --stat -- <path>
+   git show --diff-merges=first-parent <introducing-commit> -- <path>
+   git log --first-parent --decorate --oneline -- <path>
    ```
 
-   Analyze three questions from that history:
-   - What problem was this doc or skill originally built to solve?
-   - What drifted in over later commits, such as copy-pasted specs, edge-case logs, or redundant checklists?
-   - What value does it still provide today compared with current tests, static checks, and self-describing tooling?
-   Align your trim proposals with that original purpose and current value rather than preserving accumulated bloat.
+   Compare the introducing version against `HEAD` and answer four questions:
+   - What problem and structural shape was this doc or skill originally designed to provide (for example, an intentional user-POV feature map, runnable workflow, or reference contract)?
+   - Which sections belonged to that original foundation versus what drifted in over later commits, such as copy-pasted specs, edge-case logs, or redundant checklists?
+   - What value does each original section still provide today compared with current tests, static checks, and self-describing tooling?
+   - Would cutting a foundational section break the intended workflow, or only remove accumulated bloat?
+   Align your trim proposals with that original purpose and current value: cut accumulated drift aggressively while preserving foundational structure that still carries the doc's intended workflow.
 3. **Map ownership splits.** List every topic documented in more than one file. Pick one canonical owner based on audience and purpose, and mark every duplicate copy for removal or a one-line link.
 4. **Map self-describing workflows and tools.** Identify what the UI, CLI, scripts, and code already make clear on their own: interactive workflows, CLI `--help` output and schemas, runtime error hints, validators, TypeScript types, `package.json` scripts, and static checks. Docs should point to entry points instead of restating them.
 
