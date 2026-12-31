@@ -287,7 +287,7 @@ export const rowStyles = stylex.create({
     alignItems: 'center',
     minWidth: 0,
     height: '100%',
-    paddingLeft: '2px',
+    paddingLeft: spacing.space1,
     paddingRight: spacing.space6,
     overflow: 'hidden',
     '@media (min-width: 1080px)': {
@@ -298,9 +298,7 @@ export const rowStyles = stylex.create({
     '@media (min-width: 769px)': {
       '@media (max-width: 1079px)': {
         '@media (pointer: coarse)': {
-          paddingLeft: 0,
           paddingRight: 0,
-          justifyContent: 'center',
         },
       },
     },

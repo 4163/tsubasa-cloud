@@ -241,11 +241,12 @@ async function expectAccountControl(control: Locator, width: number, height: num
     const rect = element.getBoundingClientRect();
     const cell = element.closest('[role="gridcell"]')?.getBoundingClientRect();
     if (!cell) throw new Error('Missing Account cell');
-    return { width: rect.width, height: rect.height, clipped: rect.left < cell.left - 1 || rect.right > cell.right + 1 };
+    return { width: rect.width, height: rect.height, leftInset: rect.left - cell.left, rightOverflow: rect.right - cell.right };
   });
   expect(geometry.width).toBeCloseTo(width, 1);
   expect(geometry.height).toBeCloseTo(height, 1);
-  expect(geometry.clipped).toBe(false);
+  expect(geometry.leftInset).toBeCloseTo(2, 1);
+  expect(geometry.rightOverflow).toBeLessThanOrEqual(1);
 }
 
 async function expectTouchActivation(
