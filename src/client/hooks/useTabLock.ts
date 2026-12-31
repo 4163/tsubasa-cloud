@@ -12,6 +12,26 @@ import { stripOAuthSearchParams } from '../utils/workspaceHelpers.js';
 
 export type TabLockStatus = 'checking' | 'active' | 'blocked' | 'hidden' | 'pairing' | 'unavailable';
 export type TabOwnerKind = InstanceOwnerKind;
+type LeaseAction = 'claim' | 'heartbeat';
+export type LeaseFailureCategory =
+  | 'timeout' | 'network' | 'http_5xx' | 'unexpected_response' | 'invalid_proof'
+  | 'pairing' | 'conflict' | 'expired' | 'local_lock';
+
+export interface LeaseFailure {
+  category: LeaseFailureCategory;
+  status: number | null;
+}
+
+interface LeaseResponse {
+  ownerKind?: unknown;
+  ownerTier?: unknown;
+  clientTier?: unknown;
+  acquired?: unknown;
+  active?: unknown;
+  lastAuthCompleted?: unknown;
+  authGeneration?: unknown;
+  code?: unknown;
+}
 
 export interface TabLockState {
   status: TabLockStatus;
@@ -20,6 +40,7 @@ export interface TabLockState {
   ownerTier: LeaseTier | null;
   clientTier: LeaseTier;
   pairingRequired: boolean;
+  lastFailure: LeaseFailure | null;
 }
 
 export type AuthCompletedPayload = DesktopAuthCompletedPayload;
@@ -35,6 +56,9 @@ const CHANNEL_NAME = 'tsubasa-instance-channel';
 const STORAGE_LEASE_KEY = 'tsubasa-active-instance-lock';
 const SESSION_INSTANCE_KEY = 'tsubasa-tab-instance-id';
 const PROBE_TIMEOUT_MS = 150;
+const REQUEST_TIMEOUT_MS = 4_000;
+const HEARTBEAT_RETRY_MS = 1_000;
+const RECLAIM_MS = 5_000;
 const SINGLETON_KEY = Symbol.for('tsubasa.tabLockSingleton');
 
 type InstanceMessage =
@@ -49,6 +73,7 @@ interface StoredLease {
 
 interface TabLockSingleton {
   state: TabLockState;
+  lease: ReturnType<typeof createLeaseWindow>;
   instanceId: string | null;
   retry: (() => void) | null;
   started: boolean;
@@ -264,13 +289,13 @@ function initialState(): TabLockState {
   return {
     status: 'checking', ownerKind, authCompleted: null, ownerTier: null,
     clientTier: ownerKind === 'electron' ? 'electron' : local ? 'desktop-web' : 'mobile',
-    pairingRequired: false,
+    pairingRequired: false, lastFailure: null,
   };
 }
 
 export function getActiveInstanceId(): string | null {
   const singleton = getSingleton();
-  return singleton.state.status === 'active' ? singleton.instanceId : null;
+  return singleton.state.status === 'active' && singleton.lease.remaining() > 0 ? singleton.instanceId : null;
 }
 
 function getSingleton(): TabLockSingleton {
@@ -279,6 +304,7 @@ function getSingleton(): TabLockSingleton {
   if (!singleton) {
     singleton = {
       state: initialState(),
+      lease: createLeaseWindow(),
       instanceId: null,
       retry: null,
       started: false,
@@ -295,6 +321,7 @@ function getSingleton(): TabLockSingleton {
 function publishState(singleton: TabLockSingleton, next: TabLockState): void {
   if (
     singleton.state.status === next.status &&
+    singleton.state.lastFailure === next.lastFailure &&
     singleton.state.ownerTier === next.ownerTier &&
     singleton.state.clientTier === next.clientTier &&
     singleton.state.ownerKind === next.ownerKind &&
@@ -363,6 +390,48 @@ export function leaseResponseStatus(status: number, granted: unknown): TabLockSt
   return status === 200 && granted === true ? 'active' : 'unavailable';
 }
 
+export function classifyLeaseFailure(
+  status: number | null, code?: unknown, error?: unknown, timedOut = false,
+): LeaseFailure {
+  if (status === 401) return { category: 'pairing', status };
+  if (status === 409) return { category: 'conflict', status };
+  if (status === 403 && code === 'INVALID_ELECTRON_PROOF') return { category: 'invalid_proof', status };
+  if (status !== null && status >= 500 && status < 600) return { category: 'http_5xx', status };
+  if (status === null || status === 200) {
+    if (timedOut || (error instanceof DOMException && error.name === 'TimeoutError')) {
+      return { category: 'timeout', status };
+    }
+    if (error instanceof TypeError) return { category: 'network', status };
+  }
+  return { category: 'unexpected_response', status };
+}
+
+export function canRetryHeartbeat(failure: LeaseFailure): boolean {
+  return failure.category === 'timeout' || failure.category === 'network' || failure.category === 'http_5xx';
+}
+
+export function createLeaseWindow() {
+  let deadline = 0;
+  const remaining = (now = Date.now()) => Math.max(0, deadline - now);
+  return {
+    remaining,
+    get sentAt() { return deadline - LEASE_TTL_MS; },
+    requestTimeout: (now = Date.now()) => Math.min(REQUEST_TIMEOUT_MS, remaining(now)),
+    confirm(sentAt: number, now = Date.now()) {
+      if ((deadline && now >= deadline) || now >= sentAt + LEASE_TTL_MS) return false;
+      deadline = sentAt + LEASE_TTL_MS;
+      return true;
+    },
+    clear() { deadline = 0; },
+  };
+}
+
+function warnLeaseFailure(action: LeaseAction, failure: LeaseFailure, startedAt: number) {
+  console.warn('Workspace lease check failed', {
+    action, category: failure.category, status: failure.status, elapsedMs: Math.max(0, Date.now() - startedAt),
+  });
+}
+
 function parseTier(value: unknown, fallback: LeaseTier): LeaseTier {
   return value === 'mobile' || value === 'desktop-web' || value === 'electron' ? value : fallback;
 }
@@ -371,18 +440,28 @@ export function createLeaseLifecycle(acquire: () => void, hide: (status: 'hidden
   let visible: boolean | undefined;
   let unloading = false;
   let generation = 0;
+  let acquiring = false;
+  const tryAcquire = () => {
+    if (!visible || unloading || acquiring) return;
+    acquiring = true;
+    acquire();
+  };
   const setVisible = (next: boolean) => {
     if (visible === next || unloading) return;
     visible = next;
     generation++;
-    if (next) acquire();
-    else hide('hidden');
+    if (next) tryAcquire();
+    else {
+      acquiring = false;
+      hide('hidden');
+    }
   };
   return {
     get hidden() { return visible === false; },
     get unloading() { return unloading; },
     begin: () => ++generation,
-    invalidate: () => { generation++; },
+    tryAcquire,
+    invalidate: () => { generation++; acquiring = false; },
     isCurrent: (attempt: number) => visible === true && attempt === generation,
     setVisible,
     pageHide() {
@@ -406,13 +485,17 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   const desktop = window.tsubasaDesktop;
   const selfOwnerKind = getCurrentOwnerKind();
   let releaseLock: (() => void) | null = null;
+  let webLockRequest: Promise<unknown> | undefined;
   let activeChannel: BroadcastChannel | null = null;
   let unsubscribeDesktopAuth: (() => void) | null = null;
   let heartbeatTimer: number | null = null;
-  let serverHeartbeatTimer: number | null = null;
+  let serverTimer: number | undefined;
+  let expiryTimer: number | undefined;
   let probeTimer: number | null = null;
-  let serverClaimAttempted = false;
-  let heartbeatInFlight = false;
+  let pendingClaim: { instanceId: string; replaceInstanceId?: string } | null = null;
+  let inFlight: AbortController | null = null;
+  let lastHeartbeatFailure: LeaseFailure | null = null;
+  const { lease } = singleton;
 
   const authCoordinator = createAuthCompletedCoordinator((payload) => {
     for (const listener of singleton.authListeners) {
@@ -443,6 +526,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
 
   const releaseSameBrowserLock = () => {
     closeChannel();
+    webLockRequest = undefined;
     if (releaseLock) {
       const release = releaseLock;
       releaseLock = null;
@@ -456,28 +540,38 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       window.clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
-    if (serverHeartbeatTimer !== null) {
-      window.clearInterval(serverHeartbeatTimer);
-      serverHeartbeatTimer = null;
-    }
+    window.clearTimeout(serverTimer);
+    window.clearTimeout(expiryTimer);
     if (probeTimer !== null) {
       window.clearTimeout(probeTimer);
       probeTimer = null;
     }
   };
 
-  const leave = (status: TabLockStatus, ownerKind = selfOwnerKind, ownerTier: LeaseTier | null = null) => {
+  const reclaim = () => {
+    if (singleton.state.status === 'unavailable') lifecycle.tryAcquire();
+  };
+
+  const leave = (
+    status: TabLockStatus, ownerKind = selfOwnerKind, ownerTier: LeaseTier | null = null,
+    lastFailure: LeaseFailure | null = null,
+  ) => {
     lifecycle.invalidate();
     clearTimers();
+    inFlight?.abort();
+    inFlight = null;
+    lease.clear();
     singleton.instanceId = null;
-    heartbeatInFlight = false;
+    lastHeartbeatFailure = null;
+    if (status !== 'unavailable') pendingClaim = null;
     const authCompleted = status === 'blocked' ? notifyAuthCompletedIfNeeded() ?? singleton.state.authCompleted : null;
     publishState(singleton, {
-      ...singleton.state, status, ownerKind, ownerTier, authCompleted,
+      ...singleton.state, status, ownerKind, ownerTier, authCompleted, lastFailure,
       pairingRequired: status === 'pairing',
       clientTier: status === 'pairing' ? 'mobile' : singleton.state.clientTier,
     });
     releaseSameBrowserLock();
+    if (status === 'unavailable') serverTimer = window.setTimeout(reclaim, RECLAIM_MS);
   };
 
   const transitionToBlocked = (ownerKind: TabOwnerKind) =>
@@ -508,72 +602,136 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
     }
   };
 
-  const contactServer = async (action: 'claim' | 'heartbeat') => {
+  const expireLease = (wake: boolean, action: LeaseAction = 'heartbeat', startedAt = lease.sentAt) => {
+    const previousLock = webLockRequest;
+    const expiredAttempt = attempt;
+    const expired: LeaseFailure = { category: 'expired', status: null };
+    if (!lastHeartbeatFailure) warnLeaseFailure(action, expired, startedAt);
+    leave('unavailable', selfOwnerKind, null, lastHeartbeatFailure ?? expired);
+    if (!wake) return;
+    if (!previousLock) return reclaim();
+    void previousLock.then(() => {
+      if (attempt === expiredAttempt) reclaim();
+    });
+  };
+
+  const watchDeadline = () => {
+    window.clearTimeout(expiryTimer);
+    const remaining = lease.remaining();
+    if (remaining === 0) {
+      expireLease(!lastHeartbeatFailure);
+      return;
+    }
+    expiryTimer = window.setTimeout(watchDeadline, remaining);
+  };
+
+  const scheduleHeartbeat = (delay: number) => {
+    window.clearTimeout(serverTimer);
+    if (delay < lease.remaining()) {
+      serverTimer = window.setTimeout(() => void contactServer('heartbeat'), delay);
+    }
+  };
+
+  const contactServer = async (action: LeaseAction) => {
     const request = attempt;
     if (!lifecycle.isCurrent(request)) return;
     const id = instanceId;
     const claiming = action === 'claim';
-    if (!claiming && (heartbeatInFlight || singleton.state.status !== 'active')) return;
-    if (!claiming) heartbeatInFlight = true;
-    const replaceInstanceId = claiming ? readSessionInstanceId() : undefined;
-    if (claiming) {
-      writeSessionInstanceId(id);
-      serverClaimAttempted = true;
+    const sentAt = Date.now();
+    if (!claiming && singleton.state.status !== 'active') return;
+    const timeout = claiming ? REQUEST_TIMEOUT_MS : lease.requestTimeout(sentAt);
+    if (!timeout) {
+      expireLease(true);
+      return;
     }
+    if (inFlight) return;
+    window.clearTimeout(serverTimer);
+    if (claiming && !pendingClaim) {
+      pendingClaim = { instanceId: id, replaceInstanceId: readSessionInstanceId() };
+      if (!pendingClaim.replaceInstanceId) writeSessionInstanceId(id);
+    }
+    const controller = new AbortController();
+    inFlight = controller;
+    const timer = window.setTimeout(() => controller.abort(), timeout);
+    let httpStatus: number | null = null;
+    let data: LeaseResponse | null = null;
+    let error: unknown;
     try {
       const res = await client.api.instance[action].$post({
-        json: { instanceId: id, ownerKind: selfOwnerKind, replaceInstanceId },
-      }, { init: { signal: AbortSignal.timeout(12_000) } });
-      const data = await res.json().catch(() => null) as {
-        ownerKind?: unknown; ownerTier?: unknown; clientTier?: unknown;
-        acquired?: unknown; active?: unknown; lastAuthCompleted?: unknown; authGeneration?: unknown;
-      } | null;
-      if (!lifecycle.isCurrent(request)) {
-        if (res.ok) sendServerRelease(id);
-        return;
-      }
-      const status = leaseResponseStatus(res.status, claiming ? data?.acquired : data?.active);
-      if (status !== 'active') {
-        clearSessionInstanceId(id);
-        serverClaimAttempted = false;
-        const ownerKind = parseOwnerKind(data?.ownerKind);
-        const ownerTier = parseTier(data?.ownerTier, ownerKind === 'electron' ? 'electron' : 'desktop-web');
-        leave(status, ownerKind, status === 'blocked' ? ownerTier : null);
-        return;
-      }
-      if (!claiming) {
-        authCoordinator.handleHeartbeatResponse(data?.lastAuthCompleted, data?.authGeneration);
-        return;
-      }
-      authCoordinator.handleClaimResponse(data?.lastAuthCompleted, data?.authGeneration);
-      openActiveChannel();
-      serverHeartbeatTimer = window.setInterval(() => {
-        void contactServer('heartbeat');
-      }, LEASE_HEARTBEAT_MS);
-      const clientTier = parseTier(data?.clientTier, singleton.state.clientTier);
-      singleton.instanceId = id;
-      publishState(singleton, {
-        status: 'active', ownerKind: selfOwnerKind, authCompleted: null, ownerTier: clientTier,
-        clientTier, pairingRequired: false,
-      });
-    } catch {
-      if (lifecycle.isCurrent(request)) leave('unavailable');
+        json: { instanceId: id, ownerKind: selfOwnerKind, replaceInstanceId: pendingClaim?.replaceInstanceId },
+      }, { init: { signal: controller.signal } });
+      httpStatus = res.status;
+      data = await res.json() as LeaseResponse | null;
+    } catch (err) {
+      error = err;
     } finally {
-      if (lifecycle.isCurrent(request)) heartbeatInFlight = false;
+      window.clearTimeout(timer);
+      if (inFlight === controller) inFlight = null;
     }
+    if (!lifecycle.isCurrent(request)) {
+      if (httpStatus === 200) sendServerRelease(id);
+      return;
+    }
+
+    const granted = claiming ? data?.acquired : data?.active;
+    const status = leaseResponseStatus(httpStatus ?? 0, granted);
+    if (status !== 'active') {
+      const failure = classifyLeaseFailure(httpStatus, data?.code, error, controller.signal.aborted);
+      warnLeaseFailure(action, failure, sentAt);
+      if (!claiming && canRetryHeartbeat(failure)) {
+        lastHeartbeatFailure = failure;
+        if (!lease.remaining()) expireLease(false);
+        else scheduleHeartbeat(HEARTBEAT_RETRY_MS);
+        return;
+      }
+      if (status === 'pairing' || status === 'blocked' || failure.category === 'invalid_proof' ||
+        (httpStatus === 200 && granted === false)) {
+        clearSessionInstanceId(pendingClaim?.replaceInstanceId ?? id);
+        pendingClaim = null;
+      }
+      const ownerKind = parseOwnerKind(data?.ownerKind);
+      const ownerTier = parseTier(data?.ownerTier, ownerKind === 'electron' ? 'electron' : 'desktop-web');
+      leave(status, ownerKind, status === 'blocked' ? ownerTier : null, failure);
+      return;
+    }
+
+    if (!lease.confirm(sentAt)) {
+      sendServerRelease(id);
+      pendingClaim = null;
+      expireLease(true, action, sentAt);
+      return;
+    }
+    lastHeartbeatFailure = null;
+    watchDeadline();
+    scheduleHeartbeat(Math.max(0, sentAt + LEASE_HEARTBEAT_MS - Date.now()));
+    if (!claiming) {
+      authCoordinator.handleHeartbeatResponse(data?.lastAuthCompleted, data?.authGeneration);
+      return;
+    }
+    pendingClaim = null;
+    writeSessionInstanceId(id);
+    authCoordinator.handleClaimResponse(data?.lastAuthCompleted, data?.authGeneration);
+    openActiveChannel();
+    const clientTier = parseTier(data?.clientTier, singleton.state.clientTier);
+    singleton.instanceId = id;
+    publishState(singleton, {
+      status: 'active', ownerKind: selfOwnerKind, authCompleted: null, ownerTier: clientTier,
+      clientTier, pairingRequired: false, lastFailure: null,
+    });
   };
 
   const acquireLockAndLease = () => {
-    if (lifecycle.hidden) return;
+    window.clearTimeout(serverTimer);
     attempt = lifecycle.begin();
     const lockAttempt = attempt;
-    instanceId = createInstanceId();
+    const startedAt = Date.now();
+    instanceId = pendingClaim?.instanceId ?? createInstanceId();
     const hasWebLocks =
       typeof navigator !== 'undefined' &&
       typeof navigator.locks?.request === 'function';
 
     if (hasWebLocks) {
-      void navigator.locks
+      webLockRequest = navigator.locks
         .request(LOCK_NAME, { ifAvailable: true }, (lock) => {
           if (!lifecycle.isCurrent(lockAttempt)) return;
           if (!lock) {
@@ -588,7 +746,10 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
           return lockPromise;
         })
         .catch(() => {
-          if (lifecycle.isCurrent(lockAttempt)) leave('unavailable');
+          if (!lifecycle.isCurrent(lockAttempt)) return;
+          const failure: LeaseFailure = { category: 'local_lock', status: null };
+          warnLeaseFailure('claim', failure, startedAt);
+          leave('unavailable', selfOwnerKind, null, failure);
         });
       return;
     }
@@ -603,7 +764,7 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
       if (!lifecycle.isCurrent(lockAttempt)) return;
       writeStoredLease(instanceId);
       heartbeatTimer = window.setInterval(() => {
-        writeStoredLease(instanceId);
+        if (lifecycle.isCurrent(lockAttempt) && lease.remaining()) writeStoredLease(instanceId);
       }, LEASE_HEARTBEAT_MS);
       openActiveChannel();
       void contactServer('claim');
@@ -652,6 +813,10 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   };
 
   const handleVisibilityChange = () => {
+    if (document.visibilityState === 'visible' && singleton.state.status === 'unavailable') {
+      reclaim();
+      return;
+    }
     authCoordinator.handleVisibilityChange(
       {
         visibilityState: document.visibilityState,
@@ -671,19 +836,21 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
   };
 
   singleton.retry = () => {
+    if (singleton.state.status === 'unavailable') return reclaim();
     if (lifecycle.hidden || singleton.state.status === 'hidden' || singleton.state.status === 'active' || singleton.state.status === 'checking') return;
-    publishState(singleton, { ...singleton.state, status: 'checking', pairingRequired: false });
-    acquireLockAndLease();
+    publishState(singleton, { ...singleton.state, status: 'checking', pairingRequired: false, lastFailure: null });
+    lifecycle.tryAcquire();
   };
 
   const lifecycle = createLeaseLifecycle(acquireLockAndLease, (status) => {
+    const releaseId = singleton.instanceId ?? pendingClaim?.instanceId;
     leave(status);
-    if (serverClaimAttempted) sendServerRelease(instanceId);
-    serverClaimAttempted = false;
+    if (releaseId) sendServerRelease(releaseId);
   });
   const unsubscribeVisibility = desktop?.onUiVisibilityChanged(lifecycle.setVisible);
 
   window.addEventListener('pagehide', handlePageHide);
+  window.addEventListener('online', reclaim);
   document.addEventListener('visibilitychange', handleVisibilityChange);
   window.addEventListener('pageshow', handlePageShow);
 
@@ -692,10 +859,13 @@ function startTabLockOnce(singleton: TabLockSingleton): void {
     unsubscribeVisibility?.();
     singleton.retry = null;
     singleton.instanceId = null;
+    inFlight?.abort();
+    lease.clear();
     clearTimers();
     teardownDesktopAuth();
     releaseSameBrowserLock();
     window.removeEventListener('pagehide', handlePageHide);
+    window.removeEventListener('online', reclaim);
     document.removeEventListener('visibilitychange', handleVisibilityChange);
     window.removeEventListener('pageshow', handlePageShow);
   };

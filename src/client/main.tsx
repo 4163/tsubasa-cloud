@@ -11,7 +11,7 @@ import { ModalHeader, modalChromeStyles } from './primitives/ModalChrome.js';
 import { IconAlertTriangle } from './primitives/Icons.js';
 import { installTsubasaDebugHook } from './utils/debugHook.js';
 import { getInFlightReadKeys, resetQueryCachesForTests } from './utils/queryCache.js';
-import { getTabLockDebugState, resetTabLockForTests, useTabLock } from './hooks/useTabLock.js';
+import { getTabLockDebugState, resetTabLockForTests, useTabLock, type LeaseFailure } from './hooks/useTabLock.js';
 import { isLanControlPath, isLoopbackHostname } from '../shared/lanAccess.js';
 import {
   applyDocumentTheme,
@@ -100,7 +100,21 @@ function CheckingShell() {
   );
 }
 
-function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
+function connectionDetail(failure: LeaseFailure | null): string {
+  switch (failure?.category) {
+    case 'timeout': return 'Last attempt: request timed out.';
+    case 'network': return 'Last attempt: no response.';
+    case 'http_5xx': return `Last attempt: server error (${failure.status}).`;
+    case 'invalid_proof': return 'Last attempt: the server could not verify this desktop session.';
+    case 'expired': return 'Workspace access expired before the next check.';
+    case 'local_lock': return 'Last attempt: the browser could not check for other tabs.';
+    default: return failure?.status == null
+      ? 'Last attempt: no response.'
+      : `Last attempt: unexpected response (${failure.status}).`;
+  }
+}
+
+function ConnectionUnavailableModal({ onRetry, lastFailure }: { onRetry: () => void; lastFailure: LeaseFailure | null }) {
   const effectiveTheme = useResolvedTheme();
   const titleId = useId();
   const tap = useTapActivation(titleId);
@@ -125,7 +139,7 @@ function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
       >
         <ModalHeader
           titleId={titleId}
-          title="Cannot reach Tsubasa~ Cloud"
+          title="Connection check failed"
           icon={
             <span {...stylex.props(gateStyles.warningIcon)} aria-hidden="true">
               <IconAlertTriangle size={16} />
@@ -134,12 +148,15 @@ function ConnectionUnavailableModal({ onRetry }: { onRetry: () => void }) {
         />
         <div {...stylex.props(modalChromeStyles.body)}>
           <p {...stylex.props(gateStyles.unavailableBody)}>
-            The backend did not confirm access. Check that the desktop app or server is running and try again.
+            This window could not confirm that it still has access to your workspace. Retrying automatically.
+          </p>
+          <p role="status" {...stylex.props(gateStyles.unavailableBody)}>
+            {connectionDetail(lastFailure)}
           </p>
         </div>
         <div {...stylex.props(modalChromeStyles.footer)}>
           <button type="button" {...tap(onRetry)} {...stylex.props(modalChromeStyles.primaryBtn)}>
-            Retry
+            Retry now
           </button>
         </div>
       </ModalDialog>
@@ -171,7 +188,7 @@ function RestoringWorkspaceDialog() {
 }
 
 function TabLockGate() {
-  const { status, ownerKind, ownerTier, clientTier, authCompleted, onPaired, retry } = useTabLock();
+  const { status, ownerKind, ownerTier, clientTier, authCompleted, lastFailure, onPaired, retry } = useTabLock();
   const hasMountedAppRef = useRef(false);
 
   if (status !== 'hidden') {
@@ -195,7 +212,7 @@ function TabLockGate() {
   }
 
   if (status === 'unavailable') {
-    return <ConnectionUnavailableModal onRetry={retry} />;
+    return <ConnectionUnavailableModal onRetry={retry} lastFailure={lastFailure} />;
   }
 
   return (

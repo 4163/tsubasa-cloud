@@ -4,8 +4,11 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 (globalThis as { __DEMO_MODE__?: boolean }).__DEMO_MODE__ = false;
 
 const {
+  canRetryHeartbeat,
+  classifyLeaseFailure,
   createAuthCompletedCoordinator,
   createLeaseLifecycle,
+  createLeaseWindow,
   getActiveInstanceId,
   leaseResponseStatus,
   resetTabLockForTests,
@@ -390,5 +393,92 @@ describe('Decision 4 useTabLock authCompleted seq deduplication', () => {
     for (const status of [0, 204, 403, 429, 500, 503]) {
       assert.equal(leaseResponseStatus(status, true), 'unavailable');
     }
+  });
+});
+
+describe('Workspace lease recovery', () => {
+  it('only retries timeouts, transport failures and 5xx while active', () => {
+    const cases = [
+      [classifyLeaseFailure(null, undefined, new DOMException('', 'TimeoutError')), 'timeout', null],
+      [classifyLeaseFailure(200, undefined, new DOMException('', 'AbortError'), true), 'timeout', 200],
+      [classifyLeaseFailure(null, undefined, new TypeError('fetch failed')), 'network', null],
+      [classifyLeaseFailure(200, undefined, new TypeError('stream reset')), 'network', 200],
+      [classifyLeaseFailure(500), 'http_5xx', 500],
+      [classifyLeaseFailure(503, undefined, new SyntaxError()), 'http_5xx', 503],
+    ] as const;
+    for (const [failure, category, status] of cases) {
+      assert.deepEqual(failure, { category, status });
+      assert.equal(canRetryHeartbeat(failure), true);
+    }
+  });
+
+  it('does not mask definitive statuses, false grants, or malformed JSON', () => {
+    const cases = [
+      [classifyLeaseFailure(401, undefined, new TypeError(), true), 'pairing'],
+      [classifyLeaseFailure(409, undefined, new SyntaxError()), 'conflict'],
+      [classifyLeaseFailure(403, 'INVALID_ELECTRON_PROOF'), 'invalid_proof'],
+      [classifyLeaseFailure(403, 'LAN_ACCESS_DISABLED'), 'unexpected_response'],
+      [classifyLeaseFailure(429), 'unexpected_response'],
+      [classifyLeaseFailure(200), 'unexpected_response'],
+      [classifyLeaseFailure(200, undefined, new SyntaxError()), 'unexpected_response'],
+    ] as const;
+    for (const [failure, category] of cases) {
+      assert.equal(failure.category, category);
+      assert.equal(canRetryHeartbeat(failure), false);
+    }
+  });
+
+  it('bounds successive heartbeat attempts by the successful send time and resets only on confirmation', () => {
+    const lease = createLeaseWindow();
+    assert.equal(lease.requestTimeout(1_000), 0);
+    assert.equal(lease.confirm(1_000, 4_000), true);
+    assert.equal(lease.remaining(4_000), 12_000);
+    assert.equal(lease.requestTimeout(6_000), 4_000);
+    assert.equal(lease.requestTimeout(11_000), 4_000);
+    assert.equal(lease.requestTimeout(15_000), 1_000);
+    assert.equal(lease.requestTimeout(15_999), 1);
+    assert.equal(lease.confirm(15_000, 15_999), true);
+    assert.equal(lease.remaining(16_000), 14_000);
+    assert.equal(lease.requestTimeout(16_000), 4_000);
+    lease.clear();
+    assert.equal(lease.remaining(16_000), 0);
+  });
+
+  it('rejects late successes at expiry and after sleep until a fresh claim', () => {
+    const lease = createLeaseWindow();
+    assert.equal(lease.confirm(1_000, 16_000), false);
+    assert.equal(lease.confirm(1_000, 1_100), true);
+    assert.equal(lease.requestTimeout(16_000), 0);
+    assert.equal(lease.confirm(14_000, 16_000), false);
+    assert.equal(lease.confirm(15_000, 61_000), false);
+    assert.equal(lease.remaining(61_000), 0);
+    lease.clear();
+    assert.equal(lease.confirm(61_000, 61_500), true);
+    assert.equal(lease.remaining(61_500), 14_500);
+  });
+
+  it('coalesces reclaim triggers from lock acquisition through claim and invalidates hidden attempts', () => {
+    const attempts: number[] = [];
+    const lifecycle = createLeaseLifecycle(() => { attempts.push(lifecycle.begin()); }, () => {});
+    lifecycle.setVisible(true);
+    lifecycle.tryAcquire();
+    assert.equal(attempts.length, 1);
+    lifecycle.invalidate();
+    lifecycle.tryAcquire();
+    lifecycle.tryAcquire();
+    lifecycle.tryAcquire();
+    assert.equal(attempts.length, 2);
+    assert.equal(lifecycle.isCurrent(attempts[0]), false);
+    assert.equal(lifecycle.isCurrent(attempts[1]), true);
+    lifecycle.setVisible(false);
+    lifecycle.tryAcquire();
+    assert.equal(lifecycle.isCurrent(attempts[1]), false);
+    lifecycle.pageHide();
+    lifecycle.tryAcquire();
+    assert.equal(attempts.length, 2);
+    lifecycle.pageShow(true);
+    lifecycle.tryAcquire();
+    assert.equal(attempts.length, 3);
+    assert.equal(lifecycle.isCurrent(attempts[2]), true);
   });
 });

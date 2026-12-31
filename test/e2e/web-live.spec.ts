@@ -724,6 +724,157 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     });
   });
 
+  test('a transient heartbeat failure retries without replacing the workspace or its lease', async ({ page }) => {
+    seedBrowserPoolAccount('heartbeat', 'heartbeat@example.com', 'Heartbeat');
+    const guard = attachPageErrorGuards(page, {
+      allowedConsoleErrors: [/status of 503/i],
+      allowedServerErrorUrls: [/\/api\/instance\/heartbeat$/],
+    });
+    try {
+      await guard.race(page.goto(requireRuntime().server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      const banner = await page.getByRole('banner').elementHandle();
+      const owner = (await fetchDebugState()).serverCore.activeInstanceLease;
+      expect(owner).not.toBeNull();
+      await page.route('**/api/instance/heartbeat', route =>
+        route.fulfill({ status: 503, json: { error: 'private response' } }), { times: 1 });
+      const renewed = watchResponse(page, res => res.url().endsWith('/api/instance/heartbeat') && res.status() === 200);
+      const warning = page.waitForEvent('console', msg =>
+        msg.type() === 'warning' && msg.text().includes('Workspace lease check failed'));
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      const message = await guard.race(warning);
+      expect(await Promise.all(message.args().map(arg => arg.jsonValue()))).toEqual([
+        'Workspace lease check failed',
+        { action: 'heartbeat', category: 'http_5xx', status: 503, elapsedMs: expect.any(Number) },
+      ]);
+      await guard.race(renewed);
+      expect(await banner.evaluate(el => el.isConnected)).toBe(true);
+      await expect(page.getByRole('dialog', { name: 'Connection check failed' })).toHaveCount(0);
+      expect((await fetchDebugState()).serverCore.activeInstanceLease?.instanceId).toBe(owner?.instanceId);
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  test('persistent heartbeat failures expire access and a periodic claim restores it automatically', async ({ page }) => {
+    seedBrowserPoolAccount('reclaim', 'reclaim@example.com', 'Reclaim');
+    const guard = attachPageErrorGuards(page, {
+      allowedConsoleErrors: [/status of 503/i],
+      allowedServerErrorUrls: [/\/api\/instance\/heartbeat$/],
+    });
+    try {
+      let failures = 0;
+      await page.route('**/api/instance/heartbeat', route => {
+        failures++;
+        return route.fulfill({ status: 503, json: {} });
+      });
+      await guard.race(page.goto(requireRuntime().server.url));
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      const original = (await fetchDebugState()).serverCore.activeInstanceLease;
+      expect(original).not.toBeNull();
+      const dialog = page.getByRole('dialog', { name: 'Connection check failed' });
+      await expect(dialog).toBeVisible({ timeout: 20_000 });
+      expect(failures).toBeGreaterThan(1);
+      await expect(dialog.getByRole('status')).toHaveText('Last attempt: server error (503).');
+      await expect(page.getByRole('banner')).toHaveCount(0);
+      await page.unroute('**/api/instance/heartbeat');
+      const restored = await guard.race(watchResponse(page, res => res.url().endsWith('/api/instance/claim')));
+      expect(restored.status()).toBe(200);
+      const claim = restored.request().postDataJSON();
+      expect(claim.replaceInstanceId).toBe(original?.instanceId);
+      expect(claim.instanceId).not.toBe(original?.instanceId);
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await expect(dialog).toHaveCount(0);
+      expect((await fetchDebugState()).serverCore.activeInstanceLease?.instanceId).toBe(claim.instanceId);
+      guard.assertNoErrors();
+    } finally {
+      guard.dispose();
+    }
+  });
+
+  test('visible and online events coalesce during claim recovery and preserve replacement identity', async ({ page }) => {
+    seedBrowserPoolAccount('online', 'online@example.com', 'Online');
+    const guard = attachPageErrorGuards(page, {
+      allowedConsoleErrors: [/status of 503/i],
+      allowedServerErrorUrls: [/\/api\/instance\/claim$/],
+    });
+    const resume = Promise.withResolvers<void>();
+    try {
+      const claims: { instanceId: string; replaceInstanceId?: string }[] = [];
+      await page.addInitScript(() => sessionStorage.setItem('tsubasa-tab-instance-id', 'previous-tab'));
+      await page.route('**/api/instance/claim', async route => {
+        claims.push(route.request().postDataJSON());
+        if (claims.length === 1) return route.fulfill({ status: 503, json: {} });
+        await resume.promise;
+        await route.continue();
+      });
+      await guard.race(page.goto(requireRuntime().server.url));
+      const dialog = page.getByRole('dialog', { name: 'Connection check failed' });
+      await expect(dialog).toBeVisible();
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('online'));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await expect.poll(() => claims.length).toBe(2);
+      await dialog.getByRole('button', { name: 'Retry now' }).click();
+      await expect(dialog).toBeVisible();
+      resume.resolve();
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      expect(claims).toHaveLength(2);
+      expect(claims[1]).toEqual(claims[0]);
+      expect(claims[1].replaceInstanceId).toBe('previous-tab');
+      await expect(dialog).toHaveCount(0);
+      guard.assertNoErrors();
+    } finally {
+      resume.resolve();
+      guard.dispose();
+    }
+  });
+
+  test('an explicit heartbeat rejection immediately gates access until a visible reclaim', async ({ page }) => {
+    seedBrowserPoolAccount('rejected', 'rejected@example.com', 'Rejected');
+    await withLiveWorkspace(page, async guard => {
+      const owner = (await fetchDebugState()).serverCore.activeInstanceLease;
+      expect(owner).not.toBeNull();
+      const release = await nativeJsonRequest(requireRuntime().server.url, 'POST', '/api/instance/release', {}, {
+        instanceId: owner?.instanceId,
+      });
+      expect(release.body).toEqual({ released: true });
+      await page.route('**/api/instance/heartbeat', route =>
+        route.fulfill({ status: 200, json: { active: false } }), { times: 1 });
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      const dialog = page.getByRole('dialog', { name: 'Connection check failed' });
+      await expect(dialog.getByRole('status')).toHaveText('Last attempt: unexpected response (200).');
+      await expect(page.getByRole('banner')).toHaveCount(0);
+      const claim = watchResponse(page, res => res.url().endsWith('/api/instance/claim'));
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      expect((await guard.race(claim)).request().postDataJSON()).not.toHaveProperty('replaceInstanceId');
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      await expect(dialog).toHaveCount(0);
+    });
+  });
+
+  test('a wake beyond the deadline takes a fresh lease before returning to the workspace', async ({ page }) => {
+    seedBrowserPoolAccount('wake', 'wake@example.com', 'Wake');
+    await page.clock.install();
+    await withLiveWorkspace(page, async guard => {
+      const original = (await fetchDebugState()).serverCore.activeInstanceLease;
+      expect(original).not.toBeNull();
+      const next = watchResponse(page, res => /\/api\/instance\/(claim|heartbeat)$/.test(res.url()));
+      await page.clock.setSystemTime(new Date(Date.now() + 60_000));
+      await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+      const response = await guard.race(next);
+      expect(response.url()).toMatch(/\/api\/instance\/claim$/);
+      expect(response.status()).toBe(200);
+      const claim = response.request().postDataJSON();
+      expect(claim.replaceInstanceId).toBe(original?.instanceId);
+      expect(claim.instanceId).not.toBe(original?.instanceId);
+      await waitForWorkspaceIdle(page, { errorGuard: guard });
+      expect((await fetchDebugState()).serverCore.activeInstanceLease?.instanceId).toBe(claim.instanceId);
+    });
+  });
+
   test('409 heartbeat preemption transitions active browser tab to TabBlockedModal', async ({
     browser,
   }) => {
@@ -2760,11 +2911,13 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       claimMode = 'unavailable';
       await codeInput.fill('8765-4321');
       await dialog.getByRole('button', { name: 'Pair device', exact: true }).click();
-      await expect(dialog.getByRole('heading', { name: 'Cannot reach Tsubasa~ Cloud' })).toBeVisible();
+      await expect(dialog.getByRole('heading', { name: 'Connection check failed' })).toBeVisible();
+      await expect(dialog).toContainText('Retrying automatically.');
+      await expect(dialog.getByRole('status')).toHaveText('Last attempt: server error (503).');
       expect(postedCodes).toEqual(['11111111', '87654321']);
 
       claimMode = 'pairing';
-      await dialog.getByRole('button', { name: 'Retry', exact: true }).click();
+      await dialog.getByRole('button', { name: 'Retry now', exact: true }).click();
       await expect(dialog.getByRole('heading', { name: 'Pair this device' })).toBeVisible();
       await expect(dialog.getByLabel('Pairing code')).toHaveValue('');
       await expect(dialog.getByRole('alert')).toHaveCount(0);

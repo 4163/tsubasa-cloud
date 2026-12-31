@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
+import type { UnofficialStatusCode } from 'hono/utils/http-status';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
 import {
   INSTANCE_LEASE_TTL_MS, TSUBASA_INSTANCE_HEADER,
@@ -195,7 +196,10 @@ function updateLease(
   payload: { instanceId: string; ownerKind: InstanceOwnerKind; replaceInstanceId?: string },
   action: 'claim' | 'heartbeat'
 ) {
+  const signal = c.req.raw.signal;
+  const aborted = () => c.json({ code: 'REQUEST_ABORTED' }, 499 as UnofficialStatusCode);
   return serialize(async () => {
+    if (signal.aborted) return aborted();
     const lan = lanAccess(c);
     const remote = isRemoteRequest(c);
     const { instanceId, ownerKind } = payload;
@@ -205,7 +209,10 @@ function updateLease(
       return c.json({ error: 'A visible desktop session is required', code: 'INVALID_ELECTRON_PROOF' }, 403);
     }
     if (remote && !session) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
-    if (activeInstanceLease && !getLiveInstanceLease()) await pauseLease('INSTANCE_RELEASED');
+    if (activeInstanceLease && !getLiveInstanceLease()) {
+      await pauseLease('INSTANCE_RELEASED');
+      if (signal.aborted) return aborted();
+    }
     const live = activeInstanceLease;
     const sameOwner = live && live.tier === clientTier && session === live.session;
     if (live && !(sameOwner && live.instanceId === instanceId)) {
@@ -218,6 +225,7 @@ function updateLease(
         }, 409);
       }
       await pauseLease('INSTANCE_PREEMPTED');
+      if (signal.aborted) return aborted();
     }
     if (remote && lan.session(c) !== session) return c.json({ error: 'Pairing required', code: 'PAIRING_REQUIRED' }, 401);
     if (ownerKind === 'electron' && lan.desktop(c) !== session) {
