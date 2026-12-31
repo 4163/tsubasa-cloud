@@ -1,6 +1,35 @@
 import type { CliContext } from '../context.js';
 import { CliError, EXIT_CODES } from './errors.js';
 
+export interface FolderSummaryAccount {
+  accountId: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface FolderSummary {
+  fileCount: number;
+  folderCount: number;
+  directSubfolderCount: number;
+  totalBytes: number;
+  largestFileSizeBytes: number | null;
+  ceilingSizeBytes: number;
+  exceedsCeilingCount: number;
+  accounts: FolderSummaryAccount[];
+}
+
+export interface DriveFolderMapping {
+  accountId: string;
+  email: string;
+  driveFolderId: string;
+  rootFolderId: string;
+}
+
+export interface FolderStatDetails {
+  summary?: FolderSummary;
+  driveFolders?: DriveFolderMapping[];
+}
+
 export interface FindItem {
   kind: 'folder' | 'file';
   id: string;
@@ -39,7 +68,7 @@ export interface StatFileItem {
   updatedAt: number;
 }
 
-export interface StatFolderItem {
+export interface StatFolderItem extends FolderStatDetails {
   id: string | null;
   poolId: number;
   virtualPath: string;

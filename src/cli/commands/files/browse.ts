@@ -13,10 +13,11 @@ import { detectHashAlgorithm } from '../../lib/chunks.js';
 import { formatAccountCell, formatBytes, renderTable } from '../../lib/format.js';
 import {
   statOptional,
-  statRequired,
   type FindResponse,
+  type StatResponse,
 } from '../../lib/remoteFiles.js';
 import { parseRemoteSelector } from '../../lib/selectors.js';
+import { maskEmail, toAccountRef } from '../../lib/redact.js';
 
 function withHashAlgorithm<T extends { hash: string | null }>(item: T) {
   return { ...item, hashAlgorithm: detectHashAlgorithm(item.hash) };
@@ -182,8 +183,13 @@ export async function handleLs(ctx: CliContext, args: string[]): Promise<void> {
 }
 
 export async function handleStat(ctx: CliContext, args: string[]): Promise<void> {
+  let driveFolders = false;
   const positionals: string[] = [];
   for (const token of args) {
+    if (token === '--drive-folders') {
+      driveFolders = true;
+      continue;
+    }
     if (token.startsWith('-')) {
       throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for stat.`, {
         exitCode: EXIT_CODES.USAGE,
@@ -192,11 +198,16 @@ export async function handleStat(ctx: CliContext, args: string[]): Promise<void>
     positionals.push(token);
   }
   if (positionals.length !== 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa stat <path>', { exitCode: EXIT_CODES.USAGE });
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa stat <path> [--drive-folders]', { exitCode: EXIT_CODES.USAGE });
   }
 
   const { pool, path: virtualPath } = await resolveRemoteTarget(ctx, positionals[0]);
-  const statRes = await statRequired(ctx, pool.id, virtualPath);
+  const params = new URLSearchParams({ poolId: String(pool.id), path: virtualPath, summary: 'true' });
+  if (driveFolders) params.set('includeDriveFolders', 'true');
+  const statRes = await ctx.transport.requestJson<StatResponse>(`/api/items/stat?${params}`);
+  if (driveFolders && statRes.kind === 'file') {
+    throw new CliError('USAGE_ERROR', '--drive-folders requires a folder.', { exitCode: EXIT_CODES.USAGE });
+  }
   const payload = {
     kind: statRes.kind,
     poolId: pool.id,
@@ -235,6 +246,30 @@ export async function handleStat(ctx: CliContext, args: string[]): Promise<void>
       `Created:     ${formatTimestamp(d.createdAt)}`,
       `Updated:     ${formatTimestamp(d.updatedAt)}`,
     ];
+    const summary = d.summary;
+    if (summary) {
+      lines.push(
+        `Files:       ${summary.fileCount} active, recursive`,
+        `Folders:     ${summary.folderCount} recursive, ${summary.directSubfolderCount} direct`,
+        `Size:        ${formatBytes(summary.totalBytes)} (${summary.totalBytes} bytes)`,
+        `Largest:     ${summary.largestFileSizeBytes === null ? 'none' : `${formatBytes(summary.largestFileSizeBytes)} (${summary.largestFileSizeBytes} bytes)`}`,
+        `Over limit:  ${summary.exceedsCeilingCount} files above ${formatBytes(summary.ceilingSizeBytes)}`,
+        `Accounts:    ${summary.accounts.length} hold files`,
+      );
+    }
+    if (driveFolders) {
+      const mappings = d.driveFolders ?? [];
+      if (mappings.length === 0) lines.push('Drive IDs:   none');
+      else lines.push('Drive IDs:', renderTable(mappings.map((mapping) => ({
+        ...mapping,
+        email: ctx.flags.showEmails ? mapping.email : maskEmail(mapping.email),
+      })), [
+        { key: 'accountId', header: 'REF', format: (r) => toAccountRef(r.accountId) },
+        { key: 'email', header: 'EMAIL' },
+        { key: 'driveFolderId', header: 'DRIVE FOLDER ID' },
+        { key: 'rootFolderId', header: 'ROOT FOLDER ID' },
+      ]));
+    }
   }
 
   emitSuccess(ctx, payload, lines.join('\n'));

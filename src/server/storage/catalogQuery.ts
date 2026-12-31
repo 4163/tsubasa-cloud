@@ -1,5 +1,6 @@
 import { buildDirectoryPrefixBounds, chunkArray, sqlite } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { MAX_SINGLE_FILE_BYTES } from '../../shared/storageLimits.js';
 
 export interface ActiveFileDownloadCandidate {
   id: string;
@@ -78,9 +79,43 @@ export interface RootFolderStatRow {
   updatedAt: null;
 }
 
+export interface FolderSummaryAccount {
+  accountId: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface FolderSummary {
+  fileCount: number;
+  folderCount: number;
+  directSubfolderCount: number;
+  totalBytes: number;
+  largestFileSizeBytes: number | null;
+  ceilingSizeBytes: number;
+  exceedsCeilingCount: number;
+  accounts: FolderSummaryAccount[];
+}
+
+export interface DriveFolderMapping {
+  accountId: string;
+  email: string;
+  driveFolderId: string;
+  rootFolderId: string;
+}
+
+export interface StatCatalogOptions {
+  summary?: boolean;
+  includeDriveFolders?: boolean;
+}
+
+export interface FolderStatDetails {
+  summary?: FolderSummary;
+  driveFolders?: DriveFolderMapping[];
+}
+
 export type StatCatalogResult =
   | { kind: 'file'; item: FileMetaRow }
-  | { kind: 'folder'; item: FolderStatRow | RootFolderStatRow };
+  | { kind: 'folder'; item: (FolderStatRow | RootFolderStatRow) & FolderStatDetails };
 
 export interface FindCatalogOptions {
   poolId: number;
@@ -425,7 +460,71 @@ export function getFileMetaById(fileId: string, poolId?: number): FileMetaRow | 
   };
 }
 
-export function statCatalogPath(poolId: number, normPath: string): StatCatalogResult | null {
+function readFolderSummary(poolId: number, normPath: string, folderId: string | null): FolderSummary {
+  const bounds = buildDirectoryPrefixBounds(normPath);
+  const aggregates = sqlite.prepare(`
+    SELECT account_id AS accountId, COUNT(*) AS fileCount, SUM(size_bytes) AS totalBytes,
+           MAX(size_bytes) AS largestFileSizeBytes,
+           SUM(CASE WHEN size_bytes > @ceiling THEN 1 ELSE 0 END) AS exceedsCeilingCount
+    FROM files
+    WHERE pool_id = @poolId AND is_trashed = 0 AND virtual_path >= @lower AND virtual_path < @upper
+    GROUP BY account_id ORDER BY totalBytes DESC, account_id ASC
+  `).all({ poolId, ...bounds, ceiling: MAX_SINGLE_FILE_BYTES }) as Array<FolderSummaryAccount & {
+    largestFileSizeBytes: number;
+    exceedsCeilingCount: number;
+  }>;
+  const folderCount = sqlite.prepare(`
+    SELECT COUNT(*) FROM folders
+    WHERE pool_id = @poolId AND virtual_path >= @lower AND virtual_path < @upper AND virtual_path != @path
+  `).pluck().get({ poolId, ...bounds, path: normPath }) as number;
+  const directSubfolderCount = sqlite.prepare(`
+    SELECT COUNT(*) FROM folders WHERE pool_id = ? AND parent_folder_id IS ?
+  `).pluck().get(poolId, folderId) as number;
+  const summary: FolderSummary = {
+    fileCount: 0, folderCount, directSubfolderCount, totalBytes: 0,
+    largestFileSizeBytes: null, ceilingSizeBytes: MAX_SINGLE_FILE_BYTES,
+    exceedsCeilingCount: 0, accounts: [],
+  };
+  for (const row of aggregates) {
+    summary.fileCount += row.fileCount;
+    summary.totalBytes += row.totalBytes;
+    summary.exceedsCeilingCount += row.exceedsCeilingCount;
+    summary.largestFileSizeBytes = Math.max(summary.largestFileSizeBytes ?? 0, row.largestFileSizeBytes);
+    summary.accounts.push({ accountId: row.accountId, fileCount: row.fileCount, totalBytes: row.totalBytes });
+  }
+  return summary;
+}
+
+function readFolderMappings(poolId: number, normPath: string): DriveFolderMapping[] {
+  if (normPath === '/') {
+    return sqlite.prepare(`
+      SELECT id AS accountId, email, root_folder_id AS rootFolderId, root_folder_id AS driveFolderId
+      FROM accounts WHERE pool_id = ? AND root_folder_id IS NOT NULL AND root_folder_id != ''
+      ORDER BY id ASC
+    `).all(poolId) as DriveFolderMapping[];
+  }
+  return sqlite.prepare(`
+    SELECT a.id AS accountId, a.email, a.root_folder_id AS rootFolderId, p.drive_folder_id AS driveFolderId
+    FROM accounts a JOIN drive_folder_paths p
+      ON p.account_id = a.id AND p.root_folder_id = a.root_folder_id AND p.virtual_path = @path
+    WHERE a.pool_id = @poolId ORDER BY a.id ASC, p.drive_folder_id ASC
+  `).all({ poolId, path: normPath }) as DriveFolderMapping[];
+}
+
+export function statCatalogPath(
+  poolId: number, normPath: string, options: StatCatalogOptions = {}
+): StatCatalogResult | null {
+  if (!options.summary && !options.includeDriveFolders) return readCatalogPath(poolId, normPath);
+  return sqlite.transaction(() => {
+    const result = readCatalogPath(poolId, normPath);
+    if (result?.kind !== 'folder') return result;
+    if (options.summary) result.item.summary = readFolderSummary(poolId, normPath, result.item.id);
+    if (options.includeDriveFolders) result.item.driveFolders = readFolderMappings(poolId, normPath);
+    return result;
+  })();
+}
+
+function readCatalogPath(poolId: number, normPath: string): StatCatalogResult | null {
   if (normPath === '/') {
     return {
       kind: 'folder',

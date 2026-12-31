@@ -8,6 +8,8 @@ import {
 } from '../helpers/serverTestEnv.js';
 import { startFakeDriveServer, type FakeDriveServer } from '../helpers/fakeDriveServer.js';
 import { LanAccess } from '../../src/server/lan.js';
+import { MAX_SINGLE_FILE_BYTES } from '../../src/shared/storageLimits.js';
+import type { StatCatalogResult } from '../../src/server/storage/catalogQuery.js';
 import {
   buildLanControlUrl, INSTANCE_LEASE_TTL_MS, isLanControlUrl, LAN_SESSION_TTL_MS,
   MAX_OAUTH_IMPORT_BYTES, PAIRING_CODE_TTL_MS,
@@ -135,6 +137,80 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   }
 
   describe('virtual path normalization and glob search', () => {
+    it('keeps stat enrichment opt-in and summarizes only active descendants with current physical mappings', async () => {
+      seedAccount('summary-a', 'summary-a@example.com');
+      seedAccount('summary-b', 'summary-b@example.com');
+      env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Other', 'other', '_Other')").run();
+      seedAccount('summary-other', 'summary-other@example.com', 2);
+      const docs = seedFolder(1, '/docs');
+      const sub = seedFolder(1, '/docs/sub', docs);
+      seedFolder(1, '/docs/sub/deeper', sub);
+      seedFolder(1, '/empty');
+      seedFolder(1, '/docs2');
+      seedFile({ id: 'at-ceiling', virtualPath: '/docs/exact', accountId: 'summary-a', folderId: docs, sizeBytes: MAX_SINGLE_FILE_BYTES });
+      seedFile({ id: 'over-ceiling', virtualPath: '/docs/sub/large', accountId: 'summary-b', folderId: sub, sizeBytes: MAX_SINGLE_FILE_BYTES + 1 });
+      seedFile({ id: 'zero', virtualPath: '/docs/zero', accountId: 'summary-a', folderId: docs, sizeBytes: 0 });
+      seedFile({ id: 'trash', virtualPath: '/docs/trash', accountId: 'summary-a', folderId: docs, sizeBytes: MAX_SINGLE_FILE_BYTES * 3, isTrashed: true });
+      seedFile({ id: 'neighbor', virtualPath: '/docs2/neighbor', accountId: 'summary-a', sizeBytes: 7 });
+      seedFile({ id: 'other-pool', virtualPath: '/docs/other', poolId: 2, accountId: 'summary-other', sizeBytes: 900 });
+      const insertMapping = env.sqlite.prepare('INSERT INTO drive_folder_paths VALUES (?, ?, ?, ?)');
+      insertMapping.run('summary-a', 'root-summary-a', 'physical-a', '/docs');
+      insertMapping.run('summary-a', 'root-summary-a', 'physical-a-duplicate', '/docs');
+      insertMapping.run('summary-a', 'old-root', 'stale', '/docs');
+      insertMapping.run('summary-b', 'root-summary-b', 'physical-b', '/docs');
+      insertMapping.run('summary-other', 'root-summary-other', 'other', '/docs');
+      const app = env.createApp({ enableHttpLogger: false });
+      const get = async (query: string) => {
+        const response = await app.request(`/api/items/stat?poolId=1&${query}`);
+        assert.equal(response.status, 200);
+        return await response.json() as StatCatalogResult;
+      };
+      for (const suffix of ['', '&summary=false&includeDriveFolders=false']) {
+        const plain = await get(`path=/docs${suffix}`);
+        assert.equal(plain.kind, 'folder');
+        assert.equal('summary' in plain.item, false);
+        assert.equal('driveFolders' in plain.item, false);
+      }
+      const enriched = await get('path=/docs&summary=true&includeDriveFolders=true');
+      assert.equal(enriched.kind, 'folder');
+      if (enriched.kind !== 'folder') assert.fail('Expected folder stat');
+      assert.deepEqual(enriched.item.summary, {
+        fileCount: 3, folderCount: 2, directSubfolderCount: 1,
+        totalBytes: MAX_SINGLE_FILE_BYTES * 2 + 1, largestFileSizeBytes: MAX_SINGLE_FILE_BYTES + 1,
+        ceilingSizeBytes: MAX_SINGLE_FILE_BYTES, exceedsCeilingCount: 1,
+        accounts: [
+          { accountId: 'summary-b', fileCount: 1, totalBytes: MAX_SINGLE_FILE_BYTES + 1 },
+          { accountId: 'summary-a', fileCount: 2, totalBytes: MAX_SINGLE_FILE_BYTES },
+        ],
+      });
+      assert.deepEqual(enriched.item.driveFolders?.map((row) => row.driveFolderId), ['physical-a', 'physical-a-duplicate', 'physical-b']);
+      const empty = await get('path=/empty&summary=true&includeDriveFolders=true');
+      if (empty.kind !== 'folder') assert.fail('Expected empty folder stat');
+      assert.deepEqual(empty.item.summary, {
+        fileCount: 0, folderCount: 0, directSubfolderCount: 0, totalBytes: 0,
+        largestFileSizeBytes: null, ceilingSizeBytes: MAX_SINGLE_FILE_BYTES, exceedsCeilingCount: 0, accounts: [],
+      });
+      assert.deepEqual(empty.item.driveFolders, []);
+      const root = await get('path=/&summary=true&includeDriveFolders=true');
+      if (root.kind !== 'folder') assert.fail('Expected root folder stat');
+      assert.equal(root.item.id, null);
+      assert.equal(root.item.summary?.fileCount, 4);
+      assert.equal(root.item.summary?.folderCount, 5);
+      assert.equal(root.item.summary?.directSubfolderCount, 3);
+      assert.deepEqual(root.item.driveFolders?.map((row) => row.driveFolderId), ['root-summary-a', 'root-summary-b']);
+      const file = await get('path=/docs/zero&summary=true&includeDriveFolders=true');
+      assert.equal(file.kind, 'file');
+      assert.equal('summary' in file.item, false);
+      assert.equal('driveFolders' in file.item, false);
+      for (const query of ['summary=1', 'summary=', 'includeDriveFolders=yes']) {
+        const invalid = await app.request(`/api/items/stat?path=/docs&${query}`);
+        assert.equal(invalid.status, 400);
+        assert.equal((await invalid.json() as { code: string }).code, 'VALIDATION_ERROR');
+      }
+      assert.equal((await app.request('/api/items/stat?path=/missing&summary=true')).status, 404);
+      assert.equal(fakeDrive.getRequests().length, 0);
+    });
+
     it('returns stored hashes for every catalog listing path and null for folders', async () => {
       seedAccount('hash-account', 'hash@example.com');
       const folderId = seedFolder(1, '/docs');

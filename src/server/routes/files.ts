@@ -308,7 +308,14 @@ const router = new Hono()
       return c.json({ error: 'path query parameter is required', code: 'VALIDATION_ERROR' }, 400);
     }
     const normPath = normalizeVirtualPath(rawPath);
-    const result = statCatalogPath(poolId, normPath);
+    const summary = c.req.query('summary');
+    const includeDriveFolders = c.req.query('includeDriveFolders');
+    if ([summary, includeDriveFolders].some((value) => value !== undefined && value !== 'true' && value !== 'false')) {
+      return c.json({ error: 'summary and includeDriveFolders must be true or false', code: 'VALIDATION_ERROR' }, 400);
+    }
+    const result = statCatalogPath(poolId, normPath, {
+      summary: summary === 'true', includeDriveFolders: includeDriveFolders === 'true',
+    });
     if (!result) {
       return c.json({ error: `Path '${normPath}' not found in pool ${poolId}`, code: 'NOT_FOUND' }, 404);
     }
