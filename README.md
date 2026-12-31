@@ -82,7 +82,7 @@ Single-use pairing codes authorize mobile browsers at the shown LAN addresses ov
 ```bash
 npm run typecheck        # TypeScript check for src/ and vite.config.ts (tsconfig.json)
 npm run typecheck:all    # TypeScript check across all six root tsconfigs + site/tsconfig.json when present
-npm run lint             # oxlint over src/, scripts/, site/src/, test/, and playwright.config.ts
+npm run lint             # oxlint over src/, scripts/, site/src/, test/, configs, and the audit server
 npm run check:deps       # dependency-cruiser layer boundaries (.dependency-cruiser.cjs)
 npm run check:guardrails # AST guardrails (imports, process.cwd(), route SQL, inline styles, timers, comments)
 ```
@@ -138,12 +138,14 @@ Each launch mode resolves one `<homeDir>` holding `.oauths/` and `data/tsubasa.d
 | **Frontend** | [React 19](https://react.dev) / [TypeScript](https://www.typescriptlang.org) | File explorer UI and client state |
 | **Styling** | [StyleX](https://stylexjs.com) / [`unplugin-stylex`](https://github.com/eryue0220/unplugin-stylex) | Compile-time atomic CSS and light/dark tokens |
 | **Virtualization** | [TanStack Virtual](https://tanstack.com/virtual) | Virtualized file table, drawers, and modal lists |
-| **Build tool** | [Vite](https://vite.dev) | Dev server, HMR, `/api` proxy, frontend bundle |
-| **Backend** | [Hono](https://hono.dev) / [`@hono/node-server`](https://github.com/honojs/node-server) | Local HTTP API, streaming proxy, typed RPC |
+| **Build tool** | [Vite](https://vite.dev) | Dev server, HMR, `/api` proxy, web/demo/site bundles |
+| **Backend** | [Hono](https://hono.dev) / [`@hono/node-server`](https://github.com/honojs/node-server) | Local and LAN HTTP API, streaming proxy, typed RPC |
 | **Database** | [SQLite](https://www.sqlite.org) / [`better-sqlite3`](https://github.com/WiseLibs/better-sqlite3) / [Drizzle ORM](https://orm.drizzle.team) | WAL-mode catalog, transfer ledger, outbox, jobs |
 | **Google Drive** | [`googleapis`](https://github.com/googleapis/google-api-nodejs-client) | OAuth 2.0 pool and Drive v3 API |
-| **Desktop** | [Electron](https://www.electronjs.org) / [`electron-builder`](https://www.electron.build) | Windows shell, tray menu, NSIS installer, portable zip |
+| **Desktop** | [Electron](https://www.electronjs.org) / [`electron-builder`](https://www.electron.build) | Windows shell, tray menu, downloads, NSIS installer, portable zip |
 | **Runtime / CLI** | [Node.js](https://nodejs.org) / [`tsx`](https://tsx.is) / [`dotenv`](https://github.com/motdotla/dotenv) | Server/CLI runtime, TypeScript dev runner, `.env` loading |
+| **Static checks** | [Oxlint](https://oxc.rs/docs/guide/usage/linter) / [`dependency-cruiser`](https://github.com/sverweij/dependency-cruiser) | Linting and module boundary enforcement |
+| **Testing** | [`node:test`](https://nodejs.org/api/test.html) / [Playwright](https://playwright.dev) / [`@axe-core/playwright`](https://github.com/dequelabs/axe-core-npm/tree/develop/packages/playwright) | Unit, integration, browser/Electron E2E, and accessibility tests |
 
 ## Project structure
 
@@ -151,18 +153,19 @@ Each launch mode resolves one `<homeDir>` holding `.oauths/` and `data/tsubasa.d
 tsubasa-cloud/
 ├─ src/
 │  ├─ client/             # React 19 + StyleX UI, virtualized table, Hono RPC client, demo runtime
-│  ├─ electron/           # Electron main process, preload bridges, tray menu, server host
-│  ├─ server/
+│  ├─ electron/           # Electron main process, preload bridges, tray menu, downloads, server host
+│  ├─ server/             # Hono app, LAN access, locks, paths
 │  │  ├─ db/              # SQLite WAL connection, Drizzle schema, runtime migrations
-│  │  ├─ drive/           # OAuth pool, delta sync, outbox, transfers, sharing, discrepancies
+│  │  ├─ drive/           # OAuth pool, delta sync, outbox, transfers, jobs, sharing, discrepancies
 │  │  ├─ routes/          # Hono API route modules
 │  │  └─ storage/         # Headroom math, folder-cohesion placement, catalog export
-│  ├─ shared/             # Cross-layer types, storage limits, desktop bridge, redaction, slug helpers
+│  ├─ shared/             # Cross-layer types, storage limits, desktop/LAN contracts, redaction, slug helpers
 │  └─ cli/                # tsubasa CLI commands, transport routing, extension runner (see src/cli/README.md)
 ├─ test/                  # Test helpers, tsx suites (server-core, drive, cli, client, desktop), and Playwright e2e/
 ├─ site/ (orphan branch)  # Static homepage, data policy, and live demo (see site/README.md)
-├─ scripts/               # Dev/start runners, static checks, demo sync, Windows packaging, verification helpers
+├─ scripts/               # Dev/LAN/start runners, static checks, demo sync, Windows packaging, verification helpers
 ├─ build/                 # Desktop icons and NSIS installer include
+├─ public/                # Web favicons and touch icons
 ├─ extensions/            # Extension contract docs and local subprocess extensions (see extensions/README.md)
 ├─ docs/                  # Roadmap, styling guide, OAuth setup, brand assets
 ├─ .oauths/               # OAuth client credentials and *.tokens.json (gitignored)
