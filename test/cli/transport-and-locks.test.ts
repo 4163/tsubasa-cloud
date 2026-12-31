@@ -320,9 +320,34 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       const httpRes = await runCli(['status', '--json'], { homeDir: env.homeDir });
       const { stdoutJson: httpJson } = assertJsonCliContract<{
         transport: { mode: string; serverUrl: string | null };
+        server: {
+          pid: number;
+          startedAt: string;
+          uptimeSeconds: number;
+          nodeVersion: string;
+          entrypoint: string | null;
+        } | null;
       }>(httpRes, { expectExitCode: 0 });
       assert.equal(httpJson?.transport.mode, 'http');
       assert.equal(httpJson?.transport.serverUrl, server.url);
+      assert.equal(httpJson?.server?.pid, process.pid);
+      assert.ok(Number.isFinite(Date.parse(httpJson?.server?.startedAt ?? '')));
+      assert.ok(
+        typeof httpJson?.server?.uptimeSeconds === 'number' &&
+          Number.isInteger(httpJson.server.uptimeSeconds) &&
+          httpJson.server.uptimeSeconds >= 0
+      );
+      assert.equal(httpJson?.server?.nodeVersion, process.version);
+
+      const httpText = await runCli(['status'], { homeDir: env.homeDir });
+      assert.equal(httpText.exitCode, 0, httpText.stderr);
+      const httpLines = httpText.stdout.split(/\r?\n/);
+      const transportIdx = httpLines.findIndex((line) => line.startsWith('Transport: '));
+      assert.ok(transportIdx >= 0);
+      assert.match(
+        httpLines[transportIdx + 1] ?? '',
+        new RegExp(`^Server: PID ${process.pid}, up .+`)
+      );
 
       const otherHome = allocTempHome('tsubasa-cli-mismatch-');
       const localRes = await runCli(['status', '--json'], {
@@ -331,11 +356,63 @@ describe('S4-1 & S4-2: CLI isolated runner, transport discovery, writer locks, a
       });
       const { stdoutJson: localJson } = assertJsonCliContract<{
         transport: { mode: string; serverUrl: string | null };
+        server: unknown;
       }>(localRes, { expectExitCode: 0 });
       assert.equal(localJson?.transport.mode, 'local');
       assert.equal(localJson?.transport.serverUrl, null);
+      assert.equal(localJson?.server, null);
+
+      const localText = await runCli(['--local', 'status'], { homeDir: otherHome });
+      assert.equal(localText.exitCode, 0, localText.stderr);
+      assert.doesNotMatch(localText.stdout, /^Server:/m);
     } finally {
       await server.close();
+    }
+  });
+
+  it('S4-2: status sets server to null when an HTTP server omits runtime metadata', async () => {
+    const legacyServer = http.createServer((req, res) => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/health') {
+        res.end(JSON.stringify({ status: 'ok', service: 'tsubasa-backend', dbFingerprint: 'legacy' }));
+        return;
+      }
+      if (req.url === '/api/pools') {
+        res.end(JSON.stringify({ pools: [] }));
+        return;
+      }
+      if (req.url === '/api/accounts') {
+        res.end(JSON.stringify({ accounts: [] }));
+        return;
+      }
+      if (req.url === '/api/sync/status') {
+        res.end(JSON.stringify({ counts: { pending: 0, processing: 0, failed: 0, dead: 0 } }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: 'Not found' }));
+    });
+    await new Promise<void>((resolve) => legacyServer.listen(0, '127.0.0.1', resolve));
+    const addr = legacyServer.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const legacyUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      const jsonRes = await runCli(['--server', legacyUrl, 'status', '--json'], { homeDir: env.homeDir });
+      const { stdoutJson } = assertJsonCliContract<{
+        transport: { mode: string; serverUrl: string | null };
+        server: unknown;
+      }>(jsonRes, { expectExitCode: 0 });
+      assert.equal(stdoutJson?.transport.mode, 'http');
+      assert.equal(stdoutJson?.transport.serverUrl, legacyUrl);
+      assert.equal(stdoutJson?.server, null);
+
+      const textRes = await runCli(['--server', legacyUrl, 'status'], { homeDir: env.homeDir });
+      assert.equal(textRes.exitCode, 0, textRes.stderr);
+      assert.doesNotMatch(textRes.stdout, /^Server:/m);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        legacyServer.close((err) => (err ? reject(err) : resolve()))
+      );
     }
   });
 

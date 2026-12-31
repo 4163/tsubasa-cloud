@@ -10,8 +10,62 @@ import {
   type PoolInfo,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
-import { formatBytes, renderTable } from '../../lib/format.js';
+import { formatBytes, formatDuration, renderTable } from '../../lib/format.js';
 import { maskEmail, toAccountRef } from '../../lib/redact.js';
+
+interface ServerRuntimeInfo {
+  pid: number;
+  startedAt: string;
+  uptimeSeconds: number;
+  nodeVersion: string;
+  entrypoint: string | null;
+}
+
+function parseServerRuntimeInfo(raw: unknown): ServerRuntimeInfo | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.pid !== 'number' ||
+    !Number.isInteger(candidate.pid) ||
+    candidate.pid <= 0 ||
+    typeof candidate.startedAt !== 'string' ||
+    typeof candidate.uptimeSeconds !== 'number' ||
+    !Number.isFinite(candidate.uptimeSeconds) ||
+    candidate.uptimeSeconds < 0 ||
+    typeof candidate.nodeVersion !== 'string' ||
+    (candidate.entrypoint !== null && typeof candidate.entrypoint !== 'string')
+  ) {
+    return null;
+  }
+  return {
+    pid: candidate.pid,
+    startedAt: candidate.startedAt,
+    uptimeSeconds: candidate.uptimeSeconds,
+    nodeVersion: candidate.nodeVersion,
+    entrypoint: candidate.entrypoint,
+  };
+}
+
+async function fetchServerRuntime(ctx: CliContext): Promise<ServerRuntimeInfo | null> {
+  if (ctx.transport.mode !== 'http') {
+    return null;
+  }
+  try {
+    const res = await ctx.transport.requestJson<{ runtime?: unknown }>('/api/health');
+    return parseServerRuntimeInfo(res?.runtime);
+  } catch {
+    return null;
+  }
+}
+
+function formatServerRuntimeLine(server: ServerRuntimeInfo): string {
+  const duration = formatDuration(server.uptimeSeconds * 1000);
+  return server.entrypoint
+    ? `Server: PID ${server.pid}, up ${duration} (${server.entrypoint})`
+    : `Server: PID ${server.pid}, up ${duration}`;
+}
 
 interface OutboxStatusSummary {
   counts: {
@@ -29,10 +83,11 @@ export async function handleStatus(ctx: CliContext, args: string[]): Promise<voi
     });
   }
 
-  const [poolsRes, accountsRes, outboxRes] = await Promise.all([
+  const [poolsRes, accountsRes, outboxRes, serverRuntime] = await Promise.all([
     ctx.transport.requestJson<{ pools: PoolInfo[] }>('/api/pools'),
     ctx.transport.requestJson<{ accounts: AccountListItem[] }>('/api/accounts'),
     ctx.transport.requestJson<OutboxStatusSummary>('/api/sync/status'),
+    fetchServerRuntime(ctx),
   ]);
 
   let targetPools = poolsRes.pools ?? [];
@@ -111,6 +166,7 @@ export async function handleStatus(ctx: CliContext, args: string[]): Promise<voi
       homeDir: ctx.transport.homeDir,
       dbFingerprint: ctx.transport.dbFingerprint,
     },
+    server: serverRuntime,
     totals,
     outbox: outboxRes.counts,
     pools: poolRows,
@@ -119,6 +175,7 @@ export async function handleStatus(ctx: CliContext, args: string[]): Promise<voi
 
   const lines: string[] = [
     `Transport: ${ctx.transport.mode}${ctx.transport.serverUrl ? ` (${ctx.transport.serverUrl})` : ''}`,
+    ...(serverRuntime ? [formatServerRuntimeLine(serverRuntime)] : []),
     `Pools: ${totals.poolCount} | Accounts: ${totals.activeAccountCount}/${totals.accountCount} active | Files: ${totals.fileCount}`,
     `Storage: ${formatBytes(totals.totalUsedBytes)} / ${formatBytes(totals.totalLimitBytes)} used (${formatBytes(totals.totalHeadroomBytes)} headroom)`,
     `Outbox: pending=${outboxRes.counts.pending} processing=${outboxRes.counts.processing} failed=${outboxRes.counts.failed} dead=${outboxRes.counts.dead}`,

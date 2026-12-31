@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
 import type { AuthCompletedEvent } from '../../shared/desktop.js';
@@ -9,6 +10,44 @@ import {
 import { dbFingerprint, journalMode } from '../db/index.js';
 import { pauseUploadJobsForInstance, type ManualUploadPauseReason } from '../drive/index.js';
 import { isRemoteRequest, lanAccess } from '../lan.js';
+import { getPackageRootDir } from '../paths.js';
+
+export interface ServerRuntimeInfo {
+  pid: number;
+  startedAt: string;
+  uptimeSeconds: number;
+  nodeVersion: string;
+  entrypoint: string | null;
+}
+
+const serverStartedAtMs = Date.now();
+const serverStartedAt = new Date(serverStartedAtMs).toISOString();
+
+function normalizeServerEntrypoint(rawEntry: string | undefined): string | null {
+  const trimmed = rawEntry?.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const resolved = path.resolve(trimmed);
+  const rel = path.relative(getPackageRootDir(), resolved);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return rel.replace(/\\/g, '/');
+  }
+  const base = path.basename(resolved);
+  return base || null;
+}
+
+const serverEntrypoint = normalizeServerEntrypoint(process.argv[1]);
+
+function getServerRuntimeInfo(): ServerRuntimeInfo {
+  return {
+    pid: process.pid,
+    startedAt: serverStartedAt,
+    uptimeSeconds: Math.max(0, Math.floor((Date.now() - serverStartedAtMs) / 1000)),
+    nodeVersion: process.version,
+    entrypoint: serverEntrypoint,
+  };
+}
 
 interface ActiveInstanceLease {
   instanceId: string;
@@ -204,6 +243,7 @@ const router = new Hono()
       sqlite: {
         journalMode,
       },
+      runtime: getServerRuntimeInfo(),
     });
   })
   .post('/api/instance/claim', leaseInput, (c) => updateLease(c, c.req.valid('json'), 'claim'))

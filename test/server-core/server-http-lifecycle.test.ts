@@ -1344,6 +1344,32 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
         assert.equal(cancelRes.status, 403);
         assert.equal(((await cancelRes.json()) as { code: string }).code, 'LOOPBACK_ONLY');
 
+        const remoteHealth = await remote.remoteFetch('/api/health');
+        assert.equal(remoteHealth.status, 403);
+        assert.equal(((await remoteHealth.json()) as { code: string }).code, 'LOOPBACK_ONLY');
+
+        const localHealth = await remote.app.request('/api/health');
+        assert.equal(localHealth.status, 200);
+        const healthBody = (await localHealth.json()) as {
+          runtime: {
+            pid: number;
+            startedAt: string;
+            uptimeSeconds: number;
+            nodeVersion: string;
+            entrypoint: string | null;
+          };
+        };
+        assert.equal(healthBody.runtime.pid, process.pid);
+        assert.ok(Number.isFinite(Date.parse(healthBody.runtime.startedAt)));
+        assert.ok(Number.isInteger(healthBody.runtime.uptimeSeconds) && healthBody.runtime.uptimeSeconds >= 0);
+        assert.equal(healthBody.runtime.nodeVersion, process.version);
+        const entrypoint = healthBody.runtime.entrypoint;
+        assert.ok(typeof entrypoint === 'string');
+        assert.ok(entrypoint.length > 0);
+        assert.ok(!path.isAbsolute(entrypoint));
+        assert.ok(!entrypoint.includes('\\'));
+        assert.ok(!entrypoint.startsWith('..'));
+
         assert.deepEqual(
           env.sqlite.prepare('SELECT status FROM transfer_jobs WHERE id = ?').get('remote-import'),
           { status: 'paused' }
