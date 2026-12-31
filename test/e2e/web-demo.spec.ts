@@ -451,7 +451,7 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
     }
   });
 
-  test('marquee drag-select auto-scrolls viewport and suppresses trailing click reset', async ({
+  test('marquee selects beyond the gutter, auto-scrolls and suppresses the trailing click', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -487,8 +487,17 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         };
       });
 
+      const viewport = page.locator('[data-file-table-viewport="true"]');
+      const selected = viewport.locator('[role="row"][aria-selected="true"]');
       await page.mouse.move(coords.startX, coords.startY);
       await page.mouse.down();
+      await page.mouse.move(coords.startX + 3, coords.startY + 40);
+      await expect(viewport.locator(':scope > [aria-hidden="true"]')).toBeVisible();
+      await expect(selected).toHaveCount(0);
+      await page.mouse.move(coords.dragX, coords.startY + 40);
+      await expect(selected).toHaveCount(2);
+      await page.mouse.move(coords.startX, coords.startY + 40);
+      await expect(selected).toHaveCount(0);
       await page.mouse.move(coords.dragX, coords.startY + 40, { steps: 3 });
       await page.mouse.move(coords.dragX, coords.bottomEdgeY, { steps: 4 });
 

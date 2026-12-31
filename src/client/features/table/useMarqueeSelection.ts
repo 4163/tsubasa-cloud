@@ -62,20 +62,8 @@ export function useMarqueeSelection({
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType !== 'mouse' || e.button !== 0) return;
 
-      const target = e.target as HTMLElement | null;
-      const isMarqueeGutter = Boolean(target?.closest('[data-marquee-gutter="true"]'));
-      if (!isMarqueeGutter) {
-        if (
-          target?.closest('button') ||
-          target?.closest('input') ||
-          target?.closest('select') ||
-          target?.closest('a') ||
-          target?.closest('[data-row="true"]') ||
-          target?.closest('[draggable="true"]')
-        ) {
-          return;
-        }
-      }
+      const target = e.target as HTMLElement;
+      if (target.closest('button, input, select, a, [data-row="true"], [draggable="true"]')) return;
 
       const viewport = viewportRef.current;
       if (!viewport) return;
@@ -83,6 +71,11 @@ export function useMarqueeSelection({
       marqueeCleanupRef.current?.();
 
       let cachedViewportRect = viewport.getBoundingClientRect();
+      const getRowStartX = () => {
+        const row = viewport.querySelector('[data-row="true"]');
+        return row ? row.getBoundingClientRect().left - cachedViewportRect.left + viewport.scrollLeft : 0;
+      };
+      let rowStartX = getRowStartX();
       let maxContentX = viewport.scrollWidth;
       let maxContentY = Math.max(getTotalSize(), viewport.clientHeight);
       let rectDirty = false;
@@ -114,6 +107,7 @@ export function useMarqueeSelection({
 
         if (rectDirty) {
           cachedViewportRect = viewport.getBoundingClientRect();
+          rowStartX = getRowStartX();
           maxContentX = viewport.scrollWidth;
           maxContentY = Math.max(getTotalSize(), viewport.clientHeight);
           rectDirty = false;
@@ -169,7 +163,7 @@ export function useMarqueeSelection({
         const curItems = itemsRef.current;
         let startIdx = -1;
         let endIdx = -2;
-        if (curItems.length > 0) {
+        if (curItems.length > 0 && left + width > rowStartX) {
           const rawStart = Math.floor(top / rowHeight);
           const rawEnd = height > 0 ? Math.floor((top + height - 1) / rowHeight) : rawStart;
           if (rawEnd >= 0 && rawStart < curItems.length) {
