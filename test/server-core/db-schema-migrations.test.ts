@@ -515,6 +515,130 @@ describe('DB schema parity, migrations, and renameAccountInDb (S1-2)', () => {
       });
     });
 
+    it('migrates v9 transfer_job_items to v10 with nullable verified_hash_source and preserves legacy NULL rows', () => {
+      dropAllAppTables(9);
+      env.sqlite.exec(`
+        CREATE TABLE pools (
+          id INTEGER PRIMARY KEY NOT NULL,
+          name TEXT NOT NULL,
+          slug TEXT NOT NULL,
+          sort_order INTEGER NOT NULL DEFAULT 0,
+          drive_folder_name TEXT NOT NULL UNIQUE,
+          is_share_pool INTEGER NOT NULL DEFAULT 0,
+          pool_uid TEXT,
+          meta_updated_at INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE TABLE accounts (
+          id TEXT PRIMARY KEY NOT NULL,
+          email TEXT NOT NULL UNIQUE,
+          display_name TEXT NOT NULL,
+          avatar_url TEXT,
+          pool_id INTEGER NOT NULL DEFAULT 1 REFERENCES pools(id),
+          quota_limit_bytes INTEGER NOT NULL DEFAULT 16106127360,
+          quota_used_bytes INTEGER NOT NULL DEFAULT 0,
+          sync_state TEXT NOT NULL DEFAULT 'idle',
+          is_disabled INTEGER NOT NULL DEFAULT 0,
+          last_sync_token TEXT,
+          root_folder_id TEXT,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        CREATE TABLE transfer_jobs (
+          id TEXT PRIMARY KEY NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending',
+          pool_id INTEGER REFERENCES pools(id) ON DELETE SET NULL,
+          source_pool_id INTEGER REFERENCES pools(id) ON DELETE SET NULL,
+          account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+          conflict_policy TEXT NOT NULL DEFAULT 'reject',
+          mode TEXT,
+          total_items INTEGER NOT NULL DEFAULT 0,
+          completed_items INTEGER NOT NULL DEFAULT 0,
+          failed_items INTEGER NOT NULL DEFAULT 0,
+          skipped_items INTEGER NOT NULL DEFAULT 0,
+          total_bytes INTEGER NOT NULL DEFAULT 0,
+          transferred_bytes INTEGER NOT NULL DEFAULT 0,
+          pause_reason TEXT,
+          last_error TEXT,
+          metadata_json TEXT,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          completed_at INTEGER
+        );
+        CREATE TABLE transfer_job_items (
+          id TEXT PRIMARY KEY NOT NULL,
+          job_id TEXT NOT NULL REFERENCES transfer_jobs(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'pending',
+          source_account_id TEXT,
+          target_account_id TEXT,
+          source_file_id TEXT,
+          source_drive_file_id TEXT,
+          source_parent_id TEXT,
+          dest_drive_file_id TEXT,
+          local_path TEXT,
+          virtual_path TEXT NOT NULL,
+          file_name TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+          size_bytes INTEGER NOT NULL DEFAULT 0,
+          transferred_bytes INTEGER NOT NULL DEFAULT 0,
+          mtime_ms INTEGER,
+          expected_hash TEXT,
+          verified_hash TEXT,
+          drive_session_uri TEXT,
+          transfer_mode TEXT,
+          skip_reason TEXT,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          last_error TEXT,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        );
+        INSERT INTO pools (id, name, slug, sort_order, drive_folder_name)
+        VALUES (1, 'Pool 1', 'pool-1', 1, '_Tsubasa~ Pool 1');
+        INSERT INTO transfer_jobs (id, kind, status, pool_id)
+        VALUES ('legacy-job-1', 'cross_pool_copy', 'completed', 1);
+        INSERT INTO transfer_job_items (
+          id, job_id, status, virtual_path, file_name, expected_hash, verified_hash
+        ) VALUES (
+          'legacy-item-1', 'legacy-job-1', 'completed', '/legacy.txt', 'legacy.txt',
+          'd41d8cd98f00b204e9800998ecf8427e', 'd41d8cd98f00b204e9800998ecf8427e'
+        );
+      `);
+
+      initMod.initializeDatabase();
+
+      assert.equal(
+        Number(env.sqlite.pragma('user_version', { simple: true })),
+        initMod.CURRENT_SCHEMA_VERSION
+      );
+      const cols = env.sqlite.pragma('table_info(transfer_job_items)') as PragmaTableInfoRow[];
+      const sourceCol = cols.find((c) => c.name === 'verified_hash_source');
+      assert.ok(sourceCol, 'verified_hash_source column must be added by v10 migration');
+      assert.equal(sourceCol.notnull, 0);
+      assert.equal(sourceCol.dflt_value, null);
+
+      const legacyRow = env.sqlite
+        .prepare(
+          `SELECT expected_hash as expectedHash, verified_hash as verifiedHash,
+                  verified_hash_source as verifiedHashSource
+           FROM transfer_job_items
+           WHERE id = 'legacy-item-1'`
+        )
+        .get();
+      assert.deepEqual(legacyRow, {
+        expectedHash: 'd41d8cd98f00b204e9800998ecf8427e',
+        verifiedHash: 'd41d8cd98f00b204e9800998ecf8427e',
+        verifiedHashSource: null,
+      });
+
+      initMod.initializeDatabase();
+      assert.equal(
+        Number(env.sqlite.pragma('user_version', { simple: true })),
+        initMod.CURRENT_SCHEMA_VERSION
+      );
+    });
+
     it('rewrites legacy low-ID Share Pool into reserved ID 1_000_000 across all referencing tables', () => {
       env.sqlite.pragma('user_version = 5');
       env.sqlite

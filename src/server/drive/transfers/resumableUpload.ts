@@ -452,7 +452,8 @@ export async function executeVerifiedSmallUpload(
         accountId,
         driveFileId: driveData.id,
         conflictMode,
-        verifiedHash: driveMd5 ?? localMd5,
+        verifiedHash: driveMd5,
+        verifiedHashSource: driveMd5 ? 'drive_md5' : 'not_observed',
       });
     } catch (commitErr) {
       if (sizeBytes > 0) {
@@ -943,14 +944,14 @@ async function finishResumableUpload(
   hashes: string[]
 ): Promise<FileRecord> {
   const { jobId, itemId, accountId, poolId, sizeBytes, metadata } = loaded;
-  const verifiedHash = hashes[0];
+  const expectedHash = hashes[0];
   try {
-    if (!verifiedHash) {
+    if (!expectedHash) {
       throw new UploadIntegrityError(`Missing whole-file MD5 for "${metadata.virtualPath}"`);
     }
     const driveMd5 = normalizeMd5(driveData.md5Checksum);
     if (driveMd5) hashes.push(driveMd5);
-    if (hashes.some((hash) => hash !== verifiedHash) ||
+    if (hashes.some((hash) => hash !== expectedHash) ||
         (driveData.size !== undefined && Number(driveData.size) !== sizeBytes)) {
       throw new UploadIntegrityError(
         `Drive verification failed for "${metadata.virtualPath}": MD5 hashes ${hashes.join(', ')}, expected ${sizeBytes} bytes, received ${driveData.size ?? 'unknown'}`
@@ -963,13 +964,14 @@ async function finishResumableUpload(
       fileName: metadata.fileName,
       sizeBytes,
       mimeType: metadata.mimeType,
-      resolvedHash: verifiedHash,
+      resolvedHash: expectedHash,
       accountId,
       driveFileId: driveData.id,
       conflictMode: metadata.conflictMode,
       jobId,
       itemId,
-      verifiedHash,
+      verifiedHash: driveMd5,
+      verifiedHashSource: driveMd5 ? 'drive_md5' : 'not_observed',
       onRecordJobTransferInTx: (identity) => {
         const result = recordUnloggedUploadBytesInTx(jobId, accountId, poolId, sizeBytes, metadata);
         return JSON.stringify({ ...result.metadata, ...identity });

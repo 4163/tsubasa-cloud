@@ -1342,6 +1342,162 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.notEqual(resetClaim.authGeneration, claim1Body.authGeneration);
       assert.equal(recordAuthCompleted({ account: 'acc-3', poolId: 1, conflicts: 0 }).seq, 1);
     });
+
+    it('rejects uploads after TTL expiry until the old owner renews via heartbeat', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+      const { getActiveInstanceLeaseSnapshot } = await import('../../src/server/routes/instance.js');
+      const ownerId = 'ttl-renew-owner';
+      const headers = { 'Content-Type': 'application/json' };
+      const claimRes = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ instanceId: ownerId, ownerKind: 'browser' }),
+      });
+      assert.equal(claimRes.status, 200);
+
+      const realNow = Date.now;
+      Date.now = () => realNow() + INSTANCE_LEASE_TTL_MS + 1000;
+      try {
+        assert.equal(getActiveInstanceLeaseSnapshot(), null);
+        const expiredUpload = await app.request('/api/files/upload', {
+          method: 'POST',
+          headers: {
+            'x-tsubasa-instance-id': ownerId,
+            'x-virtual-path': '/test.txt',
+            'x-file-size': '1',
+          },
+          body: 'x',
+        });
+        assert.equal(expiredUpload.status, 409);
+        assert.equal(((await expiredUpload.json()) as { code: string }).code, 'INSTANCE_NOT_ACTIVE');
+
+        const renewedHb = await app.request('/api/instance/heartbeat', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ instanceId: ownerId, ownerKind: 'browser' }),
+        });
+        assert.equal(renewedHb.status, 200);
+        const hbBody = (await renewedHb.json()) as { active: boolean; leaseTtlMs: number };
+        assert.equal(hbBody.active, true);
+        const snap = getActiveInstanceLeaseSnapshot();
+        assert.equal(snap?.instanceId, ownerId);
+        assert.ok(snap && snap.expiresAtMs > Date.now());
+      } finally {
+        Date.now = realNow;
+      }
+    });
+
+    it('returns 499 REQUEST_ABORTED for queued claim/heartbeat aborted during handoff settlement', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+      const { getActiveInstanceLeaseSnapshot } = await import('../../src/server/routes/instance.js');
+      const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
+
+      const native = await app.request('/api/lan/desktop-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'sec-tsubasa-electron': '1' },
+        body: JSON.stringify({ visible: true }),
+      });
+      assert.equal(native.status, 200);
+      const { proof } = (await native.json()) as { proof: string };
+      const desktopHeaders = { 'Content-Type': 'application/json', 'x-tsubasa-electron-proof': proof };
+      const browserHeaders = { 'Content-Type': 'application/json' };
+
+      const claimOwner = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: browserHeaders,
+        body: JSON.stringify({ instanceId: 'handoff-browser', ownerKind: 'browser' }),
+      });
+      assert.equal(claimOwner.status, 200);
+
+      let releaseSettlement!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        releaseSettlement = resolve;
+      });
+      const upload = registerActiveDirectUpload('handoff-browser', undefined, settled);
+      try {
+        const queuedAbort = new AbortController();
+        const preemptPromise = app.request('/api/instance/claim', {
+          method: 'POST',
+          headers: desktopHeaders,
+          body: JSON.stringify({ instanceId: 'handoff-electron', ownerKind: 'electron' }),
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(upload.signal.aborted, true);
+        const queuedPromise = app.request('/api/instance/heartbeat', {
+          method: 'POST',
+          headers: browserHeaders,
+          signal: queuedAbort.signal,
+          body: JSON.stringify({ instanceId: 'handoff-browser', ownerKind: 'browser' }),
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        queuedAbort.abort();
+        releaseSettlement();
+        const [preemptRes, queuedRes] = await Promise.all([preemptPromise, queuedPromise]);
+        assert.equal(preemptRes.status, 200);
+        assert.equal(queuedRes.status, 499);
+        assert.equal(((await queuedRes.json()) as { code: string }).code, 'REQUEST_ABORTED');
+        assert.equal(getActiveInstanceLeaseSnapshot()?.instanceId, 'handoff-electron');
+      } finally {
+        releaseSettlement();
+        upload.unregister();
+      }
+    });
+
+    it('does not install an abandoned lease when a preempting claim aborts during cleanup', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+      const { getActiveInstanceLeaseSnapshot } = await import('../../src/server/routes/instance.js');
+      const { registerActiveDirectUpload } = await import('../../src/server/drive/index.js');
+
+      const native = await app.request('/api/lan/desktop-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'sec-tsubasa-electron': '1' },
+        body: JSON.stringify({ visible: true }),
+      });
+      assert.equal(native.status, 200);
+      const { proof } = (await native.json()) as { proof: string };
+      const desktopHeaders = { 'Content-Type': 'application/json', 'x-tsubasa-electron-proof': proof };
+      const browserHeaders = { 'Content-Type': 'application/json' };
+
+      const claimOwner = await app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: browserHeaders,
+        body: JSON.stringify({ instanceId: 'abort-preempt-old', ownerKind: 'browser' }),
+      });
+      assert.equal(claimOwner.status, 200);
+
+      let releaseSettlement!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        releaseSettlement = resolve;
+      });
+      const upload = registerActiveDirectUpload('abort-preempt-old', undefined, settled);
+      const preemptAbort = new AbortController();
+      const preemptPromise = app.request('/api/instance/claim', {
+        method: 'POST',
+        headers: desktopHeaders,
+        signal: preemptAbort.signal,
+        body: JSON.stringify({ instanceId: 'abort-preempt-electron', ownerKind: 'electron' }),
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      preemptAbort.abort();
+      try {
+        releaseSettlement();
+        const preemptRes = await preemptPromise;
+        assert.equal(preemptRes.status, 499);
+        assert.equal(((await preemptRes.json()) as { code: string }).code, 'REQUEST_ABORTED');
+        assert.equal(getActiveInstanceLeaseSnapshot(), null);
+
+        const nextClaim = await app.request('/api/instance/claim', {
+          method: 'POST',
+          headers: browserHeaders,
+          body: JSON.stringify({ instanceId: 'abort-preempt-next', ownerKind: 'browser' }),
+        });
+        assert.equal(nextClaim.status, 200);
+        assert.equal(getActiveInstanceLeaseSnapshot()?.instanceId, 'abort-preempt-next');
+      } finally {
+        releaseSettlement();
+        upload.unregister();
+      }
+    });
   });
 
   describe('/api/pools CRUD, slugs, reorder, and atomic delete guards', () => {
@@ -2264,6 +2420,377 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         };
         assert.equal(shareBody.canMove, false);
         assert.match(shareBody.blockedReason ?? '', /Share Pool/i);
+      } finally {
+        fs.rmSync(oauthDir, { recursive: true, force: true });
+        authPool.scan();
+      }
+    });
+
+    it('strips internal folder path arrays from job metadata and projects verifiedHashSource', async () => {
+      const app = env.createApp({ enableHttpLogger: false });
+      const rawMeta = JSON.stringify({
+        conflictMode: 'reject',
+        phase: 'transferring',
+        errorCode: null,
+        sourceFolderPaths: ['/src/a', '/src/b'],
+        destFolderPaths: ['/dst/a', '/dst/b', '/dst/c'],
+      });
+      env.sqlite
+        .prepare(
+          `INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, conflict_policy, total_items, completed_items, metadata_json)
+           VALUES ('meta-strip-1', 'cross_pool_move', 'running', 1, 1, 'reject', 3, 3, ?)`
+        )
+        .run(rawMeta);
+      const insertItem = env.sqlite.prepare(
+        `INSERT INTO transfer_job_items (id, job_id, status, virtual_path, file_name, expected_hash, verified_hash, verified_hash_source)
+         VALUES (?, 'meta-strip-1', 'completed', ?, ?, ?, ?, ?)`
+      );
+      insertItem.run('vi-drive', '/a.txt', 'a.txt', 'aaa', 'aaa', 'drive_md5');
+      insertItem.run('vi-missing', '/b.txt', 'b.txt', 'bbb', null, 'not_observed');
+      insertItem.run('vi-legacy', '/c.txt', 'c.txt', 'ccc', 'ccc', null);
+
+      const summaryRes = await app.request('/api/jobs/meta-strip-1?summary=1');
+      assert.equal(summaryRes.status, 200);
+      const summaryBody = (await summaryRes.json()) as { job: { metadata: Record<string, unknown> } };
+      assert.equal('destFolderPaths' in summaryBody.job.metadata, false);
+      assert.equal('sourceFolderPaths' in summaryBody.job.metadata, false);
+      assert.equal(summaryBody.job.metadata.conflictMode, 'reject');
+      assert.equal(summaryBody.job.metadata.phase, 'transferring');
+
+      const zeroLimitRes = await app.request('/api/jobs/meta-strip-1?itemsLimit=0');
+      assert.equal(zeroLimitRes.status, 200);
+      const zeroLimitBody = (await zeroLimitRes.json()) as {
+        job: { metadata: Record<string, unknown> };
+        items: unknown[];
+      };
+      assert.equal('destFolderPaths' in zeroLimitBody.job.metadata, false);
+      assert.equal('sourceFolderPaths' in zeroLimitBody.job.metadata, false);
+      assert.equal(zeroLimitBody.items.length, 0);
+
+      const stored = env.sqlite
+        .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ?')
+        .get('meta-strip-1') as { metadataJson: string };
+      assert.deepEqual(JSON.parse(stored.metadataJson).destFolderPaths, ['/dst/a', '/dst/b', '/dst/c']);
+
+      const fullRes = await app.request('/api/jobs/meta-strip-1?itemsLimit=10');
+      assert.equal(fullRes.status, 200);
+      const fullBody = (await fullRes.json()) as {
+        items: Array<{ id: string; verifiedHash: string | null; verifiedHashSource: string | null }>;
+      };
+      const byId = new Map(fullBody.items.map((it) => [it.id, it]));
+      assert.deepEqual(
+        { h: byId.get('vi-drive')?.verifiedHash, s: byId.get('vi-drive')?.verifiedHashSource },
+        { h: 'aaa', s: 'drive_md5' }
+      );
+      assert.deepEqual(
+        { h: byId.get('vi-missing')?.verifiedHash, s: byId.get('vi-missing')?.verifiedHashSource },
+        { h: null, s: 'not_observed' }
+      );
+      assert.deepEqual(
+        { h: byId.get('vi-legacy')?.verifiedHash, s: byId.get('vi-legacy')?.verifiedHashSource },
+        { h: 'ccc', s: null }
+      );
+    });
+
+    it('invalidates weak ETags mid-job as items commit during cross-pool copy, move, and evacuation', async () => {
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      fs.rmSync(oauthDir, { recursive: true, force: true });
+      fs.mkdirSync(oauthDir, { recursive: true });
+      const app = env.createApp({ enableHttpLogger: false });
+
+      try {
+        env.sqlite
+          .prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Pool 2', 'pool-2', '_Tsubasa~ Pool 2')")
+          .run();
+        const src = registerManagedDriveAccount('etag-src@example.com', 1);
+        const peer = registerManagedDriveAccount('etag-peer@example.com', 1);
+        const dst = registerManagedDriveAccount('etag-dst@example.com', 2);
+
+        seedManagedFile({
+          accountId: src.handle.email,
+          rootFolderId: src.rootFolderId,
+          poolId: 1,
+          fileId: 'etag-copy-1',
+          virtualPath: '/batch/a.txt',
+          content: 'alpha',
+        });
+        seedManagedFile({
+          accountId: src.handle.email,
+          rootFolderId: src.rootFolderId,
+          poolId: 1,
+          fileId: 'etag-copy-2',
+          virtualPath: '/batch/b.txt',
+          content: 'beta',
+        });
+        const secondDriveId = (
+          env.sqlite.prepare('SELECT drive_file_id as id FROM files WHERE id = ?').get('etag-copy-2') as {
+            id: string;
+          }
+        ).id;
+
+        const copyTags = new Map<string, string>();
+        for (const ep of ['/api/files?poolId=2', '/api/folders?poolId=2', '/api/trash?poolId=2']) {
+          const r = await app.request(ep);
+          assert.equal(r.status, 200);
+          const tag = r.headers.get('etag');
+          assert.ok(tag);
+          copyTags.set(ep, tag);
+        }
+
+        const waitForCommittedItem = async (jobId: string, timeoutMs = 5000) => {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline) {
+            const row = env.sqlite
+              .prepare('SELECT status, completed_items as completedItems FROM transfer_jobs WHERE id = ?')
+              .get(jobId) as { status: string; completedItems: number } | undefined;
+            if (row && row.completedItems >= 1) {
+              assert.equal(row.status, 'running', `Expected job ${jobId} to still be running when asserting mid-job ETag`);
+              return;
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 10));
+          }
+          assert.fail(`Timed out waiting for first committed item in job ${jobId}`);
+        };
+        const waitForJobCompleted = async (jobId: string, timeoutMs = 5000) => {
+          const deadline = Date.now() + timeoutMs;
+          let lastStatus: string | undefined;
+          while (Date.now() < deadline) {
+            const st = ((await (await app.request(`/api/jobs/${jobId}?summary=1`)).json()) as {
+              job: { status: string };
+            }).job.status;
+            lastStatus = st;
+            if (st !== 'running') {
+              assert.equal(st, 'completed', `Expected job ${jobId} to complete, got ${st}`);
+              return;
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 20));
+          }
+          assert.fail(`Timed out waiting for job ${jobId} to complete (lastStatus=${lastStatus ?? 'unknown'})`);
+        };
+
+        const copyBarrier = fakeDrive.addBarrier({
+          method: 'POST',
+          pathRegex: `/files/${secondDriveId}/copy(?:\\?|$)`,
+          once: true,
+        });
+        let copyJobId: string | null = null;
+        try {
+          const startCopy = await app.request('/api/transfers/cross-pool-copy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourcePoolId: 1,
+              destPoolId: 2,
+              items: [{ kind: 'folder', path: '/batch' }],
+              destDir: '/',
+              wait: false,
+            }),
+          });
+          assert.equal(startCopy.status, 202);
+          copyJobId = ((await startCopy.json()) as { jobId: string }).jobId;
+          await fakeDrive.waitForBarrierHit(copyBarrier, 5000);
+          await waitForCommittedItem(copyJobId);
+
+          for (const [ep, oldTag] of copyTags.entries()) {
+            const fresh = await app.request(ep, { headers: { 'If-None-Match': oldTag } });
+            assert.equal(fresh.status, 200, `Expected 200 mid-copy on ${ep}`);
+            const newTag = fresh.headers.get('etag');
+            assert.ok(newTag, `Expected non-null replacement ETag mid-copy on ${ep}`);
+            assert.notEqual(newTag, oldTag, `Expected new ETag mid-copy on ${ep}`);
+          }
+        } finally {
+          fakeDrive.releaseBarrier(copyBarrier);
+        }
+        assert.ok(copyJobId);
+        await waitForJobCompleted(copyJobId);
+
+        seedManagedFile({
+          accountId: src.handle.email,
+          rootFolderId: src.rootFolderId,
+          poolId: 1,
+          fileId: 'etag-evac-1',
+          virtualPath: '/evac/one.txt',
+          content: 'one',
+        });
+        seedManagedFile({
+          accountId: src.handle.email,
+          rootFolderId: src.rootFolderId,
+          poolId: 1,
+          fileId: 'etag-evac-2',
+          virtualPath: '/evac/two.txt',
+          content: 'two',
+        });
+        const evacSecondDriveId = (
+          env.sqlite.prepare('SELECT drive_file_id as id FROM files WHERE id = ?').get('etag-evac-2') as {
+            id: string;
+          }
+        ).id;
+        const pool1BeforeEvac = (await app.request('/api/files?poolId=1')).headers.get('etag');
+        assert.ok(pool1BeforeEvac);
+        assert.ok(peer.handle.email && dst.handle.email);
+
+        const evacBarrier = fakeDrive.addBarrier({
+          method: 'POST',
+          pathRegex: `/files/${evacSecondDriveId}/copy(?:\\?|$)`,
+          once: true,
+        });
+        let evacJobId: string | null = null;
+        try {
+          const startEvac = await app.request(`/api/accounts/${encodeURIComponent(src.handle.email)}/evacuate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ targetAccountId: peer.handle.email, wait: false }),
+          });
+          assert.equal(startEvac.status, 202);
+          evacJobId = ((await startEvac.json()) as { jobId: string }).jobId;
+          await fakeDrive.waitForBarrierHit(evacBarrier, 5000);
+          await waitForCommittedItem(evacJobId);
+
+          const midEvac = await app.request('/api/files?poolId=1', {
+            headers: { 'If-None-Match': pool1BeforeEvac },
+          });
+          assert.equal(midEvac.status, 200);
+          const midEvacTag = midEvac.headers.get('etag');
+          assert.ok(midEvacTag);
+          assert.notEqual(midEvacTag, pool1BeforeEvac);
+        } finally {
+          fakeDrive.releaseBarrier(evacBarrier);
+        }
+        assert.ok(evacJobId);
+        await waitForJobCompleted(evacJobId);
+
+        const pool1BeforeMove = (await app.request('/api/files?poolId=1')).headers.get('etag');
+        const pool2BeforeMove = (await app.request('/api/files?poolId=2')).headers.get('etag');
+        assert.ok(pool1BeforeMove && pool2BeforeMove);
+        const moveSecondDriveId = (
+          env.sqlite.prepare("SELECT drive_file_id as id FROM files WHERE pool_id = 1 AND virtual_path = '/batch/b.txt'").get() as {
+            id: string;
+          }
+        ).id;
+        const moveBarrier = fakeDrive.addBarrier({
+          method: 'POST',
+          pathRegex: `/files/${moveSecondDriveId}/copy(?:\\?|$)`,
+          once: true,
+        });
+        let moveJobId: string | null = null;
+        try {
+          const startMove = await app.request('/api/transfers/cross-pool-move', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              sourcePoolId: 1,
+              destPoolId: 2,
+              items: [{ kind: 'folder', path: '/batch' }],
+              destDir: '/moved',
+              wait: false,
+            }),
+          });
+          assert.equal(startMove.status, 202);
+          moveJobId = ((await startMove.json()) as { jobId: string }).jobId;
+          await fakeDrive.waitForBarrierHit(moveBarrier, 5000);
+          await waitForCommittedItem(moveJobId);
+
+          const midMove1 = await app.request('/api/files?poolId=1', {
+            headers: { 'If-None-Match': pool1BeforeMove },
+          });
+          const midMove2 = await app.request('/api/files?poolId=2', {
+            headers: { 'If-None-Match': pool2BeforeMove },
+          });
+          assert.equal(midMove1.status, 200);
+          const midMove1Tag = midMove1.headers.get('etag');
+          assert.ok(midMove1Tag);
+          assert.notEqual(midMove1Tag, pool1BeforeMove);
+          assert.equal(midMove2.status, 200);
+          const midMove2Tag = midMove2.headers.get('etag');
+          assert.ok(midMove2Tag);
+          assert.notEqual(midMove2Tag, pool2BeforeMove);
+        } finally {
+          fakeDrive.releaseBarrier(moveBarrier);
+        }
+        assert.ok(moveJobId);
+        await waitForJobCompleted(moveJobId);
+      } finally {
+        fakeDrive.releaseAllBarriers();
+        fs.rmSync(oauthDir, { recursive: true, force: true });
+        authPool.scan();
+      }
+    });
+
+    it('forwards phase, errorCode, and activeShareCount from DELETE /api/accounts/:id on deferred removal', async () => {
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      fs.rmSync(oauthDir, { recursive: true, force: true });
+      fs.mkdirSync(oauthDir, { recursive: true });
+      const app = env.createApp({ enableHttpLogger: false });
+
+      try {
+        const src = registerManagedDriveAccount('del-src@example.com', 1);
+        registerManagedDriveAccount('del-dst@example.com', 1);
+        seedManagedFile({
+          accountId: src.handle.email,
+          rootFolderId: src.rootFolderId,
+          poolId: 1,
+          fileId: 'del-file-1',
+          virtualPath: '/leave/one.txt',
+          content: 'move me',
+        });
+
+        const faultId = fakeDrive.addFault({
+          method: 'DELETE',
+          pathRegex: '/permissions/',
+          status: 403,
+          message: 'share revoke failed',
+        });
+        try {
+          const delRes = await app.request(
+            `/api/accounts/${encodeURIComponent(src.handle.email)}?wait=true`,
+            { method: 'DELETE' }
+          );
+          assert.equal(delRes.status, 200);
+          const body = (await delRes.json()) as {
+            status: string;
+            removed: boolean;
+            phase: string | null;
+            errorCode: string | null;
+            activeShareCount: number;
+            lastError: string | null;
+          };
+          assert.equal(body.status, 'completed');
+          assert.equal(body.removed, false);
+          assert.equal(body.phase, null);
+          assert.equal(body.errorCode, 'SHARES_NOT_REVOKED');
+          assert.ok(body.activeShareCount > 0);
+          assert.match(body.lastError ?? '', /Account removal deferred until shares are revoked\./);
+        } finally {
+          fakeDrive.removeFault(faultId);
+        }
+
+        const directDelRes = await app.request(
+          `/api/accounts/${encodeURIComponent(src.handle.email)}?wait=true`,
+          { method: 'DELETE' }
+        );
+        assert.equal(directDelRes.status, 409);
+        const directDelBody = (await directDelRes.json()) as {
+          code: string;
+          activeShareCount: number;
+        };
+        assert.equal(directDelBody.code, 'SHARES_NOT_REVOKED');
+        assert.ok(directDelBody.activeShareCount > 0);
+
+        const evacPostRes = await app.request(
+          `/api/accounts/${encodeURIComponent(src.handle.email)}/evacuate`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ removeAfterEvacuate: true, wait: true }),
+          }
+        );
+        assert.equal(evacPostRes.status, 409);
+        const evacPostBody = (await evacPostRes.json()) as {
+          code: string;
+          activeShareCount: number;
+        };
+        assert.equal(evacPostBody.code, 'SHARES_NOT_REVOKED');
+        assert.ok(evacPostBody.activeShareCount > 0);
       } finally {
         fs.rmSync(oauthDir, { recursive: true, force: true });
         authPool.scan();

@@ -49,10 +49,13 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   let startAccountEvacuation: typeof import('../../src/server/drive/jobs/accountEvacuate.js').startAccountEvacuation;
   let resumeAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').resumeAccountEvacuationJob;
   let cancelAccountEvacuationJob: typeof import('../../src/server/drive/jobs/accountEvacuate.js').cancelAccountEvacuationJob;
+  let AccountHasActiveSharesError: typeof import('../../src/server/drive/jobs/accountEvacuate.js').AccountHasActiveSharesError;
   let planCrossPoolMove: typeof import('../../src/server/drive/jobs/crossPoolMovePlan.js').planCrossPoolMove;
   let startCrossPoolMove: typeof import('../../src/server/drive/jobs/crossPoolMove.js').startCrossPoolMove;
+  let startCrossPoolCopy: typeof import('../../src/server/drive/jobs/crossPoolMove.js').startCrossPoolCopy;
   let resumeCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').resumeCrossPoolMoveJob;
   let cancelCrossPoolMoveJob: typeof import('../../src/server/drive/jobs/crossPoolMove.js').cancelCrossPoolMoveJob;
+  let getPoolRevision: typeof import('../../src/server/db/index.js').getPoolRevision;
   let planImportDrive: typeof import('../../src/server/drive/jobs/importDriveScan.js').planImportDrive;
   let ServerShuttingDownError: typeof import('../../src/server/drive/jobs/importDriveScan.js').ServerShuttingDownError;
   let startImportDrive: typeof import('../../src/server/drive/jobs/importDrive.js').startImportDrive;
@@ -127,6 +130,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       storageMod,
       poolRegMod,
       deltaMod,
+      dbMod,
     ] = await Promise.all([
       import('../../src/server/drive/core/auth.js'),
       import('../../src/server/drive/debugState.js'),
@@ -151,6 +155,7 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
       import('../../src/server/storage/index.js'),
       import('../../src/server/drive/core/poolRegistry.js'),
       import('../../src/server/drive/sync/delta.js'),
+      import('../../src/server/db/index.js'),
     ]);
 
     authPool = authMod.authPool;
@@ -162,10 +167,13 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     startAccountEvacuation = evacMod.startAccountEvacuation;
     resumeAccountEvacuationJob = evacMod.resumeAccountEvacuationJob;
     cancelAccountEvacuationJob = evacMod.cancelAccountEvacuationJob;
+    AccountHasActiveSharesError = evacMod.AccountHasActiveSharesError;
     planCrossPoolMove = cpmPlanMod.planCrossPoolMove;
     startCrossPoolMove = cpmMod.startCrossPoolMove;
+    startCrossPoolCopy = cpmMod.startCrossPoolCopy;
     resumeCrossPoolMoveJob = cpmMod.resumeCrossPoolMoveJob;
     cancelCrossPoolMoveJob = cpmMod.cancelCrossPoolMoveJob;
+    getPoolRevision = dbMod.getPoolRevision;
     planImportDrive = importScanMod.planImportDrive;
     ServerShuttingDownError = importScanMod.ServerShuttingDownError;
     startImportDrive = importMod.startImportDrive;
@@ -4997,5 +5005,1146 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
     assert.equal(recoveredRevoke.failedCount, 0);
     assert.equal(recoveredRevoke.revokedCount, 1);
     assert.equal(helpersMod.countActiveJobShares(jobId), 0);
+  });
+
+  it('Slice E 1A-4/1U-1/1U-5: crossPoolCopy and crossPoolMove surface SHARES_NOT_REVOKED, run cleanup-only resume, and preserve failed status', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('se-cp-src', 'se-cp-src@example.com', { poolId: 1 });
+    const dst = registerAccount('se-cp-dst', 'se-cp-dst@example.com', { poolId: 2 });
+
+    seedManagedFile({ id: 'se-copy-f1', account: src, virtualPath: '/copy-a.txt', content: 'copy-alpha', poolId: 1 });
+    seedManagedFile({ id: 'se-move-f1', account: src, virtualPath: '/move-a.txt', content: 'move-alpha', poolId: 1 });
+    const failFile1 = seedManagedFile({
+      id: 'se-fail-f1',
+      account: src,
+      virtualPath: '/fail-ok.txt',
+      content: 'fail-ok',
+      poolId: 1,
+    });
+    const failFile2 = seedManagedFile({
+      id: 'se-fail-f2',
+      account: src,
+      virtualPath: '/fail-bad.txt',
+      content: 'fail-bad',
+      poolId: 1,
+    });
+
+    const revokeFault = fakeDrive.addFault({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${src.tsubasaRootFolderId}/permissions`,
+      account: src.email,
+      status: 500,
+      message: 'Share revoke temporarily unavailable',
+    });
+
+    let copyRes: Awaited<ReturnType<typeof startCrossPoolCopy>>;
+    let moveRes: Awaited<ReturnType<typeof startCrossPoolMove>>;
+    let failedRes: Awaited<ReturnType<typeof startCrossPoolMove>>;
+    try {
+      copyRes = await startCrossPoolCopy({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'se-copy-f1' }],
+        destDir: '/',
+        wait: true,
+      });
+
+      assert.equal(copyRes.status, 'completed');
+      assert.equal(copyRes.errorCode, 'SHARES_NOT_REVOKED');
+      assert.equal(copyRes.activeShareCount, 1);
+      assert.equal(copyRes.phase, null);
+      assert.equal(copyRes.lastError, 'Copy completed, but 1 temporary Drive share(s) are still open.');
+
+      moveRes = await startCrossPoolMove({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'se-move-f1' }],
+        destDir: '/',
+        wait: true,
+      });
+
+      assert.equal(moveRes.status, 'completed');
+      assert.equal(moveRes.errorCode, 'SHARES_NOT_REVOKED');
+      assert.equal(moveRes.activeShareCount, 1);
+      assert.equal(moveRes.phase, null);
+      assert.equal(moveRes.lastError, 'Move completed, but 1 temporary Drive share(s) are still open.');
+
+      const badCopyFault = fakeDrive.addFault({
+        method: 'POST',
+        pathPrefix: `/drive/v3/files/${failFile2.driveFileId}/copy`,
+        status: 403,
+        reason: 'cannotCopyFile',
+        message: 'Copy forbidden for fail-bad',
+      });
+      try {
+        failedRes = await startCrossPoolMove({
+          sourcePoolId: 1,
+          destPoolId: 2,
+          items: [
+            { kind: 'file', id: 'se-fail-f1' },
+            { kind: 'file', id: 'se-fail-f2' },
+          ],
+          destDir: '/',
+          wait: true,
+        });
+      } finally {
+        fakeDrive.removeFault(badCopyFault);
+      }
+
+      assert.ok(failFile1.driveFileId);
+      assert.equal(failedRes.status, 'failed');
+      assert.equal(failedRes.failedItems, 1);
+      assert.equal(failedRes.errorCode, null);
+      assert.equal(failedRes.activeShareCount, 1);
+      assert.equal(failedRes.phase, null);
+      assert.match(failedRes.lastError ?? '', /Copy forbidden for fail-bad/i);
+    } finally {
+      fakeDrive.removeFault(revokeFault);
+    }
+
+    const legacyMetaRow = env.sqlite
+      .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ?')
+      .get(copyRes.jobId) as { metadataJson: string };
+    const strippedMeta = JSON.parse(legacyMetaRow.metadataJson) as Record<string, unknown>;
+    delete strippedMeta.errorCode;
+    env.sqlite
+      .prepare('UPDATE transfer_jobs SET metadata_json = ? WHERE id = ?')
+      .run(JSON.stringify(strippedMeta), copyRes.jobId);
+
+    const quotaBeforeResume = (
+      env.sqlite.prepare('SELECT quota_used_bytes as q FROM accounts WHERE id = ?').get(dst.accountId) as { q: number }
+    ).q;
+    const copyReqsBefore = fakeDrive.getRequests().filter((r) => r.path.endsWith('/copy')).length;
+
+    const resumedCopy = await resumeCrossPoolMoveJob(copyRes.jobId, true);
+    assert.equal(resumedCopy.status, 'completed');
+    assert.equal(resumedCopy.errorCode, null);
+    assert.equal(resumedCopy.activeShareCount, 0);
+    assert.equal(resumedCopy.phase, null);
+    assert.equal(resumedCopy.lastError, null);
+    assert.equal(resumedCopy.queued, false);
+
+    const resumedMove = await resumeCrossPoolMoveJob(moveRes.jobId, true);
+    assert.equal(resumedMove.status, 'completed');
+    assert.equal(resumedMove.errorCode, null);
+    assert.equal(resumedMove.activeShareCount, 0);
+    assert.equal(resumedMove.phase, null);
+    assert.equal(resumedMove.lastError, null);
+
+    const copyReqsAfter = fakeDrive.getRequests().filter((r) => r.path.endsWith('/copy')).length;
+    assert.equal(copyReqsAfter, copyReqsBefore, 'cleanup-only resume must never recopy files');
+    const quotaAfterResume = (
+      env.sqlite.prepare('SELECT quota_used_bytes as q FROM accounts WHERE id = ?').get(dst.accountId) as { q: number }
+    ).q;
+    assert.equal(quotaAfterResume, quotaBeforeResume, 'cleanup-only resume must never alter target quota');
+  });
+
+  it('Slice E 1A-4/1U-5: accountEvacuate defers removeAfterEvacuate while shares remain open and removes on cleanup-only resume', async () => {
+    const src = registerAccount('se-evac-src', 'se-evac-src@example.com', { poolId: 1 });
+    registerAccount('se-evac-dst', 'se-evac-dst@example.com', { poolId: 1 });
+    seedManagedFile({ id: 'se-evac-f1', account: src, virtualPath: '/evac-a.txt', content: 'evac-payload', poolId: 1 });
+
+    const revokeFault = fakeDrive.addFault({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${src.tsubasaRootFolderId}/permissions`,
+      account: src.email,
+      status: 500,
+      message: 'Share revoke failed during evacuation',
+    });
+
+    let evacRes: Awaited<ReturnType<typeof startAccountEvacuation>>;
+    try {
+      evacRes = await startAccountEvacuation(src.accountId, { removeAfterEvacuate: true, wait: true });
+      assert.ok(evacRes.jobId);
+      assert.equal(evacRes.status, 'completed');
+      assert.equal(evacRes.errorCode, 'SHARES_NOT_REVOKED');
+      assert.equal(evacRes.activeShareCount, 1);
+      assert.equal(evacRes.phase, null);
+      assert.equal(evacRes.removed, false);
+      assert.equal(
+        evacRes.lastError,
+        'Evacuation completed, but 1 temporary Drive share(s) are still open. Account removal deferred until shares are revoked.'
+      );
+
+      assert.ok(
+        env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(src.accountId),
+        'source account must stay in SQLite while shares need its credentials'
+      );
+      assert.ok(
+        authPool.getRecord(src.accountId),
+        'source OAuth credentials must stay in authPool while shares need revocation'
+      );
+
+      await assert.rejects(
+        () => startAccountEvacuation(src.accountId, { removeAfterEvacuate: true, wait: true }),
+        (err: unknown) =>
+          err instanceof AccountHasActiveSharesError &&
+          err.code === 'SHARES_NOT_REVOKED' &&
+          err.activeShareCount === 1
+      );
+    } finally {
+      fakeDrive.removeFault(revokeFault);
+    }
+
+    const copyReqsBefore = fakeDrive.getRequests().filter((r) => r.path.endsWith('/copy')).length;
+    const resumed = await resumeAccountEvacuationJob(evacRes.jobId!, true);
+    assert.equal(resumed.status, 'completed');
+    assert.equal(resumed.errorCode, null);
+    assert.equal(resumed.activeShareCount, 0);
+    assert.equal(resumed.phase, null);
+    assert.equal(resumed.lastError, null);
+    assert.equal(resumed.removed, true);
+
+    const copyReqsAfter = fakeDrive.getRequests().filter((r) => r.path.endsWith('/copy')).length;
+    assert.equal(copyReqsAfter, copyReqsBefore, 'cleanup-only evacuation resume must never recopy files');
+    assert.equal(env.sqlite.prepare('SELECT id FROM accounts WHERE id = ?').get(src.accountId), undefined);
+    assert.equal(authPool.getRecord(src.accountId), undefined);
+  });
+
+  it('Slice E recovery: widens stale SHARES_NOT_REVOKED and stale phase normalization across internal and import jobs', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('se-rec-src', 'se-rec-src@example.com', { poolId: 1 });
+    const dst = registerAccount('se-rec-dst', 'se-rec-dst@example.com', { poolId: 2 });
+
+    const permRes = await fakeDrive.getState();
+    assert.ok(permRes.accounts.length >= 2);
+
+    const insertJob = env.sqlite.prepare(
+      `INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, account_id, last_error, metadata_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    insertJob.run(
+      'rec-stale-move',
+      'cross_pool_move',
+      'completed',
+      2,
+      1,
+      null,
+      'Move completed, but 1 temporary Drive share(s) are still open.',
+      JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: 'revoking_shares', errorCode: 'SHARES_NOT_REVOKED' })
+    );
+    insertJob.run(
+      'rec-stale-copy',
+      'cross_pool_copy',
+      'completed',
+      2,
+      1,
+      null,
+      'Copy completed, but 2 temporary Drive share(s) are still open.',
+      JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: 'transferring', errorCode: 'SHARES_NOT_REVOKED' })
+    );
+    insertJob.run(
+      'rec-stale-evac',
+      'account_evacuate',
+      'completed',
+      1,
+      null,
+      src.accountId,
+      'Evacuation completed, but 1 temporary Drive share(s) are still open.',
+      JSON.stringify({ sourceAccountId: src.accountId, removeAfterEvacuate: false, phase: 'revoking_shares', errorCode: 'SHARES_NOT_REVOKED' })
+    );
+    insertJob.run(
+      'rec-running-move',
+      'cross_pool_move',
+      'running',
+      2,
+      1,
+      null,
+      null,
+      JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: 'transferring', errorCode: null })
+    );
+    insertJob.run(
+      'rec-active-share-copy',
+      'cross_pool_copy',
+      'completed',
+      2,
+      1,
+      null,
+      'Copy completed, but 1 temporary Drive share(s) are still open.',
+      JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: 'revoking_shares', errorCode: 'SHARES_NOT_REVOKED' })
+    );
+
+    const helpersMod = await import('../../src/server/drive/jobs/helpers.js');
+    await helpersMod.ensureFolderShareForJob({
+      jobId: 'rec-active-share-copy',
+      sourceAccountId: src.accountId,
+      sourceFolderId: src.tsubasaRootFolderId,
+      targetAccountId: dst.accountId,
+      targetAccountEmail: dst.email,
+    });
+
+    const summary = await recoverOrphanedTransferJobsOnStartup();
+    assert.equal(summary.recoveredJobs, 1);
+    assert.ok(summary.revokedShares >= 1);
+    assert.equal(summary.failedShareRevocations, 0);
+
+    for (const id of ['rec-stale-move', 'rec-stale-copy', 'rec-stale-evac', 'rec-active-share-copy']) {
+      const row = env.sqlite
+        .prepare('SELECT status, last_error as lastError, metadata_json as metadataJson FROM transfer_jobs WHERE id = ?')
+        .get(id) as { status: string; lastError: string | null; metadataJson: string };
+      const meta = JSON.parse(row.metadataJson) as Record<string, unknown>;
+      assert.equal(row.status, 'completed', `${id} must remain completed`);
+      assert.equal(row.lastError, null, `${id} must clear share warning`);
+      assert.equal(meta.errorCode, null, `${id} must clear SHARES_NOT_REVOKED`);
+      assert.equal(meta.phase, null, `${id} must clear stale phase`);
+    }
+
+    const pausedMove = env.sqlite
+      .prepare("SELECT status, metadata_json as metadataJson FROM transfer_jobs WHERE id = 'rec-running-move'")
+      .get() as { status: string; metadataJson: string };
+    assert.equal(pausedMove.status, 'paused');
+    assert.equal((JSON.parse(pausedMove.metadataJson) as Record<string, unknown>).phase, null);
+  });
+
+  it('Slice E 1U-4: bumps pool revisions immediately on committed catalog mutations before share revocation and post-commit deletes', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const p1Src = registerAccount('se-rev-p1a', 'se-rev-p1a@example.com', { poolId: 1 });
+    const p1Dst = registerAccount('se-rev-p1b', 'se-rev-p1b@example.com', { poolId: 1 });
+    const p2Dst = registerAccount('se-rev-p2', 'se-rev-p2@example.com', { poolId: 2 });
+
+    seedManagedFile({ id: 'se-rev-move-f1', account: p1Src, virtualPath: '/rev-move.txt', content: 'rev-move', poolId: 1 });
+    seedLocalFolder(1, '/empty-folder');
+
+    const moveRevBeforeSrc = getPoolRevision(1);
+    const moveRevBeforeDst = getPoolRevision(2);
+    const moveShareBarrier = fakeDrive.addBarrier({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${p1Src.tsubasaRootFolderId}/permissions`,
+      account: p1Src.email,
+      once: true,
+    });
+    const movePromise = startCrossPoolMove({
+      sourcePoolId: 1,
+      destPoolId: 2,
+      items: [{ kind: 'file', id: 'se-rev-move-f1' }],
+      destDir: '/',
+      wait: true,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(moveShareBarrier, 5_000);
+      assert.ok(getPoolRevision(2) > moveRevBeforeDst, 'crossPoolMove must bump dest pool revision before share revocation');
+      assert.ok(getPoolRevision(1) > moveRevBeforeSrc, 'crossPoolMove must bump source pool revision before share revocation');
+    } finally {
+      fakeDrive.releaseBarrier(moveShareBarrier);
+    }
+    await movePromise;
+
+    const emptyCopyRevBefore = getPoolRevision(2);
+    await startCrossPoolCopy({
+      sourcePoolId: 1,
+      destPoolId: 2,
+      items: [{ kind: 'folder', id: '1:/empty-folder' }],
+      destDir: '/',
+      wait: true,
+    });
+    assert.ok(getPoolRevision(2) > emptyCopyRevBefore, 'empty folder cross-pool copy must bump dest pool revision');
+
+    seedManagedFile({ id: 'se-rev-evac-f1', account: p1Src, virtualPath: '/rev-evac.txt', content: 'rev-evac', poolId: 1 });
+    const evacRevBefore = getPoolRevision(1);
+    const evacShareBarrier = fakeDrive.addBarrier({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${p1Src.tsubasaRootFolderId}/permissions`,
+      account: p1Src.email,
+      once: true,
+    });
+    const evacPromise = startAccountEvacuation(p1Src.accountId, { keepEnabled: true, wait: true });
+    try {
+      await fakeDrive.waitForBarrierHit(evacShareBarrier, 5_000);
+      assert.ok(getPoolRevision(1) > evacRevBefore, 'accountEvacuate must bump pool revision before share revocation');
+    } finally {
+      fakeDrive.releaseBarrier(evacShareBarrier);
+    }
+    await evacPromise;
+
+    const ext = registerExternalSourceAccount('se-rev-ext@example.com');
+    const extFolder = fakeDrive.seedFolder(ext.handle.email, { name: 'rev-import', parents: [ext.handle.rootFolderId] });
+    fakeDrive.seedFile(ext.handle.email, {
+      name: 'imp.txt',
+      parents: [extFolder.id],
+      content: 'rev-import-data',
+    });
+    const impRevBefore = getPoolRevision(1);
+    const impShareBarrier = fakeDrive.addBarrier({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${extFolder.id}/permissions`,
+      account: ext.handle.email,
+      once: true,
+    });
+    const impPromise = startImportDrive({
+      folderIdOrUrl: extFolder.id,
+      destPath: '/rev-imp',
+      poolId: 1,
+      sourceAuthPath: ext.credPath,
+      homeDir: env.homeDir,
+      wait: true,
+    });
+    try {
+      await fakeDrive.waitForBarrierHit(impShareBarrier, 5_000);
+      assert.ok(getPoolRevision(1) > impRevBefore, 'importDrive must bump pool revision before share revocation');
+    } finally {
+      fakeDrive.releaseBarrier(impShareBarrier);
+    }
+    await impPromise;
+
+    const rebalFile = seedManagedFile({
+      id: 'se-rev-rebal-f1',
+      account: p1Dst,
+      virtualPath: '/rev-rebal.txt',
+      content: 'rev-rebal-data',
+      poolId: 1,
+    });
+    const rebalRevBefore = getPoolRevision(1);
+    const rebalDeleteFault = fakeDrive.addFault({
+      method: 'DELETE',
+      pathRegex: `^/drive/v3/files/${rebalFile.driveFileId}(?:\\?|$)`,
+      account: p1Dst.email,
+      status: 500,
+      message: 'Post-commit source delete failure',
+    });
+    try {
+      await rebalanceFile('se-rev-rebal-f1', p1Src.accountId);
+    } finally {
+      fakeDrive.removeFault(rebalDeleteFault);
+    }
+    assert.ok(
+      getPoolRevision(1) > rebalRevBefore,
+      'rebalance must bump pool revision after SQLite commit even when source delete fails'
+    );
+    assert.ok(p2Dst.accountId);
+  });
+
+  it('Slice E 2U-1: records drive_md5 vs not_observed honestly across crossPoolMove, accountEvacuate, importDrive, and resumableUpload', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const p1a = registerAccount('se-hash-p1a', 'se-hash-p1a@example.com', { poolId: 1 });
+    const p1b = registerAccount('se-hash-p1b', 'se-hash-p1b@example.com', { poolId: 1 });
+    const p2 = registerAccount('se-hash-p2', 'se-hash-p2@example.com', { poolId: 2 });
+
+    const fObserved = seedManagedFile({ id: 'se-h-obs', account: p1a, virtualPath: '/h-obs.txt', content: 'observed-md5', poolId: 1 });
+    const fOmittedMove = seedManagedFile({ id: 'se-h-omit-m', account: p1a, virtualPath: '/h-omit-m.txt', content: 'omitted-move', poolId: 1 });
+    const fOmittedEvac = seedManagedFile({ id: 'se-h-omit-e', account: p1a, virtualPath: '/h-omit-e.txt', content: 'omitted-evac', poolId: 1 });
+
+    const readItemHash = (jobId: string) =>
+      env.sqlite
+        .prepare(
+          `SELECT verified_hash as verifiedHash, verified_hash_source as verifiedHashSource
+           FROM transfer_job_items WHERE job_id = ? LIMIT 1`
+        )
+        .get(jobId) as { verifiedHash: string | null; verifiedHashSource: string | null };
+
+    const obsMove = await startCrossPoolMove({
+      sourcePoolId: 1,
+      destPoolId: 2,
+      items: [{ kind: 'file', id: 'se-h-obs' }],
+      destDir: '/',
+      wait: true,
+    });
+    assert.equal(obsMove.status, 'completed');
+    assert.deepEqual(readItemHash(obsMove.jobId), {
+      verifiedHash: fObserved.hash,
+      verifiedHashSource: 'drive_md5',
+    });
+
+    const omitCopyFault = fakeDrive.addFault({
+      method: 'POST',
+      pathRegex: '^/drive/v3/files/[^/]+/copy(?:\\?|$)',
+      omitMd5: true,
+    });
+    try {
+      const omitMove = await startCrossPoolMove({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'se-h-omit-m' }],
+        destDir: '/',
+        wait: true,
+      });
+      assert.equal(omitMove.status, 'completed');
+      assert.deepEqual(readItemHash(omitMove.jobId), {
+        verifiedHash: null,
+        verifiedHashSource: 'not_observed',
+      });
+      const movedFileRow = env.sqlite.prepare('SELECT hash FROM files WHERE id = ?').get('se-h-omit-m') as { hash: string | null };
+      assert.equal(movedFileRow.hash, fOmittedMove.hash, 'files.hash fallback must stay intact on crossPoolMove');
+
+      const omitEvac = await startAccountEvacuation(p1a.accountId, { keepEnabled: true, wait: true });
+      assert.equal(omitEvac.status, 'completed');
+      assert.ok(omitEvac.jobId);
+      assert.deepEqual(readItemHash(omitEvac.jobId), {
+        verifiedHash: null,
+        verifiedHashSource: 'not_observed',
+      });
+      const evacFileRow = env.sqlite.prepare('SELECT hash FROM files WHERE id = ?').get('se-h-omit-e') as { hash: string | null };
+      assert.equal(evacFileRow.hash, fOmittedEvac.hash, 'files.hash fallback must stay intact on accountEvacuate');
+
+      const ext = registerExternalSourceAccount('se-hash-ext@example.com');
+      const zeroFolder = fakeDrive.seedFolder(ext.handle.email, { name: 'zero-imp', parents: [ext.handle.rootFolderId] });
+      fakeDrive.seedFile(ext.handle.email, { name: 'empty.bin', parents: [zeroFolder.id], content: Buffer.alloc(0) });
+      const zeroImport = await startImportDrive({
+        folderIdOrUrl: zeroFolder.id,
+        destPath: '/zero-imp',
+        poolId: 1,
+        sourceAuthPath: ext.credPath,
+        homeDir: env.homeDir,
+        wait: true,
+      });
+      assert.equal(zeroImport.status, 'completed');
+      assert.deepEqual(readItemHash(zeroImport.jobId), {
+        verifiedHash: null,
+        verifiedHashSource: 'not_observed',
+      });
+      const zeroFileRow = env.sqlite
+        .prepare("SELECT hash FROM files WHERE pool_id = 1 AND virtual_path = '/zero-imp/empty.bin'")
+        .get() as { hash: string | null };
+      assert.equal(zeroFileRow.hash, md5Hex(Buffer.alloc(0)), 'files.hash fallback must stay intact on importDrive');
+
+      const nonEmptyFolder = fakeDrive.seedFolder(ext.handle.email, { name: 'strict-imp', parents: [ext.handle.rootFolderId] });
+      fakeDrive.seedFile(ext.handle.email, { name: 'strict.bin', parents: [nonEmptyFolder.id], content: 'strict-bytes' });
+      const strictImport = await startImportDrive({
+        folderIdOrUrl: nonEmptyFolder.id,
+        destPath: '/strict-imp',
+        poolId: 1,
+        sourceAuthPath: ext.credPath,
+        homeDir: env.homeDir,
+        wait: true,
+      });
+      assert.equal(
+        strictImport.status,
+        'failed',
+        'importDrive must preserve requireObservedMetadata: true for non-empty files'
+      );
+    } finally {
+      fakeDrive.removeFault(omitCopyFault);
+    }
+
+    const payload = Buffer.from('chunked-upload-hash-test');
+    const payloadMd5 = md5Hex(payload);
+
+    const initObs = await initChunkedResumableUpload({
+      virtualPath: '/up-obs.bin',
+      sizeBytes: payload.length,
+      poolId: 2,
+      targetAccountId: p2.accountId,
+      expectedMd5: payloadMd5,
+    });
+    assert.equal(initObs.skipped, false);
+    const upObs = await uploadResumableChunk({
+      jobId: initObs.jobId,
+      contentRangeHeader: `bytes 0-${payload.length - 1}/${payload.length}`,
+      bodyStream: new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(payload);
+          c.close();
+        },
+      }),
+    });
+    assert.equal(upObs.completed, true);
+    assert.deepEqual(readItemHash(initObs.jobId), {
+      verifiedHash: payloadMd5,
+      verifiedHashSource: 'drive_md5',
+    });
+
+    const omitUploadFault = fakeDrive.addFault({
+      method: 'PUT',
+      pathPrefix: '/upload/drive/v3/files',
+      omitMd5: true,
+    });
+    try {
+      const initOmit = await initChunkedResumableUpload({
+        virtualPath: '/up-omit.bin',
+        sizeBytes: payload.length,
+        poolId: 2,
+        targetAccountId: p2.accountId,
+        expectedMd5: payloadMd5,
+      });
+      assert.equal(initOmit.skipped, false);
+      const upOmit = await uploadResumableChunk({
+        jobId: initOmit.jobId,
+        contentRangeHeader: `bytes 0-${payload.length - 1}/${payload.length}`,
+        bodyStream: new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(payload);
+            c.close();
+          },
+        }),
+      });
+      assert.equal(upOmit.completed, true);
+      assert.equal(upOmit.file?.hash, payloadMd5, 'files.hash fallback must stay intact on resumableUpload');
+      assert.deepEqual(readItemHash(initOmit.jobId), {
+        verifiedHash: null,
+        verifiedHashSource: 'not_observed',
+      });
+    } finally {
+      fakeDrive.removeFault(omitUploadFault);
+    }
+    assert.ok(p1b.accountId);
+  });
+
+  it('Remediation Wave A #1: cancellation arriving after an item failure preserves failed status and resumability in crossPoolMove and accountEvacuate', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('rwa1-src', 'rwa1-src@example.com', { poolId: 1 });
+    registerAccount('rwa1-peer', 'rwa1-peer@example.com', { poolId: 1 });
+    registerAccount('rwa1-dst', 'rwa1-dst@example.com', { poolId: 2 });
+
+    const moveFail = seedManagedFile({ id: 'rwa1-m1', account: src, virtualPath: '/a-fail.txt', content: 'm1', poolId: 1 });
+    const moveWait = seedManagedFile({ id: 'rwa1-m2', account: src, virtualPath: '/b-wait.txt', content: 'm2', poolId: 1 });
+
+    const moveFailFault = fakeDrive.addFault({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${moveFail.driveFileId}/copy(?:\\?|$)`,
+      status: 403,
+      reason: 'cannotCopyFile',
+      message: 'Move failure preserved across cancel',
+    });
+    const moveBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${moveWait.driveFileId}/copy(?:\\?|$)`,
+      once: true,
+    });
+
+    let moveJobId: string;
+    try {
+      const started = await startCrossPoolMove({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [
+          { kind: 'file', id: 'rwa1-m1' },
+          { kind: 'file', id: 'rwa1-m2' },
+        ],
+        destDir: '/',
+        wait: false,
+      });
+      moveJobId = started.jobId;
+      const worker = resumeCrossPoolMoveJob(moveJobId, true);
+      await fakeDrive.waitForBarrierHit(moveBarrier, 5_000);
+      await waitUntil(() => {
+        const row = env.sqlite
+          .prepare("SELECT status FROM transfer_job_items WHERE job_id = ? AND source_file_id = 'rwa1-m1'")
+          .get(moveJobId) as { status: string } | undefined;
+        return row?.status === 'failed';
+      });
+      await cancelCrossPoolMoveJob(moveJobId);
+      fakeDrive.releaseBarrier(moveBarrier);
+      const outcome = await worker;
+      assert.equal(outcome.status, 'failed');
+      assert.equal(outcome.failedItems, 1);
+      assert.equal(outcome.errorCode, null);
+      assert.equal(outcome.phase, null);
+      assert.match(outcome.lastError ?? '', /Move failure preserved across cancel/i);
+    } finally {
+      fakeDrive.releaseBarrier(moveBarrier);
+      fakeDrive.removeFault(moveFailFault);
+    }
+
+    const resumedMove = await resumeCrossPoolMoveJob(moveJobId, true);
+    assert.equal(resumedMove.status, 'completed');
+    assert.equal(resumedMove.failedItems, 0);
+
+    const evacFail = seedManagedFile({ id: 'rwa1-e1', account: src, virtualPath: '/e-fail.txt', content: 'e1-bigger', poolId: 1 });
+    const evacWait = seedManagedFile({ id: 'rwa1-e2', account: src, virtualPath: '/e-wait.txt', content: 'e2', poolId: 1 });
+
+    const evacFailFault = fakeDrive.addFault({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${evacFail.driveFileId}/copy(?:\\?|$)`,
+      status: 403,
+      reason: 'cannotCopyFile',
+      message: 'Evac failure preserved across cancel',
+    });
+    const evacBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${evacWait.driveFileId}/copy(?:\\?|$)`,
+      once: true,
+    });
+
+    let evacJobId: string;
+    try {
+      const started = await startAccountEvacuation(src.accountId, { keepEnabled: true, wait: false });
+      assert.ok(started.jobId);
+      evacJobId = started.jobId;
+      const worker = resumeAccountEvacuationJob(evacJobId, true);
+      await fakeDrive.waitForBarrierHit(evacBarrier, 5_000);
+      await waitUntil(() => {
+        const row = env.sqlite
+          .prepare("SELECT status FROM transfer_job_items WHERE job_id = ? AND source_file_id = 'rwa1-e1'")
+          .get(evacJobId) as { status: string } | undefined;
+        return row?.status === 'failed';
+      });
+      await cancelAccountEvacuationJob(evacJobId);
+      fakeDrive.releaseBarrier(evacBarrier);
+      const outcome = await worker;
+      assert.equal(outcome.status, 'failed');
+      assert.equal(outcome.failedItems, 1);
+      assert.equal(outcome.errorCode, null);
+      assert.equal(outcome.phase, null);
+      assert.match(outcome.lastError ?? '', /Evac failure preserved across cancel/i);
+    } finally {
+      fakeDrive.releaseBarrier(evacBarrier);
+      fakeDrive.removeFault(evacFailFault);
+    }
+
+    const resumedEvac = await resumeAccountEvacuationJob(evacJobId, true);
+    assert.equal(resumedEvac.status, 'completed');
+    assert.equal(resumedEvac.failedItems, 0);
+  });
+
+  it('Remediation Wave A #2/#3: absent-account credential removal throws AccountHasActiveSharesError when unrevoked shares exist', async () => {
+    const src = registerAccount('rwa2-src', 'rwa2-src@example.com', { poolId: 1 });
+    const dst = registerAccount('rwa2-dst', 'rwa2-dst@example.com', { poolId: 1 });
+
+    env.sqlite
+      .prepare("INSERT INTO transfer_jobs (id, kind, status, pool_id) VALUES ('rwa2-job', 'account_evacuate', 'completed', 1)")
+      .run();
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES ('rwa2-job', ?, ?, 'perm-orphan-1', ?)`
+      )
+      .run(src.tsubasaRootFolderId, dst.accountId, src.accountId);
+
+    env.sqlite.prepare('DELETE FROM accounts WHERE id = ?').run(src.accountId);
+
+    await assert.rejects(
+      () => startAccountEvacuation(src.accountId, { removeAfterEvacuate: true, wait: true }),
+      (err: unknown) =>
+        err instanceof AccountHasActiveSharesError &&
+        err.code === 'SHARES_NOT_REVOKED' &&
+        err.activeShareCount === 1
+    );
+    assert.ok(authPool.getRecord(src.accountId), 'absent-account credentials must remain in authPool while shares are open');
+
+    const tokenFile = path.join(env.homeDir, '.oauths', `${src.accountId}.tokens.json`);
+    fs.rmSync(tokenFile, { force: true });
+    authPool.scan();
+    assert.equal(authPool.getRecord(src.accountId)?.authorized, false);
+
+    await assert.rejects(
+      () =>
+        startAccountEvacuation(src.accountId, {
+          removeAfterEvacuate: true,
+          credentialOnlyPoolId: 1,
+          wait: true,
+        }),
+      (err: unknown) =>
+        err instanceof AccountHasActiveSharesError &&
+        err.code === 'SHARES_NOT_REVOKED' &&
+        err.activeShareCount === 1
+    );
+    assert.ok(authPool.getRecord(src.accountId), 'credential-only removal must not delete authPool credentials while shares are open');
+  });
+
+  it('Remediation Wave A #4: importDrive clears verified_hash and verified_hash_source on early conflict skip and pre-commit exceptions', async () => {
+    const acc = registerAccount('rwa4-acc', 'rwa4-acc@example.com', { poolId: 1 });
+    const ext = registerExternalSourceAccount('rwa4-ext@example.com');
+    const folder = fakeDrive.seedFolder(ext.handle.email, { name: 'rwa4', parents: [ext.handle.rootFolderId] });
+    const skipSrc = fakeDrive.seedFile(ext.handle.email, {
+      name: 'skip.txt',
+      parents: [folder.id],
+      content: 'skip-src',
+    });
+    const failSrc = fakeDrive.seedFile(ext.handle.email, {
+      name: 'fail-commit.txt',
+      parents: [folder.id],
+      content: 'fail-commit-src',
+    });
+
+    seedManagedFile({ id: 'rwa4-existing', account: acc, virtualPath: '/rwa4/skip.txt', content: 'existing', poolId: 1 });
+
+    const jobId = 'rwa4-job';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES (?, 'import_drive', 'paused', 1, 'skip', 'copy', 2, ?, ?)`
+      )
+      .run(
+        jobId,
+        skipSrc.content.length + failSrc.content.length,
+        JSON.stringify({
+          sourceFolderId: folder.id,
+          isRootTarget: false,
+          destPath: '/rwa4',
+          sourceAuthPath: ext.credPath,
+          sourceScopeMode: 'drive',
+          sourceEmail: ext.handle.email,
+          sourcePermissionId: ext.handle.permissionId,
+          mode: 'copy',
+          conflictMode: 'skip',
+          homeDir: env.homeDir,
+          phase: 'paused',
+          scanCompleted: true,
+        })
+      );
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (
+           id, job_id, status, target_account_id, source_drive_file_id, source_parent_id,
+           dest_drive_file_id, virtual_path, file_name, mime_type, size_bytes,
+           expected_hash, verified_hash, verified_hash_source, transfer_mode
+         ) VALUES
+           ('rwa4-item-skip', ?, 'pending', ?, ?, ?, 'stale-drv-id', '/rwa4/skip.txt', 'skip.txt', 'text/plain', ?, ?, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'drive_md5', 'copy'),
+           ('rwa4-item-fail', ?, 'pending', ?, ?, ?, NULL, '/rwa4/fail-commit.txt', 'fail-commit.txt', 'text/plain', ?, ?, NULL, NULL, 'copy')`
+      )
+      .run(
+        jobId,
+        acc.accountId,
+        skipSrc.id,
+        folder.id,
+        skipSrc.content.length,
+        md5Hex(skipSrc.content),
+        jobId,
+        acc.accountId,
+        failSrc.id,
+        folder.id,
+        failSrc.content.length,
+        md5Hex(failSrc.content)
+      );
+
+    const copyBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${failSrc.id}/copy(?:\\?|$)`,
+      once: true,
+    });
+    try {
+      const resumePromise = resumeImportDriveJob(jobId, { wait: true });
+      await fakeDrive.waitForBarrierHit(copyBarrier, 5_000);
+      env.sqlite.prepare('UPDATE accounts SET is_disabled = 1 WHERE id = ?').run(acc.accountId);
+      fakeDrive.releaseBarrier(copyBarrier);
+      const result = await resumePromise;
+      assert.equal(result.status, 'failed');
+    } finally {
+      fakeDrive.releaseBarrier(copyBarrier);
+    }
+
+    const skipRow = env.sqlite
+      .prepare(
+        `SELECT status, dest_drive_file_id as destDriveFileId, verified_hash as verifiedHash,
+                verified_hash_source as verifiedHashSource
+         FROM transfer_job_items WHERE id = 'rwa4-item-skip'`
+      )
+      .get();
+    assert.deepEqual(skipRow, {
+      status: 'skipped',
+      destDriveFileId: null,
+      verifiedHash: null,
+      verifiedHashSource: null,
+    });
+
+    const failRow = env.sqlite
+      .prepare(
+        `SELECT status, verified_hash as verifiedHash, verified_hash_source as verifiedHashSource
+         FROM transfer_job_items WHERE id = 'rwa4-item-fail'`
+      )
+      .get();
+    assert.deepEqual(failRow, {
+      status: 'failed',
+      verifiedHash: null,
+      verifiedHashSource: null,
+    });
+  });
+
+  it('Remediation Wave A #5: concurrent jobs sharing a folder permission keep Drive access live until the last job revokes', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('rwa5-src', 'rwa5-src@example.com', { poolId: 1 });
+    const dst = registerAccount('rwa5-dst', 'rwa5-dst@example.com', { poolId: 2 });
+
+    seedManagedFile({ id: 'rwa5-f1', account: src, virtualPath: '/f1.txt', content: 'job-a-data', poolId: 1 });
+    const f2 = seedManagedFile({ id: 'rwa5-f2', account: src, virtualPath: '/f2.txt', content: 'job-b-data', poolId: 1 });
+
+    const jobBBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${f2.driveFileId}/copy(?:\\?|$)`,
+      once: true,
+    });
+
+    let jobBWorker: Promise<Awaited<ReturnType<typeof startCrossPoolCopy>>> | undefined;
+    try {
+      const jobBStart = await startCrossPoolCopy({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'rwa5-f2' }],
+        destDir: '/',
+        wait: false,
+      });
+      jobBWorker = resumeCrossPoolMoveJob(jobBStart.jobId, true);
+      await fakeDrive.waitForBarrierHit(jobBBarrier, 5_000);
+
+      const jobAOutcome = await startCrossPoolCopy({
+        sourcePoolId: 1,
+        destPoolId: 2,
+        items: [{ kind: 'file', id: 'rwa5-f1' }],
+        destDir: '/',
+        wait: true,
+      });
+      assert.equal(jobAOutcome.status, 'completed');
+      assert.equal(jobAOutcome.activeShareCount, 0);
+
+      const rootAfterJobA = fakeDrive.getState().files.find((f) => f.id === src.tsubasaRootFolderId);
+      assert.ok(
+        rootAfterJobA?.permissions.some((p) => p.emailAddress === dst.email),
+        'sibling Job B Drive permission must stay live when Job A finishes first'
+      );
+
+      fakeDrive.releaseBarrier(jobBBarrier);
+      const jobBOutcome = await jobBWorker;
+      assert.equal(jobBOutcome.status, 'completed');
+      assert.equal(jobBOutcome.activeShareCount, 0);
+
+      const rootAfterJobB = fakeDrive.getState().files.find((f) => f.id === src.tsubasaRootFolderId);
+      assert.equal(
+        rootAfterJobB?.permissions.some((p) => p.emailAddress === dst.email),
+        false,
+        'shared Drive permission must be deleted once the last active job revokes'
+      );
+    } finally {
+      fakeDrive.releaseBarrier(jobBBarrier);
+      await jobBWorker?.catch(() => {});
+    }
+  });
+
+  it('Remediation Wave A #6: unavailable source credentials during cleanup-only resume do not throw or leak phase revoking_shares', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('rwa6-src', 'rwa6-src@example.com', { poolId: 1 });
+    const dst = registerAccount('rwa6-dst', 'rwa6-dst@example.com', { poolId: 2 });
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, metadata_json)
+         VALUES ('rwa6-copy', 'cross_pool_copy', 'completed', 2, 1, ?)`
+      )
+      .run(JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: null, errorCode: 'SHARES_NOT_REVOKED' }));
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, metadata_json)
+         VALUES ('rwa6-evac', 'account_evacuate', 'completed', 1, ?, ?)`
+      )
+      .run(src.accountId, JSON.stringify({ sourceAccountId: src.accountId, removeAfterEvacuate: false, phase: null, errorCode: 'SHARES_NOT_REVOKED' }));
+
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_shares (job_id, source_folder_id, target_account_id, permission_id, source_account_id)
+         VALUES
+           ('rwa6-copy', ?, ?, ?, ?),
+           ('rwa6-evac', ?, ?, ?, ?)`
+      )
+      .run(
+        src.tsubasaRootFolderId,
+        dst.accountId,
+        `pending:${dst.email}`,
+        src.accountId,
+        src.tsubasaRootFolderId,
+        dst.accountId,
+        `pending:${dst.email}`,
+        src.accountId
+      );
+
+    authPool.removeAccount(src.accountId);
+
+    const copyRes = await resumeCrossPoolMoveJob('rwa6-copy', true);
+    assert.equal(copyRes.status, 'completed');
+    assert.equal(copyRes.phase, null);
+    assert.equal(copyRes.errorCode, 'SHARES_NOT_REVOKED');
+    assert.equal(copyRes.activeShareCount, 1);
+
+    const evacRes = await resumeAccountEvacuationJob('rwa6-evac', true);
+    assert.equal(evacRes.status, 'completed');
+    assert.equal(evacRes.phase, null);
+    assert.equal(evacRes.errorCode, 'SHARES_NOT_REVOKED');
+    assert.equal(evacRes.activeShareCount, 1);
+  });
+
+  it('Reverify micro-fix #1: clears stale verified_hash and verified_hash_source on running transition in crossPoolMove and accountEvacuate', async () => {
+    createPool(2, 'Pool 2', 'pool-2');
+    const src = registerAccount('rv1-src', 'rv1-src@example.com', { poolId: 1 });
+    const peer = registerAccount('rv1-peer', 'rv1-peer@example.com', { poolId: 1 });
+    const dst = registerAccount('rv1-dst', 'rv1-dst@example.com', { poolId: 2 });
+
+    const moveSeed = seedManagedFile({
+      id: 'rv1-move-f1',
+      account: src,
+      virtualPath: '/rv1-move.txt',
+      content: 'rv1-move-bytes',
+      poolId: 1,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES ('rv1-move-job', 'cross_pool_move', 'paused', 2, 1, 'reject', 'copy', 1, ?, ?)`
+      )
+      .run(
+        moveSeed.sizeBytes,
+        JSON.stringify({ sourceFolderPaths: [], destFolderPaths: [], conflictMode: 'reject', phase: null, errorCode: null })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (
+           id, job_id, status, source_account_id, target_account_id, source_file_id, source_drive_file_id,
+           virtual_path, file_name, mime_type, size_bytes, expected_hash, verified_hash, verified_hash_source, transfer_mode
+         ) VALUES (
+           'rv1-move-item', 'rv1-move-job', 'pending', ?, ?, 'rv1-move-f1', ?, '/rv1-move.txt', 'rv1-move.txt',
+           'application/octet-stream', ?, ?, 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'drive_md5', 'copy'
+         )`
+      )
+      .run(src.accountId, dst.accountId, moveSeed.driveFileId, moveSeed.sizeBytes, moveSeed.hash);
+
+    const moveBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${moveSeed.driveFileId}/copy(?:\\?|$)`,
+      once: true,
+    });
+    try {
+      const movePromise = resumeCrossPoolMoveJob('rv1-move-job', true);
+      await fakeDrive.waitForBarrierHit(moveBarrier, 5_000);
+      const runningRow = env.sqlite
+        .prepare(
+          `SELECT status, verified_hash as verifiedHash, verified_hash_source as verifiedHashSource
+           FROM transfer_job_items WHERE id = 'rv1-move-item'`
+        )
+        .get();
+      assert.deepEqual(runningRow, {
+        status: 'running',
+        verifiedHash: null,
+        verifiedHashSource: null,
+      });
+      fakeDrive.releaseBarrier(moveBarrier);
+      const completed = await movePromise;
+      assert.equal(completed.status, 'completed');
+    } finally {
+      fakeDrive.releaseBarrier(moveBarrier);
+    }
+
+    const evacSeed = seedManagedFile({
+      id: 'rv1-evac-f1',
+      account: peer,
+      virtualPath: '/rv1-evac.txt',
+      content: 'already-moved-elsewhere',
+      poolId: 1,
+    });
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, account_id, conflict_policy, mode, total_items, total_bytes, metadata_json)
+         VALUES ('rv1-evac-job', 'account_evacuate', 'paused', 1, ?, 'replace', 'copy', 1, ?, ?)`
+      )
+      .run(
+        src.accountId,
+        evacSeed.sizeBytes,
+        JSON.stringify({ sourceAccountId: src.accountId, removeAfterEvacuate: false, phase: null, errorCode: null })
+      );
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_job_items (
+           id, job_id, status, source_account_id, target_account_id, source_file_id, source_drive_file_id,
+           virtual_path, file_name, mime_type, size_bytes, expected_hash, verified_hash, verified_hash_source, transfer_mode
+         ) VALUES (
+           'rv1-evac-item', 'rv1-evac-job', 'pending', ?, ?, 'rv1-evac-f1', ?, '/rv1-evac.txt', 'rv1-evac.txt',
+           'application/octet-stream', ?, ?, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'drive_md5', 'copy'
+         )`
+      )
+      .run(src.accountId, peer.accountId, evacSeed.driveFileId, evacSeed.sizeBytes, evacSeed.hash);
+
+    const evacDone = await resumeAccountEvacuationJob('rv1-evac-job', true);
+    assert.equal(evacDone.status, 'completed');
+    const evacRow = env.sqlite
+      .prepare(
+        `SELECT status, verified_hash as verifiedHash, verified_hash_source as verifiedHashSource
+         FROM transfer_job_items WHERE id = 'rv1-evac-item'`
+      )
+      .get();
+    assert.deepEqual(evacRow, {
+      status: 'completed',
+      verifiedHash: null,
+      verifiedHashSource: null,
+    });
+  });
+
+  it('Reverify micro-fix #2: tracks ownership when reusing another job unrevoked temporary share so cleanup-only resume preserves live access', async () => {
+    const acc = registerAccount('rv2-acc', 'rv2-acc@example.com', { poolId: 1, quotaLimitBytes: 2 * GIB });
+    const ext = registerExternalSourceAccount('rv2-ext@example.com');
+    const folder = fakeDrive.seedFolder(ext.handle.email, { name: 'rv2-shared', parents: [ext.handle.rootFolderId] });
+    const srcFile = fakeDrive.seedFile(ext.handle.email, {
+      name: 'shared.bin',
+      parents: [folder.id],
+      content: 'reused-temp-share-content',
+    });
+
+    const revokeFault = fakeDrive.addFault({
+      method: 'DELETE',
+      pathPrefix: `/drive/v3/files/${folder.id}/permissions`,
+      account: ext.handle.email,
+      status: 500,
+      message: 'Job 1 share revoke failed',
+    });
+
+    let job1: Awaited<ReturnType<typeof startImportDrive>>;
+    try {
+      job1 = await startImportDrive({
+        folderIdOrUrl: folder.id,
+        destPath: '/rv2-a',
+        poolId: 1,
+        sourceAuthPath: ext.credPath,
+        homeDir: env.homeDir,
+        wait: true,
+      });
+      assert.equal(job1.status, 'completed');
+      assert.equal(job1.errorCode, 'SHARES_NOT_REVOKED');
+      assert.equal(job1.activeShareCount, 1);
+    } finally {
+      fakeDrive.removeFault(revokeFault);
+    }
+
+    const copyBarrier = fakeDrive.addBarrier({
+      method: 'POST',
+      pathRegex: `^/drive/v3/files/${srcFile.id}/copy(?:\\?|$)`,
+      once: true,
+    });
+
+    let job2Promise: Promise<Awaited<ReturnType<typeof startImportDrive>>> | undefined;
+    try {
+      const job2Start = await startImportDrive({
+        folderIdOrUrl: folder.id,
+        destPath: '/rv2-b',
+        poolId: 1,
+        sourceAuthPath: ext.credPath,
+        homeDir: env.homeDir,
+        wait: false,
+      });
+      job2Promise = resumeImportDriveJob(job2Start.jobId, { wait: true });
+      await fakeDrive.waitForBarrierHit(copyBarrier, 5_000);
+
+      const job2ShareCnt = (
+        env.sqlite
+          .prepare('SELECT COUNT(*) as cnt FROM transfer_job_shares WHERE job_id = ? AND revoked_at IS NULL')
+          .get(job2Start.jobId) as { cnt: number }
+      ).cnt;
+      assert.equal(
+        job2ShareCnt,
+        1,
+        'Job 2 must register its own transfer_job_shares row when reusing Job 1 unrevoked temporary share'
+      );
+
+      const job1Cleaned = await resumeImportDriveJob(job1.jobId, { wait: true });
+      assert.equal(job1Cleaned.status, 'completed');
+      assert.equal(job1Cleaned.errorCode, null);
+      assert.equal(job1Cleaned.activeShareCount, 0);
+
+      const folderDuringJob2 = fakeDrive.getState().files.find((f) => f.id === folder.id);
+      assert.ok(
+        folderDuringJob2?.permissions.some((p) => p.emailAddress === acc.email),
+        'Job 1 cleanup-only resume must NOT delete the live Drive permission while Job 2 is running'
+      );
+
+      fakeDrive.releaseBarrier(copyBarrier);
+      const job2Done = await job2Promise;
+      assert.equal(job2Done.status, 'completed');
+      assert.equal(job2Done.activeShareCount, 0);
+
+      const folderAfterJob2 = fakeDrive.getState().files.find((f) => f.id === folder.id);
+      assert.equal(
+        folderAfterJob2?.permissions.some((p) => p.emailAddress === acc.email),
+        false,
+        'temporary Drive permission must be revoked once Job 2 finishes'
+      );
+    } finally {
+      fakeDrive.releaseBarrier(copyBarrier);
+      await job2Promise?.catch(() => {});
+    }
   });
 });

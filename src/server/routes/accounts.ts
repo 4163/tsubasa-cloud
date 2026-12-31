@@ -14,6 +14,7 @@ import {
 import {
   authPool,
   InvalidOAuthStateError,
+  AccountHasActiveSharesError,
   CredentialOnlyPreconditionError,
   formatDriveErrorMessage,
   getDriveErrorStatus,
@@ -420,6 +421,12 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
       });
       return c.json(result, result.queued ? 202 : 200);
     } catch (err) {
+      if (err instanceof AccountHasActiveSharesError) {
+        return c.json(
+          { error: err.message, code: err.code, activeShareCount: err.activeShareCount },
+          409
+        );
+      }
       if (err instanceof EvacuationInProgressError) {
         return c.json(
           { error: err.message, code: err.code, jobId: err.jobId },
@@ -445,6 +452,9 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         return c.json(
           {
             sourceAccountId: result.sourceAccountId,
+            phase: result.phase,
+            errorCode: result.errorCode,
+            activeShareCount: result.activeShareCount,
             filesMoved: result.filesMoved,
             bytesMoved: result.bytesMoved,
             transfers: [],
@@ -461,6 +471,9 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         {
           sourceAccountId: result.sourceAccountId,
           status: result.status,
+          phase: result.phase,
+          errorCode: result.errorCode,
+          activeShareCount: result.activeShareCount,
           filesMoved: result.filesMoved,
           failedItems: result.failedItems,
           bytesMoved: result.bytesMoved,
@@ -473,6 +486,16 @@ export function createAccountsRouter(options: AccountsRouterOptions = {}) {
         200
       );
     } catch (err) {
+      if (err instanceof AccountHasActiveSharesError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            activeShareCount: err.activeShareCount,
+          },
+          409
+        );
+      }
       if (err instanceof CredentialOnlyPreconditionError) {
         return c.json(
           {

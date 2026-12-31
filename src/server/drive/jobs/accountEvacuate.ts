@@ -15,7 +15,6 @@ import { getDriveClient } from '../core/client.js';
 import {
   EvacuationInProgressError,
   ItemNotFoundError,
-  normalizeMd5,
   runBoundedConcurrency,
   UploadJobStateError,
   UploadValidationError,
@@ -28,18 +27,27 @@ import { resolveEvacuationCandidates } from './evacuatePlan.js';
 import {
   assertJobCopyAvailable,
   assertMoveSourceUnchanged,
+  awaitOwnedAclMutations,
   cancelInactiveInternalJob,
   cleanupUnreferencedJobCopy,
   completeCommittedSourceDelete,
   copyInternalFileWithFallbackAndVerify,
+  countActiveJobShares,
   ensureFolderShareForJob,
   findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
+  INTERNAL_SHARE_WARNING_FRAGMENT,
+  isShareWarningText,
+  parseInternalTransferJobPhase,
+  parseTransferJobMetadataJson,
   preserveCopiedTrash,
   readTransferJobDiagnostics,
   reconcileTransferJobCounters,
+  resolveObservedVerifiedHash,
   prepareCopyRecovery,
   revokeJobShares,
+  updateTransferJobMetadata,
+  type InternalTransferJobPhase,
   type TransferJobFailedItemSummary,
   type TransferJobTargetAccountSummary,
 } from './helpers.js';
@@ -74,6 +82,18 @@ export class CredentialOnlyPreconditionError extends Error {
   }
 }
 
+export class AccountHasActiveSharesError extends Error {
+  readonly code = 'SHARES_NOT_REVOKED' as const;
+
+  constructor(
+    readonly activeShareCount: number,
+    message = `Cannot remove account while ${activeShareCount} temporary Drive share(s) are still open.`
+  ) {
+    super(message);
+    this.name = 'AccountHasActiveSharesError';
+  }
+}
+
 export interface StartAccountEvacuationOptions {
   removeAfterEvacuate?: boolean;
   wait?: boolean;
@@ -83,9 +103,14 @@ export interface StartAccountEvacuationOptions {
   credentialOnlyPoolId?: number;
 }
 
+export type AccountEvacuationPhase = InternalTransferJobPhase;
+
 export interface AccountEvacuationResult {
   jobId: string | null;
   status: 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  phase: AccountEvacuationPhase | null;
+  errorCode: string | null;
+  activeShareCount: number;
   sourceAccountId: string;
   poolId: number;
   totalItems: number;
@@ -107,6 +132,14 @@ interface EvacuationJobMetadata {
   targetAccountId?: string;
   keepEnabled?: boolean;
   excludeAccountIds?: string[];
+  phase?: AccountEvacuationPhase | null;
+  errorCode?: string | null;
+  removalDeferred?: boolean;
+}
+
+function formatEvacuationShareWarning(activeShareCount: number, removalDeferred: boolean): string {
+  const base = `Evacuation completed, but ${activeShareCount} ${INTERNAL_SHARE_WARNING_FRAGMENT}.`;
+  return removalDeferred ? `${base} Account removal deferred until shares are revoked.` : base;
 }
 
 export function findActiveAccountEvacuationJob(accountId: string): { id: string; status: string } | null {
@@ -148,6 +181,19 @@ function assertCredentialOnlyRemovalPrecondition(
   }
 
   return resolvedPoolId;
+}
+
+function assertNoActiveSharesForSourceAccount(accountId: string): void {
+  const remainingShares = sqlite
+    .prepare(
+      `SELECT COUNT(*) as cnt FROM transfer_job_shares
+       WHERE source_account_id = ? AND revoked_at IS NULL`
+    )
+    .get(accountId) as { cnt: number } | undefined;
+  const shareCnt = Number(remainingShares?.cnt ?? 0);
+  if (shareCnt > 0) {
+    throw new AccountHasActiveSharesError(shareCnt);
+  }
 }
 
 async function drainAndRemoveEmptyAccountFromSystem(
@@ -196,6 +242,8 @@ async function drainAndRemoveEmptyAccountFromSystem(
       );
     }
 
+    assertNoActiveSharesForSourceAccount(accountId);
+
     sqlite.prepare('DELETE FROM accounts WHERE id = ?').run(accountId);
   }).immediate();
 
@@ -240,21 +288,18 @@ function readEvacuationJobResult(jobId: string, queued = false, removed = false)
     throw new ItemNotFoundError(`Account evacuation job '${jobId}' not found`);
   }
 
-  let sourceAccountId = row.accountId ?? '';
-  if (!sourceAccountId && row.metadataJson) {
-    try {
-      const meta = JSON.parse(row.metadataJson) as Partial<EvacuationJobMetadata>;
-      sourceAccountId = meta.sourceAccountId ?? '';
-    } catch {
-      sourceAccountId = '';
-    }
-  }
+  const meta = parseTransferJobMetadataJson(row.metadataJson);
+  const sourceAccountId =
+    row.accountId || (typeof meta.sourceAccountId === 'string' ? meta.sourceAccountId : '');
 
   const diagnostics = !queued ? readTransferJobDiagnostics(jobId, 50) : null;
 
   return {
     jobId: row.id,
     status: row.status,
+    phase: parseInternalTransferJobPhase(meta.phase),
+    errorCode: typeof meta.errorCode === 'string' ? meta.errorCode : null,
+    activeShareCount: countActiveJobShares(jobId),
     sourceAccountId,
     poolId: row.poolId ?? 1,
     totalItems: row.totalItems,
@@ -297,9 +342,22 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
     throw new ItemNotFoundError(`Account evacuation job '${jobId}' not found`);
   }
 
-  const meta: EvacuationJobMetadata = job.metadataJson
-    ? (JSON.parse(job.metadataJson) as EvacuationJobMetadata)
-    : { sourceAccountId: job.accountId ?? '', removeAfterEvacuate: false };
+  const rawMeta = parseTransferJobMetadataJson(job.metadataJson);
+  const meta: EvacuationJobMetadata = {
+    sourceAccountId:
+      typeof rawMeta.sourceAccountId === 'string' && rawMeta.sourceAccountId
+        ? rawMeta.sourceAccountId
+        : (job.accountId ?? ''),
+    removeAfterEvacuate: rawMeta.removeAfterEvacuate === true,
+    targetAccountId: typeof rawMeta.targetAccountId === 'string' ? rawMeta.targetAccountId : undefined,
+    keepEnabled: rawMeta.keepEnabled === true ? true : undefined,
+    excludeAccountIds: Array.isArray(rawMeta.excludeAccountIds)
+      ? rawMeta.excludeAccountIds.filter((id): id is string => typeof id === 'string')
+      : undefined,
+    phase: parseInternalTransferJobPhase(rawMeta.phase),
+    errorCode: typeof rawMeta.errorCode === 'string' ? rawMeta.errorCode : null,
+    removalDeferred: rawMeta.removalDeferred === true ? true : undefined,
+  };
   const sourceAccountId = job.accountId || meta.sourceAccountId;
   const poolId = job.poolId ?? 1;
 
@@ -373,6 +431,11 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
 
   const recovery = await prepareCopyRecovery(runnableItems, poolId);
   try {
+    updateTransferJobMetadata(jobId, (current) => ({
+      ...current,
+      phase: 'preparing_shares',
+      errorCode: null,
+    }));
     await revokeJobShares(jobId);
     if (sourceAccountRow && runnableItems.length > 0) {
       let sourceRootFolderId: string | null = sourceAccountRow.rootFolderId;
@@ -415,13 +478,20 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
       }
     }
 
+    updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'transferring' }));
+
     await runBoundedConcurrency(runnableItems, EVACUATE_CONCURRENCY, async (item) => {
       if (cancelledEvacuationJobs.has(jobId)) {
         return;
       }
 
       sqlite
-        .prepare(`UPDATE transfer_job_items SET status = 'running', attempts = attempts + 1, updated_at = unixepoch() WHERE id = ?`)
+        .prepare(
+          `UPDATE transfer_job_items
+           SET status = 'running', verified_hash = NULL, verified_hash_source = NULL,
+               attempts = attempts + 1, updated_at = unixepoch()
+           WHERE id = ?`
+        )
         .run(item.id);
 
       let releaseCapacity: (() => void) | undefined;
@@ -467,7 +537,6 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
         const driveSource = getDriveClient(sourceAccountId);
         const driveTarget = getDriveClient(item.targetAccountId);
         const parentDir = path.posix.dirname(currentFile.virtualPath);
-        const expectedMd5 = normalizeMd5(currentFile.hash ?? item.expectedHash);
         const existingCopy = await findOrVerifyExistingRemoteCopy({
           targetAccountId: item.targetAccountId,
           targetPoolId: poolId,
@@ -525,13 +594,14 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
         }
 
         uncommittedCopyId = copied.id;
+        const { verifiedHash, verifiedHashSource } = resolveObservedVerifiedHash(copied.md5Checksum);
         sqlite
           .prepare(
             `UPDATE transfer_job_items
-             SET dest_drive_file_id = ?, verified_hash = ?, updated_at = unixepoch()
+             SET dest_drive_file_id = ?, verified_hash = ?, verified_hash_source = ?, updated_at = unixepoch()
              WHERE id = ?`
           )
-          .run(copied.id, copied.md5Checksum ?? expectedMd5, item.id);
+          .run(copied.id, verifiedHash, verifiedHashSource, item.id);
 
         const enqueueTrash = currentFile.isTrashed
           ? await preserveCopiedTrash(driveTarget, item.targetAccountId, poolId, currentFile.id, copied.id)
@@ -586,17 +656,20 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
                SET status = 'completed',
                    dest_drive_file_id = ?,
                    verified_hash = ?,
+                   verified_hash_source = ?,
                    transferred_bytes = ?,
                    last_error = NULL,
                    updated_at = unixepoch()
                WHERE id = ?`
             )
-            .run(copied.id, copied.md5Checksum ?? expectedMd5, currentFile.sizeBytes, item.id);
+            .run(copied.id, verifiedHash, verifiedHashSource, currentFile.sizeBytes, item.id);
 
           incrementTransferJobProgress(jobId, { completedDelta: 1, bytesDelta: currentFile.sizeBytes });
         }).immediate();
 
         uncommittedCopyId = undefined;
+        bumpPoolRevision(poolId);
+        invalidatePooledStorageOverview(poolId);
         recovery.releaseItem(item.id);
         releaseCapacity?.();
         releaseCapacity = undefined;
@@ -617,13 +690,21 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
             driveFileId: uncommittedCopyId,
             contextLabel: 'job pre-commit cleanup',
           });
-          sqlite.prepare('UPDATE transfer_job_items SET dest_drive_file_id = NULL WHERE id = ?').run(item.id);
+          sqlite
+            .prepare(
+              'UPDATE transfer_job_items SET dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL WHERE id = ?'
+            )
+            .run(item.id);
         }
         const msg = err instanceof Error ? err.message : String(err);
         fatalError = fatalError ?? msg;
         sqlite.transaction(() => {
           sqlite
-            .prepare(`UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+            .prepare(
+              `UPDATE transfer_job_items
+               SET status = 'failed', verified_hash = NULL, verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+               WHERE id = ?`
+            )
             .run(msg, item.id);
           incrementTransferJobProgress(jobId, { failedDelta: 1 });
         }).immediate();
@@ -634,6 +715,10 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
     });
   } finally {
     recovery.releaseAll();
+    await awaitOwnedAclMutations(jobId);
+    if (countActiveJobShares(jobId) > 0) {
+      updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'revoking_shares' }));
+    }
     await revokeJobShares(jobId);
     bumpPoolRevision(poolId);
     invalidatePooledStorageOverview(poolId);
@@ -643,9 +728,35 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
   }
 
   const finalCounts = reconcileTransferJobCounters(jobId);
-
-  if (cancelledEvacuationJobs.has(jobId)) {
+  const remainingActiveShares = countActiveJobShares(jobId);
+  const wasCancelled = cancelledEvacuationJobs.has(jobId);
+  if (wasCancelled) {
     cancelledEvacuationJobs.delete(jobId);
+  }
+
+  if (finalCounts.failed > 0) {
+    sqlite.transaction(() => {
+      sqlite
+        .prepare(
+          `UPDATE transfer_job_items SET status = 'pending', updated_at = unixepoch()
+           WHERE job_id = ? AND status = 'running'`
+        )
+        .run(jobId);
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: null,
+      }));
+      sqlite
+        .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+        .run(fatalError ?? `${finalCounts.failed} file(s) failed to evacuate`, jobId);
+    }).immediate();
+  } else if (wasCancelled) {
+    const cancelError =
+      remainingActiveShares > 0
+        ? `Cancelled, but ${remainingActiveShares} ${INTERNAL_SHARE_WARNING_FRAGMENT}.`
+        : null;
+    const cancelErrorCode = remainingActiveShares > 0 ? 'SHARES_NOT_REVOKED' : null;
     sqlite.transaction(() => {
       sqlite
         .prepare(
@@ -653,14 +764,33 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
            WHERE job_id = ? AND status IN ('pending', 'running')`
         )
         .run(jobId);
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: cancelErrorCode,
+      }));
       sqlite
-        .prepare(`UPDATE transfer_jobs SET status = 'cancelled', updated_at = unixepoch() WHERE id = ?`)
-        .run(jobId);
+        .prepare(`UPDATE transfer_jobs SET status = 'cancelled', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+        .run(cancelError, jobId);
     }).immediate();
-  } else if (finalCounts.failed > 0) {
-    sqlite
-      .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
-      .run(fatalError ?? `${finalCounts.failed} file(s) failed to evacuate`, jobId);
+  } else if (remainingActiveShares > 0) {
+    const removalDeferred = Boolean(meta.removeAfterEvacuate);
+    const shareWarning = formatEvacuationShareWarning(remainingActiveShares, removalDeferred);
+    sqlite.transaction(() => {
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: 'SHARES_NOT_REVOKED',
+        ...(removalDeferred ? { removalDeferred: true } : {}),
+      }));
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs
+           SET status = 'completed', last_error = ?, completed_at = unixepoch(), updated_at = unixepoch()
+           WHERE id = ?`
+        )
+        .run(shareWarning, jobId);
+    }).immediate();
   } else {
     if (meta.removeAfterEvacuate) {
       try {
@@ -672,20 +802,36 @@ async function executeAccountEvacuationJobInternal(jobId: string): Promise<Accou
         removed = true;
       } catch (rmErr) {
         const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
-        sqlite
-          .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
-          .run(msg, jobId);
+        sqlite.transaction(() => {
+          updateTransferJobMetadata(jobId, (current) => ({
+            ...current,
+            phase: null,
+            errorCode: null,
+            removalDeferred: false,
+          }));
+          sqlite
+            .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+            .run(msg, jobId);
+        }).immediate();
         return readEvacuationJobResult(jobId, false, false);
       }
     }
 
-    sqlite
-      .prepare(
-        `UPDATE transfer_jobs
-         SET status = 'completed', last_error = NULL, completed_at = unixepoch(), updated_at = unixepoch()
-         WHERE id = ?`
-      )
-      .run(jobId);
+    sqlite.transaction(() => {
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: null,
+        ...(current.removalDeferred ? { removalDeferred: false } : {}),
+      }));
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs
+           SET status = 'completed', last_error = NULL, completed_at = unixepoch(), updated_at = unixepoch()
+           WHERE id = ?`
+        )
+        .run(jobId);
+    }).immediate();
   }
 
   return readEvacuationJobResult(jobId, false, removed);
@@ -734,23 +880,27 @@ export async function startAccountEvacuation(
 
   if (!account) {
     if (removeAfterEvacuate) {
-      let resolvedPoolId = 1;
-      if (credentialOnlyPoolId !== undefined) {
-        resolvedPoolId = sqlite.transaction(() => {
-          const checkedPoolId = assertCredentialOnlyRemovalPrecondition(accountId, credentialOnlyPoolId);
+      const resolvedPoolId = sqlite.transaction(() => {
+        let checkedPoolId = 1;
+        if (credentialOnlyPoolId !== undefined) {
+          checkedPoolId = assertCredentialOnlyRemovalPrecondition(accountId, credentialOnlyPoolId);
           const appearedAccount = sqlite
             .prepare('SELECT id FROM accounts WHERE id = ? LIMIT 1')
             .get(accountId);
           if (appearedAccount) {
             throw new CredentialOnlyPreconditionError();
           }
-          return checkedPoolId;
-        }).immediate();
-      }
+        }
+        assertNoActiveSharesForSourceAccount(accountId);
+        return checkedPoolId;
+      }).immediate();
       authPool.removeAccount(accountId);
       return {
         jobId: null,
         status: 'completed',
+        phase: null,
+        errorCode: null,
+        activeShareCount: 0,
         sourceAccountId: accountId,
         poolId: resolvedPoolId,
         totalItems: 0,
@@ -807,6 +957,9 @@ export async function startAccountEvacuation(
     return {
       jobId: null,
       status: 'completed',
+      phase: null,
+      errorCode: null,
+      activeShareCount: 0,
       sourceAccountId: accountId,
       poolId: account.poolId,
       totalItems: 0,
@@ -847,6 +1000,8 @@ export async function startAccountEvacuation(
     ...(targetAccountId ? { targetAccountId } : {}),
     ...(keepEnabled ? { keepEnabled: true } : {}),
     ...(normalizedExcludes.length > 0 ? { excludeAccountIds: normalizedExcludes } : {}),
+    phase: 'preparing_shares',
+    errorCode: null,
   };
 
   sqlite.transaction(() => {
@@ -929,12 +1084,22 @@ export async function resumeAccountEvacuationJob(
 
   const job = sqlite
     .prepare(
-      `SELECT id, status, pool_id as poolId, account_id as accountId
+      `SELECT id, status, pool_id as poolId, account_id as accountId,
+              last_error as lastError, metadata_json as metadataJson
        FROM transfer_jobs
        WHERE id = ? AND kind = 'account_evacuate'
        LIMIT 1`
     )
-    .get(jobId) as { id: string; status: string; poolId: number | null; accountId: string | null } | undefined;
+    .get(jobId) as
+    | {
+        id: string;
+        status: string;
+        poolId: number | null;
+        accountId: string | null;
+        lastError: string | null;
+        metadataJson: string | null;
+      }
+    | undefined;
 
   if (!job) {
     throw new ItemNotFoundError(`Account evacuation job '${jobId}' not found`);
@@ -943,6 +1108,114 @@ export async function resumeAccountEvacuationJob(
     throw new UploadJobStateError(`Account evacuation job '${jobId}' was cancelled and cannot be resumed`);
   }
   if (job.status === 'completed') {
+    const meta = parseTransferJobMetadataJson(job.metadataJson) as Partial<EvacuationJobMetadata>;
+    const activeShares = countActiveJobShares(jobId);
+    const sourceAccountId = job.accountId || meta.sourceAccountId || '';
+    const poolId = job.poolId ?? 1;
+    const removalDeferred = meta.removalDeferred === true;
+
+    if (activeShares > 0 || removalDeferred) {
+      const cleanupPromise = (async () => {
+        let phaseCleared = false;
+        if (activeShares > 0) {
+          updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'revoking_shares' }));
+        }
+        try {
+          if (activeShares > 0) {
+            await awaitOwnedAclMutations(jobId);
+            await revokeJobShares(jobId);
+          }
+          const remaining = countActiveJobShares(jobId);
+          const shouldDeferRemoval = Boolean(meta.removeAfterEvacuate || removalDeferred);
+          if (remaining > 0) {
+            const shareWarning = formatEvacuationShareWarning(remaining, shouldDeferRemoval);
+            sqlite.transaction(() => {
+              updateTransferJobMetadata(jobId, (current) => ({
+                ...current,
+                phase: null,
+                errorCode: 'SHARES_NOT_REVOKED',
+                ...(shouldDeferRemoval ? { removalDeferred: true } : {}),
+              }));
+              sqlite
+                .prepare('UPDATE transfer_jobs SET last_error = ?, updated_at = unixepoch() WHERE id = ?')
+                .run(shareWarning, jobId);
+            }).immediate();
+            phaseCleared = true;
+            return readEvacuationJobResult(jobId, false, false);
+          }
+
+          let removed = false;
+          const sourceAccountRow = sourceAccountId
+            ? (sqlite
+                .prepare('SELECT id, root_folder_id as rootFolderId FROM accounts WHERE id = ? LIMIT 1')
+                .get(sourceAccountId) as { id: string; rootFolderId: string | null } | undefined)
+            : undefined;
+
+          if (shouldDeferRemoval && sourceAccountRow) {
+            try {
+              await drainAndRemoveEmptyAccountFromSystem(
+                sourceAccountId,
+                poolId,
+                sourceAccountRow.rootFolderId
+              );
+              removed = true;
+            } catch (rmErr) {
+              const msg = rmErr instanceof Error ? rmErr.message : String(rmErr);
+              sqlite.transaction(() => {
+                updateTransferJobMetadata(jobId, (current) => ({
+                  ...current,
+                  phase: null,
+                  errorCode: null,
+                  removalDeferred: false,
+                }));
+                sqlite
+                  .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+                  .run(msg, jobId);
+              }).immediate();
+              phaseCleared = true;
+              return readEvacuationJobResult(jobId, false, false);
+            }
+          }
+
+          sqlite.transaction(() => {
+            updateTransferJobMetadata(jobId, (current) => ({
+              ...current,
+              phase: null,
+              errorCode: null,
+              ...(current.removalDeferred ? { removalDeferred: false } : {}),
+            }));
+            sqlite
+              .prepare('UPDATE transfer_jobs SET last_error = NULL, updated_at = unixepoch() WHERE id = ?')
+              .run(jobId);
+          }).immediate();
+          phaseCleared = true;
+          return readEvacuationJobResult(jobId, false, removed);
+        } finally {
+          if (!phaseCleared) {
+            updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: null }));
+          }
+        }
+      })().finally(() => {
+        activeEvacuationJobs.delete(jobId);
+      });
+      activeEvacuationJobs.set(jobId, cleanupPromise);
+      return cleanupPromise;
+    }
+
+    if (meta.errorCode === 'SHARES_NOT_REVOKED' || meta.phase != null) {
+      sqlite.transaction(() => {
+        updateTransferJobMetadata(jobId, (current) => ({
+          ...current,
+          phase: null,
+          ...(current.errorCode === 'SHARES_NOT_REVOKED' ? { errorCode: null } : {}),
+        }));
+        if (isShareWarningText(job.lastError)) {
+          sqlite
+            .prepare('UPDATE transfer_jobs SET last_error = NULL, updated_at = unixepoch() WHERE id = ?')
+            .run(jobId);
+        }
+      }).immediate();
+    }
     return readEvacuationJobResult(jobId, false, false);
   }
 
@@ -955,6 +1228,11 @@ export async function resumeAccountEvacuationJob(
       )
       .run(jobId);
     reconcileTransferJobCounters(jobId);
+    updateTransferJobMetadata(jobId, (current) => ({
+      ...current,
+      phase: 'preparing_shares',
+      errorCode: null,
+    }));
     sqlite
       .prepare(
         `UPDATE transfer_jobs SET status = 'running', pause_reason = NULL, last_error = NULL, updated_at = unixepoch()

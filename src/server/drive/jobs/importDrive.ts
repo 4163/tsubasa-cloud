@@ -61,12 +61,15 @@ import {
   EXTERNAL_ACL_PROPAGATION_BACKOFF_MS,
   findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
+  parseTransferJobMetadataJson,
   prepareCopyRecovery,
   reconcileTransferJobCounters,
   recordJobCopy,
   resetJobHelpersStateForTests,
+  resolveObservedVerifiedHash,
   revokeExternalImportJobShares,
   revokeExternalImportJobSharesForTarget,
+  updateTransferJobMetadata,
 } from './helpers.js';
 import {
   createEmptySkipReasonRecord,
@@ -297,17 +300,7 @@ export async function quiesceTransferJobs(timeoutMs = 15_000): Promise<void> {
 }
 
 function parseJobMetadata(raw: string | null | undefined): Partial<ImportDriveJobMetadata> {
-  if (!raw) {
-    return {};
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Partial<ImportDriveJobMetadata>;
-    }
-  } catch {
-  }
-  return {};
+  return parseTransferJobMetadataJson(raw) as Partial<ImportDriveJobMetadata>;
 }
 
 function computeRequestFingerprint(params: {
@@ -500,16 +493,11 @@ function readImportJobResult(jobId: string, queued = false): ImportDriveJobResul
   };
 }
 
-function updateJobMetadata(jobId: string, updater: (meta: Partial<ImportDriveJobMetadata>) => Partial<ImportDriveJobMetadata>): void {
-  const row = sqlite
-    .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ? LIMIT 1')
-    .get(jobId) as { metadataJson: string | null } | undefined;
-  if (!row) return;
-  const current = parseJobMetadata(row.metadataJson);
-  const next = updater({ ...current });
-  sqlite
-    .prepare('UPDATE transfer_jobs SET metadata_json = ?, updated_at = unixepoch() WHERE id = ?')
-    .run(JSON.stringify(next), jobId);
+function updateJobMetadata(
+  jobId: string,
+  updater: (meta: Partial<ImportDriveJobMetadata>) => Partial<ImportDriveJobMetadata>
+): void {
+  updateTransferJobMetadata(jobId, (current) => updater(current as Partial<ImportDriveJobMetadata>));
 }
 
 function unwrapErrorMessage(err: unknown): string {
@@ -1176,7 +1164,8 @@ async function executeImportDriveJobInternal(
         sqlite
           .prepare(
             `UPDATE transfer_job_items
-             SET status = 'pending', target_account_id = NULL, dest_drive_file_id = NULL, last_error = NULL, updated_at = unixepoch()
+             SET status = 'pending', target_account_id = NULL, dest_drive_file_id = NULL,
+                 verified_hash = NULL, verified_hash_source = NULL, last_error = NULL, updated_at = unixepoch()
              WHERE id = ? AND status != 'completed'`
           )
           .run(item.id);
@@ -1184,7 +1173,8 @@ async function executeImportDriveJobInternal(
         sqlite
           .prepare(
             `UPDATE transfer_job_items
-             SET status = 'pending', last_error = NULL, updated_at = unixepoch()
+             SET status = 'pending', verified_hash = NULL, verified_hash_source = NULL,
+                 last_error = NULL, updated_at = unixepoch()
              WHERE id = ? AND status != 'completed'`
           )
           .run(item.id);
@@ -1208,7 +1198,8 @@ async function executeImportDriveJobInternal(
             sqlite
               .prepare(
                 `UPDATE transfer_job_items
-                 SET status = 'skipped', skip_reason = 'skipped_conflict', updated_at = unixepoch()
+                 SET status = 'skipped', dest_drive_file_id = NULL, verified_hash = NULL,
+                     verified_hash_source = NULL, skip_reason = 'skipped_conflict', updated_at = unixepoch()
                  WHERE id = ?`
               )
               .run(item.id);
@@ -1222,7 +1213,10 @@ async function executeImportDriveJobInternal(
           sqlite.transaction(() => {
             sqlite
               .prepare(
-                `UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`
+                `UPDATE transfer_job_items
+                 SET status = 'failed', dest_drive_file_id = NULL, verified_hash = NULL,
+                     verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+                 WHERE id = ?`
               )
               .run(msg, item.id);
             incrementTransferJobProgress(jobId, { failedDelta: 1 });
@@ -1327,6 +1321,7 @@ async function executeImportDriveJobInternal(
         .prepare(
           `UPDATE transfer_job_items
            SET status = 'running', source_file_id = ?, target_account_id = ?, dest_drive_file_id = ?,
+               verified_hash = NULL, verified_hash_source = NULL,
                attempts = attempts + 1, updated_at = unixepoch()
            WHERE id = ?`
         )
@@ -1394,7 +1389,9 @@ async function executeImportDriveJobInternal(
               sqlite.transaction(() => {
                 sqlite
                   .prepare(
-                    `UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`
+                    `UPDATE transfer_job_items
+                     SET status = 'failed', verified_hash = NULL, verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+                     WHERE id = ?`
                   )
                   .run(msg, item.id);
                 incrementTransferJobProgress(jobId, { failedDelta: 1 });
@@ -1542,7 +1539,9 @@ async function executeImportDriveJobInternal(
           });
           resetItemToPending(false);
           sqlite
-            .prepare('UPDATE transfer_job_items SET dest_drive_file_id = NULL, updated_at = unixepoch() WHERE id = ?')
+            .prepare(
+              'UPDATE transfer_job_items SET dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL, updated_at = unixepoch() WHERE id = ?'
+            )
             .run(item.id);
         } else {
           resetItemToPending(false);
@@ -1552,14 +1551,15 @@ async function executeImportDriveJobInternal(
 
       const expectedMd5 = normalizeMd5(item.expectedHash) ?? transferred.streamedMd5 ?? null;
       const resolvedHash = transferred.md5Checksum ?? expectedMd5;
+      const { verifiedHash, verifiedHashSource } = resolveObservedVerifiedHash(transferred.md5Checksum);
 
       sqlite
         .prepare(
           `UPDATE transfer_job_items
-           SET dest_drive_file_id = ?, verified_hash = ?, transfer_mode = ?, updated_at = unixepoch()
+           SET dest_drive_file_id = ?, verified_hash = ?, verified_hash_source = ?, transfer_mode = ?, updated_at = unixepoch()
            WHERE id = ?`
         )
-        .run(transferred.id, resolvedHash, useStream ? 'stream' : 'copy', item.id);
+        .run(transferred.id, verifiedHash, verifiedHashSource, useStream ? 'stream' : 'copy', item.id);
 
       type ImportCommitOutcome =
         | { kind: 'committed' }
@@ -1592,7 +1592,8 @@ async function executeImportDriveJobInternal(
             sqlite
               .prepare(
                 `UPDATE transfer_job_items
-                 SET status = 'skipped', dest_drive_file_id = NULL, skip_reason = 'skipped_conflict', updated_at = unixepoch()
+                 SET status = 'skipped', dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL,
+                     skip_reason = 'skipped_conflict', updated_at = unixepoch()
                  WHERE id = ?`
               )
               .run(item.id);
@@ -1708,6 +1709,7 @@ async function executeImportDriveJobInternal(
                  file_name = ?,
                  dest_drive_file_id = ?,
                  verified_hash = ?,
+                 verified_hash_source = ?,
                  transferred_bytes = ?,
                  transfer_mode = ?,
                  last_error = NULL,
@@ -1718,7 +1720,8 @@ async function executeImportDriveJobInternal(
             finalDestPath,
             finalDestFileName,
             transferred!.id,
-            resolvedHash,
+            verifiedHash,
+            verifiedHashSource,
             item.sizeBytes,
             useStream ? 'stream' : 'copy',
             item.id
@@ -1738,7 +1741,9 @@ async function executeImportDriveJobInternal(
             contextLabel: 'import pre-commit abort cleanup',
           });
           sqlite
-            .prepare('UPDATE transfer_job_items SET dest_drive_file_id = NULL, updated_at = unixepoch() WHERE id = ?')
+            .prepare(
+              'UPDATE transfer_job_items SET dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL, updated_at = unixepoch() WHERE id = ?'
+            )
             .run(item.id);
         }
         resetItemToPending(false);
@@ -1765,11 +1770,15 @@ async function executeImportDriveJobInternal(
           contextLabel: 'import reject conflict cleanup',
         });
         sqlite
-          .prepare(`UPDATE transfer_job_items SET dest_drive_file_id = NULL, updated_at = unixepoch() WHERE id = ?`)
+          .prepare(
+            `UPDATE transfer_job_items SET dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL, updated_at = unixepoch() WHERE id = ?`
+          )
           .run(item.id);
         throw new ItemConflictError(commitOutcome.message);
       }
 
+      bumpPoolRevision(poolId);
+      invalidatePooledStorageOverview(poolId);
       touchedAccounts.add(targetAccountId);
       return false;
     } catch (err) {
@@ -1827,7 +1836,9 @@ async function executeImportDriveJobInternal(
         sqlite.transaction(() => {
           sqlite
             .prepare(
-              `UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`
+              `UPDATE transfer_job_items
+               SET status = 'failed', verified_hash = NULL, verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+               WHERE id = ?`
             )
             .run(msg, item.id);
           incrementTransferJobProgress(jobId, { failedDelta: 1 });
@@ -1856,7 +1867,9 @@ async function executeImportDriveJobInternal(
       sqlite.transaction(() => {
         sqlite
           .prepare(
-            `UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`
+            `UPDATE transfer_job_items
+             SET status = 'failed', verified_hash = NULL, verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+             WHERE id = ?`
           )
           .run(msg, item.id);
         incrementTransferJobProgress(jobId, { failedDelta: 1 });

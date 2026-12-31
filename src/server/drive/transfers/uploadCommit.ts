@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
 import { bumpPoolRevision, db, sqlite } from '../../db/index.js';
-import { files, type FileRecord } from '../../db/schema.js';
+import { files, type FileRecord, type VerifiedHashSource } from '../../db/schema.js';
 import {
   type CapacityRelease,
   invalidatePooledStorageOverview,
@@ -333,6 +333,7 @@ export function commitUploadedFileToSqlite(params: {
   jobId?: string;
   itemId?: string;
   verifiedHash?: string | null;
+  verifiedHashSource?: VerifiedHashSource | null;
   onRecordJobTransferInTx?: (identity: { fileId: string; virtualPath: string; fileName: string }) => string;
   onAfterCommit?: () => void;
 }): FileRecord {
@@ -347,6 +348,7 @@ export function commitUploadedFileToSqlite(params: {
     jobId,
     itemId,
     verifiedHash,
+    verifiedHashSource,
     onRecordJobTransferInTx,
     onAfterCommit,
   } = params;
@@ -466,18 +468,30 @@ export function commitUploadedFileToSqlite(params: {
     }
 
     if (itemId) {
+      const persistedVerifiedHash = verifiedHash ?? null;
+      const persistedVerifiedHashSource: VerifiedHashSource =
+        verifiedHashSource ?? (persistedVerifiedHash ? 'drive_md5' : 'not_observed');
       sqlite
         .prepare(
           `UPDATE transfer_job_items
            SET status = 'completed',
                virtual_path = ?, file_name = ?, dest_drive_file_id = ?,
                verified_hash = ?,
+               verified_hash_source = ?,
                transferred_bytes = ?,
                last_error = NULL,
                updated_at = unixepoch()
            WHERE id = ?`
         )
-        .run(virtualPath, fileName, driveFileId, verifiedHash ?? resolvedHash, sizeBytes, itemId);
+        .run(
+          virtualPath,
+          fileName,
+          driveFileId,
+          persistedVerifiedHash,
+          persistedVerifiedHashSource,
+          sizeBytes,
+          itemId
+        );
     }
 
     if (jobId) {

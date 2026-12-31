@@ -14,7 +14,6 @@ import {
   ItemConflictError,
   ItemNotFoundError,
   MoveConflictError,
-  normalizeMd5,
   runBoundedConcurrency,
   UploadJobStateError,
   type MoveConflictItem,
@@ -45,17 +44,26 @@ import {
 import {
   assertJobCopyAvailable,
   assertMoveSourceUnchanged,
+  awaitOwnedAclMutations,
   cancelInactiveInternalJob,
   cleanupUnreferencedJobCopy,
   completeCommittedSourceDelete,
   copyInternalFileWithFallbackAndVerify,
+  countActiveJobShares,
   ensureFolderShareForJob,
   findOrVerifyExistingRemoteCopy,
   incrementTransferJobProgress,
+  INTERNAL_SHARE_WARNING_FRAGMENT,
+  isShareWarningText,
+  parseInternalTransferJobPhase,
+  parseTransferJobMetadataJson,
   readTransferJobDiagnostics,
   reconcileTransferJobCounters,
+  resolveObservedVerifiedHash,
   prepareCopyRecovery,
   revokeJobShares,
+  updateTransferJobMetadata,
+  type InternalTransferJobPhase,
   type TransferJobFailedItemSummary,
   type TransferJobTargetAccountSummary,
 } from './helpers.js';
@@ -80,9 +88,14 @@ export function resetCrossPoolMoveStateForTests(): void {
   cancelledCrossPoolMoveJobs.clear();
 }
 
+export type CrossPoolMovePhase = InternalTransferJobPhase;
+
 export interface CrossPoolMoveResult {
   jobId: string;
   status: 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  phase: CrossPoolMovePhase | null;
+  errorCode: string | null;
+  activeShareCount: number;
   sourcePoolId: number;
   destPoolId: number;
   totalItems: number;
@@ -102,6 +115,13 @@ interface CrossPoolMoveJobMeta {
   sourceFolderPaths: string[];
   destFolderPaths: string[];
   conflictMode: MoveConflictMode;
+  phase?: CrossPoolMovePhase | null;
+  errorCode?: string | null;
+}
+
+function formatCrossPoolShareWarning(isCopy: boolean, activeShareCount: number): string {
+  const prefix = isCopy ? 'Copy' : 'Move';
+  return `${prefix} completed, but ${activeShareCount} ${INTERNAL_SHARE_WARNING_FRAGMENT}.`;
 }
 
 function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveResult {
@@ -111,7 +131,7 @@ function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveRe
               total_items as totalItems, completed_items as completedItems,
               failed_items as failedItems, skipped_items as skippedItems,
               total_bytes as totalBytes, transferred_bytes as transferredBytes,
-              last_error as lastError
+              last_error as lastError, metadata_json as metadataJson
        FROM transfer_jobs
        WHERE id = ? AND kind IN ('cross_pool_move', 'cross_pool_copy')
        LIMIT 1`
@@ -129,6 +149,7 @@ function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveRe
         totalBytes: number;
         transferredBytes: number;
         lastError: string | null;
+        metadataJson: string | null;
       }
     | undefined;
 
@@ -136,11 +157,15 @@ function readCrossPoolMoveResult(jobId: string, queued = false): CrossPoolMoveRe
     throw new ItemNotFoundError(`Cross-pool transfer job '${jobId}' not found`);
   }
 
+  const meta = parseTransferJobMetadataJson(row.metadataJson);
   const diagnostics = !queued ? readTransferJobDiagnostics(jobId) : null;
 
   return {
     jobId: row.id,
     status: row.status,
+    phase: parseInternalTransferJobPhase(meta.phase),
+    errorCode: typeof meta.errorCode === 'string' ? meta.errorCode : null,
+    activeShareCount: countActiveJobShares(jobId),
     sourcePoolId: row.sourcePoolId ?? 1,
     destPoolId: row.destPoolId ?? 1,
     totalItems: row.totalItems,
@@ -187,9 +212,21 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
   }
 
   const isCopy = job.kind === 'cross_pool_copy';
-  const meta: CrossPoolMoveJobMeta = job.metadataJson
-    ? (JSON.parse(job.metadataJson) as CrossPoolMoveJobMeta)
-    : { sourceFolderPaths: [], destFolderPaths: [], conflictMode: job.conflictPolicy };
+  const rawMeta = parseTransferJobMetadataJson(job.metadataJson);
+  const meta: CrossPoolMoveJobMeta = {
+    sourceFolderPaths: Array.isArray(rawMeta.sourceFolderPaths)
+      ? rawMeta.sourceFolderPaths.filter((p): p is string => typeof p === 'string')
+      : [],
+    destFolderPaths: Array.isArray(rawMeta.destFolderPaths)
+      ? rawMeta.destFolderPaths.filter((p): p is string => typeof p === 'string')
+      : [],
+    conflictMode:
+      typeof rawMeta.conflictMode === 'string'
+        ? (rawMeta.conflictMode as MoveConflictMode)
+        : job.conflictPolicy,
+    phase: parseInternalTransferJobPhase(rawMeta.phase),
+    errorCode: typeof rawMeta.errorCode === 'string' ? rawMeta.errorCode : null,
+  };
 
   const pendingItems = sqlite
     .prepare(
@@ -235,6 +272,11 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
 
   const recovery = await prepareCopyRecovery(pendingItems, job.destPoolId);
   try {
+    updateTransferJobMetadata(jobId, (current) => ({
+      ...current,
+      phase: 'preparing_shares',
+      errorCode: null,
+    }));
     await revokeJobShares(jobId);
     for (const item of pendingItems) {
       if (cancelledCrossPoolMoveJobs.has(jobId)) {
@@ -270,13 +312,20 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
       }
     }
 
+    updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'transferring' }));
+
     await runBoundedConcurrency(pendingItems, COPY_CONCURRENCY, async (item) => {
       if (cancelledCrossPoolMoveJobs.has(jobId)) {
         return;
       }
 
       sqlite
-        .prepare(`UPDATE transfer_job_items SET status = 'running', attempts = attempts + 1, updated_at = unixepoch() WHERE id = ?`)
+        .prepare(
+          `UPDATE transfer_job_items
+           SET status = 'running', verified_hash = NULL, verified_hash_source = NULL,
+               attempts = attempts + 1, updated_at = unixepoch()
+           WHERE id = ?`
+        )
         .run(item.id);
 
       const destinationId = isCopy ? item.id : item.sourceFileId;
@@ -332,7 +381,6 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         const driveTarget = getDriveClient(item.targetAccountId);
         const destParentDir = path.posix.dirname(item.destVirtualPath);
         const destFileName = path.posix.basename(item.destVirtualPath);
-        const expectedMd5 = normalizeMd5(currentSource.hash ?? item.expectedHash);
         const existingCopy = await findOrVerifyExistingRemoteCopy({
           targetAccountId: item.targetAccountId,
           targetPoolId: job.destPoolId,
@@ -390,13 +438,14 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         }
 
         uncommittedCopyId = copied.id;
+        const { verifiedHash, verifiedHashSource } = resolveObservedVerifiedHash(copied.md5Checksum);
         sqlite
           .prepare(
             `UPDATE transfer_job_items
-             SET dest_drive_file_id = ?, verified_hash = ?, updated_at = unixepoch()
+             SET dest_drive_file_id = ?, verified_hash = ?, verified_hash_source = ?, updated_at = unixepoch()
              WHERE id = ?`
           )
-          .run(copied.id, copied.md5Checksum ?? expectedMd5, item.id);
+          .run(copied.id, verifiedHash, verifiedHashSource, item.id);
 
         type CrossPoolCommitOutcome =
           | { kind: 'committed'; sourceDeleteOutboxId: string | undefined }
@@ -443,6 +492,8 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
                   `UPDATE transfer_job_items
                    SET status = 'skipped',
                        dest_drive_file_id = NULL,
+                       verified_hash = NULL,
+                       verified_hash_source = NULL,
                        skip_reason = 'conflict_skip',
                        last_error = NULL,
                        updated_at = unixepoch()
@@ -570,6 +621,7 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
                    file_name = ?,
                    dest_drive_file_id = ?,
                    verified_hash = ?,
+                   verified_hash_source = ?,
                    transferred_bytes = ?,
                    last_error = NULL,
                    updated_at = unixepoch()
@@ -579,7 +631,8 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
               finalDestPath,
               finalDestFileName,
               copied.id,
-              copied.md5Checksum ?? expectedMd5,
+              verifiedHash,
+              verifiedHashSource,
               currentSource.sizeBytes,
               item.id
             );
@@ -601,6 +654,12 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         }
 
         uncommittedCopyId = undefined;
+        bumpPoolRevision(job.destPoolId);
+        invalidatePooledStorageOverview(job.destPoolId);
+        if (!isCopy) {
+          bumpPoolRevision(job.sourcePoolId);
+          invalidatePooledStorageOverview(job.sourcePoolId);
+        }
         recovery.releaseItem(item.id);
         releaseCapacity?.();
         releaseCapacity = undefined;
@@ -624,13 +683,21 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
             driveFileId: uncommittedCopyId,
             contextLabel: 'job pre-commit cleanup',
           });
-          sqlite.prepare('UPDATE transfer_job_items SET dest_drive_file_id = NULL WHERE id = ?').run(item.id);
+          sqlite
+            .prepare(
+              'UPDATE transfer_job_items SET dest_drive_file_id = NULL, verified_hash = NULL, verified_hash_source = NULL WHERE id = ?'
+            )
+            .run(item.id);
         }
         const msg = err instanceof Error ? err.message : String(err);
         fatalError = fatalError ?? msg;
         sqlite.transaction(() => {
           sqlite
-            .prepare(`UPDATE transfer_job_items SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+            .prepare(
+              `UPDATE transfer_job_items
+               SET status = 'failed', verified_hash = NULL, verified_hash_source = NULL, last_error = ?, updated_at = unixepoch()
+               WHERE id = ?`
+            )
             .run(msg, item.id);
           incrementTransferJobProgress(jobId, { failedDelta: 1 });
         }).immediate();
@@ -641,10 +708,15 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
     });
 
     if (!cancelledCrossPoolMoveJobs.has(jobId)) {
+      let ensuredDestFolder = false;
       for (const destFolder of meta.destFolderPaths) {
         if (destFolder !== '/') {
           ensureLocalParentFolders(`${destFolder}/__placeholder__`, job.destPoolId);
+          ensuredDestFolder = true;
         }
+      }
+      if (ensuredDestFolder) {
+        bumpPoolRevision(job.destPoolId);
       }
 
       const sortedSourceFolders = [...meta.sourceFolderPaths]
@@ -703,6 +775,7 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
         }).immediate();
 
         if (prunedSourcePaths.length > 0) {
+          bumpPoolRevision(job.sourcePoolId);
           for (const accountId of getRelevantPoolAccountIds(job.sourcePoolId, touchedAccounts)) {
             touchedAccounts.add(accountId);
           }
@@ -711,6 +784,10 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
     }
   } finally {
     recovery.releaseAll();
+    await awaitOwnedAclMutations(jobId);
+    if (countActiveJobShares(jobId) > 0) {
+      updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'revoking_shares' }));
+    }
     await revokeJobShares(jobId);
 
     if (!isCopy) {
@@ -725,9 +802,35 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
   }
 
   const finalCounts = reconcileTransferJobCounters(jobId);
-
-  if (cancelledCrossPoolMoveJobs.has(jobId)) {
+  const remainingActiveShares = countActiveJobShares(jobId);
+  const wasCancelled = cancelledCrossPoolMoveJobs.has(jobId);
+  if (wasCancelled) {
     cancelledCrossPoolMoveJobs.delete(jobId);
+  }
+
+  if (finalCounts.failed > 0) {
+    sqlite.transaction(() => {
+      sqlite
+        .prepare(
+          `UPDATE transfer_job_items SET status = 'pending', updated_at = unixepoch()
+           WHERE job_id = ? AND status = 'running'`
+        )
+        .run(jobId);
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: null,
+      }));
+      sqlite
+        .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+        .run(fatalError ?? `${finalCounts.failed} item(s) failed`, jobId);
+    }).immediate();
+  } else if (wasCancelled) {
+    const cancelError =
+      remainingActiveShares > 0
+        ? `Cancelled, but ${remainingActiveShares} ${INTERNAL_SHARE_WARNING_FRAGMENT}.`
+        : null;
+    const cancelErrorCode = remainingActiveShares > 0 ? 'SHARES_NOT_REVOKED' : null;
     sqlite.transaction(() => {
       sqlite
         .prepare(
@@ -735,22 +838,46 @@ async function executeCrossPoolMoveJobInternal(jobId: string): Promise<CrossPool
            WHERE job_id = ? AND status IN ('pending', 'running')`
         )
         .run(jobId);
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: cancelErrorCode,
+      }));
       sqlite
-        .prepare(`UPDATE transfer_jobs SET status = 'cancelled', updated_at = unixepoch() WHERE id = ?`)
+        .prepare(`UPDATE transfer_jobs SET status = 'cancelled', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
+        .run(cancelError, jobId);
+    }).immediate();
+  } else if (remainingActiveShares > 0) {
+    const shareWarning = formatCrossPoolShareWarning(isCopy, remainingActiveShares);
+    sqlite.transaction(() => {
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: 'SHARES_NOT_REVOKED',
+      }));
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs
+           SET status = 'completed', last_error = ?, completed_at = unixepoch(), updated_at = unixepoch()
+           WHERE id = ?`
+        )
+        .run(shareWarning, jobId);
+    }).immediate();
+  } else {
+    sqlite.transaction(() => {
+      updateTransferJobMetadata(jobId, (current) => ({
+        ...current,
+        phase: null,
+        errorCode: null,
+      }));
+      sqlite
+        .prepare(
+          `UPDATE transfer_jobs
+           SET status = 'completed', last_error = NULL, completed_at = unixepoch(), updated_at = unixepoch()
+           WHERE id = ?`
+        )
         .run(jobId);
     }).immediate();
-  } else if (finalCounts.failed > 0) {
-    sqlite
-      .prepare(`UPDATE transfer_jobs SET status = 'failed', last_error = ?, updated_at = unixepoch() WHERE id = ?`)
-      .run(fatalError ?? `${finalCounts.failed} item(s) failed`, jobId);
-  } else {
-    sqlite
-      .prepare(
-        `UPDATE transfer_jobs
-         SET status = 'completed', last_error = NULL, completed_at = unixepoch(), updated_at = unixepoch()
-         WHERE id = ?`
-      )
-      .run(jobId);
   }
 
   return readCrossPoolMoveResult(jobId, false);
@@ -855,6 +982,8 @@ async function startCrossPoolTransfer(
     sourceFolderPaths: operation === 'copy' ? [] : sourceFolderPaths,
     destFolderPaths,
     conflictMode,
+    phase: 'preparing_shares',
+    errorCode: null,
   };
 
   sqlite.transaction(() => {
@@ -937,8 +1066,21 @@ export async function resumeCrossPoolMoveJob(jobId: string, wait = false): Promi
   }
 
   const job = sqlite
-    .prepare(`SELECT id, status FROM transfer_jobs WHERE id = ? AND kind IN ('cross_pool_move', 'cross_pool_copy') LIMIT 1`)
-    .get(jobId) as { id: string; status: string } | undefined;
+    .prepare(
+      `SELECT id, kind, status, last_error as lastError, metadata_json as metadataJson
+       FROM transfer_jobs
+       WHERE id = ? AND kind IN ('cross_pool_move', 'cross_pool_copy')
+       LIMIT 1`
+    )
+    .get(jobId) as
+    | {
+        id: string;
+        kind: 'cross_pool_move' | 'cross_pool_copy';
+        status: string;
+        lastError: string | null;
+        metadataJson: string | null;
+      }
+    | undefined;
   if (!job) {
     throw new ItemNotFoundError(`Cross-pool transfer job '${jobId}' not found`);
   }
@@ -946,6 +1088,69 @@ export async function resumeCrossPoolMoveJob(jobId: string, wait = false): Promi
     throw new UploadJobStateError(`Cross-pool transfer job '${jobId}' was cancelled and cannot be resumed`);
   }
   if (job.status === 'completed') {
+    const isCopy = job.kind === 'cross_pool_copy';
+    const activeShares = countActiveJobShares(jobId);
+    if (activeShares > 0) {
+      const cleanupPromise = (async () => {
+        let phaseCleared = false;
+        updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: 'revoking_shares' }));
+        try {
+          await awaitOwnedAclMutations(jobId);
+          await revokeJobShares(jobId);
+          const remaining = countActiveJobShares(jobId);
+          if (remaining > 0) {
+            const shareWarning = formatCrossPoolShareWarning(isCopy, remaining);
+            sqlite.transaction(() => {
+              updateTransferJobMetadata(jobId, (current) => ({
+                ...current,
+                phase: null,
+                errorCode: 'SHARES_NOT_REVOKED',
+              }));
+              sqlite
+                .prepare('UPDATE transfer_jobs SET last_error = ?, updated_at = unixepoch() WHERE id = ?')
+                .run(shareWarning, jobId);
+            }).immediate();
+          } else {
+            sqlite.transaction(() => {
+              updateTransferJobMetadata(jobId, (current) => ({
+                ...current,
+                phase: null,
+                errorCode: null,
+              }));
+              sqlite
+                .prepare('UPDATE transfer_jobs SET last_error = NULL, updated_at = unixepoch() WHERE id = ?')
+                .run(jobId);
+            }).immediate();
+          }
+          phaseCleared = true;
+          return readCrossPoolMoveResult(jobId, false);
+        } finally {
+          if (!phaseCleared) {
+            updateTransferJobMetadata(jobId, (current) => ({ ...current, phase: null }));
+          }
+        }
+      })().finally(() => {
+        activeCrossPoolMoveJobs.delete(jobId);
+      });
+      activeCrossPoolMoveJobs.set(jobId, cleanupPromise);
+      return cleanupPromise;
+    }
+
+    const meta = parseTransferJobMetadataJson(job.metadataJson);
+    if (meta.errorCode === 'SHARES_NOT_REVOKED' || meta.phase != null) {
+      sqlite.transaction(() => {
+        updateTransferJobMetadata(jobId, (current) => ({
+          ...current,
+          phase: null,
+          ...(current.errorCode === 'SHARES_NOT_REVOKED' ? { errorCode: null } : {}),
+        }));
+        if (isShareWarningText(job.lastError)) {
+          sqlite
+            .prepare('UPDATE transfer_jobs SET last_error = NULL, updated_at = unixepoch() WHERE id = ?')
+            .run(jobId);
+        }
+      }).immediate();
+    }
     return readCrossPoolMoveResult(jobId, false);
   }
 
@@ -958,6 +1163,11 @@ export async function resumeCrossPoolMoveJob(jobId: string, wait = false): Promi
       )
       .run(jobId);
     reconcileTransferJobCounters(jobId);
+    updateTransferJobMetadata(jobId, (current) => ({
+      ...current,
+      phase: 'preparing_shares',
+      errorCode: null,
+    }));
     sqlite
       .prepare(`UPDATE transfer_jobs SET status = 'running', pause_reason = NULL, last_error = NULL, updated_at = unixepoch() WHERE id = ?`)
       .run(jobId);

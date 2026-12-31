@@ -8,7 +8,7 @@ import {
   SHARE_POOL_SORT_ORDER,
 } from '../../shared/poolSlug.js';
 
-export const CURRENT_SCHEMA_VERSION = 9;
+export const CURRENT_SCHEMA_VERSION = 10;
 
 export function initializeDatabase(): void {
   const currentVersion = sqlite.pragma('user_version', { simple: true }) as number;
@@ -35,6 +35,9 @@ export function initializeDatabase(): void {
       if (currentVersion < 9) {
         migrateToVersion9();
       }
+      if (currentVersion < 10) {
+        migrateToVersion10();
+      }
 
       if (fkWasEnabled) {
         const fkViolations = sqlite.pragma('foreign_key_check') as Array<unknown>;
@@ -49,6 +52,13 @@ export function initializeDatabase(): void {
     }).immediate();
   } finally {
     sqlite.pragma(`foreign_keys = ${fkWasEnabled ? 'ON' : 'OFF'}`);
+  }
+}
+
+function migrateToVersion10(): void {
+  const itemColumns = sqlite.pragma('table_info(transfer_job_items)') as Array<{ name: string }>;
+  if (itemColumns.length > 0 && !itemColumns.some((col) => col.name === 'verified_hash_source')) {
+    sqlite.exec('ALTER TABLE transfer_job_items ADD COLUMN verified_hash_source TEXT;');
   }
 }
 
@@ -229,6 +239,7 @@ function migrateToVersion6(): void {
       mtime_ms INTEGER,
       expected_hash TEXT,
       verified_hash TEXT,
+      verified_hash_source TEXT,
       drive_session_uri TEXT,
       transfer_mode TEXT,
       skip_reason TEXT,

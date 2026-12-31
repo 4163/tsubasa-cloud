@@ -12,12 +12,25 @@ import {
 import {
   appendJobWarning,
   countActiveJobShares,
+  isShareWarningText,
+  parseTransferJobMetadataJson,
   reconcileTransferJobCounters,
   revokeExternalImportJobShares,
   revokeJobShares,
 } from './helpers.js';
 
-const SHARE_WARNING_FRAGMENT = 'temporary Drive share(s) could not be revoked';
+const SHARE_TRACKED_JOB_KINDS = new Set([
+  'import_drive',
+  'cross_pool_move',
+  'cross_pool_copy',
+  'account_evacuate',
+]);
+
+const INTERNAL_SHARE_JOB_KINDS = new Set([
+  'cross_pool_move',
+  'cross_pool_copy',
+  'account_evacuate',
+]);
 
 export interface OrphanedJobRecoveryResult {
   recoveredJobs: number;
@@ -39,15 +52,7 @@ interface RecoveryImportMetadata {
 }
 
 function parseRecoveryMetadata(raw: string | null): RecoveryImportMetadata {
-  if (!raw) return {};
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as RecoveryImportMetadata;
-    }
-  } catch {
-  }
-  return {};
+  return parseTransferJobMetadataJson(raw) as RecoveryImportMetadata;
 }
 
 export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJobRecoveryResult> {
@@ -107,6 +112,13 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
           ...meta,
           phase: 'paused',
           ...(wasScanning ? { scanCompleted: false } : {}),
+        };
+        pauseImportJobWithMeta.run(message, JSON.stringify(nextMeta), job.id);
+      } else if (INTERNAL_SHARE_JOB_KINDS.has(job.kind)) {
+        const meta = parseRecoveryMetadata(job.metadataJson);
+        const nextMeta: Record<string, unknown> = {
+          ...meta,
+          phase: null,
         };
         pauseImportJobWithMeta.run(message, JSON.stringify(nextMeta), job.id);
       } else {
@@ -214,24 +226,24 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
 
     if (warningParts.length > 0 && row.status) {
       appendJobWarning(row.jobId, row.status, `Startup recovery warning: ${warningParts.join('; ')}.`);
-    } else if (row.kind === 'import_drive' && countActiveJobShares(row.jobId) === 0) {
+    } else if (row.kind && SHARE_TRACKED_JOB_KINDS.has(row.kind) && countActiveJobShares(row.jobId) === 0) {
       const meta = parseRecoveryMetadata(row.metadataJson);
       const filteredWarnings = Array.isArray(meta.warnings)
-        ? meta.warnings.filter((w): w is string => typeof w === 'string' && !w.includes(SHARE_WARNING_FRAGMENT))
+        ? meta.warnings.filter((w): w is string => typeof w === 'string' && !isShareWarningText(w))
         : [];
       const shouldClearErrorCode = meta.errorCode === 'SHARES_NOT_REVOKED';
-      const nextMeta: RecoveryImportMetadata = {
+      const nextMeta: Record<string, unknown> = {
         ...meta,
         ...(shouldClearErrorCode ? { errorCode: null } : {}),
         ...(Array.isArray(meta.warnings) ? { warnings: filteredWarnings } : {}),
+        ...(INTERNAL_SHARE_JOB_KINDS.has(row.kind) ? { phase: null } : {}),
       };
       const currentLastErr = (
         sqlite.prepare('SELECT last_error as lastError FROM transfer_jobs WHERE id = ? LIMIT 1').get(row.jobId) as
           | { lastError: string | null }
           | undefined
       )?.lastError;
-      const clearLastError =
-        typeof currentLastErr === 'string' && currentLastErr.includes(SHARE_WARNING_FRAGMENT);
+      const clearLastError = isShareWarningText(currentLastErr);
       sqlite
         .prepare(
           `UPDATE transfer_jobs
@@ -244,11 +256,12 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
 
   const staleShareErrorJobs = sqlite
     .prepare(
-      `SELECT id, last_error as lastError, metadata_json as metadataJson
+      `SELECT id, kind, last_error as lastError, metadata_json as metadataJson
        FROM transfer_jobs
-       WHERE kind = 'import_drive' AND json_extract(metadata_json, '$.errorCode') = 'SHARES_NOT_REVOKED'`
+       WHERE kind IN ('import_drive', 'cross_pool_move', 'cross_pool_copy', 'account_evacuate')
+         AND json_extract(metadata_json, '$.errorCode') = 'SHARES_NOT_REVOKED'`
     )
-    .all() as Array<{ id: string; lastError: string | null; metadataJson: string | null }>;
+    .all() as Array<{ id: string; kind: string; lastError: string | null; metadataJson: string | null }>;
 
   for (const stale of staleShareErrorJobs) {
     if (countActiveJobShares(stale.id) !== 0) {
@@ -256,21 +269,46 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
     }
     const meta = parseRecoveryMetadata(stale.metadataJson);
     const filteredWarnings = Array.isArray(meta.warnings)
-      ? meta.warnings.filter((w): w is string => typeof w === 'string' && !w.includes(SHARE_WARNING_FRAGMENT))
+      ? meta.warnings.filter((w): w is string => typeof w === 'string' && !isShareWarningText(w))
       : [];
-    const clearLastError =
-      typeof stale.lastError === 'string' && stale.lastError.includes(SHARE_WARNING_FRAGMENT);
+    const clearLastError = isShareWarningText(stale.lastError);
+    const nextMeta: Record<string, unknown> = {
+      ...meta,
+      errorCode: null,
+      ...(Array.isArray(meta.warnings) ? { warnings: filteredWarnings } : {}),
+      ...(INTERNAL_SHARE_JOB_KINDS.has(stale.kind) ? { phase: null } : {}),
+    };
     sqlite
       .prepare(
         `UPDATE transfer_jobs
          SET metadata_json = ?, last_error = ?, updated_at = unixepoch()
          WHERE id = ?`
       )
-      .run(
-        JSON.stringify({ ...meta, errorCode: null, warnings: filteredWarnings }),
-        clearLastError ? null : stale.lastError,
-        stale.id
-      );
+      .run(JSON.stringify(nextMeta), clearLastError ? null : stale.lastError, stale.id);
+  }
+
+  const stalePhaseJobs = sqlite
+    .prepare(
+      `SELECT id, kind, status, metadata_json as metadataJson
+       FROM transfer_jobs
+       WHERE (
+         kind IN ('cross_pool_move', 'cross_pool_copy', 'account_evacuate')
+         AND status != 'running'
+         AND json_extract(metadata_json, '$.phase') IS NOT NULL
+       ) OR (
+         kind = 'import_drive'
+         AND status IN ('paused', 'completed', 'failed', 'cancelled')
+         AND json_extract(metadata_json, '$.phase') IN ('scanning', 'planning', 'transferring', 'revoking_shares')
+       )`
+    )
+    .all() as Array<{ id: string; kind: string; status: string; metadataJson: string | null }>;
+
+  for (const stale of stalePhaseJobs) {
+    const meta = parseRecoveryMetadata(stale.metadataJson);
+    const nextPhase = stale.kind === 'import_drive' ? stale.status : null;
+    sqlite
+      .prepare('UPDATE transfer_jobs SET metadata_json = ?, updated_at = unixepoch() WHERE id = ?')
+      .run(JSON.stringify({ ...meta, phase: nextPhase }), stale.id);
   }
 
   const orphanedTempPermRes = await revokeOrphanedTempPermissions();

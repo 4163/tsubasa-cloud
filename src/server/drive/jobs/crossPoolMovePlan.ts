@@ -63,6 +63,13 @@ export interface CrossPoolMovePlanResolvedItem {
 }
 
 export interface CrossPoolMovePlanResult {
+  temporaryAccess: {
+    role: 'reader';
+    scope: 'source_pool_root';
+    pairCount: number;
+    sourceAccountCount: number;
+    targetAccountCount: number;
+  };
   canProceed: boolean;
   blockedReason: string | null;
   sourcePoolId: number;
@@ -442,6 +449,23 @@ async function planCrossPoolTransfer(
     blockedReason = placementError;
   }
 
+  const targetsBySource = new Map<string, Set<string>>();
+  const targetAccounts = new Set<string>();
+  let pairCount = 0;
+  for (const entry of activeEntries) {
+    const targetAccountId = placementByPath.get(entry.finalDestPath);
+    if (!targetAccountId || targetAccountId === entry.file.accountId) continue;
+    let targets = targetsBySource.get(entry.file.accountId);
+    if (!targets) {
+      targets = new Set<string>();
+      targetsBySource.set(entry.file.accountId, targets);
+    }
+    if (targets.has(targetAccountId)) continue;
+    targets.add(targetAccountId);
+    targetAccounts.add(targetAccountId);
+    pairCount++;
+  }
+
   const resolvedItemsTruncated = plannedEntries.length > MAX_PLAN_RESOLVED_ITEMS;
   const resolvedItems: CrossPoolMovePlanResolvedItem[] = plannedEntries
     .slice(0, MAX_PLAN_RESOLVED_ITEMS)
@@ -457,6 +481,13 @@ async function planCrossPoolTransfer(
     }));
 
   return {
+    temporaryAccess: {
+      role: 'reader',
+      scope: 'source_pool_root',
+      pairCount,
+      sourceAccountCount: targetsBySource.size,
+      targetAccountCount: targetAccounts.size,
+    },
     canProceed: blockedReason === null,
     blockedReason,
     sourcePoolId,

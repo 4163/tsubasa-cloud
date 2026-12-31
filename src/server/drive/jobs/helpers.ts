@@ -1,5 +1,6 @@
 import type { drive_v3 } from 'googleapis';
 import { sqlite } from '../../db/index.js';
+import type { VerifiedHashSource } from '../../db/schema.js';
 import { type CapacityRelease, recordTransferSync, reserveAccountCapacity } from '../../storage/index.js';
 import { extractJobKnownLocalPaths, redactLocalPathsInError } from '../../storage/transferJobs.js';
 import { getDriveClient, refreshAccountLiveQuota } from '../core/client.js';
@@ -23,6 +24,66 @@ import { deleteDriveFileWithOutboxFallback, enqueueDriveOutbox, scheduleOutboxDr
 
 export const INTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500] as const;
 export const EXTERNAL_ACL_PROPAGATION_BACKOFF_MS = [300, 800, 1_500, 2_500, 4_000] as const;
+
+export const INTERNAL_SHARE_WARNING_FRAGMENT = 'temporary Drive share(s) are still open';
+export const EXTERNAL_SHARE_WARNING_FRAGMENT = 'temporary Drive share(s) could not be revoked';
+
+export type InternalTransferJobPhase = 'preparing_shares' | 'transferring' | 'revoking_shares';
+
+export function parseInternalTransferJobPhase(value: unknown): InternalTransferJobPhase | null {
+  if (value === 'preparing_shares' || value === 'transferring' || value === 'revoking_shares') {
+    return value;
+  }
+  return null;
+}
+
+export function isShareWarningText(text: string | null | undefined): boolean {
+  return (
+    typeof text === 'string' &&
+    (text.includes(INTERNAL_SHARE_WARNING_FRAGMENT) || text.includes(EXTERNAL_SHARE_WARNING_FRAGMENT))
+  );
+}
+
+export function resolveObservedVerifiedHash(
+  driveMd5Checksum: string | null | undefined
+): { verifiedHash: string | null; verifiedHashSource: VerifiedHashSource } {
+  const driveMd5 = normalizeMd5(driveMd5Checksum);
+  return {
+    verifiedHash: driveMd5,
+    verifiedHashSource: driveMd5 ? 'drive_md5' : 'not_observed',
+  };
+}
+
+export function parseTransferJobMetadataJson(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+  }
+  return {};
+}
+
+export function updateTransferJobMetadata(
+  jobId: string,
+  updater: (meta: Record<string, unknown>) => Record<string, unknown>
+): void {
+  const row = sqlite
+    .prepare('SELECT metadata_json as metadataJson FROM transfer_jobs WHERE id = ? LIMIT 1')
+    .get(jobId) as { metadataJson: string | null } | undefined;
+  if (!row) {
+    return;
+  }
+  const current = parseTransferJobMetadataJson(row.metadataJson);
+  const next = updater({ ...current });
+  sqlite
+    .prepare('UPDATE transfer_jobs SET metadata_json = ?, updated_at = unixepoch() WHERE id = ?')
+    .run(JSON.stringify(next), jobId);
+}
 
 const folderAclQueues = new Map<string, Promise<void>>();
 const inFlightFolderShares = new Map<string, Promise<string>>();
@@ -206,15 +267,15 @@ export async function awaitOwnedAclMutations(
       if (cleanupSignal?.aborted) {
         break;
       }
-      const driveSource = row.sourceAccountId ? getDriveClient(row.sourceAccountId) : sourceDrive;
-      if (!driveSource) {
-        continue;
-      }
       const targetEmail = extractPendingShareEmail(row.permissionId);
       if (!targetEmail) {
         continue;
       }
       try {
+        const driveSource = row.sourceAccountId ? getDriveClient(row.sourceAccountId) : sourceDrive;
+        if (!driveSource) {
+          continue;
+        }
         await serializeFolderAclMutation(row.sourceFolderId, async () => {
           if (cleanupSignal?.aborted) {
             return;
@@ -423,6 +484,27 @@ async function ensureTransferJobFolderShare(params: {
         signal,
       });
       if (preExistingPermId) {
+        if (
+          hasOtherJobShare(
+            {
+              jobId,
+              sourceFolderId,
+              targetAccountId,
+              sourceAccountId,
+              permissionId: preExistingPermId,
+            },
+            false
+          )
+        ) {
+          recordTransferJobShare({
+            jobId,
+            sourceFolderId,
+            targetAccountId,
+            permissionId: preExistingPermId,
+            sourceAccountId,
+          });
+          return preExistingPermId;
+        }
         let map = reusedPreExistingShares.get(jobId);
         if (!map) {
           map = new Map();
@@ -546,6 +628,61 @@ interface UnrevokedJobShareRow {
   sourceAccountId: string | null;
 }
 
+function hasOtherJobShare(
+  params: {
+    jobId: string;
+    sourceFolderId: string;
+    targetAccountId: string;
+    sourceAccountId: string | null;
+    permissionId: string;
+  },
+  onlyActiveJobs: boolean
+): boolean {
+  const activeJoin = onlyActiveJobs ? 'INNER JOIN transfer_jobs j ON j.id = s.job_id' : '';
+  const activeFilter = onlyActiveJobs ? "AND j.status IN ('pending', 'running')" : '';
+  const row =
+    params.sourceAccountId === null
+      ? sqlite
+          .prepare(
+            `SELECT 1
+             FROM transfer_job_shares s
+             ${activeJoin}
+             WHERE s.job_id != ?
+               AND s.revoked_at IS NULL
+               ${activeFilter}
+               AND s.source_folder_id = ?
+               AND (
+                 (s.source_account_id IS NULL AND s.target_account_id = ?)
+                 OR s.permission_id = ?
+               )
+             LIMIT 1`
+          )
+          .get(params.jobId, params.sourceFolderId, params.targetAccountId, params.permissionId)
+      : sqlite
+          .prepare(
+            `SELECT 1
+             FROM transfer_job_shares s
+             ${activeJoin}
+             WHERE s.job_id != ?
+               AND s.revoked_at IS NULL
+               ${activeFilter}
+               AND s.source_folder_id = ?
+               AND (
+                 (s.source_account_id = ? AND s.target_account_id = ?)
+                 OR s.permission_id = ?
+               )
+             LIMIT 1`
+          )
+          .get(
+            params.jobId,
+            params.sourceFolderId,
+            params.sourceAccountId,
+            params.targetAccountId,
+            params.permissionId
+          );
+  return Boolean(row);
+}
+
 async function revokeTransferJobShares(params: {
   jobId: string;
   scope: 'internal' | 'external';
@@ -635,6 +772,21 @@ async function revokeTransferJobShares(params: {
             realPermissionId: existingPermId,
             sourceAccountId: share.sourceAccountId,
           });
+          if (
+            hasOtherJobShare(
+              {
+                jobId: params.jobId,
+                sourceFolderId: share.sourceFolderId,
+                targetAccountId: share.targetAccountId,
+                sourceAccountId: share.sourceAccountId,
+                permissionId: existingPermId,
+              },
+              true
+            )
+          ) {
+            markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, existingPermId);
+            return 'revoked' as const;
+          }
           try {
             await withDriveRetry(
               () =>
@@ -664,8 +816,23 @@ async function revokeTransferJobShares(params: {
         continue;
       }
 
-      await serializeFolderAclMutation(share.sourceFolderId, () =>
-        withDriveRetry(
+      await serializeFolderAclMutation(share.sourceFolderId, async () => {
+        if (
+          hasOtherJobShare(
+            {
+              jobId: params.jobId,
+              sourceFolderId: share.sourceFolderId,
+              targetAccountId: share.targetAccountId,
+              sourceAccountId: share.sourceAccountId,
+              permissionId: share.permissionId,
+            },
+            true
+          )
+        ) {
+          markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
+          return;
+        }
+        await withDriveRetry(
           () =>
             driveSource.permissions.delete(
               {
@@ -676,9 +843,9 @@ async function revokeTransferJobShares(params: {
               { signal: params.signal }
             ),
           { signal: params.signal, label: 'jobs.revokeTransferJobShares' }
-        )
-      );
-      markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
+        );
+        markRevokedStmt.run(params.jobId, share.sourceFolderId, share.targetAccountId, share.permissionId);
+      });
       revokedCount += 1;
     } catch (err) {
       if (isDriveNotFoundError(err) && !isPendingSharePermissionId(share.permissionId)) {
@@ -723,10 +890,49 @@ export function cancelInactiveJob(jobId: string): void {
 
 export async function cancelInactiveInternalJob(jobId: string, status: string): Promise<void> {
   cancelInactiveJob(jobId);
-  const { failedCount } = await revokeJobShares(jobId);
-  if (failedCount > 0) {
-    appendJobWarning(jobId, status === 'completed' ? status : 'cancelled',
-      `${failedCount} temporary Drive share(s) could not be revoked.`);
+  const effectiveStatus = status === 'completed' ? status : 'cancelled';
+  let phaseCleared = false;
+  if (countActiveJobShares(jobId) > 0) {
+    updateTransferJobMetadata(jobId, (meta) => ({ ...meta, phase: 'revoking_shares' }));
+  }
+  try {
+    await awaitOwnedAclMutations(jobId);
+    await revokeJobShares(jobId);
+    const remaining = countActiveJobShares(jobId);
+    const currentLastError = (
+      sqlite.prepare('SELECT last_error as lastError FROM transfer_jobs WHERE id = ? LIMIT 1').get(jobId) as
+        | { lastError: string | null }
+        | undefined
+    )?.lastError;
+
+    if (remaining > 0) {
+      updateTransferJobMetadata(jobId, (meta) => ({
+        ...meta,
+        phase: null,
+        errorCode: 'SHARES_NOT_REVOKED',
+      }));
+      phaseCleared = true;
+      if (!isShareWarningText(currentLastError)) {
+        appendJobWarning(jobId, effectiveStatus, `${remaining} ${EXTERNAL_SHARE_WARNING_FRAGMENT}.`);
+      }
+      return;
+    }
+
+    updateTransferJobMetadata(jobId, (meta) => ({
+      ...meta,
+      phase: null,
+      ...(meta.errorCode === 'SHARES_NOT_REVOKED' ? { errorCode: null } : {}),
+    }));
+    phaseCleared = true;
+    if (isShareWarningText(currentLastError)) {
+      sqlite
+        .prepare('UPDATE transfer_jobs SET last_error = NULL, updated_at = unixepoch() WHERE id = ?')
+        .run(jobId);
+    }
+  } finally {
+    if (!phaseCleared) {
+      updateTransferJobMetadata(jobId, (meta) => ({ ...meta, phase: null }));
+    }
   }
 }
 

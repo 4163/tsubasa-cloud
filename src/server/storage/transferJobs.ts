@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { sqlite } from '../db/index.js';
+import type { VerifiedHashSource } from '../db/schema.js';
 import { resolveTsubasaHome } from '../paths.js';
 
 export interface TransferJobRow {
@@ -85,7 +86,14 @@ export interface FormatPersistedTransferJobOptions {
   redactLocalPaths?: boolean;
 }
 
-const ALWAYS_REDACTED_METADATA_KEYS = ['driveSessionUri', 'sourceAuthPath', 'homeDir', 'sourcePermissionId'] as const;
+const ALWAYS_REDACTED_METADATA_KEYS = [
+  'driveSessionUri',
+  'sourceAuthPath',
+  'homeDir',
+  'sourcePermissionId',
+  'destFolderPaths',
+  'sourceFolderPaths',
+] as const;
 const REDACTED_ERROR_KEYS = [...ALWAYS_REDACTED_METADATA_KEYS, 'localPath', 'credPath'] as const;
 const REDACTED_LOCAL_PATH = '[redacted local path]';
 
@@ -363,6 +371,7 @@ export function getPersistedTransferJobDetails(
               virtual_path as virtualPath, file_name as fileName, mime_type as mimeType,
               size_bytes as sizeBytes, transferred_bytes as transferredBytes,
               expected_hash as expectedHash, verified_hash as verifiedHash,
+              verified_hash_source as verifiedHashSource,
               transfer_mode as transferMode, skip_reason as skipReason,
               attempts, last_error as lastError,
               created_at as createdAt, updated_at as updatedAt
@@ -375,7 +384,7 @@ export function getPersistedTransferJobDetails(
       ...(options.itemStatus
         ? [jobId, options.itemStatus, options.itemsLimit, options.itemsOffset]
         : [jobId, options.itemsLimit, options.itemsOffset])
-    ) as Array<Record<string, unknown> & { createdAt: number; updatedAt: number }>;
+    ) as Array<Record<string, unknown> & { verifiedHashSource: VerifiedHashSource | null; createdAt: number; updatedAt: number }>;
 
   const redactLocalPaths = options.redactLocalPaths === true;
   const knownJobPaths = redactLocalPaths ? extractJobKnownLocalPaths(row.metadataJson) : undefined;

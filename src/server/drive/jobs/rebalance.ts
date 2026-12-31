@@ -303,6 +303,7 @@ export async function executePreparedRebalanceBatch(
   const results: RebalanceOperationResult[] = [];
   let totalBytesMoved = 0;
   let failedCount = 0;
+  let anyCommitted = false;
 
   try {
     if (signal?.aborted) {
@@ -414,6 +415,11 @@ export async function executePreparedRebalanceBatch(
             sourceDeleteOutboxId = outboxId;
           }).immediate();
           committedToSqlite = true;
+          anyCommitted = true;
+          bumpPoolRevision(sourcePoolId);
+          if (targetPoolId !== sourcePoolId) {
+            bumpPoolRevision(targetPoolId);
+          }
           prepared.releaseFileCapacity?.(file.id);
 
           await completeCommittedSourceDelete(driveSource, {
@@ -470,8 +476,11 @@ export async function executePreparedRebalanceBatch(
     );
   } finally {
     release();
-    if (results.length > 0) {
+    if (anyCommitted || results.length > 0) {
       bumpPoolRevision(sourcePoolId);
+      if (targetPoolId !== sourcePoolId) {
+        bumpPoolRevision(targetPoolId);
+      }
       invalidateDiscrepancyCache(sourceAccountId);
       invalidateDiscrepancyCache(targetAccountId);
     }

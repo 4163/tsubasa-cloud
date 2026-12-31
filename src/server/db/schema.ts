@@ -173,6 +173,8 @@ export const transferJobs = sqliteTable('transfer_jobs', {
   index('transfer_jobs_account_idx').on(table.accountId),
 ]);
 
+export type VerifiedHashSource = 'drive_md5' | 'not_observed';
+
 export const transferJobItems = sqliteTable('transfer_job_items', {
   id: text('id').primaryKey(),
   jobId: text('job_id').notNull().references(() => transferJobs.id, { onDelete: 'cascade' }),
@@ -192,6 +194,7 @@ export const transferJobItems = sqliteTable('transfer_job_items', {
   mtimeMs: integer('mtime_ms'),
   expectedHash: text('expected_hash'),
   verifiedHash: text('verified_hash'),
+  verifiedHashSource: text('verified_hash_source', { enum: ['drive_md5', 'not_observed'] }),
   driveSessionUri: text('drive_session_uri'),
   transferMode: text('transfer_mode'),
   skipReason: text('skip_reason'),
