@@ -7,22 +7,22 @@ Brand vector art follows a hand-authored illustration model, not algorithmic tra
 Core rules:
 
 1. **No algorithmic tracing or raster embeds.** Never run auto-tracers (`potrace`, bitmap vectorizers) or leave base64 `<image>` tags in shipped SVGs. Author every `<path>` with clean cubic Beziers and semantic IDs.
-2. **Dual-reference balance.** Use [brand-mono_8c.png](../src/client/assets/brand-mono_8c.png) for monochrome value grouping and broad light/shadow planes. Use the original `brand.png` reference when requested for fine anatomy (eye gaze, iris proportions, lash attachment points, eyelid creases, negative-space pockets), translated strictly into the 8-color palette.
+2. **Dual-reference balance.** Use [brand-mono_8c.png](../src/client/assets/brand-mono_8c.png) for monochrome value grouping and broad light/shadow planes. Use `brand.png` (archived in [base.zip](./base.zip)) when requested for fine anatomy (eye gaze, iris proportions, lash shapes and attachment points, eyelid crease tapers, negative-space pockets), translated strictly into the 8-color palette.
 3. **Coarse-to-fine construction.** Lock broad silhouettes first, lay down lighting and shadow planes next, then spend path budget on facial geometry, tapered lashes, and catchlights.
 4. **Human attention drives precision.** Generalized rules for stroke weight, shadow offset, and curve smoothing are starting points, not the full standard. Simplified cleanup is fine in outer hair, but a 2px misalignment, clipped highlight, cross-eyed gaze, or blunt cap on an eye or nose stands out immediately.
-5. **Negative space equals dark ink.** Likeness relies on the cream (`#dfdfbd`) and grey (`#9ea09d`) pockets framed by lashes, bangs, glasses rims, and hair curtains. When porting fine linework from an earlier manual baseline (such as `svg-r1.svg`), adjust underlying sclera and shadow shapes instead of overlaying blindly.
-6. **Strict 8-color palette.** Use only the 8 colors in `brand-mono_8c.png`. No off-palette hues, opacity hacks, or dead 0px shapes added to fill a checklist slot.
+5. **Negative space equals dark ink.** Likeness relies on the cream (`#dfdfbd`) and grey (`#9ea09d`) pockets framed by lashes, bangs, glasses rims, and hair curtains. When porting fine linework from an earlier manual baseline (such as `svg-r1.svg` in [base.zip](./base.zip)), audit and adjust underlying sclera and shadow shapes instead of overlaying blindly.
+6. **Strict 8-color palette.** Use only the 8 colors in `brand-mono_8c.png` with no off-palette hues, opacity hacks, or dead 0px shapes added to fill a checklist slot.
 
 ```mermaid
 flowchart TD
-    Base["1. Broad Silhouettes<br/>Lower-back hair, face base, upper & lower hair, glasses frames"] --> Planes["2. Lighting & Shadow Planes<br/>Clipped face shadows, crown/bang lit shapes, hair volume"]
-    Planes --> Focus["3. High-Sensitivity Anatomy<br/>Eyes, nose, lashes, creases, and negative space"]
-    Focus --> Verify["4. Raster & Parity Verification<br/>Headless Chrome 822x884, 10px Red/Cyan diffs, 50/50 overlays"]
-    Verify --> Split["5. Targeted Parity Pass<br/>Disjoint region owners lock shapes and tonal planes"]
+    Base["1. Broad Silhouettes: lower-back hair, face base, upper & lower hair, glasses frames"] --> Planes["2. Lighting & Shadow Planes: clipped face shadows, crown/bang lit shapes, hair volume"]
+    Planes --> Focus["3. High-Sensitivity Anatomy: eyes, nose, lashes, creases, negative space"]
+    Focus --> Verify["4. Raster & Parity Verification: Headless Chrome 822x884, 10px Red/Cyan diffs, 50/50 overlays"]
+    Verify --> Split["5. Targeted Parity Pass: disjoint region owners lock shapes and tonal planes"]
     Split -->|Parity climbing| Verify
-    Verify -->|Parity high| Gate["6. User Parity Sign-Off<br/>Present render and confirm visual parity"]
+    Verify -->|Parity high| Gate["6. User Parity Sign-Off: present render and confirm visual parity"]
     Gate -->|Needs more parity| Split
-    Gate -->|Approved| Cleanup["7. AI-Tell Cleanup Pass<br/>Magenta hole checks, AA masks, 10x-15x seam crops, taper polish"]
+    Gate -->|Approved| Cleanup["7. AI-Tell Cleanup Pass: magenta hole checks, AA masks, 10x-15x seam crops, taper polish"]
 ```
 
 ## 2. Exact 8-color monochrome palette
@@ -54,9 +54,9 @@ All eye and glasses `id`s, `<clipPath>` `id`s, `clip-path="url(#...)"` reference
 
 ### Circular crop and seven-layer z-order
 
-Wrap the portrait in `<g id="portrait-root" clip-path="url(#portrait-circle-clip)">` matching the fitted bottom-right circular mask (`brand-mono_8c-circle.png`). Extend lower-back hair, face base, neck shadows, and upper hair 2 to 5px past the arc so the mask slices every lower-right edge cleanly.
+Wrap the portrait in `<g id="portrait-root" clip-path="url(#portrait-circle-clip)">`, where `#portrait-circle-clip` defines the bottom-right quarter-circle arc tangent to the right and bottom edges. Extend lower-back hair, face base, neck shadows, and upper hair 2 to 5px past the arc so the mask slices every lower-right edge flush.
 
-Layer order solves overlapping depth without brittle boolean path subtraction. Keep the stack strictly bottom to top in seven main layers (with unmasked L4b `#peeking-ear-layer` tucked between `#face-layer` and `#eyes-layer`):
+Layer order solves overlapping depth without brittle boolean path subtraction. Keep the stack strictly bottom to top in seven main layers (with unmasked L4b `#peeking-ear-layer` between `#face-layer` and `#eyes-layer`):
 
 | Order | Group | Clipping | Ownership and role |
 |---|---|---|---|
@@ -71,19 +71,19 @@ Layer order solves overlapping depth without brittle boolean path subtraction. K
 
 ### Layering and baseline rules
 
-1. **Split glasses depth.** `#glasses-right` sits behind `#hair-lower-left` (Layer 2), foreground lenses/bridge sit above `#eyes-layer` (Layer 6), and `#hair-upper-layer` sits on top (Layer 7).
+1. **Split glasses depth.** Keep `#glasses-right` behind `#hair-lower-left` (Layer 2), foreground lenses/bridge above `#eyes-layer` (Layer 6), and `#hair-upper-layer` on top (Layer 7).
 2. **True occlusion over path pinching.** Layer occluding forms (nose tip over right lens, bangs over left lens) cleanly above the rim instead of severing or pinching frame strokes.
 3. **Exact math for paired strokes.** Derive clipped rim arcs and bevels from the underlying `<ellipse>` or cubic Bezier (de Casteljau splits + `<clipPath>`), never eyeballed parallel curves.
-4. **Tag and preserve `USER-INTENTIONAL` baselines.** Tag approved manual paths and intentional stylistic overrides (manual brows, face contours, lower-left hair strands, verbatim lashes, cel-shaded hair clip, approved `#9c9c88` accents) with `USER-INTENTIONAL` XML comments, and treat tagged elements as read-only unless explicitly asked to change them.
+4. **Tag and preserve `USER-INTENTIONAL` baselines.** Tag approved manual paths and stylistic overrides (manual brows, face contours, lower-left hair strands, verbatim lashes, cel-shaded hair clip, approved `#9c9c88` accents) with `USER-INTENTIONAL` XML comments, and treat tagged elements as read-only unless explicitly asked to change them.
 5. **Single-owner boundaries and zero-drift relative paths.** Never duplicate hair inside an eye group or leave unclipped strokes outside `#face-mask`. When editing a mid-path relative segment on shared paths (such as `#shadow-forehead-and-sideburn`), keep `dx/dy` sums invariant so downstream coordinates shift `0.000px`.
 
 ## 4. Facial anatomy craft
 
-- **Dual-eye gaze alignment.** Tune both eyes together against `brand.png` so pupil cores, dark upper iris weight, and lower bowls share one gaze direction.
+- **Dual-eye gaze alignment.** Never tune one eye in isolation. Check both eyes together against `brand.png` so pupil cores, dark upper iris weight, and lower bowls lock onto one gaze direction with zero cross-eyed drift.
 - **Layered iris depth.** Size irises to their natural 3/4 oblique or focal proportions using nested layers: `#414546` base, `#515251` and `#636363` transition cradles, `#9ea09d` lower bowl, and `#dfdfbd` reflection crescents.
 - **Continuous curves behind frames.** Run iris crescents and lower bowls continuously beneath Layer 6 rims instead of splitting them on either side of the wire.
-- **Unclipped catchlights and organic sparkles.** Keep catchlights outside iris clips whenever they bridge an iris/lash edge so they do not slice flat. Draw sparkles as cubic Beziers, not `<circle>`/`<ellipse>` bullseyes.
-- **Calligraphic lashes and creases.** Author creases, lower lashes, and lash flicks as filled `<path>` shapes that swell naturally through their body and taper to true 0px sharp points instead of uniform `stroke-linecap="round"` wireframe sticks. Verify lash attachment points (whether a lash sprouts from the lid line or emerges from behind a glasses frame) and clearance from neighboring hair against `brand.png`.
+- **Unclipped catchlights and organic sparkles.** Keep catchlights outside iris clips whenever they bridge an iris/lash boundary so they do not slice into flat D-shapes. Draw sparkles as organic cubic Beziers, not `<circle>`/`<ellipse>` bullseyes.
+- **Calligraphic lashes and creases.** Author creases, lower lashes, and lash flicks as filled `<path>` shapes that swell naturally through their body and taper to true 0px sharp points instead of uniform `stroke-linecap="round"` wireframe sticks. Verify lash attachment points (sprouting from the lid line vs emerging from behind a glasses frame) and clearance from neighboring hair against `brand.png`.
 - **Contoured sclera and hidden shadow joins.** Tuck sclera bays and `#9ea09d` lid shadows behind dark lashes and iris rims. Where two `#9ea09d` shadow paths meet behind a fine lash spike, snap them to a shared vertex hidden inside dark ink so no blocky corner peeks out at high zoom.
 - **Plane-based nose and mouth.** Never outline the nose in `#414546`. Build `#nose-foreground` from `#dfdfbd` skin occlusion, `#9c9c88` bridge stroke, and `#fdffe0` highlight planes above `#lens-right-front-arc`, paired with `#shadow-forehead-and-sideburn` underneath. Keep `#mouth` organically asymmetrical and `#cheek-highlight` smooth cubic Beziers (no `L` staircases).
 
@@ -96,17 +96,16 @@ Layer order solves overlapping depth without brittle boolean path subtraction. K
 
 ## 6. Eliminating AI tells
 
-High pixel-parity scores do not guarantee human-looking vector art. Chasing raw pixel counts creates machine tells (floating seams, fake AA fringes, eye confetti, geometric primitives), and mixing cleanup into parity climbing produces timid, over-smoothed shapes that stall progress. Lock shapes and tonal planes first, get user sign-off on visual parity, then run a dedicated cleanup pass enforcing these nine rules:
+High pixel-parity scores do not guarantee human-looking vector art. Chasing raw pixel counts creates machine tells (floating seams, fake AA fringes, eye confetti, geometric primitives), and mixing cleanup into parity climbing produces timid, over-smoothed shapes that stall progress. Lock shapes and tonal planes first, get user sign-off on visual parity, then run a dedicated cleanup pass enforcing these rules:
 
-1. **Overlap blocking over edge-to-edge seams.** Tuck lower fills generously under upper fills instead of tracing shared curves edge-to-edge.
-2. **Zero transparent interior seams.** Composite renders over `#ff00ff` magenta and confirm `0 px` unintended interior holes via connected-component check.
+1. **Overlap blocking over edge-to-edge seams.** Tuck lower fills generously under upper fills instead of tracing shared curves edge-to-edge and hoping anti-aliasing hides the seam.
+2. **Zero transparent interior seams.** White or checkerboard previews hide 1px holes. Composite renders over `#ff00ff` magenta and confirm `0 px` unintended interior holes via connected-component check.
 3. **No double-edge AA hairlines.** Clipping an overlay to the same contour as a contrasting unclipped base fill anti-aliases both edges separately and leaks a lighter hairline along the rim. Wrap the base (with a matching-color bleed stroke) and its overlays inside one shared `<mask>` so the outer edge anti-aliases once.
-4. **Shared geometric clip masks.** Use `#portrait-circle-clip` for circular edges and extend clipped fills 2 to 5px past the mask.
-5. **No abrupt cutoffs.** Tuck open ends into overlapping masses or taper to 0px inside a shadow transition.
-6. **Coherent anatomy over shard stacking.** No disconnected polygon shards or axis-aligned rectangles added to inflate pixel scores.
-7. **No unrequested fake AA halos or dead tokens.** No 1 to 3px quantization fringes and no 0px palette placeholders; use `#9c9c88` accents only where approved.
-8. **Organic Beziers over primitives.** Replace `L` staircases, uniform round-capped tubes, ruler-straight shadows, bullseye `<circle>`/`<ellipse>` catchlights, and blunt tips with tapered cubic Beziers.
-9. **Strict occlusion order.** Maintain hair/glasses/face/eye depth so bangs drape over frames and glints never sit over unrelated dark ink.
+4. **No abrupt cutoffs.** Tuck open ends into overlapping masses or taper to 0px inside a shadow transition, and keep circular outer boundaries clipped cleanly by `#portrait-circle-clip`.
+5. **Coherent anatomy over shard stacking.** No disconnected polygon shards or axis-aligned rectangles added to inflate pixel scores.
+6. **No unrequested fake AA halos or dead tokens.** No 1 to 3px quantization fringes and no 0px palette placeholders; use `#9c9c88` accents only where approved.
+7. **Organic Beziers over primitives.** Replace `L` staircases, uniform round-capped tubes, ruler-straight shadows, bullseye `<circle>`/`<ellipse>` catchlights, and blunt tips with tapered cubic Beziers.
+8. **Strict occlusion order.** Maintain hair/glasses/face/eye depth so bangs drape over frames and glints never sit over unrelated dark ink.
 
 ## 7. Iterative verification loop
 
@@ -115,32 +114,20 @@ Keep temporary renders and scripts in scratch so `docs/` stays clean:
 1. **Confirm target scope.** When feedback could apply to two adjacent features, confirm the exact element ID or region first.
 2. **Deterministic rasterization.** Render at exact `822x884` via headless Chrome (`--headless=new --disable-gpu --window-size=822,884 --default-background-color=00000000 --screenshot=<out.png>`) or Inkscape.
 3. **Magenta gap check.** Composite over `#ff00ff` and verify `0 px` unintended interior holes (excluding open lens areas outside the silhouette).
-4. **Circle-arc alignment.** Measure the bottom-right opaque boundary against `brand-mono_8c-circle.png` when touching outer silhouettes (`< 1.0px` RMSE, zero notches).
+4. **Circle-arc alignment.** When touching outer silhouettes, confirm the bottom-right opaque boundary matches `#portrait-circle-clip` with `< 1.0px` RMSE and zero notches.
 5. **Red/Cyan parity diffs against `brand-mono_8c.png`.** Run 10px gridded diffs at 1x, 2x, and 4x/6x crops:
    - **Red** = SVG is *too dark* (target is lighter). Move light planes toward Red or trim dark ink.
    - **Cyan** = SVG is *too light* (target is darker). Move light planes away from Cyan or extend dark ink.
    - Always verify polarity before editing so highlights never shift backwards.
-6. **50/50 overlays on `brand.png`.** Blend `brand.png` and rendered SVG at 6x to 10x zoom for fine anatomy (lashes, creases, sockets, iris bowls).
+6. **50/50 overlays on `brand.png`.** Blend `brand.png` and rendered SVG at 6x to 10x zoom for fine anatomy (lashes, creases, sockets, iris bowls) to catch 1px angle, thickness, and height errors on the first try.
 7. **High-magnification `viewBox` checks.** Render cropped `viewBox` views at 12x to 15x native vector resolution for tight multi-path junctions (lash needle tips, bevel tapers, shadow corners) to catch blocky sub-pixel overlaps invisible at `822x884`.
 8. **Paired 1x and dual-eye gaze checks.** Always pair zoomed edits with a 100% side-by-side vs `brand.png` and a dual-eye strip (`200..515 x 485..695`). Details that look tidy at 10x can disappear at 1x or skew gaze alignment across the face.
 9. **ROI pixel-diff and XML hygiene.** Confirm `0 px` unintended drift outside the edited bounding box. On pure refactors or ID renames, verify `max_delta=0`, valid XML, `0` duplicate IDs, `0` broken `url(#...)`, `0` disallowed hex colors, and `0` `<image>` tags.
 
-## 8. Agent, model, and swarm allocation
+## 8. Multi-agent SVG workflow
 
-Check live quotas (`swarm{action:"models"}`) before scaling a swarm, and switch waiting workers in place (`swarm{action:"model"}`) when a pool runs low instead of killing coordinate context.
-
-| Role | Tier | Responsibilities |
-|---|---|---|
-| **Lead visual auditors** | High (Neon High or Argon High) | Disjoint region diagnosis (`eyes`, `structure`, `hair`), scratch prototypes (`v*_test.svg` + 6x to 15x overlays), anatomical fixes, visual sign-off |
-| **Coordinator and sole SVG writer** | Medium (Neon Medium, Argon Medium, or Hydrogen High) | Coordinator routes work and user review; one sole writer (`svg-crafter`) merges verified `<path>` specs into the live SVG |
-| **Independent verifier and scaffolding** | Low (Neon Low or Argon Low) | Headless Chrome renders, `#ff00ff` gap checks, ROI diffs, 10px diff quads, 1x/10x/15x strips, XML/palette hygiene, doc formatting |
-| **Atomic renamer (on demand)** | Medium | Two-pass temp-token ID/comment renames across portrait SVGs and docs, gated on `max_delta=0` and `0` broken `url(#...)` |
-| **Hydrogen Medium** | Dropped | Excluded from all stages |
-
-Swarm rules:
-
-1. **Pre-pack briefs.** Include the active SVG path, exact Chrome command, target reference (`brand-mono_8c.png` vs `brand.png`), and any annotated user screenshots.
-2. **Read-only disjoint auditors.** Run auditors in parallel only on non-overlapping regions/layers and route all live SVG writes through the sole writer.
-3. **Batch scratch checks.** Run render, 50/50 overlay, ROI diff, and magenta gap check in one Python script per candidate instead of burning turns per tweak.
-4. **Declare shared-boundary invariants.** Report exact `dx/dy` zero-drift verification when touching `#shadow-forehead-and-sideburn`, `#face-mask`, or `#upper-hair-clip`.
-5. **Skip swarms for trivial edits.** Route single-path reverts or simple coordinate swaps directly to the sole writer and verify `0` unintended pixel drift.
+- **Disjoint read-only auditors plus one sole SVG writer.** Run parallel visual auditors only on non-overlapping regions (`eyes`, `structure`, `hair`) prototyping in scratch (`v*_test.svg`), and route every live SVG write through one writer so concurrent workers never collide on path edits.
+- **Pre-pack briefs.** Include the active SVG path, exact headless Chrome command, target reference (`brand-mono_8c.png` vs `brand.png`), and any annotated user screenshots.
+- **Batch scratch checks.** Run render, 50/50 overlay, ROI diff, and magenta gap check in one Python script per candidate instead of spending separate turns per tweak.
+- **Declare shared-boundary invariants.** Report exact `dx/dy` zero-drift verification when touching `#shadow-forehead-and-sideburn`, `#face-mask`, or `#upper-hair-clip`.
+- **Two-pass renames and trivial edits.** Run ID/comment renames as a two-pass temp-token swap across portrait SVGs and docs gated on `max_delta=0` and `0` broken `url(#...)`. Skip multi-agent splits for single-path reverts or simple coordinate swaps and verify `0` unintended pixel drift.

@@ -75,7 +75,7 @@ npm start -- --lan             # Serve dist/ with LAN on; requires npm run build
 npm run dev:electron -- --lan  # Build and launch the desktop app with LAN on and the LAN window open
 ```
 
-Pairing links and single-use codes authorize mobile browsers over plain HTTP on a separate port, for trusted networks only.
+Single-use pairing codes authorize mobile browsers at the shown LAN addresses over plain HTTP on a separate port, for trusted networks only.
 
 ## Static checks
 
@@ -164,7 +164,7 @@ tsubasa-cloud/
 ├─ scripts/               # Dev/start runners, static checks, demo sync, Windows packaging, verification helpers
 ├─ build/                 # Desktop icons and NSIS installer include
 ├─ extensions/            # Extension contract docs and local subprocess extensions (see extensions/README.md)
-├─ docs/                  # Roadmap, styling guide, OAuth setup, UI teardowns, brand assets
+├─ docs/                  # Roadmap, styling guide, OAuth setup, brand assets
 ├─ .oauths/               # OAuth client credentials and *.tokens.json (gitignored)
 ├─ data/                  # Local SQLite database and runtime state (gitignored)
 └─ package.json

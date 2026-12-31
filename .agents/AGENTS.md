@@ -13,7 +13,7 @@ Coding standards, architecture rules, and agent workflow for Tsubasa~.
 Avoid dynamic evaluations and allocations in hot paths. Cache aggressively. The items below are illustrative examples, not an exhaustive list. Apply what fits the task and carry the same discipline to other hot paths. Exact storage limits and sync specs live in `docs/roadmap.md`.
 
 1. **Local-first read path.** Frontend file listings, directory expansions, and searches hit indexed local SQLite tables rather than calling Google Drive directly.
-2. **Zero-copy streaming pipeline.** Stream uploads and downloads directly through Hono without buffering full files in memory or writing temporary files to local disk.
+2. **Bounded streaming pipeline.** Stream downloads through Hono without disk staging. Small uploads up to `5 MiB` and resumable upload chunks share a `32 MiB` in-flight memory budget.
 3. **SQLite-first virtual writes.** Folder renames, virtual moves, and soft-trashes commit locally to SQLite right away, while `drive_outbox` pushes Google Drive updates and `appProperties` asynchronously.
 4. **Incremental delta synchronization.** After initial hydration, sync uses Google Drive `changes.list` with stored page tokens instead of repeated full tree crawls.
 5. **Constant-time DOM rendering.** Render large directories with viewport virtualization (TanStack Virtual) so DOM node count stays flat regardless of folder size.
@@ -38,12 +38,12 @@ Avoid dynamic evaluations and allocations in hot paths. Cache aggressively. The 
 
 Order for UI work is structure, then presentation, then behavior. Visual tokens, contrast rules, native `<dialog>` overlays, and UI interaction boundaries live in `docs/styling-guide.md`; exact storage limits and sync specs live in `docs/roadmap.md`.
 
-Fix root causes in code and directory structure first. Enforce invariants through static checks and tests (`npm run check:deps`, `npm run check:guardrails`, `npm run lint`, `npm run typecheck:all`, and `test/`) covering layer import boundaries, demo isolation, `process.cwd()`, inline `<style>`, UI timers, `any`/suppressions, and comments. Prove user-facing runtime changes with `.agents/skills/verify-tsubasa/`, and keep this file thin by promoting recurring architectural patterns into static rules or tests.
+Fix root causes in code and directory structure first. Enforce invariants through static checks and tests (`npm run check:deps`, `npm run check:guardrails`, `npm run lint`, `npm run typecheck:all`, and `test/`). Prove user-facing runtime changes with `.agents/skills/verify-tsubasa/`, and keep this file thin by promoting recurring architectural patterns into static rules or tests.
 
 ### Shared
 - **One owner per concern.** Each responsibility has one writer (for example, account auth pooling, storage placement, SQLite schemas, streaming proxy, UI table virtualization).
 - **Pure modules first.** Keep server and domain logic (placement, quota, sync, database models) free of UI or DOM concerns; UI consumes backend capabilities through the typed Hono RPC client (`src/client/api.ts`).
-- **Context through directory structure.** Put cross-layer constants, types, and pure helpers in `src/shared/` (never import types directly across layers except `AppType` in `src/client/api.ts`), group client UI under one folder per feature in `src/client/features/<feature>/`, and keep Drive subsystems layered under `src/server/drive/<domain>/`. Add matching boundary rules in `.dependency-cruiser.cjs` when introducing a new feature or domain folder.
+- **Context through directory structure.** Put cross-layer constants, types, and pure helpers in `src/shared/`, group client UI under one folder per feature in `src/client/features/<feature>/`, and keep Drive subsystems layered under `src/server/drive/<domain>/`. Add matching boundary rules in `.dependency-cruiser.cjs` when introducing a new feature or domain folder.
 
 ### Frontend and StyleX styling
 - **Compile-time CSS with StyleX.** Define styles with `@stylexjs/stylex` and consume tokens from `src/client/tokens.stylex.ts` rather than hardcoding visual values. Reserve inline `style` props for dynamic virtualization or progress transforms.
