@@ -79,7 +79,11 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     {
       name: 'status',
       usage: 'tsubasa status',
-      description: 'Show storage pools, account counts, headroom totals, outbox health, and active transport.',
+      description: 'Show storage pools, account counts, headroom totals, outbox health, active transport, and server runtime info.',
+      notes: [
+        'In HTTP mode, status includes a server object with pid, startedAt, uptimeSeconds, nodeVersion, and entrypoint from loopback GET /api/health.',
+        'server is null in --local mode, over non-loopback requests, or when the server omits runtime metadata.',
+      ],
     },
     {
       name: 'ls',
@@ -91,12 +95,24 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         { name: '--cursor', arg: '<afterPath>', description: 'Resume listing strictly after the given virtual path.' },
         { name: '--format', arg: '<table|json|jsonl>', description: 'Output format (default table, or json with --json).' },
       ],
+      notes: [
+        'Use stat <path> for recursive folder statistics, or stat <path> --drive-folders for indexed Google Drive folder IDs.',
+      ],
     },
     {
       name: 'stat',
-      usage: 'tsubasa stat <path>',
-      description: 'Inspect indexed metadata for a virtual file or folder.',
-      notes: ['File metadata includes hash and hashAlgorithm (md5, sha256, or null when unavailable or unsupported).'],
+      usage: 'tsubasa stat <path> [--drive-folders]',
+      description: 'Inspect indexed file metadata or recursive folder statistics.',
+      flags: [
+        { name: '--drive-folders', description: 'Show indexed Google Drive folder IDs and accounts for a folder.' },
+      ],
+      notes: [
+        'File metadata includes hash and hashAlgorithm (md5, sha256, or null when unavailable or unsupported).',
+        'Folder statistics include recursive active-file counts, descendant and direct subfolder counts, bytes, largest file size, and files above the single-file ceiling. Trash is excluded.',
+        'Folder JSON includes file counts and bytes by account. Human output shows the number of accounts holding files.',
+        'Drive folder mappings are opt-in. One virtual folder can span multiple accounts or physical Drive folders; a virtual-only folder can have none.',
+        'Statistics and Drive mappings reflect the local index. --drive-folders requires a folder.',
+      ],
     },
     {
       name: 'find',
@@ -153,9 +169,25 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     {
       name: 'cp',
       usage: 'tsubasa cp <src...> <dst>',
-      description: 'Copy virtual files or folders within a storage pool.',
+      description: 'Copy virtual files or folders within or across pools. Source files stay in place.',
       flags: [
+        { name: '--to-pool', arg: '<id|slug|name>', description: 'Choose the destination pool.' },
+        { name: '--merge', description: 'Copy one source folder\'s contents into an existing non-root destination folder across pools.' },
+        { name: '--conflict', arg: '<reject|skip|keep_both|overwrite>', description: 'Choose how cross-pool copies handle collisions. Defaults to reject.' },
         { name: '--stdin', description: 'Read newline-delimited source paths from standard input.' },
+        { name: '--wait', description: 'Wait for the copy to finish. This is the default.' },
+        { name: '--detach', description: 'Return the cross-pool job ID immediately. Requires HTTP server mode.' },
+      ],
+      notes: [
+        'Same-pool copies run synchronously via /api/items/copy and reject --merge, --conflict, and --detach.',
+        'Cross-pool copies trigger when --to-pool or a <slug>:/path destination prefix names a different pool and run as a persisted cross_pool_copy job.',
+        'Without --merge, copying a folder onto an existing folder nests it inside <dst>. --merge requires one source folder and an existing non-root destination folder.',
+        'Use global --dry-run to preview destination paths, conflicts, headroom, and 24-hour budget before copying.',
+        'Cross-pool copies wait by default and emit cp_progress events on stderr. Pass --detach only in HTTP server mode.',
+      ],
+      examples: [
+        'tsubasa cp poolA:/Photos poolB:/Photos --merge --dry-run',
+        'tsubasa cp /Photos --to-pool archive / --conflict skip --detach',
       ],
     },
     {
@@ -392,7 +424,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           usage: 'tsubasa job list [--kind <kind>] [--status <status>] [--limit <n>]',
           description: 'List persisted transfer jobs and live in-memory OAuth cold sync jobs.',
           flags: [
-            { name: '--kind', arg: '<kind>', description: 'Filter jobs by kind.' },
+            { name: '--kind', arg: '<kind>', description: 'Filter jobs by kind (upload, import_drive, cross_pool_move, cross_pool_copy, account_evacuate, oauth_cold_sync).' },
             { name: '--status', arg: '<status>', description: 'Filter jobs by status.' },
             { name: '--limit', arg: '<n>', description: 'Maximum number of jobs to return (1-500).' },
           ],
@@ -430,12 +462,14 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         {
           name: 'resume',
           usage: 'tsubasa job resume <job-id> [--wait|--detach]',
-          description: 'Resume an interrupted or paused upload, cross-pool move, evacuation, or Drive import job and retry failed items or unrevoked shares.',
+          description: 'Resume an interrupted or paused upload, cross-pool move or copy, evacuation, or Drive import job and retry failed items or unrevoked shares.',
           flags: [
             { name: '--wait', description: 'Wait for the resumed job to finish (default in HTTP and local modes).' },
             { name: '--detach', description: 'Resume asynchronously in HTTP server mode.' },
           ],
           notes: [
+            'Retry persisted cross_pool_copy and cross_pool_move failures with job resume <job-id> after the rolling 24-hour budget resets. If placement rejected before job creation, rerun cp or mv.',
+            'Manual job pause is not supported for cross_pool_copy or cross_pool_move jobs.',
             'Paused job failures use structured errorCode first: DAILY_TRANSFER_CAP exits 3 with a 24h reset hint; TARGET_STORAGE_EXCEEDED and INSUFFICIENT_STORAGE exit 3 with storage hints; rate-limit codes (DRIVE_RATE_LIMITED, SHARE_RATE_LIMITED, SHARING_RATE_LIMIT_EXCEEDED, SOURCE_QUOTA_EXCEEDED) exit 5 with retry hints; SOURCE_AUTH_REQUIRED exits 5; SHARES_NOT_REVOKED, SERVER_RESTART_RECOVERY, and USER_PAUSED exit 4.',
           ],
         },
@@ -571,6 +605,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           ],
           notes: [
             'Runs without acquiring data/tsubasa.writer.lock in standalone --local mode.',
+            'Source tokens live in data/source-tokens/, separate from connected account tokens in .oauths/. One OAuth client JSON can authorize different accounts.',
             'Reuses valid cached tokens immediately. With --json, emits a source_auth_url NDJSON event on stderr while polling.',
           ],
         },
@@ -579,7 +614,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           usage: 'tsubasa import drive <folderIdOrUrl> --dest <path> --source-auth <cred.json>',
           description: 'Import an external Google Drive folder tree with MD5 verification and multi-day 750 GB resume.',
           flags: [
-            { name: '--dest', arg: '<path>', description: 'Target virtual directory path (supports <slug>:/path).' },
+            { name: '--dest', arg: '<path>', description: "Folder that receives the source folder's contents directly. The source folder itself is not recreated; include its name in the path to keep it." },
             { name: '--source-auth', arg: '<cred.json>', description: 'External source OAuth client credentials file.' },
             { name: '--mode', arg: '<copy|stream>', description: 'Transfer mode: temporary folder shares (copy) or streaming (stream).' },
             { name: '--conflict', arg: '<skip|reject|replace|keep_both>', description: 'Collision policy (default skip).' },
@@ -592,9 +627,18 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--clear-source-tokens', description: 'Clear cached external source OAuth tokens before importing (or alone to clear all).' },
           ],
           notes: [
+            'Source folder children land directly inside --dest (does not create an outer subfolder named after the source folder).',
+            'Source files stay untouched. Accounts already connected to another standard pool can serve as an import source; overlapping active or paused import_drive jobs still block another import.',
+            'For already-indexed folders across pools, use tsubasa cp --to-pool (or tsubasa cp srcPool:/path destPool:/path) instead of import drive.',
+            'Plan and start never open interactive OAuth consent; run tsubasa import auth when authorization is required.',
+            '--mode copy uses full Drive scope and temporary sharing; --mode stream uses readonly scope.',
+            'Source tokens live in data/source-tokens/, separate from connected account tokens in .oauths/.',
             'Always starts asynchronously (wait: false) and polls GET /api/jobs/:id?summary=1 in both HTTP and --local modes.',
             'For multi-hour imports, run against a live Tsubasa server with --detach and monitor progress with tsubasa job status <job-id> --follow.',
             'On SIGINT/SIGTERM in HTTP mode, detaches cleanly without stopping the server job. In --local mode, pauses and checkpoints the job and revokes temporary shares.',
+          ],
+          examples: [
+            'tsubasa import drive <folderIdOrUrl> --dest archive:/Imports/Archive --source-auth cred.json --detach',
           ],
         },
         {
@@ -607,6 +651,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--client-id', arg: '<clientId>', description: 'Clear cached tokens matching this OAuth client ID (clear only).' },
           ],
           notes: [
+            'Lists and clears only data/source-tokens/. Connected account tokens in .oauths/ are separate and untouched.',
             'Clearing cached tokens while an import job is active or paused can cause SOURCE_AUTH_REQUIRED when resuming.',
           ],
         },
@@ -624,6 +669,12 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           description: 'Thin alias for import drive --dry-run.',
           flags: [
             { name: '--items-limit', arg: '<n>', description: 'Maximum preview items returned (default 20; 0 for summary only).' },
+          ],
+          notes: [
+            'Source folder children land directly inside --dest (does not create an outer subfolder named after the source folder).',
+            'Never opens interactive OAuth consent; run tsubasa import auth first if authorization is required.',
+            'Source tokens live in data/source-tokens/, separate from connected account tokens in .oauths/.',
+            'For already-indexed folders across pools, use tsubasa cp --to-pool --dry-run instead of plan import-drive.',
           ],
         },
       ],

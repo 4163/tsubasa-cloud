@@ -21,6 +21,8 @@ import {
 } from '../../src/cli/lib/errors.js';
 import { formatBytes } from '../../src/cli/lib/format.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
+import { MAX_SINGLE_FILE_BYTES } from '../../src/shared/storageLimits.js';
+import type { FolderSummary, DriveFolderMapping } from '../../src/server/storage/catalogQuery.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
 import { InvalidRemoteSelectorError, parseRemoteSelector } from '../../src/cli/lib/selectors.js';
 import {
@@ -982,6 +984,74 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     }
   });
 
+  it('stat summarizes indexed folders by default and exposes physical mappings only when requested', async () => {
+    const account = seedAccount(SECRET_EMAIL, SECRET_EMAIL);
+    env.sqlite.prepare(`INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+      VALUES ('1:/Archive', 1, '/Archive', 'Archive', NULL),
+             ('1:/Archive/Nested', 1, '/Archive/Nested', 'Nested', '1:/Archive'),
+             ('1:/Empty', 1, '/Empty', 'Empty', NULL)`).run();
+    env.sqlite.prepare(`INSERT INTO files
+      (id, pool_id, virtual_path, name, size_bytes, account_id, drive_file_id, folder_id, is_trashed)
+      VALUES ('stat-active', 1, '/Archive/Nested/a.bin', 'a.bin', 42, ?, 'remote-active', '1:/Archive/Nested', 0),
+             ('stat-trash', 1, '/Archive/trash.bin', 'trash.bin', 900, ?, 'remote-trash', '1:/Archive', 1)`)
+      .run(account.accountId, account.accountId);
+    env.sqlite.prepare('INSERT INTO drive_folder_paths VALUES (?, ?, ?, ?)')
+      .run(account.accountId, account.rootFolderId, 'physical-archive', '/Archive');
+    const server = await env.startServer();
+    const run = (args: string[]) => runCli(['--server', server.url, ...args], { homeDir: env.homeDir, mode: 'tsx' });
+    type FolderPayload = { item: {
+      summary: Omit<FolderSummary, 'accounts'> & { accounts: Array<{ accountId: string; accountRef: string; fileCount: number; totalBytes: number }> };
+      driveFolders?: Array<DriveFolderMapping & { accountRef: string }>;
+    } };
+    try {
+      const plain = assertJsonCliContract<FolderPayload>(await run(['stat', '/Archive', '--json']), { expectExitCode: 0 });
+      assert.ok(plain.stdoutJson);
+      assert.equal(plain.stdoutJson.item.summary.fileCount, 1);
+      assert.equal(plain.stdoutJson.item.summary.folderCount, 1);
+      assert.equal(plain.stdoutJson.item.summary.directSubfolderCount, 1);
+      assert.equal(plain.stdoutJson.item.summary.totalBytes, 42);
+      assert.equal(plain.stdoutJson.item.summary.largestFileSizeBytes, 42);
+      assert.equal(plain.stdoutJson.item.summary.ceilingSizeBytes, MAX_SINGLE_FILE_BYTES);
+      assert.equal(plain.stdoutJson.item.summary.exceedsCeilingCount, 0);
+      assert.equal(plain.stdoutJson.item.summary.accounts[0].accountRef, toAccountRef(account.accountId));
+      assert.equal(JSON.stringify(plain.stdoutJson).includes(SECRET_EMAIL), false);
+      assert.equal('driveFolders' in plain.stdoutJson.item, false);
+      const mapped = assertJsonCliContract<FolderPayload>(await run(['stat', '/Archive', '--drive-folders', '--json']), { expectExitCode: 0 });
+      assert.ok(mapped.stdoutJson?.item.driveFolders);
+      assert.equal(mapped.stdoutJson.item.driveFolders.length, 1);
+      assert.equal(mapped.stdoutJson.item.driveFolders[0].driveFolderId, 'physical-archive');
+      assert.equal(mapped.stdoutJson.item.driveFolders[0].accountRef, toAccountRef(account.accountId));
+      assert.equal(JSON.stringify(mapped.stdoutJson).includes(SECRET_EMAIL), false);
+      const unmasked = assertJsonCliContract<FolderPayload>(await run(['--show-emails', 'stat', '/Archive', '--drive-folders', '--json']), { expectExitCode: 0 });
+      assert.equal(unmasked.stdoutJson?.item.driveFolders?.[0].email, SECRET_EMAIL);
+      assert.equal(unmasked.stdoutJson?.item.summary.accounts[0].accountId, SECRET_EMAIL);
+      const human = await run(['stat', '/Archive']);
+      assert.equal(human.exitCode, 0, human.stderr);
+      assert.match(human.stdout, /Files:\s+1 active, recursive/);
+      assert.match(human.stdout, /Folders:\s+1 recursive, 1 direct/);
+      assert.match(human.stdout, /Accounts:\s+1 hold files/);
+      assert.equal(human.stdout.includes('physical-archive'), false);
+      const humanMapped = await run(['stat', '/Archive', '--drive-folders']);
+      assert.equal(humanMapped.exitCode, 0, humanMapped.stderr);
+      assert.match(humanMapped.stdout, /physical-archive/);
+      assert.equal(humanMapped.stdout.includes(SECRET_EMAIL), false);
+      const empty = assertJsonCliContract<FolderPayload>(await run(['stat', '/Empty', '--drive-folders', '--json']), { expectExitCode: 0 });
+      assert.equal(empty.stdoutJson?.item.summary.largestFileSizeBytes, null);
+      assert.deepEqual(empty.stdoutJson?.item.driveFolders, []);
+      const emptyHuman = await run(['stat', '/Empty', '--drive-folders']);
+      assert.equal(emptyHuman.exitCode, 0, emptyHuman.stderr);
+      assert.match(emptyHuman.stdout, /Largest:\s+none/);
+      assert.match(emptyHuman.stdout, /Drive IDs:\s+none/);
+      const fileFlag = assertJsonCliContract(await run(['stat', '/Archive/Nested/a.bin', '--drive-folders', '--json']), { expectExitCode: 2 });
+      assert.equal(fileFlag.errorEnvelope?.error.code, 'USAGE_ERROR');
+      assertJsonCliContract(await run(['stat', '/missing', '--json']), { expectExitCode: 6 });
+      assertJsonCliContract(await run(['stat', '/Archive', '--summary', '--json']), { expectExitCode: 2 });
+      assert.equal(fakeDrive.getRequests().length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('CLI_HELP_SCHEMA.commands has exact 1:1 parity with COMMAND_HANDLERS and valid --help --json output', async () => {
     const handlerNames = extractCommandHandlerKeysFromCliIndex().sort();
     const schemaNames = CLI_HELP_SCHEMA.commands.map((c) => c.name).sort();
@@ -994,7 +1064,8 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
       schemaVersion: number;
       commands: Array<{
         name: string;
-        subcommands?: Array<{ name: string; flags?: Array<{ name: string }> }>;
+        flags?: Array<{ name: string; description?: string }>;
+        subcommands?: Array<{ name: string; notes?: string[]; flags?: Array<{ name: string; description?: string }> }>;
       }>;
       exitCodes: Array<{ code: number }>;
     }>(helpRes, { expectExitCode: 0 });
@@ -1042,6 +1113,23 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     const movePoolFlags = findSubFlags('account', 'move-pool');
     assert.ok(movePoolFlags.includes('--from-pool'));
     assert.ok(movePoolFlags.includes('--stdin'));
+    const statHelp = helpCheck.stdoutJson?.commands.find((command) => command.name === 'stat');
+    assert.ok(statHelp?.flags?.some((flag) => flag.name === '--drive-folders'));
+    const copyHelp = helpCheck.stdoutJson?.commands.find((command) => command.name === 'cp');
+    assert.ok(copyHelp);
+    const copyFlags = (copyHelp.flags ?? []).map((flag) => flag.name);
+    for (const flag of ['--to-pool', '--merge', '--conflict', '--detach', '--wait']) {
+      assert.ok(copyFlags.includes(flag), `Missing cp flag ${flag}`);
+    }
+    const jobListHelp = helpCheck.stdoutJson?.commands.find((command) => command.name === 'job')
+      ?.subcommands?.find((command) => command.name === 'list');
+    assert.ok(jobListHelp);
+    assert.match(JSON.stringify(jobListHelp), /cross_pool_copy/);
+    const importDriveHelp = helpCheck.stdoutJson?.commands.find((command) => command.name === 'import')
+      ?.subcommands?.find((command) => command.name === 'drive');
+    assert.ok(importDriveHelp);
+    assert.match((importDriveHelp.notes ?? []).join('\n'), /children land directly inside --dest/);
+    assert.match((importDriveHelp.notes ?? []).join('\n'), /data\/source-tokens\/.*separate.*\.oauths\//);
     const importDriveFlags = findSubFlags('import', 'drive');
     assert.ok(importDriveFlags.includes('--wait'));
     assert.ok(importDriveFlags.includes('--clear-source-tokens'));

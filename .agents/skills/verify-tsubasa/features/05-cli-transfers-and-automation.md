@@ -17,6 +17,7 @@ Run `node dist/cli/index.js` directly so npm banners can't pollute stdout. Use `
 - Interrupt a file download after it writes bytes. Rerun it with the same destination and check for a `206` resume, matching final bytes and removal of `.part` and `.part.meta.json`. `--verify-only` must leave the destination and sidecars untouched.
 - Compare file rows across `export --format json`, `export --format jsonl` and `export --entity files --format csv`. Check that `account list --json` masks fixture emails and `--show-emails` reveals them.
 - Before uploading for a pool move, hydrate the fixture with `POST /api/accounts/hydrate/:id` and use the returned account ID. Preview `account move-pool` with `--with-files --dry-run`. After the move, check Drive IDs and trash state in both pools, including nested paths.
+- Run a cross-pool `cp` and confirm the `cross_pool_copy` job leaves source files, quotas, and folders intact.
 
 ### Drive imports
 

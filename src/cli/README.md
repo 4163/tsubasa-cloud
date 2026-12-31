@@ -59,7 +59,7 @@ tsubasa job status <job-id> --follow
 
 ### Jobs and pool maintenance
 
-- `mv --to-pool`, `account evacuate`, `account remove --evacuate`, `job resume`, and `import drive` wait by default.
+- `mv --to-pool`, `cp --to-pool`, `account evacuate`, `account remove --evacuate`, `job resume`, and `import drive` wait by default.
 - Pass `--detach` in HTTP mode to return `jobId` immediately (the CLI rejects `--detach` in `--local` mode and on upload resumes), then follow with `tsubasa job status <job-id> --follow` (`--limit 0` omits item rows).
 - Pausing a live job from another terminal requires both commands to target the same HTTP server because standalone runs hold the writer lock.
 
@@ -69,7 +69,8 @@ tsubasa job status <job-id> --follow
 |---|---|
 | `audit` with `--local` | `tsubasa --local audit ...` forces standalone transport; `tsubasa audit --local` runs a local SQLite audit (works with `--server`). |
 | `account move-pool` | Global `--pool` never triggers a pool-wide move. Pass `--from-pool <pool>` explicitly. |
-| `mv` onto an existing folder | Nests the source folder inside the destination by default unless you pass `--merge`. |
+| `mv` / `cp` onto an existing folder | Nests the source folder inside the destination by default unless you pass `--merge`. |
+| `import drive --dest` | Copies the source folder's children directly into `--dest` rather than nesting under the source folder name. |
 
 ## Selectors
 
