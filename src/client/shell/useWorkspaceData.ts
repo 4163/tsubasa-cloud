@@ -28,8 +28,347 @@ import {
   stripOAuthSearchParams,
 } from '../utils/workspaceHelpers.js';
 
-const lastDiscrepancyScanByPool = new Map<number, number>();
+const discrepancyCooldownMap = new Map<string, number>();
 const DISCREPANCY_COOLDOWN_MS = 60_000;
+export const DISCREPANCY_SCAN_CONCURRENCY = 2;
+
+export function discrepancyCooldownKey(poolId: number, accountId: string): string {
+  return `${poolId}:${accountId}`;
+}
+
+export function isAccountDiscrepancyOnCooldown(
+  cooldownMap: ReadonlyMap<string, number>,
+  poolId: number,
+  accountId: string,
+  force: boolean,
+  nowMs = Date.now(),
+  cooldownMs = DISCREPANCY_COOLDOWN_MS
+): boolean {
+  if (force) return false;
+  const lastScanMs = cooldownMap.get(discrepancyCooldownKey(poolId, accountId));
+  if (lastScanMs === undefined) return false;
+  return nowMs - lastScanMs < cooldownMs;
+}
+
+export function clearDiscrepancyCooldownForPool(
+  cooldownMap: Map<string, number>,
+  poolId: number
+): void {
+  const prefix = `${poolId}:`;
+  for (const key of Array.from(cooldownMap.keys())) {
+    if (key.startsWith(prefix)) {
+      cooldownMap.delete(key);
+    }
+  }
+}
+
+export async function drainDiscrepancyErrorResponse(res: {
+  arrayBuffer?: () => Promise<ArrayBuffer>;
+  text?: () => Promise<string>;
+}): Promise<null> {
+  if (typeof res.arrayBuffer === 'function') {
+    await res.arrayBuffer().catch(() => {});
+  } else if (typeof res.text === 'function') {
+    await res.text().catch(() => {});
+  }
+  return null;
+}
+
+type DiscrepancyWaiter = (completed: boolean) => void;
+
+type DiscrepancyScanFn = (
+  accountId: string,
+  force: boolean,
+  signal: AbortSignal
+) => Promise<boolean>;
+
+interface DiscrepancyQueueTask {
+  accountId: string;
+  force: boolean;
+  scanAccount: DiscrepancyScanFn;
+  isCurrent: () => boolean;
+  waiters: DiscrepancyWaiter[];
+}
+
+interface DiscrepancyInFlightEntry {
+  force: boolean;
+  waiters: DiscrepancyWaiter[];
+}
+
+interface ActivePoolDiscrepancyRun {
+  poolId: number;
+  controller: AbortController;
+  queue: DiscrepancyQueueTask[];
+  queuedByAccount: Map<string, DiscrepancyQueueTask>;
+  inFlight: Map<string, DiscrepancyInFlightEntry>;
+  rerunForced: Map<string, DiscrepancyQueueTask>;
+  activeWorkers: number;
+  disposed: boolean;
+}
+
+export interface DiscrepancyScanScheduler {
+  enqueue(
+    poolId: number,
+    accountIds: readonly string[],
+    options: {
+      force?: boolean;
+      isCurrent: () => boolean;
+      scanAccount: DiscrepancyScanFn;
+    }
+  ): Promise<boolean>;
+  abortPool(poolId: number): void;
+  abortAll(): void;
+}
+
+function resolveWaiters(waiters: DiscrepancyWaiter[], completed: boolean): void {
+  while (waiters.length > 0) {
+    const resolve = waiters.shift();
+    resolve?.(completed);
+  }
+}
+
+function moveTaskToFront(
+  queue: DiscrepancyQueueTask[],
+  task: DiscrepancyQueueTask,
+  insertIndex: number
+): number {
+  const existingIdx = queue.indexOf(task);
+  if (existingIdx !== -1) {
+    if (existingIdx < insertIndex) {
+      return insertIndex;
+    }
+    if (existingIdx === insertIndex) {
+      return insertIndex + 1;
+    }
+    queue.splice(existingIdx, 1);
+  }
+  queue.splice(insertIndex, 0, task);
+  return insertIndex + 1;
+}
+
+export function createDiscrepancyScanScheduler(options?: {
+  concurrency?: number;
+  cooldownMap?: Map<string, number>;
+  cooldownMs?: number;
+  now?: () => number;
+}): DiscrepancyScanScheduler {
+  const concurrency = Math.max(1, Math.floor(options?.concurrency ?? DISCREPANCY_SCAN_CONCURRENCY) || 1);
+  const cooldownMap = options?.cooldownMap ?? new Map<string, number>();
+  const cooldownMs = options?.cooldownMs ?? DISCREPANCY_COOLDOWN_MS;
+  const now = options?.now ?? Date.now;
+  const activeRuns = new Map<number, ActivePoolDiscrepancyRun>();
+
+  const cleanupRunIfIdle = (run: ActivePoolDiscrepancyRun) => {
+    if (
+      run.activeWorkers === 0 &&
+      run.queue.length === 0 &&
+      run.inFlight.size === 0 &&
+      run.rerunForced.size === 0 &&
+      activeRuns.get(run.poolId) === run
+    ) {
+      activeRuns.delete(run.poolId);
+    }
+  };
+
+  const pump = (run: ActivePoolDiscrepancyRun) => {
+    while (!run.disposed && !run.controller.signal.aborted && run.activeWorkers < concurrency && run.queue.length > 0) {
+      const task = run.queue.shift()!;
+      run.queuedByAccount.delete(task.accountId);
+      const inFlightEntry: DiscrepancyInFlightEntry = {
+        force: task.force,
+        waiters: task.waiters,
+      };
+      run.inFlight.set(task.accountId, inFlightEntry);
+      run.activeWorkers += 1;
+
+      void (async () => {
+        let taskCompleted = false;
+        try {
+          if (!run.disposed && !run.controller.signal.aborted && task.isCurrent()) {
+            let ok = false;
+            try {
+              ok = await task.scanAccount(task.accountId, task.force, run.controller.signal);
+            } catch {
+              ok = false;
+            }
+            const stillActive = !run.disposed && !run.controller.signal.aborted && task.isCurrent();
+            taskCompleted = stillActive;
+            if (ok && stillActive && !run.rerunForced.has(task.accountId)) {
+              cooldownMap.set(discrepancyCooldownKey(run.poolId, task.accountId), now());
+            }
+          }
+        } finally {
+          run.inFlight.delete(task.accountId);
+          run.activeWorkers -= 1;
+          resolveWaiters(inFlightEntry.waiters, taskCompleted);
+
+          const rerunTask = run.rerunForced.get(task.accountId);
+          if (rerunTask) {
+            run.rerunForced.delete(task.accountId);
+            if (!run.disposed && !run.controller.signal.aborted) {
+              run.queue.unshift(rerunTask);
+              run.queuedByAccount.set(rerunTask.accountId, rerunTask);
+            } else {
+              resolveWaiters(rerunTask.waiters, false);
+            }
+          }
+
+          if (!run.disposed && !run.controller.signal.aborted) {
+            pump(run);
+          }
+          cleanupRunIfIdle(run);
+        }
+      })();
+    }
+  };
+
+  const abortRun = (run: ActivePoolDiscrepancyRun) => {
+    if (run.disposed) return;
+    run.disposed = true;
+    if (activeRuns.get(run.poolId) === run) {
+      activeRuns.delete(run.poolId);
+    }
+    if (!run.controller.signal.aborted) {
+      run.controller.abort();
+    }
+    const queuedTasks = run.queue.splice(0);
+    run.queuedByAccount.clear();
+    for (const task of queuedTasks) {
+      resolveWaiters(task.waiters, false);
+    }
+    for (const task of run.rerunForced.values()) {
+      resolveWaiters(task.waiters, false);
+    }
+    run.rerunForced.clear();
+    for (const entry of run.inFlight.values()) {
+      resolveWaiters(entry.waiters, false);
+    }
+  };
+
+  return {
+    enqueue(poolId, accountIds, callOptions) {
+      const force = callOptions.force === true;
+      const uniqueIds = Array.from(new Set(accountIds));
+      if (uniqueIds.length === 0) {
+        return Promise.resolve(true);
+      }
+
+      const nowMs = now();
+      const pendingIds: string[] = [];
+      for (const accountId of uniqueIds) {
+        if (force) {
+          cooldownMap.delete(discrepancyCooldownKey(poolId, accountId));
+          pendingIds.push(accountId);
+        } else if (!isAccountDiscrepancyOnCooldown(cooldownMap, poolId, accountId, false, nowMs, cooldownMs)) {
+          pendingIds.push(accountId);
+        }
+      }
+
+      if (pendingIds.length === 0) {
+        return Promise.resolve(true);
+      }
+
+      let run = activeRuns.get(poolId);
+      if (!run || run.disposed || run.controller.signal.aborted) {
+        run = {
+          poolId,
+          controller: new AbortController(),
+          queue: [],
+          queuedByAccount: new Map(),
+          inFlight: new Map(),
+          rerunForced: new Map(),
+          activeWorkers: 0,
+          disposed: false,
+        };
+        activeRuns.set(poolId, run);
+      }
+
+      const waitPromises: Array<Promise<boolean>> = [];
+      const addWaiter = (waiters: DiscrepancyWaiter[]) => {
+        waitPromises.push(
+          new Promise<boolean>((resolve) => {
+            waiters.push(resolve);
+          })
+        );
+      };
+
+      let forcedInsertIndex = 0;
+      for (const accountId of pendingIds) {
+        const inFlightEntry = run.inFlight.get(accountId);
+        if (inFlightEntry) {
+          if (force) {
+            let rerunTask = run.rerunForced.get(accountId);
+            if (!rerunTask) {
+              rerunTask = {
+                accountId,
+                force: true,
+                scanAccount: callOptions.scanAccount,
+                isCurrent: callOptions.isCurrent,
+                waiters: [],
+              };
+              run.rerunForced.set(accountId, rerunTask);
+            } else {
+              rerunTask.scanAccount = callOptions.scanAccount;
+              rerunTask.isCurrent = callOptions.isCurrent;
+            }
+            addWaiter(rerunTask.waiters);
+          } else {
+            const rerunTask = run.rerunForced.get(accountId);
+            addWaiter(rerunTask ? rerunTask.waiters : inFlightEntry.waiters);
+          }
+          continue;
+        }
+
+        let queuedTask = run.queuedByAccount.get(accountId);
+        if (queuedTask) {
+          if (force) {
+            queuedTask.force = true;
+            queuedTask.scanAccount = callOptions.scanAccount;
+            queuedTask.isCurrent = callOptions.isCurrent;
+            forcedInsertIndex = moveTaskToFront(run.queue, queuedTask, forcedInsertIndex);
+          }
+          addWaiter(queuedTask.waiters);
+          continue;
+        }
+
+        queuedTask = {
+          accountId,
+          force,
+          scanAccount: callOptions.scanAccount,
+          isCurrent: callOptions.isCurrent,
+          waiters: [],
+        };
+        run.queuedByAccount.set(accountId, queuedTask);
+        if (force) {
+          run.queue.splice(forcedInsertIndex, 0, queuedTask);
+          forcedInsertIndex += 1;
+        } else {
+          run.queue.push(queuedTask);
+        }
+        addWaiter(queuedTask.waiters);
+      }
+
+      pump(run);
+      cleanupRunIfIdle(run);
+
+      if (waitPromises.length === 0) {
+        return Promise.resolve(true);
+      }
+      return Promise.all(waitPromises).then((results) => results.every(Boolean));
+    },
+    abortPool(poolId) {
+      const run = activeRuns.get(poolId);
+      if (run) {
+        abortRun(run);
+      }
+    },
+    abortAll() {
+      for (const run of Array.from(activeRuns.values())) {
+        abortRun(run);
+      }
+    },
+  };
+}
 
 export interface UseWorkspaceDataOptions {
   currentPathRef: React.RefObject<string>;
@@ -91,11 +430,16 @@ export function useWorkspaceData({
   const clusterRequestSeqRef = useRef(0);
   const clusterVersions = useRef(new Map<number, number>());
   const contentVersions = useRef(new Map<number, number>());
-  const discrepancyRequestSeqRef = useRef(0);
   const filesAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
   const trashAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
   const clusterAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
-  const discrepancyAbortRef = useRef<{ poolId: number; controller: AbortController } | null>(null);
+  const discrepancySchedulerRef = useRef<DiscrepancyScanScheduler | null>(null);
+  if (!discrepancySchedulerRef.current) {
+    discrepancySchedulerRef.current = createDiscrepancyScanScheduler({
+      cooldownMap: discrepancyCooldownMap,
+    });
+  }
+  const presentAuthSeqRef = useRef(0);
   const trashStaleRef = useRef(false);
   const failedFilesLoadPoolRef = useRef<number | null>(null);
   const skipNextPoolEffectRef = useRef<number | null>(null);
@@ -147,66 +491,57 @@ export function useWorkspaceData({
       trashAbortRef.current = null;
       clusterAbortRef.current?.controller.abort();
       clusterAbortRef.current = null;
-      discrepancyAbortRef.current?.controller.abort();
-      discrepancyAbortRef.current = null;
+      discrepancySchedulerRef.current?.abortAll();
     };
   }, []);
 
-  const checkAccountDiscrepancies = useCallback(
-    async (accountList: DiscoveredAccount[], force = false, targetPoolId?: number) => {
+  const enqueueAccountDiscrepancies = useCallback(
+    async (accountList: DiscoveredAccount[], force = false, targetPoolId?: number): Promise<boolean> => {
       const poolId = targetPoolId ?? activePoolIdRef.current;
       if (isPoolSharePool(poolId)) {
-        return;
+        return false;
       }
       const authAccounts = accountList.filter(
         (a) => (a.poolId ?? poolId) === poolId && a.authorized
       );
       if (authAccounts.length === 0) {
-        return;
+        return true;
       }
-      const now = Date.now();
-      const lastScanMs = lastDiscrepancyScanByPool.get(poolId) ?? 0;
-      if (!force && now - lastScanMs < DISCREPANCY_COOLDOWN_MS) {
-        return;
-      }
-      lastDiscrepancyScanByPool.set(poolId, now);
-      const reqSeq = ++discrepancyRequestSeqRef.current;
 
-      if (discrepancyAbortRef.current && (discrepancyAbortRef.current.poolId !== poolId || force)) {
-        discrepancyAbortRef.current.controller.abort();
-        discrepancyAbortRef.current = null;
+      const scheduler = discrepancySchedulerRef.current;
+      if (!scheduler) {
+        return false;
       }
-      const controller =
-        !force &&
-        discrepancyAbortRef.current?.poolId === poolId &&
-        !discrepancyAbortRef.current.controller.signal.aborted
-          ? discrepancyAbortRef.current.controller
-          : new AbortController();
-      discrepancyAbortRef.current = { poolId, controller };
 
-      try {
-        await Promise.all(
-          authAccounts.map(async (acc) => {
+      const isCurrent = () => activePoolIdRef.current === poolId;
+
+      return scheduler.enqueue(
+        poolId,
+        authAccounts.map((acc) => acc.accountId),
+        {
+          force,
+          isCurrent,
+          scanAccount: async (accountId, accountForce, scanSignal) => {
             try {
               const report = await dedupeInFlight(
-                `discrepancy:${poolId}:${acc.accountId}:${force ? '1' : '0'}`,
+                `discrepancy:${poolId}:${accountId}:${accountForce ? '1' : '0'}`,
                 async (signal) => {
                   const res = await client.api.sync['external-changes'][':accountId'].$get(
                     {
-                      param: { accountId: acc.accountId },
-                      query: force ? { refresh: '1' } : {},
+                      param: { accountId },
+                      query: accountForce ? { refresh: '1' } : {},
                     },
                     { init: { signal } }
                   );
-                  if (!res.ok) return null;
+                  if (!res.ok) return drainDiscrepancyErrorResponse(res);
                   return (await res.json()) as DiscrepancyReport;
                 },
-                controller.signal
+                scanSignal
               );
-              if (!report) return;
-              setDiscrepancyReportCache(acc.accountId, report);
-              if (activePoolIdRef.current !== poolId || discrepancyRequestSeqRef.current !== reqSeq) {
-                return;
+              if (!report) return false;
+              setDiscrepancyReportCache(accountId, report);
+              if (scanSignal.aborted || !isCurrent()) {
+                return false;
               }
               const count =
                 (report?.conflicts?.length ?? 0) +
@@ -214,23 +549,32 @@ export function useWorkspaceData({
                 (report?.unindexed?.length ?? 0) +
                 (report?.modified?.length ?? 0) +
                 (report?.missingRemote?.length ?? 0);
+              const hasDiscrepancy = count > 0;
               setPendingDiscrepancies((prev) => {
-                const next = { ...prev, [acc.accountId]: count > 0 };
+                if (Boolean(prev[accountId]) === hasDiscrepancy) {
+                  return prev;
+                }
+                const next = { ...prev, [accountId]: hasDiscrepancy };
                 setPoolCache(poolId, { pendingDiscrepancies: next });
                 return next;
               });
+              return true;
             } catch (err) {
-              if (isAbortError(err)) return;
+              if (isAbortError(err)) return false;
+              return false;
             }
-          })
-        );
-      } finally {
-        if (discrepancyAbortRef.current?.controller === controller) {
-          discrepancyAbortRef.current = null;
+          },
         }
-      }
+      );
     },
     [isPoolSharePool]
+  );
+
+  const checkAccountDiscrepancies = useCallback(
+    async (accountList: DiscoveredAccount[], force = false, targetPoolId?: number): Promise<void> => {
+      await enqueueAccountDiscrepancies(accountList, force, targetPoolId);
+    },
+    [enqueueAccountDiscrepancies]
   );
 
   const invalidateAccountPool = useCallback((poolId: number) => {
@@ -585,15 +929,13 @@ export function useWorkspaceData({
   const clearWorkspaceState = useCallback(() => {
     clusterAbortRef.current?.controller.abort();
     clusterAbortRef.current = null;
-    discrepancyAbortRef.current?.controller.abort();
-    discrepancyAbortRef.current = null;
+    discrepancySchedulerRef.current?.abortAll();
     filesAbortRef.current?.controller.abort();
     filesAbortRef.current = null;
     trashAbortRef.current?.controller.abort();
     trashAbortRef.current = null;
 
     clusterRequestSeqRef.current++;
-    discrepancyRequestSeqRef.current++;
     filesRequestSeqRef.current++;
     trashRequestSeqRef.current++;
 
@@ -631,12 +973,11 @@ export function useWorkspaceData({
       });
 
       clusterAbortRef.current?.controller.abort();
-      discrepancyAbortRef.current?.controller.abort();
+      discrepancySchedulerRef.current?.abortAll();
       filesAbortRef.current?.controller.abort();
       trashAbortRef.current?.controller.abort();
 
       clusterRequestSeqRef.current++;
-      discrepancyRequestSeqRef.current++;
       filesRequestSeqRef.current++;
       trashRequestSeqRef.current++;
 
@@ -676,21 +1017,27 @@ export function useWorkspaceData({
       targetPool: number;
       conflictsCount: number;
     }) => {
+      const authSeq = ++presentAuthSeqRef.current;
+      const isStillCurrent = () =>
+        presentAuthSeqRef.current === authSeq && activePoolIdRef.current === targetPool;
       const switchingPool = targetPool !== activePoolIdRef.current;
       const nextPath = switchingPool ? '/' : currentPathRef.current;
       if (switchingPool) {
         skipNextPoolEffectRef.current = targetPool;
         handleSelectPool(targetPool);
       }
-      lastDiscrepancyScanByPool.set(targetPool, 0);
+      clearDiscrepancyCooldownForPool(discrepancyCooldownMap, targetPool);
       const [freshAccounts] = await Promise.all([
         loadClusterData(targetPool),
         loadFiles(nextPath, targetPool),
       ]);
-      if (freshAccounts) {
-        await checkAccountDiscrepancies(freshAccounts, true, targetPool);
+      if (!isStillCurrent()) {
+        return;
       }
-      if (conflictsCount > 0) {
+      const scanCompleted = freshAccounts
+        ? await enqueueAccountDiscrepancies(freshAccounts, true, targetPool)
+        : true;
+      if (conflictsCount > 0 && scanCompleted && isStillCurrent()) {
         onAuthConflictsDetected(accountFilterId);
       }
     },
@@ -699,7 +1046,7 @@ export function useWorkspaceData({
       handleSelectPool,
       loadClusterData,
       loadFiles,
-      checkAccountDiscrepancies,
+      enqueueAccountDiscrepancies,
       onAuthConflictsDetected,
     ]
   );

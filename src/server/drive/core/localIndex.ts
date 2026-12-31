@@ -278,14 +278,40 @@ function getSelectFileByPathStmt(): SqliteStatement {
   return _selectFileByPathStmt;
 }
 
-let _selectFileByDriveIdStmt: SqliteStatement | null = null;
-function getSelectFileByDriveIdStmt(): SqliteStatement {
+type FileByDriveIdStatement = Database.Statement<
+  [poolId: number, accountId: string, driveFileId: string],
+  { id: string; virtual_path: string; account_id: string; is_trashed: number }
+>;
+
+let _selectFileByDriveIdStmt: FileByDriveIdStatement | null = null;
+export function getSelectFileByDriveIdStmt(): FileByDriveIdStatement {
   if (!_selectFileByDriveIdStmt) {
     _selectFileByDriveIdStmt = sqlite.prepare(
-      'SELECT id, virtual_path, account_id, is_trashed FROM files WHERE pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1'
+      'SELECT id, virtual_path, account_id, is_trashed FROM files WHERE +pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1'
     );
   }
   return _selectFileByDriveIdStmt;
+}
+
+type ActiveFileInFolderSubtreeStatement = Database.Statement<
+  [{ poolId: number; folderId: string; lower: string; upper: string }],
+  { present: number }
+>;
+
+let _hasActiveFileInFolderSubtreeStmt: ActiveFileInFolderSubtreeStatement | null = null;
+export function getHasActiveFileInFolderSubtreeStmt(): ActiveFileInFolderSubtreeStatement {
+  if (!_hasActiveFileInFolderSubtreeStmt) {
+    _hasActiveFileInFolderSubtreeStmt = sqlite.prepare(`
+      SELECT 1 AS present FROM files
+      WHERE folder_id = @folderId AND +pool_id = @poolId AND is_trashed = 0
+      UNION ALL
+      SELECT 1 AS present FROM files
+      WHERE pool_id = @poolId AND is_trashed = 0
+        AND virtual_path >= @lower AND virtual_path < @upper
+      LIMIT 1
+    `);
+  }
+  return _hasActiveFileInFolderSubtreeStmt;
 }
 
 let _updateTrashedPathStmt: SqliteStatement | null = null;
@@ -390,9 +416,7 @@ export function upsertFileRecord(f: DiscoveredFile): 'indexed' | 'conflict' {
     | { id: string; account_id: string; drive_file_id: string; is_trashed: number }
     | undefined;
 
-  const existingByDriveId = getSelectFileByDriveIdStmt().get(poolId, f.accountId, f.driveFileId) as
-    | { id: string; virtual_path: string; account_id: string; is_trashed: number }
-    | undefined;
+  const existingByDriveId = getSelectFileByDriveIdStmt().get(poolId, f.accountId, f.driveFileId);
 
   if (existingAtPath && existingAtPath.drive_file_id !== f.driveFileId) {
     if (existingAtPath.is_trashed === 0) {
@@ -450,6 +474,7 @@ export function resetLocalIndexStateForTests(): void {
   _trashFileStmt = null;
   _selectFileByPathStmt = null;
   _selectFileByDriveIdStmt = null;
+  _hasActiveFileInFolderSubtreeStmt = null;
   _updateTrashedPathStmt = null;
   _selectFileByIdStmt = null;
   _updateMovedFileStmt = null;

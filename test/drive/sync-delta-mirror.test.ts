@@ -269,6 +269,70 @@ describe('S2-3: Drive sync, delta, cold recovery, and mirror concurrency', () =>
     });
   }
 
+  it('uses the account and Drive ID index while enforcing pool and account ownership', async () => {
+    const { getSelectFileByDriveIdStmt } = await import('../../src/server/drive/core/localIndex.js');
+    registerPoolAccount('lookup-owner', 'lookup-owner@example.com');
+    env.sqlite.prepare(`
+      INSERT INTO files (id, pool_id, virtual_path, name, account_id, drive_file_id)
+      VALUES ('lookup-file', 1, '/lookup.txt', 'lookup.txt', 'lookup-owner', 'lookup-drive-id')
+    `).run();
+
+    const lookup = getSelectFileByDriveIdStmt();
+    assert.deepEqual(lookup.get(1, 'lookup-owner', 'lookup-drive-id'), {
+      id: 'lookup-file', virtual_path: '/lookup.txt', account_id: 'lookup-owner', is_trashed: 0,
+    });
+    assert.equal(lookup.get(2, 'lookup-owner', 'lookup-drive-id'), undefined);
+    assert.equal(lookup.get(1, 'other-owner', 'lookup-drive-id'), undefined);
+    assert.equal(lookup.get(1, 'lookup-owner', 'other-drive-id'), undefined);
+
+    const plan = env.sqlite.prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${lookup.source}`)
+      .all(1, 'lookup-owner', 'lookup-drive-id').map((row) => row.detail).join('\n');
+    assert.match(plan, /files_account_drive_file_idx \(account_id=\? AND drive_file_id=\?\)/);
+    assert.doesNotMatch(plan, /files_account_pool_trashed_idx|files_pool_trashed_hash_idx|SCAN files/);
+  });
+
+  it('checks active folder contents through both indexed branches without crossing pools or path prefixes', async () => {
+    const { getHasActiveFileInFolderSubtreeStmt } = await import('../../src/server/drive/core/localIndex.js');
+    const { buildDirectoryPrefixBounds } = await import('../../src/server/db/index.js');
+    registerPoolAccount('subtree-owner', 'subtree-owner@example.com');
+    registerPoolAccount('retained-owner', 'retained-owner@example.com');
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Other', 'other', '_Tsubasa~ Pool 2')").run();
+    env.sqlite.prepare("INSERT INTO folders (id, pool_id, virtual_path, name) VALUES ('1:/direct', 1, '/direct', 'direct')").run();
+    const insert = env.sqlite.prepare(`
+      INSERT INTO files (id, pool_id, virtual_path, name, account_id, drive_file_id, folder_id, is_trashed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insert.run('direct', 1, '/outside-direct/file.txt', 'file.txt', 'subtree-owner', 'drive-direct', '1:/direct', 0);
+    insert.run('descendant', 1, '/descendant/deep/file.txt', 'file.txt', 'subtree-owner', 'drive-descendant', null, 0);
+    insert.run('adjacent', 1, '/prefix-neighbor/file.txt', 'file.txt', 'subtree-owner', 'drive-adjacent', null, 0);
+    insert.run('trashed', 1, '/trashed/file.txt', 'file.txt', 'subtree-owner', 'drive-trashed', null, 1);
+    insert.run('other-pool', 2, '/other-pool/file.txt', 'file.txt', 'subtree-owner', 'drive-other-pool', '1:/direct', 0);
+    insert.run('retained', 1, '/retained/file.txt', 'file.txt', 'retained-owner', 'drive-retained', null, 0);
+
+    const lookup = getHasActiveFileInFolderSubtreeStmt();
+    for (const [folderPath, expected] of [
+      ['/direct', true], ['/descendant', true], ['/empty', false], ['/prefix', false],
+      ['/trashed', false], ['/other-pool', false], ['/retained', true],
+    ] as const) {
+      assert.equal(Boolean(lookup.get({
+        poolId: 1, folderId: `1:${folderPath}`, ...buildDirectoryPrefixBounds(folderPath),
+      })), expected, folderPath);
+    }
+    assert.equal(lookup.get({
+      poolId: 2, folderId: '1:/direct', ...buildDirectoryPrefixBounds('/empty'),
+    })?.present, 1);
+    assert.equal(lookup.get({
+      poolId: 3, folderId: '1:/direct', ...buildDirectoryPrefixBounds('/direct'),
+    }), undefined);
+
+    const plan = env.sqlite.prepare<unknown[], { detail: string }>(`EXPLAIN QUERY PLAN ${lookup.source}`)
+      .all({ poolId: 1, folderId: '1:/direct', ...buildDirectoryPrefixBounds('/direct') })
+      .map((row) => row.detail).join('\n');
+    assert.match(plan, /files_folder_idx \(folder_id=\?\)/);
+    assert.match(plan, /COVERING INDEX files_pool_trashed_path_idx/);
+    assert.doesNotMatch(plan, /files_account_pool_trashed_idx|files_pool_trashed_hash_idx|SCAN files/);
+  });
+
   it('captures startPageToken before cold crawl, replays mid-crawl edits on delta, skips unstamped external files, and commits atomically', async () => {
     const { handle, poolRootId } = registerPoolAccount('acc-cold', 'cold@example.com');
 

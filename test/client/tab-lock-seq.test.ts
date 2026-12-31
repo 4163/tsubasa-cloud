@@ -24,6 +24,15 @@ const {
   pauseServerUploadJob,
 } = await import('../../src/client/features/upload/uploadTransport.js');
 
+const {
+  clearDiscrepancyCooldownForPool,
+  createDiscrepancyScanScheduler,
+  DISCREPANCY_SCAN_CONCURRENCY,
+  discrepancyCooldownKey,
+  drainDiscrepancyErrorResponse,
+  isAccountDiscrepancyOnCooldown,
+} = await import('../../src/client/shell/useWorkspaceData.js');
+
 type AuthCompletedPayload = Parameters<Parameters<typeof subscribeAuthCompleted>[0]>[0];
 
 function completion(authGeneration: string, seq: number) {
@@ -480,5 +489,431 @@ describe('Workspace lease recovery', () => {
     lifecycle.tryAcquire();
     assert.equal(attempts.length, 3);
     assert.equal(lifecycle.isCurrent(attempts[2]), true);
+  });
+});
+
+describe('createDiscrepancyScanScheduler', () => {
+  it('caps concurrent scans at DISCREPANCY_SCAN_CONCURRENCY and visits every account once', async () => {
+    assert.equal(DISCREPANCY_SCAN_CONCURRENCY, 2);
+    const accountIds = Array.from({ length: 12 }, (_, index) => `acc-${index + 1}`);
+    const cooldownMap = new Map<string, number>();
+    const nowMs = 50_000;
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => nowMs,
+    });
+    const visited: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const resolvers: Array<() => void> = [];
+
+    const runPromise = scheduler.enqueue(5, accountIds, {
+      isCurrent: () => true,
+      scanAccount: async (accountId) => {
+        visited.push(accountId);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise<void>((resolve) => {
+            resolvers.push(resolve);
+          });
+          return true;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    while (visited.length < accountIds.length || resolvers.length > 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(inFlight <= DISCREPANCY_SCAN_CONCURRENCY);
+      const nextResolve = resolvers.shift();
+      if (nextResolve) {
+        nextResolve();
+      }
+    }
+
+    await runPromise;
+    assert.equal(maxInFlight, 2);
+    assert.equal(visited.length, accountIds.length);
+    assert.equal(new Set(visited).size, accountIds.length);
+    for (const accountId of accountIds) {
+      assert.equal(cooldownMap.get(discrepancyCooldownKey(5, accountId)), nowMs);
+    }
+  });
+
+  it('keeps the pool scan running, prioritizes a forced single-account refresh, and resolves it independently', async () => {
+    const accountIds = Array.from({ length: 6 }, (_, index) => `acc-${index + 1}`);
+    const cooldownMap = new Map<string, number>();
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => 20_000,
+    });
+    const launchOrder: Array<{ accountId: string; force: boolean }> = [];
+    const resolvers = new Map<string, () => void>();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let poolResolved = false;
+    let forcedResolved = false;
+
+    const scanAccount = async (accountId: string, force: boolean, signal: AbortSignal) => {
+      assert.equal(signal.aborted, false);
+      launchOrder.push({ accountId, force });
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise<void>((resolve) => {
+          resolvers.set(`${accountId}:${force ? '1' : '0'}`, resolve);
+        });
+        return true;
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    const poolPromise = scheduler
+      .enqueue(5, accountIds, { force: false, isCurrent: () => true, scanAccount })
+      .then(() => {
+        poolResolved = true;
+      });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launchOrder, [
+      { accountId: 'acc-1', force: false },
+      { accountId: 'acc-2', force: false },
+    ]);
+
+    const forcedPromise = scheduler
+      .enqueue(5, ['acc-6'], { force: true, isCurrent: () => true, scanAccount })
+      .then(() => {
+        forcedResolved = true;
+      });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(maxInFlight, 2);
+    assert.equal(launchOrder.length, 2);
+
+    resolvers.get('acc-1:0')!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launchOrder[2], { accountId: 'acc-6', force: true });
+    assert.equal(maxInFlight, 2);
+
+    resolvers.get('acc-6:1')!();
+    await forcedPromise;
+    assert.equal(forcedResolved, true);
+    assert.equal(poolResolved, false);
+
+    while (poolResolved === false) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const next = resolvers.entries().next().value;
+      if (next) {
+        resolvers.delete(next[0]);
+        next[1]();
+      }
+    }
+
+    await poolPromise;
+    assert.equal(maxInFlight, 2);
+    assert.equal(launchOrder.length, accountIds.length);
+    for (const accountId of accountIds) {
+      assert.equal(cooldownMap.has(discrepancyCooldownKey(5, accountId)), true);
+    }
+  });
+
+  it('reruns a currently in-flight account when force-refreshed without exceeding concurrency or stamping the stale attempt', async () => {
+    const cooldownMap = new Map<string, number>();
+    let nowMs = 30_000;
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => nowMs,
+    });
+    const launches: Array<{ accountId: string; force: boolean }> = [];
+    const resolvers: Array<() => void> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const scanAccount = async (accountId: string, force: boolean) => {
+      launches.push({ accountId, force });
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        return true;
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    const initialPromise = scheduler.enqueue(5, ['acc-1', 'acc-2'], {
+      force: false,
+      isCurrent: () => true,
+      scanAccount,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launches, [
+      { accountId: 'acc-1', force: false },
+      { accountId: 'acc-2', force: false },
+    ]);
+
+    let forcedDone = false;
+    const forcedPromise = scheduler
+      .enqueue(5, ['acc-1'], { force: true, isCurrent: () => true, scanAccount })
+      .then(() => {
+        forcedDone = true;
+      });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(maxInFlight, 2);
+
+    resolvers.shift()!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(forcedDone, false);
+    assert.equal(cooldownMap.has(discrepancyCooldownKey(5, 'acc-1')), false);
+    assert.deepEqual(launches[2], { accountId: 'acc-1', force: true });
+
+    nowMs = 35_000;
+    resolvers.shift()!();
+    resolvers.shift()!();
+    await Promise.all([initialPromise, forcedPromise]);
+
+    assert.equal(maxInFlight, 2);
+    assert.equal(forcedDone, true);
+    assert.equal(cooldownMap.get(discrepancyCooldownKey(5, 'acc-1')), 35_000);
+    assert.equal(cooldownMap.get(discrepancyCooldownKey(5, 'acc-2')), 35_000);
+  });
+
+  it('stamps only succeeded accounts so a retry runs only transient failures', async () => {
+    const accountIds = ['acc-1', 'acc-2', 'acc-3', 'acc-4'];
+    const cooldownMap = new Map<string, number>();
+    let nowMs = 100_000;
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => nowMs,
+    });
+    const firstVisits: string[] = [];
+
+    await scheduler.enqueue(5, accountIds, {
+      force: false,
+      isCurrent: () => true,
+      scanAccount: async (accountId) => {
+        firstVisits.push(accountId);
+        if (accountId === 'acc-2') return false;
+        if (accountId === 'acc-3') throw new Error('transient network failure');
+        return true;
+      },
+    });
+
+    assert.equal(firstVisits.length, 4);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-1', false, 105_000), true);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-2', false, 105_000), false);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-3', false, 105_000), false);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-4', false, 105_000), true);
+
+    nowMs = 105_000;
+    const retryVisits: string[] = [];
+    await scheduler.enqueue(5, accountIds, {
+      force: false,
+      isCurrent: () => true,
+      scanAccount: async (accountId) => {
+        retryVisits.push(accountId);
+        return true;
+      },
+    });
+
+    assert.deepEqual(retryVisits, ['acc-2', 'acc-3']);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-2', false, 106_000), true);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-3', false, 106_000), true);
+  });
+
+  it('coalesces staggered duplicate non-forced calls with zero extra requests and max concurrency 2', async () => {
+    const accountIds = Array.from({ length: 8 }, (_, index) => `acc-${index + 1}`);
+    const cooldownMap = new Map<string, number>();
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => 10_000,
+    });
+    const launched: string[] = [];
+    const resolvers: Array<() => void> = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const scanAccount = async (accountId: string) => {
+      launched.push(accountId);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve);
+        });
+        return true;
+      } finally {
+        inFlight -= 1;
+      }
+    };
+
+    const run1 = scheduler.enqueue(5, accountIds, { force: false, isCurrent: () => true, scanAccount });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launched, ['acc-1', 'acc-2']);
+
+    resolvers.shift()!();
+    resolvers.shift()!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launched, ['acc-1', 'acc-2', 'acc-3', 'acc-4']);
+
+    const run2 = scheduler.enqueue(5, accountIds, { force: false, isCurrent: () => true, scanAccount });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(launched, ['acc-1', 'acc-2', 'acc-3', 'acc-4']);
+    assert.equal(maxInFlight, 2);
+
+    while (launched.length < accountIds.length || resolvers.length > 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.ok(inFlight <= DISCREPANCY_SCAN_CONCURRENCY);
+      const next = resolvers.shift();
+      if (next) next();
+    }
+
+    await Promise.all([run1, run2]);
+    assert.equal(maxInFlight, 2);
+    assert.equal(launched.length, accountIds.length);
+    assert.equal(new Set(launched).size, accountIds.length);
+  });
+
+  it('aborts queued accounts on pool switch without stamping unfinished accounts and lets return scan remaining', async () => {
+    const accountIds = Array.from({ length: 6 }, (_, index) => `acc-${index + 1}`);
+    const cooldownMap = new Map<string, number>();
+    let nowMs = 10_000;
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => nowMs,
+    });
+    const activeSignals: AbortSignal[] = [];
+    const started1: string[] = [];
+    const resolvers1: Array<() => void> = [];
+
+    const firstRun = scheduler.enqueue(5, accountIds, {
+      force: false,
+      isCurrent: () => true,
+      scanAccount: async (accountId, _force, signal) => {
+        started1.push(accountId);
+        activeSignals.push(signal);
+        await new Promise<void>((resolve) => {
+          resolvers1.push(resolve);
+        });
+        return true;
+      },
+    });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(started1, ['acc-1', 'acc-2']);
+    assert.equal(activeSignals.every((sig) => !sig.aborted), true);
+
+    scheduler.abortPool(5);
+    assert.equal(activeSignals.every((sig) => sig.aborted), true);
+    for (const resolve of resolvers1) {
+      resolve();
+    }
+    const firstCompleted = await firstRun;
+    assert.equal(firstCompleted, false);
+
+    assert.deepEqual(started1, ['acc-1', 'acc-2']);
+    assert.equal(cooldownMap.size, 0);
+
+    nowMs = 15_000;
+    const started2: string[] = [];
+    const secondCompleted = await scheduler.enqueue(5, accountIds, {
+      force: false,
+      isCurrent: () => true,
+      scanAccount: async (accountId) => {
+        started2.push(accountId);
+        return true;
+      },
+    });
+
+    assert.equal(secondCompleted, true);
+    assert.deepEqual(started2, accountIds);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-1', false, 74_999), true);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-1', false, 75_000), false);
+    assert.equal(isAccountDiscrepancyOnCooldown(cooldownMap, 5, 'acc-1', true, 20_000), false);
+
+    clearDiscrepancyCooldownForPool(cooldownMap, 5);
+    assert.equal(cooldownMap.size, 0);
+  });
+
+  it('awaits draining non-ok response body before releasing the worker slot', async () => {
+    let drained = false;
+    let releaseBody!: () => void;
+    const res = {
+      arrayBuffer: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          releaseBody = () => {
+            drained = true;
+            resolve(new ArrayBuffer(0));
+          };
+        }),
+    };
+
+    let drainResolved = false;
+    const drainPromise = drainDiscrepancyErrorResponse(res).then((result) => {
+      drainResolved = true;
+      return result;
+    });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(drained, false);
+    assert.equal(drainResolved, false);
+
+    releaseBody();
+    const result = await drainPromise;
+    assert.equal(drained, true);
+    assert.equal(drainResolved, true);
+    assert.equal(result, null);
+
+    let textDrained = false;
+    const textResult = await drainDiscrepancyErrorResponse({
+      text: async () => {
+        textDrained = true;
+        return 'internal error';
+      },
+    });
+    assert.equal(textDrained, true);
+    assert.equal(textResult, null);
+
+    const failedDrainResult = await drainDiscrepancyErrorResponse({
+      arrayBuffer: async () => {
+        throw new Error('stream closed');
+      },
+    });
+    assert.equal(failedDrainResult, null);
+  });
+
+  it('returns false when a caller awaited scan is cancelled or becomes non-current mid-flight', async () => {
+    const cooldownMap = new Map<string, number>();
+    const scheduler = createDiscrepancyScanScheduler({
+      cooldownMap,
+      now: () => 50_000,
+    });
+    let current = true;
+    let releaseScan!: () => void;
+
+    const scanPromise = scheduler.enqueue(1, ['acc-1'], {
+      force: true,
+      isCurrent: () => current,
+      scanAccount: async () => {
+        await new Promise<void>((resolve) => {
+          releaseScan = resolve;
+        });
+        return true;
+      },
+    });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    current = false;
+    releaseScan();
+
+    const completed = await scanPromise;
+    assert.equal(completed, false);
+    assert.equal(cooldownMap.size, 0);
   });
 });

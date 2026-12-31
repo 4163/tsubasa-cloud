@@ -17,6 +17,8 @@ import {
   upsertFileRecord,
   deleteFileStmt,
   trashFileStmt,
+  getSelectFileByDriveIdStmt,
+  getHasActiveFileInFolderSubtreeStmt,
   type DiscoveredFile,
 } from '../core/localIndex.js';
 import { normalizeFolderPath } from '../core/pathHelpers.js';
@@ -339,9 +341,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
        FROM files
        WHERE pool_id = ? AND account_id = ? AND virtual_path >= ? AND virtual_path < ?`
     );
-    const selectLocalFilePathByDriveIdStmt = sqlite.prepare(
-      `SELECT virtual_path, is_trashed FROM files WHERE pool_id = ? AND account_id = ? AND drive_file_id = ? LIMIT 1`
-    );
+    const selectLocalFilePathByDriveIdStmt = getSelectFileByDriveIdStmt();
     const selectFoldersUnderPrefixStmt = sqlite.prepare(
       `SELECT virtual_path FROM folders WHERE pool_id = ?
        AND (virtual_path = ? OR (virtual_path >= ? AND virtual_path < ?))`
@@ -351,11 +351,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
        WHERE pool_id = ? AND account_id != ? AND is_trashed = 0 AND virtual_path >= ? AND virtual_path < ?
        LIMIT 1`
     );
-    const hasAnyActiveFileInFolderSubtreeStmt = sqlite.prepare(
-      `SELECT 1 FROM files
-       WHERE pool_id = ? AND is_trashed = 0 AND (folder_id = ? OR (virtual_path >= ? AND virtual_path < ?))
-       LIMIT 1`
-    );
+    const hasAnyActiveFileInFolderSubtreeStmt = getHasActiveFileInFolderSubtreeStmt();
     const hasChildFolderStmt = sqlite.prepare(
       `SELECT 1 FROM folders WHERE pool_id = ? AND parent_folder_id = ? LIMIT 1`
     );
@@ -416,7 +412,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
         const folderId = formatFolderId(poolId, row.virtual_path);
         const subtree = buildDirectoryPrefixBounds(row.virtual_path);
         const hasActiveFile = Boolean(
-          hasAnyActiveFileInFolderSubtreeStmt.get(poolId, folderId, subtree.lower, subtree.upper)
+          hasAnyActiveFileInFolderSubtreeStmt.get({ poolId, folderId, ...subtree })
         );
         if (hasActiveFile) {
           continue;
@@ -780,7 +776,7 @@ async function executeIncrementalSync(accountId: string): Promise<DeltaSyncRepor
                           poolId,
                           accountId,
                           driveFileId
-                        ) as { virtual_path: string; is_trashed: number } | undefined;
+                        );
 
                         if (existingRow && existingRow.virtual_path !== entry.file.virtualPath) {
                           if (existingRow.virtual_path.endsWith(entry.relativePath)) {

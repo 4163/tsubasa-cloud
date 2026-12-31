@@ -9,8 +9,14 @@ export interface DiscrepancyCacheEntry {
   expiresAt: number;
 }
 
+export interface InFlightDiscrepancyScan {
+  promise: Promise<DiscrepancyReport>;
+  controller: AbortController;
+  waiterCount: number;
+}
+
 export const discrepancyCache = new Map<string, DiscrepancyCacheEntry>();
-export const inFlightScans = new Map<string, Promise<DiscrepancyReport>>();
+export const inFlightScans = new Map<string, InFlightDiscrepancyScan>();
 export const scanGenerationByAccount = new Map<string, number>();
 
 export interface DiscrepancyCacheDebugSnapshot {
@@ -26,6 +32,11 @@ export function getDiscrepancyCacheDebugSnapshot(): DiscrepancyCacheDebugSnapsho
 }
 
 export function resetDiscrepancyCacheStateForTests(): void {
+  for (const entry of inFlightScans.values()) {
+    if (!entry.controller.signal.aborted) {
+      entry.controller.abort(new DOMException('Discrepancy scan reset', 'AbortError'));
+    }
+  }
   discrepancyCache.clear();
   inFlightScans.clear();
   scanGenerationByAccount.clear();

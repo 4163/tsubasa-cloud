@@ -44,6 +44,9 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
   let setCachedRemoteFolder: typeof import('../../src/server/drive/core/mirror.js').setCachedRemoteFolder;
   let pendingAppPropertyDriveIds: typeof import('../../src/server/drive/core/localIndex.js').pendingAppPropertyDriveIds;
   let discrepancyCache: typeof import('../../src/server/drive/discrepancies/cache.js').discrepancyCache;
+  let inFlightScans: typeof import('../../src/server/drive/discrepancies/cache.js').inFlightScans;
+  let scanGenerationByAccount: typeof import('../../src/server/drive/discrepancies/cache.js').scanGenerationByAccount;
+  let getDiscrepancyCacheDebugSnapshot: typeof import('../../src/server/drive/discrepancies/cache.js').getDiscrepancyCacheDebugSnapshot;
   let scanAccountDiscrepancies: typeof import('../../src/server/drive/discrepancies/scan.js').scanAccountDiscrepancies;
   let acceptExternalFile: typeof import('../../src/server/drive/discrepancies/actions.js').acceptExternalFile;
   let acceptAllExternalFiles: typeof import('../../src/server/drive/discrepancies/actions.js').acceptAllExternalFiles;
@@ -104,6 +107,9 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
     setCachedRemoteFolder = mirrorMod.setCachedRemoteFolder;
     pendingAppPropertyDriveIds = syncMod.pendingAppPropertyDriveIds;
     discrepancyCache = cacheMod.discrepancyCache;
+    inFlightScans = cacheMod.inFlightScans;
+    scanGenerationByAccount = cacheMod.scanGenerationByAccount;
+    getDiscrepancyCacheDebugSnapshot = cacheMod.getDiscrepancyCacheDebugSnapshot;
     scanAccountDiscrepancies = scanMod.scanAccountDiscrepancies;
     acceptExternalFile = detectorMod.acceptExternalFile;
     acceptAllExternalFiles = detectorMod.acceptAllExternalFiles;
@@ -3406,5 +3412,427 @@ describe('S2-4: Discrepancy detector and conflict resolution', () => {
       env.sqlite.prepare('SELECT 1 FROM pending_drive_sync WHERE drive_file_id = ?').get(spinFile.id),
       undefined
     );
+  });
+
+  it('returns 499 REQUEST_ABORTED for pre-aborted external-changes requests without calling Drive or bumping generation', async () => {
+    registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const app = createApp();
+    const genBefore = scanGenerationByAccount.get('acc-1');
+    fakeDrive.clearRequests();
+
+    const controller = new AbortController();
+    controller.abort(new DOMException('Caller already aborted', 'AbortError'));
+
+    const res = await app.request('/api/sync/external-changes/acc-1?refresh=1', {
+      signal: controller.signal,
+    });
+    assert.equal(res.status, 499);
+    assert.deepEqual(await res.json(), {
+      error: 'Discrepancy scan aborted',
+      code: 'REQUEST_ABORTED',
+    });
+    assert.equal(fakeDrive.getRequests().length, 0);
+    assert.equal(discrepancyCache.get('acc-1'), undefined);
+    assert.equal(inFlightScans.size, 0);
+    assert.equal(scanGenerationByAccount.get('acc-1'), genBefore);
+  });
+
+  it('cancels a sole-waiter scan mid-flight via HTTP abort without mutating the shared Drive client', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-live-only',
+      name: 'live-only.txt',
+      parents: [poolRootId],
+      content: 'live-body',
+    });
+    seedLocalFile({
+      id: 'f-missing-local',
+      accountId: 'acc-1',
+      driveFileId: 'drv-missing-remote',
+      virtualPath: '/missing.txt',
+      sizeBytes: 12,
+    });
+
+    const app = createApp();
+    fakeDrive.clearRequests();
+    const folderBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: {
+        q: `('${poolRootId}' in parents) and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+      },
+      once: true,
+    });
+
+    const controller = new AbortController();
+    let abortedRes: Response;
+    try {
+      const reqPromise = Promise.resolve(
+        app.request('/api/sync/external-changes/acc-1?refresh=1', {
+          signal: controller.signal,
+        })
+      );
+      await fakeDrive.waitForBarrierHit(folderBarrier);
+      controller.abort();
+      abortedRes = await reqPromise;
+    } finally {
+      fakeDrive.releaseBarrier(folderBarrier);
+    }
+
+    assert.equal(abortedRes.status, 499);
+    assert.deepEqual(await abortedRes.json(), {
+      error: 'Discrepancy scan aborted',
+      code: 'REQUEST_ABORTED',
+    });
+    assert.equal(inFlightScans.has('acc-1'), false);
+    assert.equal(discrepancyCache.has('acc-1'), false);
+    assert.deepEqual(getDiscrepancyCacheDebugSnapshot(), {
+      cachedAccounts: [],
+      inFlightScanAccounts: [],
+    });
+
+    const followUpFileLists = fakeDrive
+      .getRequests({ method: 'GET', pathPrefix: '/drive/v3/files' })
+      .filter((req) => req.query.q?.includes("mimeType != 'application/vnd.google-apps.folder'"));
+    const followUpMissingGets = fakeDrive.getRequests({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files/drv-missing-remote',
+    });
+    assert.equal(followUpFileLists.length, 0);
+    assert.equal(followUpMissingGets.length, 0);
+
+    const healthyRes = await app.request('/api/sync/external-changes/acc-1');
+    assert.equal(healthyRes.status, 200);
+    const report = (await healthyRes.json()) as {
+      scannedFiles: number;
+      unindexed: Array<{ driveFileId: string }>;
+      missingRemote: Array<{ driveFileId: string }>;
+    };
+    assert.equal(report.scannedFiles, 1);
+    assert.deepEqual(
+      report.unindexed.map((item) => item.driveFileId),
+      ['drv-live-only']
+    );
+    assert.deepEqual(
+      report.missingRemote.map((item) => item.driveFileId),
+      ['drv-missing-remote']
+    );
+    assert.equal(discrepancyCache.has('acc-1'), true);
+  });
+
+  it('reference-counts concurrent inFlightScans waiters and protects forceRefresh replacements from obsolete aborts', async () => {
+    const { poolRootId } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-shared-scan',
+      name: 'shared-scan.txt',
+      parents: [poolRootId],
+      content: 'shared-scan-body',
+    });
+    seedLocalFile({
+      id: 'f-shared-missing',
+      accountId: 'acc-1',
+      driveFileId: 'drv-shared-missing',
+      virtualPath: '/shared-missing.txt',
+      sizeBytes: 8,
+    });
+
+    const fileListQuery = `('${poolRootId}' in parents) and mimeType != 'application/vnd.google-apps.folder' and trashed = false`;
+
+    fakeDrive.clearRequests();
+    const sharedBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: fileListQuery },
+      once: true,
+    });
+    const ctrl1 = new AbortController();
+    const ctrl2 = new AbortController();
+    const waiter1 = scanAccountDiscrepancies('acc-1', false, { signal: ctrl1.signal });
+    const waiter2 = scanAccountDiscrepancies('acc-1', false, { signal: ctrl2.signal });
+
+    try {
+      await fakeDrive.waitForBarrierHit(sharedBarrier);
+      const entry = inFlightScans.get('acc-1');
+      assert.ok(entry);
+      assert.equal(entry.waiterCount, 2);
+
+      ctrl1.abort();
+      await assert.rejects(() => waiter1, (err: unknown) => err instanceof DOMException && err.name === 'AbortError');
+      assert.equal(entry.waiterCount, 1);
+      assert.equal(entry.controller.signal.aborted, false);
+      assert.equal(inFlightScans.get('acc-1'), entry);
+    } finally {
+      fakeDrive.releaseBarrier(sharedBarrier);
+    }
+
+    const report2 = await waiter2;
+    assert.equal(report2.scannedFiles, 1);
+    assert.equal(discrepancyCache.has('acc-1'), true);
+    assert.equal(inFlightScans.has('acc-1'), false);
+    assert.equal(
+      fakeDrive
+        .getRequests({ method: 'GET', pathPrefix: '/drive/v3/files' })
+        .filter((req) => req.query.q === fileListQuery).length,
+      1
+    );
+
+    discrepancyCache.delete('acc-1');
+    fakeDrive.clearRequests();
+    const bothAbortBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: fileListQuery },
+      once: true,
+    });
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const waiterA = scanAccountDiscrepancies('acc-1', false, { signal: ctrlA.signal });
+    const waiterB = scanAccountDiscrepancies('acc-1', false, { signal: ctrlB.signal });
+
+    try {
+      await fakeDrive.waitForBarrierHit(bothAbortBarrier);
+      const entry = inFlightScans.get('acc-1');
+      assert.ok(entry);
+      assert.equal(entry.waiterCount, 2);
+
+      ctrlA.abort();
+      await assert.rejects(() => waiterA, (err: unknown) => err instanceof DOMException && err.name === 'AbortError');
+      assert.equal(entry.waiterCount, 1);
+      assert.equal(entry.controller.signal.aborted, false);
+
+      ctrlB.abort();
+      await assert.rejects(() => waiterB, (err: unknown) => err instanceof DOMException && err.name === 'AbortError');
+      assert.equal(entry.waiterCount, 0);
+      assert.equal(entry.controller.signal.aborted, true);
+      assert.equal(inFlightScans.has('acc-1'), false);
+    } finally {
+      fakeDrive.releaseBarrier(bothAbortBarrier);
+    }
+
+    assert.equal(discrepancyCache.has('acc-1'), false);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'GET', pathPrefix: '/drive/v3/files/drv-shared-missing' }).length,
+      0
+    );
+
+    const obsoleteBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: { q: fileListQuery },
+      once: true,
+    });
+    const obsoleteCtrl = new AbortController();
+    const replacementCtrl = new AbortController();
+    const obsoleteScan = scanAccountDiscrepancies('acc-1', false, { signal: obsoleteCtrl.signal });
+    let replacementBarrier: string | null = null;
+    let replacementScan: Promise<Awaited<ReturnType<typeof scanAccountDiscrepancies>>> | null = null;
+
+    try {
+      await fakeDrive.waitForBarrierHit(obsoleteBarrier);
+      const obsoleteEntry = inFlightScans.get('acc-1');
+      assert.ok(obsoleteEntry);
+
+      replacementBarrier = fakeDrive.addBarrier({
+        method: 'GET',
+        pathPrefix: '/drive/v3/files',
+        queryMatch: {
+          q: `('${poolRootId}' in parents) and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+        },
+        once: true,
+      });
+      replacementScan = scanAccountDiscrepancies('acc-1', true, { signal: replacementCtrl.signal });
+      const replacementEntry = inFlightScans.get('acc-1');
+      assert.ok(replacementEntry);
+      assert.notEqual(replacementEntry, obsoleteEntry);
+
+      await fakeDrive.waitForBarrierHit(replacementBarrier);
+      obsoleteCtrl.abort();
+      await assert.rejects(() => obsoleteScan, (err: unknown) => err instanceof DOMException && err.name === 'AbortError');
+      assert.equal(inFlightScans.get('acc-1'), replacementEntry);
+      assert.equal(replacementEntry.controller.signal.aborted, false);
+    } finally {
+      fakeDrive.releaseBarrier(obsoleteBarrier);
+      if (replacementBarrier) {
+        fakeDrive.releaseBarrier(replacementBarrier);
+      }
+      void obsoleteScan.catch(() => {});
+    }
+
+    const replacementReport = await replacementScan!;
+    assert.equal(replacementReport.scannedFiles, 1);
+    assert.equal(inFlightScans.has('acc-1'), false);
+    assert.equal(discrepancyCache.has('acc-1'), true);
+  });
+
+  it('formats cross-account and same-account occupant updatedAt from Unix seconds and suppresses mid-scan local commits', async () => {
+    const { poolRootId: poolRoot1 } = registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    const { poolRootId: poolRoot2 } = registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+
+    const crossBody = 'cross-account-identical';
+    const acc2File = fakeDrive.seedFile('acc-2', {
+      id: 'drv-acc2-ts',
+      name: 'shared-ts.txt',
+      parents: [poolRoot2],
+      content: crossBody,
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-acc2-ts' },
+    });
+    seedLocalFile({
+      id: 'f-acc2-ts',
+      accountId: 'acc-2',
+      driveFileId: acc2File.id,
+      virtualPath: '/shared-ts.txt',
+      sizeBytes: crossBody.length,
+      hash: md5Hex(crossBody),
+    });
+    env.sqlite.prepare('UPDATE files SET updated_at = ? WHERE id = ?').run(1735689600, 'f-acc2-ts');
+
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-acc1-ts-incoming',
+      name: 'shared-ts.txt',
+      parents: [poolRoot1],
+      content: crossBody,
+    });
+
+    const ownOrig = fakeDrive.seedFile('acc-1', {
+      id: 'drv-own-orig-ts',
+      name: 'own-ts.txt',
+      parents: [poolRoot1],
+      content: 'own-original',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: 'f-own-orig-ts' },
+    });
+    seedLocalFile({
+      id: 'f-own-orig-ts',
+      accountId: 'acc-1',
+      driveFileId: ownOrig.id,
+      virtualPath: '/own-ts.txt',
+      sizeBytes: 'own-original'.length,
+      hash: md5Hex('own-original'),
+    });
+    env.sqlite.prepare('UPDATE files SET updated_at = ? WHERE id = ?').run(1735776000, 'f-own-orig-ts');
+
+    fakeDrive.seedFile('acc-1', {
+      id: 'drv-own-dup-ts',
+      name: 'own-ts.txt',
+      parents: [poolRoot1],
+      content: 'own-different-bytes',
+    });
+
+    const midCommitRemote = fakeDrive.seedFile('acc-1', {
+      id: 'drv-mid-commit',
+      name: 'mid-commit.txt',
+      parents: [poolRoot1],
+      content: 'mid-commit-bytes',
+    });
+
+    const listBarrier = fakeDrive.addBarrier({
+      method: 'GET',
+      pathPrefix: '/drive/v3/files',
+      queryMatch: {
+        q: `('${poolRoot1}' in parents) and mimeType != 'application/vnd.google-apps.folder' and trashed = false`,
+      },
+      once: true,
+    });
+
+    const scanPromise = scanAccountDiscrepancies('acc-1', true);
+    try {
+      await fakeDrive.waitForBarrierHit(listBarrier);
+      seedLocalFile({
+        id: 'f-mid-commit',
+        accountId: 'acc-1',
+        driveFileId: midCommitRemote.id,
+        virtualPath: '/mid-commit.txt',
+        sizeBytes: 'mid-commit-bytes'.length,
+        hash: md5Hex('mid-commit-bytes'),
+      });
+    } finally {
+      fakeDrive.releaseBarrier(listBarrier);
+    }
+
+    const report = await scanPromise;
+    assert.equal(report.unindexed.length, 0);
+    assert.deepEqual(
+      report.conflicts.map((conflict) => ({
+        driveFileId: conflict.driveFileId,
+        virtualPath: conflict.virtualPath,
+        isExactDuplicate: conflict.isExactDuplicate,
+        existingAccountId: conflict.existingFile.accountId,
+        existingAccountEmail: conflict.existingFile.accountEmail,
+        existingUpdatedAt: conflict.existingFile.updatedAt,
+        existingUpdatedAtSource: conflict.existingFile.updatedAtSource,
+      })),
+      [
+        {
+          driveFileId: 'drv-own-dup-ts',
+          virtualPath: '/own-ts.txt',
+          isExactDuplicate: false,
+          existingAccountId: 'acc-1',
+          existingAccountEmail: 'acc1@example.com',
+          existingUpdatedAt: '2025-01-02T00:00:00.000Z',
+          existingUpdatedAtSource: 'index',
+        },
+        {
+          driveFileId: 'drv-acc1-ts-incoming',
+          virtualPath: '/shared-ts.txt',
+          isExactDuplicate: true,
+          existingAccountId: 'acc-2',
+          existingAccountEmail: 'acc2@example.com',
+          existingUpdatedAt: '2025-01-01T00:00:00.000Z',
+          existingUpdatedAtSource: 'index',
+        },
+      ]
+    );
+  });
+
+  it('uses indexed SQLite query plans for discrepancy scan account and pool-path lookups', () => {
+    registerAccountWithPoolRoot('acc-1', 'acc1@example.com');
+    registerAccountWithPoolRoot('acc-2', 'acc2@example.com');
+    registerAccountWithPoolRoot('acc-3', 'acc3@example.com');
+
+    for (let i = 0; i < 60; i += 1) {
+      const accountId = `acc-${(i % 3) + 1}`;
+      seedLocalFile({
+        id: `f-plan-${i}`,
+        accountId,
+        driveFileId: `drv-plan-${i}`,
+        virtualPath: `/plan/file-${i}.txt`,
+        sizeBytes: 16,
+      });
+    }
+
+    const planText = (sql: string, ...params: unknown[]): string => {
+      const rows = env.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>;
+      return rows.map((row) => row.detail).join(' | ');
+    };
+
+    const knownFilesPlan = planText(
+      'SELECT id, drive_file_id, virtual_path, size_bytes, hash, updated_at FROM files WHERE account_id = ? AND pool_id = ? AND is_trashed = 0',
+      'acc-1',
+      1
+    );
+    assert.match(knownFilesPlan, /SEARCH files USING INDEX (files_account_pool_trashed_idx|files_pool_trashed_account_size_idx)/);
+    assert.doesNotMatch(knownFilesPlan, /\bSCAN files\b/);
+
+    const activeAfterPlan = planText(
+      'SELECT id, drive_file_id, virtual_path FROM files WHERE account_id = ? AND pool_id = ? AND is_trashed = 0',
+      'acc-1',
+      1
+    );
+    assert.match(activeAfterPlan, /SEARCH files USING INDEX (files_account_pool_trashed_idx|files_pool_trashed_account_size_idx)/);
+    assert.doesNotMatch(activeAfterPlan, /\bSCAN files\b/);
+
+    const poolPathPlan = planText(
+      'SELECT id, account_id, drive_file_id, size_bytes, hash, updated_at FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1',
+      1,
+      '/plan/file-1.txt'
+    );
+    assert.match(poolPathPlan, /SEARCH files USING INDEX (files_pool_path_idx|files_pool_trashed_path_idx)/);
+    assert.doesNotMatch(poolPathPlan, /\bSCAN files\b/);
+
+    const poolAccountsPlan = planText(
+      'SELECT id, email, display_name, root_folder_id FROM accounts WHERE pool_id = ?',
+      1
+    );
+    assert.match(poolAccountsPlan, /SEARCH accounts USING INDEX accounts_pool_idx/);
+    assert.doesNotMatch(poolAccountsPlan, /\bSCAN accounts\b/);
   });
 });

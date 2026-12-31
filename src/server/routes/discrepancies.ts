@@ -1,8 +1,10 @@
 import { isExpectedConflictTarget, type ExpectedConflictTarget } from '../../shared/discrepancyConflict.js';
 import { Hono } from 'hono';
+import type { UnofficialStatusCode } from 'hono/utils/http-status';
 import { validator } from 'hono/validator';
 import { bumpPoolRevision } from '../db/index.js';
 import {
+  isDiscrepancyScanAbortError,
   scanAccountDiscrepancies,
   acceptExternalFile,
   acceptAllExternalFiles,
@@ -37,10 +39,23 @@ const router = new Hono()
           403
         );
       }
+      const signal = c.req.raw.signal;
+      if (signal.aborted) {
+        return c.json(
+          { error: 'Discrepancy scan aborted', code: 'REQUEST_ABORTED' },
+          499 as UnofficialStatusCode
+        );
+      }
       try {
-        const report = await scanAccountDiscrepancies(accountId, forceRefresh);
+        const report = await scanAccountDiscrepancies(accountId, forceRefresh, { signal });
         return c.json(report);
       } catch (err) {
+        if (isDiscrepancyScanAbortError(err, signal)) {
+          return c.json(
+            { error: 'Discrepancy scan aborted', code: 'REQUEST_ABORTED' },
+            499 as UnofficialStatusCode
+          );
+        }
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
       }
     }
