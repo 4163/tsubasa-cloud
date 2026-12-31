@@ -394,8 +394,8 @@ async function dispatchDemoRequest(
     const rawItemsLimit = query.get('itemsLimit');
     if (rawItemsLimit !== null && rawItemsLimit !== '') {
       const parsed = Number(rawItemsLimit);
-      if (!Number.isInteger(parsed) || parsed <= 0 || parsed > 500) {
-        throw new DemoHttpError(400, 'itemsLimit must be an integer between 1 and 500', 'VALIDATION_ERROR');
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 500) {
+        throw new DemoHttpError(400, 'itemsLimit must be an integer between 0 and 500', 'VALIDATION_ERROR');
       }
     }
     const rawItemsOffset = query.get('itemsOffset');

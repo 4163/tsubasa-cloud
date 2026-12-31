@@ -65,6 +65,9 @@ export interface DemoEvacuateTargetSummary {
 export interface DemoEvacuateResult {
   jobId: string | null;
   status: 'completed';
+  phase: null;
+  errorCode: null;
+  activeShareCount: 0;
   sourceAccountId: string;
   poolId: number;
   totalItems: number;
@@ -601,6 +604,9 @@ export async function handleEvacuateAccount(
         return {
           jobId: null,
           status: 'completed',
+          phase: null,
+          errorCode: null,
+          activeShareCount: 0,
           sourceAccountId: accountId,
           poolId: 1,
           totalItems: 0,
@@ -660,6 +666,9 @@ export async function handleEvacuateAccount(
       return {
         jobId: null,
         status: 'completed',
+        phase: null,
+        errorCode: null,
+        activeShareCount: 0,
         sourceAccountId: accountId,
         poolId: account.poolId,
         totalItems: 0,
@@ -804,6 +813,9 @@ export async function handleEvacuateAccount(
     return {
       jobId: null,
       status: 'completed',
+      phase: null,
+      errorCode: null,
+      activeShareCount: 0,
       sourceAccountId: accountId,
       poolId: account.poolId,
       totalItems: accountFiles.length,
@@ -834,6 +846,9 @@ export async function handleRemoveAccount(
   return {
     sourceAccountId: result.sourceAccountId,
     status: result.status,
+    phase: result.phase,
+    errorCode: result.errorCode,
+    activeShareCount: result.activeShareCount,
     filesMoved: result.filesMoved,
     failedItems: result.failedItems,
     bytesMoved: result.bytesMoved,

@@ -2569,8 +2569,15 @@ describe('S3-2 demo-vs-server route and payload parity', () => {
     assert.equal(srvNoCtExec.removed, false);
     assert.equal(demoNoCtExec.removed, false);
 
+    const [srvZeroLimitRes, demoZeroLimitRes] = await Promise.all([
+      serverApp.request('/api/jobs/missing-job?itemsLimit=0'),
+      demoFetch('/api/jobs/missing-job?itemsLimit=0'),
+    ]);
+    assert.equal(srvZeroLimitRes.status, 404, 'server /api/jobs/missing-job?itemsLimit=0');
+    assert.equal(demoZeroLimitRes.status, 404, 'demo /api/jobs/missing-job?itemsLimit=0');
+
     for (const invalidQuery of [
-      '?itemsLimit=0',
+      '?itemsLimit=-1',
       '?itemsLimit=501',
       '?itemsLimit=abc',
       '?itemsLimit=1.5',
