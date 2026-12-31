@@ -2,7 +2,7 @@ import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react'
 import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 import { IconFolder, IconTrash, IconPlus, IconAlertTriangle, IconClose } from '../../primitives/Icons.js';
-import { RedactedEmail } from '../../primitives/RedactedEmail.js';
+import { EmailToggle } from '../../primitives/RedactedEmail.js';
 import { SidebarAccountCard } from './SidebarAccountCard.js';
 import { SidebarPoolSection } from './SidebarPoolSection.js';
 import { SidebarAccountSearch } from './SidebarAccountSearch.js';
@@ -818,7 +818,7 @@ function renderSidebarErrorMessage(message: string): React.ReactNode {
   return parts.map((part, index) => {
     if (!part) return null;
     if (index % 2 === 1) {
-      return <RedactedEmail key={`${index}-${part}`} email={part} style={styles.inlineErrorEmail} />;
+      return <EmailToggle key={`${index}-${part}`} email={part} style={styles.inlineErrorEmail} />;
     }
     return <React.Fragment key={index}>{part}</React.Fragment>;
   });

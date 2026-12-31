@@ -42,6 +42,19 @@ function subscribeSelectionChange(listener: (isCollapsed: boolean) => void): () 
   };
 }
 
+function useEmailSelection(spanRef: React.RefObject<HTMLSpanElement | null>, enabled = true) {
+  const [isSelected, setIsSelected] = useState(false);
+
+  useEffect(() => {
+    if (!enabled && !isSelected) return;
+    return subscribeSelectionChange((isCollapsed) => {
+      setIsSelected(!isCollapsed && isNodeSelected(spanRef.current));
+    });
+  }, [enabled, isSelected, spanRef]);
+
+  return [isSelected, setIsSelected] as const;
+}
+
 const styles = stylex.create({
   redactedEmail: {
     fontSize: typography.fontSizeBadge,
@@ -63,7 +76,70 @@ const styles = stylex.create({
   redactedEmailRevealed: {
     color: colors.primaryText,
   },
+  toggle: {
+    backgroundColor: 'transparent',
+    borderWidth: 0,
+    padding: 0,
+    textAlign: 'left',
+    maxWidth: '100%',
+  },
+  selectable: {
+    userSelect: 'text',
+  },
+  clickable: {
+    cursor: 'pointer',
+  },
 });
+
+export function EmailToggle({
+  email,
+  style,
+  selectionMode = false,
+}: {
+  email: string;
+  style?: stylex.StyleXStyles;
+  selectionMode?: boolean;
+}) {
+  const spanRef = useRef<HTMLSpanElement>(null);
+  const [active, setActive] = useState(false);
+  const [selected, setSelected] = useEmailSelection(spanRef, active);
+  const revealed = active || selected;
+  const masked = maskEmail(email);
+  if (selectionMode || masked === email) {
+    return (
+      <span {...stylex.props(styles.redactedEmail, style, selectionMode && styles.clickable)}>
+        {masked}
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      {...stylex.props(
+        styles.redactedEmail,
+        styles.toggle,
+        styles.clickable,
+        style,
+        revealed && styles.redactedEmailRevealed
+      )}
+      aria-label={revealed ? `Hide email ${email}` : `Show email ${masked}`}
+      onClick={(event) => {
+        if (event.detail && isNodeSelected(event.currentTarget)) return;
+        event.currentTarget.focus({ preventScroll: true });
+        setActive(!revealed);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType !== 'mouse' || !active) return;
+        setSelected(isNodeSelected(spanRef.current));
+        setActive(false);
+      }}
+      onBlur={() => setActive(false)}
+    >
+      <span ref={spanRef} {...stylex.props(styles.selectable)}>{revealed ? email : masked}</span>
+    </button>
+  );
+}
 
 export interface RedactedEmailProps {
   email: string;
@@ -80,21 +156,8 @@ export function RedactedEmail({
 }: RedactedEmailProps) {
   const spanRef = useRef<HTMLSpanElement>(null);
   const [isHovered, setIsHovered] = useState(false);
-  const [isSelected, setIsSelected] = useState(false);
   const masked = useMemo(() => maskEmail(email), [email]);
-
-  useEffect(() => {
-    const handleSelectionChange = (isCollapsed: boolean) => {
-      if (isCollapsed) {
-        setIsSelected((prev) => (prev ? false : prev));
-        return;
-      }
-      const selected = isNodeSelected(spanRef.current);
-      setIsSelected((prev) => (prev !== selected ? selected : prev));
-    };
-
-    return subscribeSelectionChange(handleSelectionChange);
-  }, []);
+  const [isSelected, setIsSelected] = useEmailSelection(spanRef);
 
   const isRevealed = isHovered || isSelected;
 

@@ -2674,19 +2674,24 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
         expect(sidebarMetrics.scrollerCanScroll).toBe(true);
         expect(sidebarMetrics.lastAccountReachable).toBe(true);
 
-        const redactedSpan = mobileSidebar
-          .locator('span:not(:has(span))', { hasText: /•+.*@/ })
-          .first();
-        await expect(redactedSpan).toBeVisible();
-        const maskedText = await redactedSpan.textContent();
-        await redactedSpan.evaluate((el) => {
-          el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'touch' }));
-        });
-        expect(await redactedSpan.textContent()).toBe(maskedText);
-        await redactedSpan.hover();
-        expect(await redactedSpan.textContent()).not.toBe(maskedText);
+        const email = mobileSidebar.getByRole('button', { name: /^(Show|Hide) email / }).first();
+        await expect(email).toHaveCSS('cursor', 'pointer');
+        const maskedText = await email.innerText();
+        expect(maskedText).toContain('•');
+        await email.hover();
+        await expect(email).toHaveText(maskedText);
+        await email.tap();
+        await expect(email).toHaveText(/^[^•@]+@.+$/);
+        await mobileSidebar.getByRole('textbox').first().tap();
+        await expect(email).toHaveText(maskedText);
+        await email.click();
+        await expect(email).toHaveText(/^[^•@]+@.+$/);
         await page.mouse.move(0, 0);
-        expect(await redactedSpan.textContent()).toBe(maskedText);
+        await expect(email).toHaveText(maskedText);
+        await email.press('Enter');
+        await expect(email).toHaveText(/^[^•@]+@.+$/);
+        await email.press('Tab');
+        await expect(email).toHaveText(maskedText);
 
         await mobileSidebar.getByRole('button', { name: 'Select', exact: true }).click();
         await expect(mobileSidebar.getByRole('region', { name: 'Bulk account actions' })).toBeVisible();

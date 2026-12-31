@@ -12,7 +12,7 @@ import {
   IconFunnelX,
   IconRefreshCw,
 } from '../../primitives/Icons.js';
-import { RedactedEmail } from '../../primitives/RedactedEmail.js';
+import { EmailToggle } from '../../primitives/RedactedEmail.js';
 import { syncOverflowTitle } from '../../utils/workspaceHelpers.js';
 import { useTapActivation } from '../../hooks/useTapActivation.js';
 import { SAFETY_BUFFER_LABEL } from '../../../shared/storageLimits.js';
@@ -216,10 +216,8 @@ const styles = stylex.create({
   },
   emailDescWrap: {
     display: 'flex',
+    gridColumn: '2',
     minWidth: 0,
-  },
-  selectableEmail: {
-    cursor: 'pointer',
   },
   accountTop: {
     display: 'flex',
@@ -235,10 +233,16 @@ const styles = stylex.create({
     flex: 1,
   },
   accountTextGroup: {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '2px',
+    display: 'grid',
+    gridTemplateColumns: 'auto minmax(0, 1fr)',
+    gridTemplateRows: '18px auto',
+    alignItems: 'center',
+    columnGap: spacing.space2,
+    rowGap: '2px',
     minWidth: 0,
+    '@media (pointer: coarse)': {
+      gridTemplateRows: 'auto auto',
+    },
   },
   accountNameRow: {
     display: 'flex',
@@ -794,13 +798,13 @@ export function SidebarAccountCard({
               </span>
             </span>
           )}
-          <AccountAvatar
-            avatarUrl={acc.avatarUrl}
-            displayName={acc.displayName}
-            email={acc.email}
-            index={index}
-          />
           <div {...stylex.props(styles.accountTextGroup)}>
+            <AccountAvatar
+              avatarUrl={acc.avatarUrl}
+              displayName={acc.displayName}
+              email={acc.email}
+              index={index}
+            />
             <div {...stylex.props(styles.accountNameRow)}>
               <span
                 {...stylex.props(styles.accountName)}
@@ -855,9 +859,9 @@ export function SidebarAccountCard({
               )}
             </div>
             <span id={emailDescId} {...stylex.props(styles.emailDescWrap)}>
-              <RedactedEmail
+              <EmailToggle
                 email={acc.email || acc.id}
-                style={isSelectionMode ? styles.selectableEmail : undefined}
+                selectionMode={isSelectionMode}
               />
             </span>
           </div>

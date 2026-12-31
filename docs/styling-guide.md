@@ -121,7 +121,7 @@ One blurred, non-interactive workspace shell backs duplicate-tab blocking, pairi
 
 - **Buttons.** Primary buttons use `brandAccent` / `brandAccentText` (`brandAccentHover` on hover); secondary buttons use transparent or `surface` fill with a `1px` border and `rowHover` on hover.
 - **Account cards and meters.** Pool meters isolate Tsubasa usage from external Drive storage. When `quotaUsedBytes > usableLimitBytes`, cards switch the bar fill to `danger`, show a `Full` pill on enabled accounts, and show a breach notice when `tsubasaUsedBytes > 0`. In bulk selection mode, `SidebarAccountCard` becomes a `<button role="checkbox">` and hides per-card action controls.
-- **Email masking (`RedactedEmail`).** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) to prevent hover layout shift while staying selectable. Hover unmasking is gated on `pointerType === 'mouse'` so touch taps never stick unmasked. Modals and drawers show full emails.
+- **Email masking (`RedactedEmail`).** Workspace surfaces mask emails 1:1 with monospace dots (`arg•••••••••••ra@gmail.com`) to keep text width stable. Click or tap a sidebar address to reveal it. It masks again when the mouse leaves or focus moves away. Selected text stays visible until you clear the selection. During bulk selection, addresses stay masked. File table addresses reveal on mouse hover or text selection. Modals and drawers show full emails.
 
 ### Interaction boundaries and native `title` tooltips
 
