@@ -160,6 +160,8 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         'To merge /Photos into an existing /Photos folder in another pool, pass --merge or target the parent folder (for example, destPool:/).',
         'Cross-pool moves wait by default and stream progress to stderr. Pass --detach in HTTP mode to return the job ID immediately.',
         'Use --dry-run to preview descendant counts, destination paths, headroom, and conflicts.',
+        "Cross-pool copies and moves temporarily give target accounts reader access to each source account's whole managed pool folder, including files outside the source path. The default folder name is _Tsubasa~ Pool <N>. Revocation runs at job end; failed cleanup is reported as SHARES_NOT_REVOKED.",
+        'Dry-run temporaryAccess counts describe planned source pool root sharing, not permissions already granted.',
       ],
       examples: [
         'tsubasa mv poolA:/Photos poolB:/Photos --merge --dry-run',
@@ -184,6 +186,8 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
         'Without --merge, copying a folder onto an existing folder nests it inside <dst>. --merge requires one source folder and an existing non-root destination folder.',
         'Use global --dry-run to preview destination paths, conflicts, headroom, and 24-hour budget before copying.',
         'Cross-pool copies wait by default and emit cp_progress events on stderr. Pass --detach only in HTTP server mode.',
+        "Cross-pool copies and moves temporarily give target accounts reader access to each source account's whole managed pool folder, including files outside the source path. The default folder name is _Tsubasa~ Pool <N>. Revocation runs at job end; failed cleanup is reported as SHARES_NOT_REVOKED.",
+        'Dry-run temporaryAccess counts describe planned source pool root sharing, not permissions already granted.',
       ],
       examples: [
         'tsubasa cp poolA:/Photos poolB:/Photos --merge --dry-run',
@@ -258,9 +262,9 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
       description: 'Export canonical Tsubasa catalog entities as JSON, streaming JSONL, or single-entity CSV.',
       flags: [
         { name: '--preset', arg: '<minimal|standard|full>', description: 'Entity set and field detail preset (default standard).' },
-        { name: '--include', arg: '<entities>', description: 'Comma-separated entities to export.' },
+        { name: '--include', arg: '<entities>', description: "Comma-separated entities, for example 'folders,files'. Repeat --include to add entities." },
         { name: '--entity', arg: '<name>', description: 'Single entity required when using --format csv or --fields.' },
-        { name: '--fields', arg: '<cols>', description: 'Comma-separated columns to project (requires single --entity).' },
+        { name: '--fields', arg: '<cols>', description: "Comma-separated columns, for example 'id,name' (requires single --entity)." },
         { name: '--format', arg: '<json|jsonl|csv>', description: 'Output format (default json; csv requires --entity).' },
         { name: '--account', arg: '<selector>', description: 'Filter export to a single account.' },
         { name: '--path', arg: '<prefix>', description: 'Filter folders and files to a virtual path prefix.' },
@@ -446,6 +450,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
           ],
           notes: [
             'Snapshot mode exits 0 for any existing job. With --follow, exit code reflects terminal status and exits nonzero on failed, paused, cancelled, or completed jobs with unrevoked temporary shares (SHARES_NOT_REVOKED).',
+            "Item JSON includes expectedHash, verifiedHash, and verifiedHashSource. verifiedHashSource is 'drive_md5' when Drive returned the destination MD5, 'not_observed' with verifiedHash: null when omitted, or null for legacy or unverified rows with unknown provenance.",
           ],
         },
         {
@@ -468,6 +473,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             { name: '--detach', description: 'Resume asynchronously in HTTP server mode.' },
           ],
           notes: [
+            'Resuming a completed cross-pool transfer, evacuation, or Drive import retries outstanding temporary-share cleanup without copying completed files again.',
             'Retry persisted cross_pool_copy and cross_pool_move failures with job resume <job-id> after the rolling 24-hour budget resets. If placement rejected before job creation, rerun cp or mv.',
             'Manual job pause is not supported for cross_pool_copy or cross_pool_move jobs.',
             'Paused job failures use structured errorCode first: DAILY_TRANSFER_CAP exits 3 with a 24h reset hint; TARGET_STORAGE_EXCEEDED and INSUFFICIENT_STORAGE exit 3 with storage hints; rate-limit codes (DRIVE_RATE_LIMITED, SHARE_RATE_LIMITED, SHARING_RATE_LIMIT_EXCEEDED, SOURCE_QUOTA_EXCEEDED) exit 5 with retry hints; SOURCE_AUTH_REQUIRED exits 5; SHARES_NOT_REVOKED, SERVER_RESTART_RECOVERY, and USER_PAUSED exit 4.',

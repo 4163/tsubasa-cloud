@@ -45,7 +45,24 @@ export interface SelfNestingWarningEntry {
   message: string;
 }
 
+export interface TemporaryAccessSummary {
+  role: 'reader';
+  scope: 'source_pool_root';
+  pairCount: number;
+  sourceAccountCount: number;
+  targetAccountCount: number;
+}
+
+export const ZERO_TEMPORARY_ACCESS: TemporaryAccessSummary = {
+  role: 'reader',
+  scope: 'source_pool_root',
+  pairCount: 0,
+  sourceAccountCount: 0,
+  targetAccountCount: 0,
+};
+
 interface CrossPoolTransferPlanResponse {
+  temporaryAccess: TemporaryAccessSummary;
   canProceed: boolean;
   blockedReason: string | null;
   sourcePoolId: number;
@@ -76,6 +93,9 @@ interface CrossPoolTransferPlanResponse {
 interface CrossPoolTransferResponse {
   jobId: string;
   status: string;
+  phase?: string | null;
+  errorCode?: string | null;
+  activeShareCount?: number;
   sourcePoolId: number;
   destPoolId: number;
   totalItems: number;
@@ -355,6 +375,13 @@ export async function runCrossPoolTransfer(
       `Headroom:    ${formatBytes(plan.availablePoolHeadroomBytes)} (sufficient=${plan.hasSufficientHeadroom}) | 24h Budget: ${formatBytes(plan.availableDailyBudgetBytes)} (pauseExpected=${plan.dailyCapPauseExpected})`,
     ];
 
+    if (plan.temporaryAccess && plan.temporaryAccess.pairCount > 0) {
+      const pairLabel = plan.temporaryAccess.pairCount === 1 ? 'pair' : 'pairs';
+      lines.push(
+        `Temporary access: reader on source pool folders (${plan.temporaryAccess.pairCount} account ${pairLabel}), revoked when the job ends`
+      );
+    }
+
     renderPlanWarningsAndErrors(lines, plan);
 
     if (redactedTargets.length > 0) {
@@ -452,6 +479,9 @@ export async function runCrossPoolTransfer(
       action,
       jobId: outcome.jobId,
       status: outcome.status,
+      phase: outcome.phase,
+      errorCode: outcome.errorCode,
+      activeShareCount: outcome.activeShareCount,
       sourcePoolId: pool.id,
       sourcePoolSlug: pool.slug,
       destPoolId: destPool.id,

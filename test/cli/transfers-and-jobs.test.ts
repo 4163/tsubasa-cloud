@@ -4454,4 +4454,411 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.ok(elapsedMs < 8_000, `Expected prompt exit after SIGTERM, took ${elapsedMs}ms`);
     assert.notEqual(exitRes.exitCode, 0);
   });
+
+  it('Slice C: reports temporaryAccess on dry-run, strips internal job metadata, and projects verifiedHashSource', async () => {
+    env.sqlite
+      .prepare("INSERT INTO pools (id, name, slug, sort_order, drive_folder_name) VALUES (2, 'Archive', 'archive', 2, '_Archive')")
+      .run();
+    const src = registerAccount('sc-src', 'sc-src@example.com');
+    const dst1 = registerAccount('sc-dst1', 'sc-dst1@example.com', { poolId: 2 });
+    const dst2 = registerAccount('sc-dst2', 'sc-dst2@example.com', { poolId: 2 });
+    seedAccountMoveFile({ account: src, virtualPath: '/docs/a.txt', content: 'alpha' });
+    seedAccountMoveFile({ account: src, virtualPath: '/docs/b.txt', content: 'beta' });
+    seedAccountMoveFile({ account: dst1, poolId: 2, virtualPath: '/keep/1.txt', content: 'k1' });
+    seedAccountMoveFile({ account: dst2, poolId: 2, virtualPath: '/keep/2.txt', content: 'k2' });
+
+    const expectedZero = {
+      role: 'reader',
+      scope: 'source_pool_root',
+      pairCount: 0,
+      sourceAccountCount: 0,
+      targetAccountCount: 0,
+    };
+
+    const sameCopyJson = assertJsonCliContract<{ temporaryAccess: typeof expectedZero }>(
+      await runCliHttp(['cp', '/docs/a.txt', '/', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.deepEqual(sameCopyJson.stdoutJson?.temporaryAccess, expectedZero);
+    const sameCopyText = await runCliHttp(['cp', '/docs/a.txt', '/', '--dry-run']);
+    assert.equal(sameCopyText.exitCode, 0);
+    assert.doesNotMatch(sameCopyText.stdout, /Temporary access:|No temporary access/i);
+
+    const sameRenameJson = assertJsonCliContract<{ temporaryAccess: typeof expectedZero }>(
+      await runCliHttp(['mv', '/docs/a.txt', '/docs/a-renamed.txt', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.deepEqual(sameRenameJson.stdoutJson?.temporaryAccess, expectedZero);
+
+    const sameMoveJson = assertJsonCliContract<{ temporaryAccess: typeof expectedZero }>(
+      await runCliHttp(['mv', '/docs/a.txt', '/', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.deepEqual(sameMoveJson.stdoutJson?.temporaryAccess, expectedZero);
+
+    const sameMultiMoveJson = assertJsonCliContract<{ temporaryAccess: typeof expectedZero }>(
+      await runCliHttp(['mv', '/docs/a.txt', '/docs/b.txt', '/', '--dry-run', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.deepEqual(sameMultiMoveJson.stdoutJson?.temporaryAccess, expectedZero);
+
+    const singlePairJson = assertJsonCliContract<{
+      temporaryAccess: {
+        role: string;
+        scope: string;
+        pairCount: number;
+        sourceAccountCount: number;
+        targetAccountCount: number;
+      };
+    }>(await runCliHttp(['cp', 'pool-1:/docs/a.txt', 'archive:/', '--dry-run', '--json']), { expectExitCode: 0 });
+    assert.deepEqual(singlePairJson.stdoutJson?.temporaryAccess, {
+      role: 'reader',
+      scope: 'source_pool_root',
+      pairCount: 1,
+      sourceAccountCount: 1,
+      targetAccountCount: 1,
+    });
+    const singlePairText = await runCliHttp(['cp', 'pool-1:/docs/a.txt', 'archive:/', '--dry-run']);
+    assert.equal(singlePairText.exitCode, 0);
+    assert.match(
+      singlePairText.stdout,
+      /Temporary access: reader on source pool folders \(1 account pair\), revoked when the job ends/
+    );
+
+    const metaJobId = 'sc-meta-strip';
+    env.sqlite
+      .prepare(
+        `INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, conflict_policy, total_items, completed_items, metadata_json)
+         VALUES (?, 'cross_pool_copy', 'completed', 2, 1, 'reject', 3, 3, ?)`
+      )
+      .run(
+        metaJobId,
+        JSON.stringify({
+          conflictMode: 'reject',
+          phase: null,
+          errorCode: null,
+          sourceFolderPaths: [],
+          destFolderPaths: ['/docs', '/docs/sub'],
+        })
+      );
+    const insItem = env.sqlite.prepare(
+      `INSERT INTO transfer_job_items (id, job_id, status, virtual_path, file_name, expected_hash, verified_hash, verified_hash_source)
+       VALUES (?, ?, 'completed', ?, ?, ?, ?, ?)`
+    );
+    insItem.run('sc-vi-1', metaJobId, '/docs/1.txt', '1.txt', '111', '111', 'drive_md5');
+    insItem.run('sc-vi-2', metaJobId, '/docs/2.txt', '2.txt', '222', null, 'not_observed');
+    insItem.run('sc-vi-3', metaJobId, '/docs/3.txt', '3.txt', '333', '333', null);
+
+    const zeroStatus = assertJsonCliContract<{ job: { metadata: Record<string, unknown> } }>(
+      await runCliHttp(['job', 'status', metaJobId, '--limit', '0', '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal('destFolderPaths' in (zeroStatus.stdoutJson?.job.metadata ?? {}), false);
+    assert.equal('sourceFolderPaths' in (zeroStatus.stdoutJson?.job.metadata ?? {}), false);
+    assert.equal(zeroStatus.stdoutJson?.job.metadata.conflictMode, 'reject');
+
+    const fullStatus = assertJsonCliContract<{
+      items: Array<{ id: string; verifiedHash: string | null; verifiedHashSource: string | null }>;
+    }>(await runCliHttp(['job', 'status', metaJobId, '--limit', '10', '--json']), { expectExitCode: 0 });
+    const itemMap = new Map((fullStatus.stdoutJson?.items ?? []).map((it) => [it.id, it]));
+    assert.equal(itemMap.get('sc-vi-1')?.verifiedHashSource, 'drive_md5');
+    assert.equal(itemMap.get('sc-vi-2')?.verifiedHashSource, 'not_observed');
+    assert.equal(itemMap.get('sc-vi-2')?.verifiedHash, null);
+    assert.equal(itemMap.get('sc-vi-3')?.verifiedHashSource, null);
+  });
+
+  it('Slice C: displays phase and sharesOpen in TTY/non-TTY progress and emits immediately on phase change', async () => {
+    const snapshots = [
+      { status: 'running', phase: 'preparing_shares', completedItems: 0, totalItems: 2, transferredBytes: 0, totalBytes: 20, activeShareCount: 2 },
+      { status: 'running', phase: 'transferring', completedItems: 0, totalItems: 2, transferredBytes: 0, totalBytes: 20, activeShareCount: 2 },
+      { status: 'running', phase: null, completedItems: 1, totalItems: 2, transferredBytes: 10, totalBytes: 20, activeShareCount: 0 },
+      { status: 'completed', phase: null, completedItems: 2, totalItems: 2, transferredBytes: 20, totalBytes: 20, activeShareCount: 0 },
+    ];
+    for (const isTTY of [false, true]) {
+      let idx = 0;
+      let errBuf = '';
+      const stderrStream = {
+        isTTY,
+        write(chunk: string | Uint8Array) {
+          errBuf += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
+          return true;
+        },
+      } as unknown as NodeJS.WriteStream;
+      const ctx: CliContext = {
+        stdout: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+        stderr: stderrStream,
+        isTTY,
+        flags: { ...createDefaultGlobalFlags(), json: false, quiet: false },
+        transport: {
+          mode: 'http',
+          serverUrl: 'http://127.0.0.1:1',
+          homeDir: env.homeDir,
+          dbPath: env.dbPath,
+          oauthsDir: path.join(env.homeDir, '.oauths'),
+          dbFingerprint: 'test',
+          async request() { throw new Error('unused'); },
+          async requestJson<T>() {
+            const snap = snapshots[Math.min(idx, snapshots.length - 1)];
+            idx += 1;
+            return {
+              job: {
+                id: 'prog-1',
+                kind: 'cross_pool_copy',
+                status: snap.status,
+                phase: snap.phase,
+                poolId: 2,
+                totalItems: snap.totalItems,
+                completedItems: snap.completedItems,
+                failedItems: 0,
+                skippedItems: 0,
+                totalBytes: snap.totalBytes,
+                transferredBytes: snap.transferredBytes,
+                pauseReason: null,
+                lastError: null,
+                metadata: { phase: snap.phase },
+                createdAt: 0,
+                updatedAt: 0,
+                completedAt: null,
+              },
+              activeShareCount: snap.activeShareCount,
+            } as T;
+          },
+          handleOAuthCallback: () => { throw new Error('unexpected handleOAuthCallback'); },
+          backupDatabase: () => { throw new Error('unexpected backupDatabase'); },
+          async close() {},
+        },
+      };
+
+      await pollJobUntilTerminal(ctx, 'prog-1', { labelPrefix: 'cp', pollIntervalMs: 1 });
+      if (isTTY) {
+        assert.match(errBuf, /cp prog-1:0\/2 preparing_shares sharesOpen=2/);
+        assert.match(errBuf, /cp prog-1:0\/2 transferring sharesOpen=2/);
+        assert.match(errBuf, /cp prog-1:1\/2\s/);
+        assert.doesNotMatch(errBuf, /cp prog-1:1\/2.*sharesOpen=/);
+      } else {
+        assert.match(errBuf, /\[cp\] prog-1 running \(preparing_shares\): 0\/2 completed, 0 failed \(0 B \/ 20 B\) sharesOpen=2/);
+        assert.match(errBuf, /\[cp\] prog-1 running \(transferring\): 0\/2 completed, 0 failed \(0 B \/ 20 B\) sharesOpen=2/);
+        assert.match(errBuf, /\[cp\] prog-1 running: 1\/2 completed, 0 failed \(10 B \/ 20 B\)\n/);
+        assert.doesNotMatch(errBuf, /1\/2 completed.*sharesOpen=/);
+      }
+    }
+  });
+
+  it('Slice C: exits 4 SHARES_NOT_REVOKED with kind-specific message and hint across foreground cp, resume, and follow', async () => {
+    env.sqlite
+      .prepare("INSERT INTO pools (id, name, slug, sort_order, drive_folder_name) VALUES (2, 'Archive', 'archive', 2, '_Archive')")
+      .run();
+    const src = registerAccount('sh-src', 'sh-src@example.com');
+    registerAccount('sh-dst', 'sh-dst@example.com', { poolId: 2 });
+    seedAccountMoveFile({ account: src, virtualPath: '/share-test/a.txt', content: 'hello' });
+
+    const faultId = fakeDrive.addFault({
+      method: 'DELETE',
+      pathRegex: '/permissions/',
+      status: 403,
+      message: 'cannot revoke',
+    });
+    let copyJobId: string | undefined;
+    try {
+      const cpRes = assertJsonCliContract(
+        await runCliHttp(['cp', 'pool-1:/share-test/a.txt', 'archive:/', '--json']),
+        { expectExitCode: 4 }
+      );
+      assert.equal(cpRes.errorEnvelope?.error.code, 'SHARES_NOT_REVOKED');
+      assert.match(
+        cpRes.errorEnvelope?.error.message ?? '',
+        /Copy completed, but \d+ temporary Drive share\(s\) are still open\./
+      );
+      copyJobId = (cpRes.errorEnvelope?.error.details as { jobId?: string })?.jobId;
+      assert.ok(copyJobId);
+      assert.match(
+        cpRes.errorEnvelope?.error.hint ?? '',
+        new RegExp(`Run 'tsubasa job resume ${copyJobId}' to retry cleanup\\. Files will not be copied again\\.`)
+      );
+
+      const followRes = assertJsonCliContract(
+        await runCliHttp(['job', 'status', copyJobId, '--follow', '--json']),
+        { expectExitCode: 4 }
+      );
+      assert.equal(followRes.errorEnvelope?.error.code, 'SHARES_NOT_REVOKED');
+
+      const detachResume = assertJsonCliContract<{ activeShareCount: number; status: string }>(
+        await runCliHttp(['job', 'resume', copyJobId, '--detach', '--json']),
+        { expectExitCode: 0 }
+      );
+      assert.equal(detachResume.stdoutJson?.status, 'completed');
+      assert.ok((detachResume.stdoutJson?.activeShareCount ?? 0) > 0);
+    } finally {
+      fakeDrive.removeFault(faultId);
+    }
+
+    assert.ok(copyJobId);
+    const cleaned = assertJsonCliContract<{ status: string; activeShareCount: number }>(
+      await runCliHttp(['job', 'resume', copyJobId, '--json']),
+      { expectExitCode: 0 }
+    );
+    assert.equal(cleaned.stdoutJson?.status, 'completed');
+    assert.equal(cleaned.stdoutJson?.activeShareCount, 0);
+
+    await assert.rejects(
+      () =>
+        runAndWaitJob(
+          {
+            stdout: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+            stderr: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+            isTTY: false,
+            flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+            transport: {
+              mode: 'local',
+              serverUrl: null,
+              homeDir: env.homeDir,
+              dbPath: env.dbPath,
+              oauthsDir: path.join(env.homeDir, '.oauths'),
+              dbFingerprint: 'test',
+              async request() { throw new Error('unused'); },
+              async requestJson() { throw new Error('unused'); },
+              handleOAuthCallback: () => { throw new Error('unexpected handleOAuthCallback'); },
+              backupDatabase: () => { throw new Error('unexpected backupDatabase'); },
+              async close() {},
+            },
+          },
+          {
+            wait: true,
+            kind: 'account_evacuate',
+            eventName: 'evacuate_progress',
+            labelPrefix: 'evacuate',
+            getJobId: () => 'local-evac-1',
+            getInlineFallback: buildInlineJobFallback,
+            start: async () => ({
+              status: 'completed',
+              phase: null,
+              errorCode: 'SHARES_NOT_REVOKED',
+              activeShareCount: 2,
+              totalItems: 1,
+              completedItems: 1,
+              failedItems: 0,
+              totalBytes: 10,
+              transferredBytes: 10,
+              lastError: 'Evacuation completed, but 2 temporary Drive share(s) are still open. Account removal deferred until shares are revoked.',
+            }),
+          }
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CliError);
+        assert.equal(err.code, 'SHARES_NOT_REVOKED');
+        assert.equal(err.exitCode, 4);
+        assert.match(err.message, /Evacuation completed, but 2 temporary Drive share\(s\) are still open\. Account removal deferred until shares are revoked\./);
+        assert.match(err.hint ?? '', /Run 'tsubasa job resume local-evac-1' to retry cleanup\. Files will not be copied again\./);
+        return true;
+      }
+    );
+
+    const statusHintCases: Array<{
+      status: string;
+      hintRe: RegExp;
+      forbidRe?: RegExp;
+    }> = [
+      {
+        status: 'completed',
+        hintRe: /Run 'tsubasa job resume sh-hint-1' to retry cleanup\. Files will not be copied again\./,
+      },
+      {
+        status: 'cancelled',
+        hintRe: /Cancelled jobs cannot be resumed\..*Restart the server/i,
+        forbidRe: /job resume/i,
+      },
+      {
+        status: 'failed',
+        hintRe: /Run 'tsubasa job resume sh-hint-1' to retry failed items and share cleanup\./,
+        forbidRe: /will not be copied again/i,
+      },
+      {
+        status: 'paused',
+        hintRe: /Run 'tsubasa job resume sh-hint-1' to resume pending items and retry share cleanup\./,
+        forbidRe: /will not be copied again/i,
+      },
+    ];
+    for (const tc of statusHintCases) {
+      await assert.rejects(
+        () =>
+          runAndWaitJob(
+            {
+              stdout: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+              stderr: new Writable({ write(_c, _e, cb) { cb(); } }) as unknown as NodeJS.WriteStream,
+              isTTY: false,
+              flags: { ...createDefaultGlobalFlags(), json: true, quiet: true },
+              transport: {
+                mode: 'local',
+                serverUrl: null,
+                homeDir: env.homeDir,
+                dbPath: env.dbPath,
+                oauthsDir: path.join(env.homeDir, '.oauths'),
+                dbFingerprint: 'test',
+                async request() { throw new Error('unused'); },
+                async requestJson<T>() {
+                  return {
+                    job: {
+                      id: 'sh-hint-1',
+                      kind: 'import_drive',
+                      status: tc.status,
+                      phase: null,
+                      errorCode: 'SHARES_NOT_REVOKED',
+                      pauseReason: null,
+                      lastError: null,
+                      metadata: { errorCode: 'SHARES_NOT_REVOKED', warnings: [] },
+                      totalItems: 2,
+                      completedItems: 1,
+                      failedItems: tc.status === 'failed' ? 1 : 0,
+                      skippedItems: 0,
+                      totalBytes: 20,
+                      transferredBytes: 10,
+                      poolId: 1,
+                      createdAt: 0,
+                      updatedAt: 0,
+                      completedAt: null,
+                    },
+                    activeShareCount: 1,
+                    failedItems: [],
+                    failedItemsTotal: tc.status === 'failed' ? 1 : 0,
+                    targetAccountSummary: [],
+                  } as T;
+                },
+                handleOAuthCallback: () => { throw new Error('unexpected handleOAuthCallback'); },
+                backupDatabase: () => { throw new Error('unexpected backupDatabase'); },
+                async close() {},
+              },
+            },
+            {
+              wait: true,
+              kind: 'import_drive',
+              eventName: 'import_progress',
+              labelPrefix: 'import',
+              getJobId: () => 'sh-hint-1',
+              getInlineFallback: buildInlineJobFallback,
+              start: async () => ({
+                status: tc.status,
+                phase: null,
+                errorCode: 'SHARES_NOT_REVOKED',
+                activeShareCount: 1,
+                totalItems: 2,
+                completedItems: 1,
+                failedItems: tc.status === 'failed' ? 1 : 0,
+                totalBytes: 20,
+                transferredBytes: 10,
+              }),
+            }
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof CliError);
+          assert.equal(err.code, 'SHARES_NOT_REVOKED');
+          assert.equal(err.exitCode, 4);
+          assert.match(err.hint ?? '', tc.hintRe);
+          if (tc.forbidRe) {
+            assert.doesNotMatch(err.hint ?? '', tc.forbidRe);
+          }
+          return true;
+        }
+      );
+    }
+  });
 });

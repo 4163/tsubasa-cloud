@@ -7,7 +7,7 @@ import {
   type CliContext,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
-import { resolveFileTransfer, runCrossPoolTransfer } from '../../lib/fileTransfer.js';
+import { resolveFileTransfer, runCrossPoolTransfer, ZERO_TEMPORARY_ACCESS } from '../../lib/fileTransfer.js';
 import {
   listFolderDescendants,
   statOptional,
@@ -120,6 +120,7 @@ export async function handleCp(ctx: CliContext, args: string[]): Promise<void> {
         poolSlug: pool.slug,
         sources: srcPaths,
         targetFolderPath,
+        temporaryAccess: ZERO_TEMPORARY_ACCESS,
       },
       `[dry-run] cp ${srcPaths.length} item(s) -> ${pool.slug}:${targetFolderPath}`
     );

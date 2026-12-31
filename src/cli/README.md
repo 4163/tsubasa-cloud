@@ -71,6 +71,7 @@ tsubasa job status <job-id> --follow
 | `account move-pool` | Global `--pool` never triggers a pool-wide move. Pass `--from-pool <pool>` explicitly. |
 | `mv` / `cp` onto an existing folder | Nests the source folder inside the destination by default unless you pass `--merge`. |
 | `import drive --dest` | Copies the source folder's children directly into `--dest` rather than nesting under the source folder name. |
+| Export lists in PowerShell wrappers | Quote `--include 'folders,files'` and `--fields 'id,name'`, or repeat `--include folders --include files`. |
 
 ## Selectors
 
@@ -83,7 +84,7 @@ tsubasa job status <job-id> --follow
 ## Automation and scripting
 
 - **JSON output (`--json`).** After global flags parse, `--json` formats CLI-managed output and errors. Stdout emits one JSON payload unless an explicit `--format jsonl` (`export`, `ls`, `find`) or `--format csv` (`export --entity`) takes precedence; progress writes NDJSON to stderr. Extension children own their stdio and exit codes.
-- **Errors.** With valid global flags and `--json`, command failures and failed, paused, or cancelled waited jobs write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr and exit nonzero (plain text otherwise). Run `tsubasa --help` for exit codes `0` through `6`.
+- **Errors.** With valid global flags and `--json`, command failures and unsuccessful waited jobs write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr and exit nonzero (plain text otherwise). Completed jobs with unrevoked temporary shares use `SHARES_NOT_REVOKED`, exit `4`. Run `tsubasa --help` for exit codes `0` through `6`.
 - **Email redaction.** Emails mask deterministically by default (`a***e@g***.com`) alongside a non-PII `accountRef`. Only `--show-emails` unmasks them; no environment variable enables unmasking.
 - **Non-TTY confirmations.** Destructive verbs exit `2` without `--yes` in non-TTY mode: `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear`.
 

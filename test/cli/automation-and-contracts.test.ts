@@ -9,6 +9,7 @@ import { handleDownload, parseDownloadArgs } from '../../src/cli/commands/downlo
 import {
   createDefaultGlobalFlags,
   emitSuccess,
+  parseGlobalArgs,
   throwHttpError,
   type CliContext,
 } from '../../src/cli/context.js';
@@ -412,6 +413,182 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     } finally {
       await server.close();
     }
+  });
+
+  it('preserves argument positions when global flags are removed', () => {
+    const parsed = parseGlobalArgs(['--quiet', 'export', '--include', 'folders', '--pool', '1', '--json', 'files']);
+    assert.deepEqual(parsed.args, ['export', '--include', 'folders', 'files']);
+    assert.deepEqual(parsed.argPositions, [1, 2, 3, 7]);
+    assert.equal(parsed.flags.quiet, true);
+    assert.equal(parsed.flags.pool, '1');
+    assert.equal(parsed.flags.json, true);
+    const audit = parseGlobalArgs(['audit', '--local', '--json']);
+    assert.deepEqual(audit.args, ['audit', '--local']);
+    assert.deepEqual(audit.argPositions, [0, 1]);
+    assert.equal(audit.flags.local, false);
+    const extension = parseGlobalArgs(['--json', 'ext', 'example', '--quiet', 'value']);
+    assert.deepEqual(extension.args, ['ext', 'example', '--quiet', 'value']);
+    assert.deepEqual(extension.argPositions, [1, 2, 3, 4]);
+    assert.equal(extension.flags.quiet, false);
+    const stopped = parseGlobalArgs(['export', '--', '--json', 'files']);
+    assert.deepEqual(stopped.args, ['export', '--', '--json', 'files']);
+    assert.deepEqual(stopped.argPositions, [0, 1, 2, 3]);
+    assert.equal(stopped.flags.json, false);
+  });
+
+  it('keeps export CSV hints adjacent and accepts quoted-value and repeated include forms', async () => {
+    const server = await env.startServer();
+    const includeHint = "If you intended a comma-separated entity list, quote it: --include 'folders,files'. You can also repeat --include: --include folders --include files.";
+    const fieldsHint = "If you intended a comma-separated field list, quote it: --fields 'id,name'.";
+    const failures: Array<{ args: string[]; token: string; hint: string | null }> = [
+      { args: ['--include', 'folders', 'files'], token: 'files', hint: includeHint },
+      { args: ['--include=folders', 'files'], token: 'files', hint: includeHint },
+      { args: ['--include', 'folders', 'files', 'accounts'], token: 'files', hint: includeHint },
+      { args: ['--entity', 'files', '--fields', 'id', 'name'], token: 'name', hint: fieldsHint },
+      { args: ['--entity', 'files', '--fields=id', 'name'], token: 'name', hint: fieldsHint },
+      { args: ['--include', 'folders', 'typo'], token: 'typo', hint: null },
+      { args: ['--include', 'folders', '--unknown'], token: '--unknown', hint: null },
+      { args: ['--fields', 'id', '--unknown'], token: '--unknown', hint: null },
+      { args: ['--include', 'folders', '--format', 'json', 'files'], token: 'files', hint: null },
+      { args: ['--include=folders', '--format=json', 'files'], token: 'files', hint: null },
+      { args: ['--fields', 'id', '--entity', 'files', 'name'], token: 'name', hint: null },
+      { args: ['--fields=id', '--entity=files', 'name'], token: 'name', hint: null },
+    ];
+    for (const flagArgs of [['--json'], ['--quiet'], ['-q'], ['--pool', '1'], ['--pool=1']]) {
+      for (const includeArgs of [['--include', 'folders'], ['--include=folders']]) {
+        failures.push({ args: [...includeArgs, ...flagArgs, 'files'], token: 'files', hint: null });
+      }
+      for (const fieldsArgs of [['--fields', 'id'], ['--fields=id']]) {
+        failures.push({ args: [...fieldsArgs, ...flagArgs, 'name'], token: 'name', hint: null });
+      }
+    }
+    try {
+      for (const entry of failures) {
+        const result = await runCli(['--server', server.url, 'export', ...entry.args, '--json'], { homeDir: env.homeDir });
+        const contract = assertJsonCliContract(result, { expectExitCode: 2 });
+        assert.ok(contract.errorEnvelope);
+        assert.equal(contract.errorEnvelope.error.code, 'USAGE_ERROR');
+        assert.equal(contract.errorEnvelope.error.message, `Unknown argument for export: ${entry.token}`);
+        assert.equal(contract.errorEnvelope.error.hint, entry.hint);
+      }
+      for (const args of [
+        ['--include', 'folders,files'],
+        ['--include=folders,files'],
+        ['--include', 'folders', '--include', 'files'],
+      ]) {
+        const result = await runCli(['--server', server.url, 'export', ...args, '--json'], { homeDir: env.homeDir });
+        const contract = assertJsonCliContract<{ entities: string[] }>(result, { expectExitCode: 0 });
+        assert.ok(contract.stdoutJson);
+        assert.deepEqual([...contract.stdoutJson.entities].sort(), ['files', 'folders']);
+      }
+      for (const args of [['--fields', 'id,name'], ['--fields=id,name']]) {
+        const result = await runCli(['--server', server.url, 'export', '--entity', 'pools', ...args, '--json'], { homeDir: env.homeDir });
+        const contract = assertJsonCliContract<{ pools: Array<Record<string, unknown>> }>(result, { expectExitCode: 0 });
+        assert.ok(contract.stdoutJson);
+        assert.ok(contract.stdoutJson.pools.length > 0);
+        for (const pool of contract.stdoutJson.pools) assert.deepEqual(Object.keys(pool).sort(), ['id', 'name']);
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('reports zero planned root sharing for same-pool copy, rename, move and merge previews', async () => {
+    const account = seedAccount('preview-account', 'preview@example.com');
+    env.sqlite.prepare(`INSERT INTO folders (id, pool_id, virtual_path, name)
+      VALUES ('1:/Source', 1, '/Source', 'Source'), ('1:/Destination', 1, '/Destination', 'Destination')`).run();
+    env.sqlite.prepare(`INSERT INTO files
+      (id, pool_id, virtual_path, name, size_bytes, account_id, drive_file_id, folder_id)
+      VALUES ('preview-child', 1, '/Source/child.txt', 'child.txt', 1, ?, 'remote-child', '1:/Source'),
+             ('preview-root', 1, '/root.txt', 'root.txt', 1, ?, 'remote-root', NULL)`)
+      .run(account.accountId, account.accountId);
+    const readFiles = env.sqlite.prepare('SELECT id, virtual_path, folder_id FROM files ORDER BY id');
+    const originalFiles = readFiles.all();
+    const originalFolders = env.sqlite.prepare('SELECT * FROM folders ORDER BY id').all();
+    const zeroAccess = {
+      role: 'reader', scope: 'source_pool_root', pairCount: 0, sourceAccountCount: 0, targetAccountCount: 0,
+    };
+    const cases = [
+      { args: ['cp', '/Source/child.txt', '/Destination'], action: 'copy', merge: false },
+      { args: ['mv', '/Source/child.txt', '/Source/renamed.txt'], action: 'rename', merge: false },
+      { args: ['mv', '/Source/child.txt', '/Destination'], action: 'move', merge: false },
+      { args: ['mv', '/Source/child.txt', '/root.txt', '/Destination'], action: 'move', merge: false },
+      { args: ['mv', '/Source', '/Destination', '--merge'], action: 'move', merge: true },
+    ];
+    const server = await env.startServer();
+    try {
+      for (const entry of cases) {
+        const result = await runCli(['--server', server.url, ...entry.args, '--dry-run', '--json'], { homeDir: env.homeDir });
+        const contract = assertJsonCliContract<{
+          action: string; dryRun: boolean; merge?: boolean; temporaryAccess: typeof zeroAccess;
+        }>(result, { expectExitCode: 0 });
+        assert.ok(contract.stdoutJson);
+        assert.equal(contract.stdoutJson.action, entry.action);
+        assert.equal(contract.stdoutJson.dryRun, true);
+        assert.equal(contract.stdoutJson.merge ?? false, entry.merge);
+        assert.deepEqual(contract.stdoutJson.temporaryAccess, zeroAccess);
+      }
+      assert.deepEqual(readFiles.all(), originalFiles);
+      assert.deepEqual(env.sqlite.prepare('SELECT * FROM folders ORDER BY id').all(), originalFolders);
+      assert.equal(env.sqlite.prepare('SELECT COUNT(*) FROM transfer_jobs').pluck().get(), 0);
+      assert.equal(fakeDrive.getRequests().length, 0);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('counts planned root sharing across all assignments without granting permissions', async () => {
+    const { planCrossPoolCopy, planCrossPoolMove } = await import('../../src/server/drive/jobs/crossPoolMovePlan.js');
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (2, 'Archive', 'archive', '_Archive')").run();
+    seedAccount('source-a', 'source-a@example.com');
+    seedAccount('source-b', 'source-b@example.com');
+    seedAccount('target-a', 'target-a@example.com', 2);
+    const insertFile = env.sqlite.prepare(`INSERT INTO files
+      (id, pool_id, virtual_path, name, size_bytes, account_id, drive_file_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)`);
+    const seedFile = (id: string, accountId: string, sizeBytes = 1, poolId = 1, virtualPath = `/${id}`) => {
+      insertFile.run(id, poolId, virtualPath, path.posix.basename(virtualPath), sizeBytes, accountId, `remote-${id}`);
+      return { kind: 'file' as const, id };
+    };
+    const items = Array.from({ length: 201 }, (_, index) => seedFile(`bulk-${String(index).padStart(3, '0')}`, 'source-a'));
+    items.push(seedFile('z-tail', 'source-b'));
+    const options = { sourcePoolId: 1, destPoolId: 2, destDir: '/copy', items };
+    for (const plan of [await planCrossPoolCopy(options), await planCrossPoolMove(options)]) {
+      assert.equal(plan.canProceed, true);
+      assert.equal(plan.resolvedItems.length, 200);
+      assert.equal(plan.resolvedItemsTruncated, true);
+      assert.deepEqual(plan.temporaryAccess, {
+        role: 'reader', scope: 'source_pool_root', pairCount: 2, sourceAccountCount: 2, targetAccountCount: 1,
+      });
+    }
+    const firstItem = items[0];
+    seedFile('existing', 'target-a', 1, 2, '/copy/bulk-000');
+    const skipped = await planCrossPoolCopy({ ...options, items: [firstItem], conflictMode: 'skip' });
+    const zeroAccess = { role: 'reader', scope: 'source_pool_root', pairCount: 0, sourceAccountCount: 0, targetAccountCount: 0 };
+    assert.equal(skipped.skippedFiles, 1);
+    assert.deepEqual(skipped.temporaryAccess, zeroAccess);
+    env.sqlite.prepare("INSERT INTO folders (id, pool_id, virtual_path, name) VALUES ('empty', 1, '/empty', 'empty')").run();
+    const empty = await planCrossPoolCopy({ ...options, items: [{ kind: 'folder', id: 'empty' }] });
+    assert.equal(empty.totalFiles, 0);
+    assert.deepEqual(empty.temporaryAccess, zeroAccess);
+    await assert.rejects(planCrossPoolCopy({ ...options, items: [] }), /At least one item/);
+    const sameAccount = seedFile('same-account', 'target-a');
+    assert.deepEqual((await planCrossPoolCopy({ ...options, items: [sameAccount] })).temporaryAccess, zeroAccess);
+    env.sqlite.prepare("UPDATE accounts SET quota_used_bytes = quota_limit_bytes WHERE id = 'target-a'").run();
+    const blocked = await planCrossPoolCopy({ ...options, items: [items[1]] });
+    assert.equal(blocked.canProceed, false);
+    assert.deepEqual(blocked.temporaryAccess, zeroAccess);
+    env.sqlite.prepare("UPDATE accounts SET quota_used_bytes = 0 WHERE id = 'target-a'").run();
+    seedAccount('target-b', 'target-b@example.com', 2);
+    const largeItems = [seedFile('large-a', 'source-a', 9_000_000_000), seedFile('large-b', 'source-a', 9_000_000_000)];
+    const split = await planCrossPoolCopy({ ...options, items: largeItems });
+    assert.equal(split.canProceed, true);
+    assert.deepEqual(split.temporaryAccess, {
+      role: 'reader', scope: 'source_pool_root', pairCount: 2, sourceAccountCount: 1, targetAccountCount: 2,
+    });
+    assert.equal(env.sqlite.prepare('SELECT COUNT(*) FROM transfer_jobs').pluck().get(), 0);
+    assert.equal(env.sqlite.prepare('SELECT COUNT(*) FROM transfer_job_shares').pluck().get(), 0);
+    assert.equal(fakeDrive.getRequests().length, 0);
   });
 
   it('non-TTY (stdin: ignore) --yes matrix across all 6 destructive commands: exit 2 without --yes, 0 with --dry-run, executes with --yes', async () => {
@@ -1050,6 +1227,37 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     } finally {
       await server.close();
     }
+  });
+
+  it('explains temporary access, hash provenance, cleanup retries and quoted export lists in help', () => {
+    for (const name of ['cp', 'mv']) {
+      const command = CLI_HELP_SCHEMA.commands.find((entry) => entry.name === name);
+      assert.ok(command);
+      const notes = (command.notes ?? []).join('\n');
+      assert.match(notes, /reader access.*whole managed pool folder, including files outside the source path/);
+      assert.match(notes, /Revocation runs at job end; failed cleanup is reported as SHARES_NOT_REVOKED/);
+      assert.match(notes, /temporaryAccess counts describe planned source pool root sharing/);
+    }
+    const exportHelp = CLI_HELP_SCHEMA.commands.find((entry) => entry.name === 'export');
+    assert.ok(exportHelp);
+    const includeHelp = exportHelp.flags?.find((flag) => flag.name === '--include');
+    const fieldsHelp = exportHelp.flags?.find((flag) => flag.name === '--fields');
+    assert.ok(includeHelp);
+    assert.ok(fieldsHelp);
+    assert.match(includeHelp.description, /'folders,files'.*Repeat --include/);
+    assert.match(fieldsHelp.description, /'id,name'.*requires single --entity/);
+    const jobHelp = CLI_HELP_SCHEMA.commands.find((entry) => entry.name === 'job');
+    assert.ok(jobHelp);
+    const statusHelp = jobHelp.subcommands?.find((entry) => entry.name === 'status');
+    const resumeHelp = jobHelp.subcommands?.find((entry) => entry.name === 'resume');
+    assert.ok(statusHelp);
+    assert.ok(resumeHelp);
+    const statusNotes = (statusHelp.notes ?? []).join('\n');
+    assert.match(statusNotes, /expectedHash, verifiedHash, and verifiedHashSource/);
+    assert.match(statusNotes, /'drive_md5'.*destination MD5/);
+    assert.match(statusNotes, /'not_observed' with verifiedHash: null/);
+    assert.match(statusNotes, /null for legacy or unverified rows with unknown provenance/);
+    assert.match((resumeHelp.notes ?? []).join('\n'), /completed cross-pool transfer, evacuation, or Drive import.*without copying completed files again/);
   });
 
   it('CLI_HELP_SCHEMA.commands has exact 1:1 parity with COMMAND_HANDLERS and valid --help --json output', async () => {

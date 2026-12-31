@@ -47,9 +47,15 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
   let format = 'json';
   let entity: string | undefined;
   let fields: string[] | undefined;
+  let adjacentCsvFlag: '--include' | '--fields' | null = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const token = args[i];
+    if (ctx.argPositions && i > 0 && ctx.argPositions[i] !== ctx.argPositions[i - 1] + 1) {
+      adjacentCsvFlag = null;
+    }
+    const precedingCsvFlag: '--include' | '--fields' | null = adjacentCsvFlag;
+    adjacentCsvFlag = null;
     if (token === '--preset') {
       preset = readFlagValue(args, i, '--preset').trim().toLowerCase();
       i += 1;
@@ -62,12 +68,14 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
     if (token === '--include') {
       const val = readFlagValue(args, i, '--include');
       includes.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
+      adjacentCsvFlag = '--include';
       i += 1;
       continue;
     }
     if (token.startsWith('--include=')) {
       const val = token.slice('--include='.length);
       includes.push(...val.split(',').map((s) => s.trim()).filter(Boolean));
+      adjacentCsvFlag = '--include';
       continue;
     }
     if (token === '--account') {
@@ -118,17 +126,27 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
     if (token === '--fields') {
       const rawFields = readFlagValue(args, i, '--fields');
       fields = rawFields.split(',').map((s) => s.trim()).filter(Boolean);
+      adjacentCsvFlag = '--fields';
       i += 1;
       continue;
     }
     if (token.startsWith('--fields=')) {
       const rawFields = token.slice('--fields='.length);
       fields = rawFields.split(',').map((s) => s.trim()).filter(Boolean);
+      adjacentCsvFlag = '--fields';
       continue;
     }
 
+    let hint: string | undefined;
+    if (!token.startsWith('-') && precedingCsvFlag === '--include' && EXPORT_ENTITIES.has(token)) {
+      hint = "If you intended a comma-separated entity list, quote it: --include 'folders,files'. You can also repeat --include: --include folders --include files.";
+    }
+    if (!token.startsWith('-') && precedingCsvFlag === '--fields') {
+      hint = "If you intended a comma-separated field list, quote it: --fields 'id,name'.";
+    }
     throw new CliError('USAGE_ERROR', `Unknown argument for export: ${token}`, {
       exitCode: EXIT_CODES.USAGE,
+      hint,
     });
   }
 
@@ -205,7 +223,7 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
       '--fields requires a single --entity <name>.',
       {
         exitCode: EXIT_CODES.USAGE,
-        hint: 'Example: tsubasa export --entity files --fields id,virtualPath,sizeBytes',
+        hint: "Example: tsubasa export --entity files --fields 'id,virtualPath,sizeBytes'",
       }
     );
   }

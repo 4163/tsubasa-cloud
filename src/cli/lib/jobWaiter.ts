@@ -451,6 +451,7 @@ export async function pollJobUntilTerminal(
     if (!ctx.flags.quiet && !suppressProgress) {
       const j = detail.job;
       const phase = extractMetadataPhase(j);
+      const activeShareCount = detail.activeShareCount ?? 0;
       if (ctx.flags.json) {
         ctx.stderr.write(
           formatStderrEvent({
@@ -465,14 +466,14 @@ export async function pollJobUntilTerminal(
             skippedItems: j.skippedItems,
             transferredBytes: j.transferredBytes,
             totalBytes: j.totalBytes,
-            activeShareCount: detail.activeShareCount ?? 0,
+            activeShareCount,
           })
         );
       } else if (ctx.stderr.isTTY) {
         const prefix = options?.labelPrefix ?? j.kind;
-        const label = phase
-          ? `${prefix} ${j.id}:${phase}:${j.completedItems}/${j.totalItems}`
-          : `${prefix} ${j.id}:${j.completedItems}/${j.totalItems}`;
+        const phaseSuffix = phase ? ` ${phase}` : '';
+        const sharesSuffix = activeShareCount > 0 ? ` sharesOpen=${activeShareCount}` : '';
+        const label = `${prefix} ${j.id}:${j.completedItems}/${j.totalItems}${phaseSuffix}${sharesSuffix}`;
         ctx.stderr.write(
           `\r${renderProgressBar({
             current: j.transferredBytes,
@@ -482,15 +483,16 @@ export async function pollJobUntilTerminal(
         );
       } else {
         const processed = j.completedItems + j.failedItems + j.skippedItems;
-        const progressKey = `${j.status}:${phase ?? ''}:${processed}/${j.totalItems}:${j.transferredBytes}`;
+        const progressKey = `${j.status}:${phase ?? ''}:${processed}/${j.totalItems}:${j.transferredBytes}:${activeShareCount}`;
         const now = Date.now();
         if (progressKey !== lastNonTtyKey || now - lastNonTtyEmitAt >= 5000) {
           lastNonTtyKey = progressKey;
           lastNonTtyEmitAt = now;
           const prefix = options?.labelPrefix ?? j.kind;
           const statusLabel = phase ? `${j.status} (${phase})` : j.status;
+          const sharesSuffix = activeShareCount > 0 ? ` sharesOpen=${activeShareCount}` : '';
           ctx.stderr.write(
-            `[${prefix}] ${j.id} ${statusLabel}: ${j.completedItems}/${j.totalItems} completed, ${j.failedItems} failed (${formatBytes(j.transferredBytes)} / ${formatBytes(j.totalBytes)})\n`
+            `[${prefix}] ${j.id} ${statusLabel}: ${j.completedItems}/${j.totalItems} completed, ${j.failedItems} failed (${formatBytes(j.transferredBytes)} / ${formatBytes(j.totalBytes)})${sharesSuffix}\n`
           );
         }
       }
@@ -677,9 +679,16 @@ function buildJobFailureHint(input: TerminalJobCheckInput, code: string): string
     return null;
   }
   if (code === 'SHARES_NOT_REVOKED') {
-    const count = input.activeShareCount ?? 0;
-    const countText = count > 0 ? `${count} remaining temporary Drive share(s)` : 'remaining temporary Drive share(s)';
-    return `Run 'tsubasa job resume ${jobId}' to retry revoking ${countText}.`;
+    if (input.status === 'cancelled') {
+      return 'Cancelled jobs cannot be resumed. Restart the server to trigger share recovery, or revoke remaining temporary Drive permissions directly.';
+    }
+    if (input.status === 'failed') {
+      return `Run 'tsubasa job resume ${jobId}' to retry failed items and share cleanup.`;
+    }
+    if (input.status === 'paused') {
+      return `Run 'tsubasa job resume ${jobId}' to resume pending items and retry share cleanup.`;
+    }
+    return `Run 'tsubasa job resume ${jobId}' to retry cleanup. Files will not be copied again.`;
   }
   if (code === 'DAILY_TRANSFER_CAP' || code === 'TRANSFER_QUOTA_EXCEEDED') {
     return `Run 'tsubasa job resume ${jobId}' after the 24h transfer window resets.`;
@@ -760,9 +769,23 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
 
   let message: string;
   if (hasUnrevokedShares && input.status === 'completed') {
+    const count = input.activeShareCount ?? 0;
+    const noun =
+      input.kind === 'cross_pool_copy'
+        ? 'Copy'
+        : input.kind === 'cross_pool_move'
+          ? 'Move'
+          : input.kind === 'account_evacuate'
+            ? 'Evacuation'
+            : input.kind === 'import_drive'
+              ? 'Import'
+              : jobLabel;
+    const countText = count > 0 ? String(count) : 'remaining';
+    const baseMessage = `${noun} completed, but ${countText} temporary Drive share(s) are still open.`;
     message =
-      safeLastError ??
-      `${jobLabel} completed with ${input.activeShareCount ?? 0} unrevoked temporary Drive share(s).`;
+      safeLastError && safeLastError.includes('Account removal deferred until shares are revoked.')
+        ? `${baseMessage} Account removal deferred until shares are revoked.`
+        : baseMessage;
   } else if (input.status === 'paused') {
     message =
       safeLastError ??
@@ -805,6 +828,8 @@ export function assertJobSucceeded(ctx: CliContext, input: TerminalJobCheckInput
 
 export interface InlineJobResultLike {
   status: string;
+  phase?: string | null;
+  activeShareCount?: number;
   totalItems: number;
   completedItems: number;
   failedItems: number;
@@ -821,6 +846,8 @@ export interface InlineJobResultLike {
 
 export interface InlineJobFallback {
   status: string;
+  phase?: string | null;
+  activeShareCount?: number;
   totalItems: number;
   completedItems: number;
   failedItemsCount: number;
@@ -838,6 +865,8 @@ export interface InlineJobFallback {
 export function buildInlineJobFallback(res: InlineJobResultLike): InlineJobFallback {
   return {
     status: res.status,
+    phase: res.phase,
+    activeShareCount: res.activeShareCount,
     totalItems: res.totalItems,
     completedItems: res.completedItems,
     failedItemsCount: res.failedItems,
@@ -990,6 +1019,8 @@ export async function runAndWaitJob<TStart>(
   } else if (options.getInlineFallback) {
     const fallback = options.getInlineFallback(startResult);
     status = fallback.status;
+    phase = fallback.phase ?? null;
+    activeShareCount = fallback.activeShareCount ?? 0;
     totalItems = fallback.totalItems;
     completedItems = fallback.completedItems;
     failedItemsCount = fallback.failedItemsCount;
@@ -1003,19 +1034,22 @@ export async function runAndWaitJob<TStart>(
     failedItems = fallback.failedItems;
     failedItemsTotal = fallback.failedItemsTotal ?? failedItemsCount;
 
+    const needsDetailForShares =
+      errorCode === 'SHARES_NOT_REVOKED' && fallback.activeShareCount === undefined;
     if (
       jobId &&
-      (status !== 'completed' || failedItemsCount > 0) &&
-      (!failedItems || failedItems.length === 0)
+      (needsDetailForShares ||
+        ((status !== 'completed' || failedItemsCount > 0) &&
+          (!failedItems || failedItems.length === 0)))
     ) {
       const qs = options.queryString ? `?${options.queryString}` : '';
       detail = await ctx.transport.requestJson<JobDetailResponse>(
         `/api/jobs/${encodeURIComponent(jobId)}${qs}`
       );
-      phase = extractMetadataPhase(detail.job);
+      phase = phase ?? extractMetadataPhase(detail.job);
       errorCode = errorCode ?? extractMetadataErrorCode(detail.job);
       retryAfterMs = extractMetadataRetryAfterMs(detail.job);
-      activeShareCount = detail.activeShareCount ?? 0;
+      activeShareCount = detail.activeShareCount ?? activeShareCount;
       warnings = extractStringArray(detail.job.metadata?.warnings);
       pauseReason = pauseReason ?? detail.job.pauseReason;
       lastError = lastError ?? detail.job.lastError;

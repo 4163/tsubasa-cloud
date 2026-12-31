@@ -308,7 +308,7 @@ async function main(): Promise<void> {
   let detachSignals: (() => void) | undefined;
 
   try {
-    const { flags, args } = parseGlobalArgs(process.argv.slice(2));
+    const { flags, args, argPositions } = parseGlobalArgs(process.argv.slice(2));
     flagsForErrors = {
       json: flags.json,
       quiet: flags.quiet,
@@ -382,6 +382,7 @@ async function main(): Promise<void> {
 
     const ctx: CliContext = {
       flags,
+      argPositions: argPositions.slice(1),
       transport,
       stdout: process.stdout,
       stderr: process.stderr,

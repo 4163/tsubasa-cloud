@@ -5,6 +5,7 @@ import {
   renderPlanWarningsAndErrors,
   resolveFileTransfer,
   runCrossPoolTransfer,
+  ZERO_TEMPORARY_ACCESS,
   type PlanConflictEntry,
   type SelfNestingWarningEntry,
 } from '../../lib/fileTransfer.js';
@@ -93,6 +94,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
             newPath: destPath,
             conflicts,
             pathLimitViolations,
+            temporaryAccess: ZERO_TEMPORARY_ACCESS,
           },
           lines.join('\n')
         );
@@ -176,6 +178,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
           sources: srcPaths,
           merge,
           renameTo: needsRenameAfterMove ? destBasename : null,
+          temporaryAccess: ZERO_TEMPORARY_ACCESS,
           ...plan,
         },
         lines.join('\n')
@@ -283,6 +286,7 @@ export async function handleMv(ctx: CliContext, args: string[]): Promise<void> {
         action: 'move',
         poolSlug: pool.slug,
         sources: srcPaths,
+        temporaryAccess: ZERO_TEMPORARY_ACCESS,
         ...plan,
       },
       lines.join('\n')

@@ -33,6 +33,7 @@ export interface GlobalFlags {
 export interface ParsedGlobalArgs {
   flags: GlobalFlags;
   args: string[];
+  argPositions: number[];
 }
 
 export interface PoolInfo {
@@ -66,6 +67,7 @@ export interface ResolvedAccount extends AccountListItem, AccountCandidate {
 
 export interface CliContext {
   flags: GlobalFlags;
+  argPositions?: readonly number[];
   transport: CliTransport;
   stdout: NodeJS.WriteStream;
   stderr: NodeJS.WriteStream;
@@ -231,6 +233,11 @@ export function formatTimestamp(value: number | string | Date | null | undefined
 export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
   const flags = createDefaultGlobalFlags();
   const args: string[] = [];
+  const argPositions: number[] = [];
+  const appendArgument = (token: string, position: number) => {
+    args.push(token);
+    argPositions.push(position);
+  };
 
   let stopGlobalFlags = false;
   let extSeen = false;
@@ -239,18 +246,18 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
     const token = argv[i];
 
     if (stopGlobalFlags) {
-      args.push(token);
+      appendArgument(token, i);
       continue;
     }
 
     if (token === '--') {
       stopGlobalFlags = true;
-      args.push(token);
+      appendArgument(token, i);
       continue;
     }
 
     if (extSeen && !token.startsWith('-')) {
-      args.push(token);
+      appendArgument(token, i);
       if (token !== 'list') {
         stopGlobalFlags = true;
       }
@@ -284,7 +291,7 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
     }
     if (token === '--local') {
       if (args[0] === 'audit') {
-        args.push(token);
+        appendArgument(token, i);
       } else {
         flags.local = true;
       }
@@ -328,10 +335,10 @@ export function parseGlobalArgs(argv: readonly string[]): ParsedGlobalArgs {
     if (args.length === 0 && token === 'ext') {
       extSeen = true;
     }
-    args.push(token);
+    appendArgument(token, i);
   }
 
-  return { flags, args };
+  return { flags, args, argPositions };
 }
 
 export async function requireConfirmation(

@@ -55,6 +55,9 @@ interface EvacuatePlanResponse {
 interface EvacuateResponse {
   jobId: string | null;
   status: string;
+  phase?: string | null;
+  errorCode?: string | null;
+  activeShareCount?: number;
   sourceAccountId: string;
   poolId: number;
   totalItems: number;
@@ -74,6 +77,9 @@ interface EvacuateResponse {
 interface RemoveAccountResponse {
   sourceAccountId: string;
   status?: string;
+  phase?: string | null;
+  errorCode?: string | null;
+  activeShareCount?: number;
   filesMoved: number;
   failedItems?: number;
   bytesMoved: number;
@@ -88,6 +94,9 @@ interface RemoveAccountResponse {
 interface CompletedEvacuationSummary {
   jobId: string | null;
   status: string;
+  phase: string | null;
+  errorCode: string | null;
+  activeShareCount: number;
   sourceAccountId: string;
   poolId: number;
   totalItems: number;
@@ -110,6 +119,8 @@ interface MovePoolResponse extends Partial<AccountPoolMovePlan> {
 function buildEvacuateInlineFallback(res: EvacuateResponse) {
   return buildInlineJobFallback({
     status: res.status,
+    phase: res.phase,
+    activeShareCount: res.activeShareCount,
     totalItems: res.totalItems,
     completedItems: res.filesMoved,
     failedItems: res.failedItems,
@@ -117,6 +128,7 @@ function buildEvacuateInlineFallback(res: EvacuateResponse) {
     transferredBytes: res.bytesMoved,
     pauseReason: res.pauseReason,
     lastError: res.lastError,
+    errorCode: res.errorCode,
     targetAccountSummary: res.targetAccountSummary,
     failedItemDetails: res.failedItemDetails,
     failedItemsTotal: res.failedItemsTotal,
@@ -325,6 +337,9 @@ export async function handleAccountEvacuate(ctx: CliContext, args: string[]): Pr
   const completed: CompletedEvacuationSummary = {
     jobId: outcome.jobId,
     status: outcome.status,
+    phase: outcome.phase,
+    errorCode: outcome.errorCode,
+    activeShareCount: outcome.activeShareCount,
     sourceAccountId: res.sourceAccountId,
     poolId: res.poolId,
     totalItems: outcome.totalItems,
@@ -480,6 +495,9 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
         res.status ?? (localFailedCount === 0 && (res.removed || res.queued) ? 'completed' : 'failed');
       return buildInlineJobFallback({
         status,
+        phase: res.phase,
+        errorCode: res.errorCode,
+        activeShareCount: res.activeShareCount,
         totalItems: res.filesMoved + localFailedCount,
         completedItems: res.filesMoved,
         failedItems: localFailedCount,
@@ -519,6 +537,9 @@ export async function handleAccountRemove(ctx: CliContext, args: string[]): Prom
         sourceAccountId: acc.accountId,
         jobId: outcome.jobId,
         status: outcome.status,
+        phase: outcome.phase,
+        errorCode: outcome.errorCode,
+        activeShareCount: outcome.activeShareCount,
         filesMoved: outcome.completedItems,
         bytesMoved: outcome.transferredBytes,
         removed,
@@ -664,6 +685,9 @@ async function evacuateAccountForPoolMove(
   return {
     jobId: outcome.jobId,
     status: outcome.status,
+    phase: outcome.phase,
+    errorCode: outcome.errorCode,
+    activeShareCount: outcome.activeShareCount,
     sourceAccountId: res.sourceAccountId,
     poolId: res.poolId,
     totalItems: outcome.totalItems,
