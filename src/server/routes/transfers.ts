@@ -1,8 +1,11 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
+  planCrossPoolCopy,
   planCrossPoolMove,
+  startCrossPoolCopy,
   startCrossPoolMove,
   type CrossPoolMoveTarget,
+  type CrossPoolMoveOptions,
   planImportDrive,
   startImportDrive,
   type ImportDriveConflictMode,
@@ -51,6 +54,72 @@ const IMPORT_CONFLICT_MODES: readonly ImportDriveConflictMode[] = [
   'replace',
   'keep_both',
 ];
+
+function crossPoolHandler(
+  transfer: typeof planCrossPoolMove | typeof startCrossPoolMove
+) {
+  return async (c: Context) => {
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const sourcePoolId = parseStrictPoolId(body?.sourcePoolId);
+    const destPoolId = parseStrictPoolId(body?.destPoolId);
+    if (sourcePoolId === null || destPoolId === null) {
+      return c.json(
+        { error: 'sourcePoolId and destPoolId must be positive integers', code: 'VALIDATION_ERROR' },
+        400
+      );
+    }
+
+    if (!Array.isArray(body?.items) || body.items.length === 0) {
+      return c.json({ error: 'items (non-empty array) is required', code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    const parsedItems: CrossPoolMoveTarget[] = [];
+    for (const rawItem of body.items) {
+      if (!rawItem || typeof rawItem !== 'object') {
+        return c.json({ error: 'Each item must be an object with id or path', code: 'VALIDATION_ERROR' }, 400);
+      }
+      const rec = rawItem as Record<string, unknown>;
+      const kind = rec.kind === 'file' || rec.kind === 'folder' ? rec.kind : undefined;
+      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
+      const itemPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
+      if (!id && !itemPath) {
+        return c.json({ error: 'Each item must specify id or path', code: 'VALIDATION_ERROR' }, 400);
+      }
+      parsedItems.push({ kind, id, path: itemPath });
+    }
+
+    const parsedConflict = parseConflictMode(
+      body.conflictMode ?? body.conflict,
+      MOVE_CONFLICT_MODES,
+      'Invalid conflictMode: must be reject, skip, keep_both, or overwrite'
+    );
+    if (!parsedConflict.ok) {
+      return c.json({ error: parsedConflict.error, code: 'VALIDATION_ERROR' }, 400);
+    }
+
+    try {
+      const options: CrossPoolMoveOptions = {
+        sourcePoolId,
+        destPoolId,
+        items: parsedItems,
+        destDir: typeof body.destDir === 'string' ? body.destDir : undefined,
+        destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
+        conflictMode: (parsedConflict.value as MoveConflictMode | undefined) ?? 'reject',
+        wait: typeof body.wait === 'boolean' ? body.wait : undefined,
+      };
+      const result = await transfer(options);
+      return c.json(result, 'queued' in result && result.queued ? 202 : 200);
+    } catch (err) {
+      return mapTransferError(c, err);
+    }
+  };
+}
 
 const router = new Hono()
   .post('/api/transfers/upload/plan', async (c) => {
@@ -247,125 +316,10 @@ const router = new Hono()
       return mapTransferError(c, err);
     }
   })
-  .post('/api/transfers/cross-pool-move/plan', async (c) => {
-    let body: Record<string, unknown>;
-    try {
-      body = (await c.req.json()) as Record<string, unknown>;
-    } catch {
-      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    const sourcePoolId = parseStrictPoolId(body?.sourcePoolId);
-    const destPoolId = parseStrictPoolId(body?.destPoolId);
-    if (sourcePoolId === null || destPoolId === null) {
-      return c.json(
-        { error: 'sourcePoolId and destPoolId must be positive integers', code: 'VALIDATION_ERROR' },
-        400
-      );
-    }
-
-    if (!Array.isArray(body?.items) || body.items.length === 0) {
-      return c.json({ error: 'items (non-empty array) is required', code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    const parsedItems: CrossPoolMoveTarget[] = [];
-    for (const rawItem of body.items) {
-      if (!rawItem || typeof rawItem !== 'object') {
-        return c.json({ error: 'Each item must be an object with id or path', code: 'VALIDATION_ERROR' }, 400);
-      }
-      const rec = rawItem as Record<string, unknown>;
-      const kind = rec.kind === 'file' || rec.kind === 'folder' ? rec.kind : undefined;
-      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
-      const itemPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
-      if (!id && !itemPath) {
-        return c.json({ error: 'Each item must specify id or path', code: 'VALIDATION_ERROR' }, 400);
-      }
-      parsedItems.push({ kind, id, path: itemPath });
-    }
-
-    const parsedConflict = parseConflictMode(
-      body.conflictMode ?? body.conflict,
-      MOVE_CONFLICT_MODES,
-      'Invalid conflictMode: must be reject, skip, keep_both, or overwrite'
-    );
-    if (!parsedConflict.ok) {
-      return c.json({ error: parsedConflict.error, code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    try {
-      const plan = await planCrossPoolMove({
-        sourcePoolId,
-        destPoolId,
-        items: parsedItems,
-        destDir: typeof body.destDir === 'string' ? body.destDir : undefined,
-        destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
-        conflictMode: (parsedConflict.value as MoveConflictMode | undefined) ?? 'reject',
-      });
-      return c.json(plan, 200);
-    } catch (err) {
-      return mapTransferError(c, err);
-    }
-  })
-  .post('/api/transfers/cross-pool-move', async (c) => {
-    let body: Record<string, unknown>;
-    try {
-      body = (await c.req.json()) as Record<string, unknown>;
-    } catch {
-      return c.json({ error: 'Invalid JSON request body', code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    const sourcePoolId = parseStrictPoolId(body?.sourcePoolId);
-    const destPoolId = parseStrictPoolId(body?.destPoolId);
-    if (sourcePoolId === null || destPoolId === null) {
-      return c.json(
-        { error: 'sourcePoolId and destPoolId must be positive integers', code: 'VALIDATION_ERROR' },
-        400
-      );
-    }
-
-    if (!Array.isArray(body?.items) || body.items.length === 0) {
-      return c.json({ error: 'items (non-empty array) is required', code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    const parsedItems: CrossPoolMoveTarget[] = [];
-    for (const rawItem of body.items) {
-      if (!rawItem || typeof rawItem !== 'object') {
-        return c.json({ error: 'Each item must be an object with id or path', code: 'VALIDATION_ERROR' }, 400);
-      }
-      const rec = rawItem as Record<string, unknown>;
-      const kind = rec.kind === 'file' || rec.kind === 'folder' ? rec.kind : undefined;
-      const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
-      const itemPath = typeof rec.path === 'string' && rec.path.trim() ? rec.path.trim() : undefined;
-      if (!id && !itemPath) {
-        return c.json({ error: 'Each item must specify id or path', code: 'VALIDATION_ERROR' }, 400);
-      }
-      parsedItems.push({ kind, id, path: itemPath });
-    }
-
-    const parsedConflict = parseConflictMode(
-      body.conflictMode ?? body.conflict,
-      MOVE_CONFLICT_MODES,
-      'Invalid conflictMode: must be reject, skip, keep_both, or overwrite'
-    );
-    if (!parsedConflict.ok) {
-      return c.json({ error: parsedConflict.error, code: 'VALIDATION_ERROR' }, 400);
-    }
-
-    try {
-      const result = await startCrossPoolMove({
-        sourcePoolId,
-        destPoolId,
-        items: parsedItems,
-        destDir: typeof body.destDir === 'string' ? body.destDir : undefined,
-        destPath: typeof body.destPath === 'string' ? body.destPath : undefined,
-        conflictMode: (parsedConflict.value as MoveConflictMode | undefined) ?? 'reject',
-        wait: typeof body.wait === 'boolean' ? body.wait : undefined,
-      });
-      return c.json(result, result.queued ? 202 : 200);
-    } catch (err) {
-      return mapTransferError(c, err);
-    }
-  })
+  .post('/api/transfers/cross-pool-move/plan', crossPoolHandler(planCrossPoolMove))
+  .post('/api/transfers/cross-pool-move', crossPoolHandler(startCrossPoolMove))
+  .post('/api/transfers/cross-pool-copy/plan', crossPoolHandler(planCrossPoolCopy))
+  .post('/api/transfers/cross-pool-copy', crossPoolHandler(startCrossPoolCopy))
   .post('/api/transfers/source-auth/start', async (c) => {
     if (isTransferAdmissionClosed()) {
       return c.json({ error: 'Server is shutting down', code: 'SERVER_SHUTTING_DOWN' }, 503);

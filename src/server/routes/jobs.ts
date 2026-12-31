@@ -284,7 +284,7 @@ const router = new Hono()
         const result = await cancelUploadJob(jobId, owner);
         return c.json(result, 200);
       }
-      if (row.kind === 'cross_pool_move') {
+      if (row.kind === 'cross_pool_move' || row.kind === 'cross_pool_copy') {
         const result = await cancelCrossPoolMoveJob(jobId);
         return c.json(sanitizeRemoteJobResult(c, result), 200);
       }
@@ -344,7 +344,7 @@ const router = new Hono()
         });
         return c.json(result, 200);
       }
-      if (row.kind === 'cross_pool_move') {
+      if (row.kind === 'cross_pool_move' || row.kind === 'cross_pool_copy') {
         const result = await resumeCrossPoolMoveJob(jobId, wait);
         return c.json(sanitizeRemoteJobResult(c, result), result.queued ? 202 : 200);
       }

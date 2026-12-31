@@ -147,7 +147,7 @@ export const driveOutbox = sqliteTable('drive_outbox', {
 
 export const transferJobs = sqliteTable('transfer_jobs', {
   id: text('id').primaryKey(),
-  kind: text('kind', { enum: ['upload', 'import_drive', 'cross_pool_move', 'account_evacuate'] }).notNull(),
+  kind: text('kind', { enum: ['upload', 'import_drive', 'cross_pool_move', 'cross_pool_copy', 'account_evacuate'] }).notNull(),
   status: text('status', { enum: ['pending', 'running', 'paused', 'completed', 'failed', 'cancelled'] }).notNull().default('pending'),
   poolId: integer('pool_id').references(() => pools.id, { onDelete: 'set null' }),
   sourcePoolId: integer('source_pool_id').references(() => pools.id, { onDelete: 'set null' }),

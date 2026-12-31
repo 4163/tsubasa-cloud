@@ -564,6 +564,58 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(fakeDrive.getFile(moved.drive_file_id)?.content.toString(), 'source-content');
   });
 
+  it('cp keeps same-pool behavior and reports cross-pool previews, progress and detached jobs', async () => {
+    env.sqlite.prepare("INSERT INTO pools (id, name, slug, sort_order, drive_folder_name) VALUES (2, 'Archive', 'archive', 2, '_Archive')").run();
+    const src = registerAccount('cp-src', 'cp-src@example.com');
+    const dst = registerAccount('cp-dst', 'cp-dst@example.com', { poolId: 2 });
+    const source = seedAccountMoveFile({ account: src, virtualPath: '/incoming/a.txt', content: 'copy me' });
+    seedAccountMoveFile({ account: dst, poolId: 2, virtualPath: '/merged/b.txt', content: 'keep me' });
+
+    for (const flag of ['--merge', '--conflict=reject', '--detach']) {
+      const invalid = assertJsonCliContract(
+        await runCliHttp(['cp', '/incoming', '/', flag, '--json']), { expectExitCode: 2 }
+      );
+      assert.equal(invalid.errorEnvelope?.error.code, 'USAGE_ERROR');
+      assert.match(invalid.errorEnvelope?.error.message ?? '', /requires a cross-pool copy/);
+    }
+    const samePool = assertJsonCliContract<{ action: string }>(
+      await runCliHttp(['cp', '/incoming/a.txt', '/', '--wait', '--dry-run', '--json']), { expectExitCode: 0 }
+    );
+    assert.equal(samePool.stdoutJson?.action, 'copy');
+    const args = ['cp', 'pool-1:/incoming', 'archive:/merged', '--merge', '--json'];
+    const preview = assertJsonCliContract<{
+      action: string; resolvedItems: Array<{ action: string; destPath: string }>;
+    }>(await runCliHttp([...args, '--dry-run']), { expectExitCode: 0 });
+    assert.equal(preview.stdoutJson?.action, 'cross_pool_copy');
+    assert.equal(preview.stdoutJson?.resolvedItems[0].action, 'copy');
+    assert.equal(preview.stdoutJson?.resolvedItems[0].destPath, '/merged/a.txt');
+    assert.deepEqual(env.sqlite.prepare('SELECT id FROM transfer_jobs').all(), []);
+    const copied = assertJsonCliContract<{ action: string; status: string; jobId: string }>(
+      await runCliHttp(args), { expectExitCode: 0 }
+    );
+    assert.equal(copied.stdoutJson?.action, 'cross_pool_copy');
+    assert.equal(copied.stdoutJson?.status, 'completed');
+    assert.equal(getEventsByName(copied.stderrRecords, 'cp_progress')[0].kind, 'cross_pool_copy');
+    const detached = assertJsonCliContract<{ action: string; jobId: string; queued: boolean }>(
+      await runCliHttp(['cp', '--stdin', '/merged', '--to-pool', 'archive', '--conflict', 'keep_both', '--detach', '--json'],
+        { stdin: '/incoming/a.txt\n' }), { expectExitCode: 0 }
+    );
+    assert.equal(detached.stdoutJson?.action, 'cross_pool_copy');
+    assert.equal(detached.stdoutJson?.queued, true);
+    const jobId = detached.stdoutJson?.jobId;
+    assert.ok(jobId);
+    const followed = assertJsonCliContract<{ job: { kind: string; status: string } }>(
+      await runCliHttp(['job', 'status', jobId, '--follow', '--json']), { expectExitCode: 0 }
+    );
+    assert.equal(followed.stdoutJson?.job.kind, 'cross_pool_copy');
+    assert.equal(followed.stdoutJson?.job.status, 'completed');
+    assert.deepEqual(env.sqlite.prepare('SELECT virtual_path FROM files WHERE pool_id = 2 ORDER BY virtual_path').pluck().all(),
+      ['/merged/a (1).txt', '/merged/a.txt', '/merged/b.txt']);
+    assert.deepEqual(env.sqlite.prepare('SELECT id, drive_file_id FROM files WHERE pool_id = 1').get(),
+      { id: source.fileId, drive_file_id: source.driveFileId });
+    assert.equal(fakeDrive.getFile(source.driveFileId)?.content.toString(), 'copy me');
+  });
+
   it('plans recursive uploads without writes and applies recursive conflict policies', async () => {
     registerAccount('recursive-upload', 'recursive-upload@example.com');
     const local = path.join(workDir, 'tree');
@@ -1552,6 +1604,28 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     const nested = seedAccountMoveFile({ account: src, virtualPath: '/shared/nested/recording.bin', content: 'keep-drive-file-and-hash' });
     const trashed = seedAccountMoveFile({ account: src, virtualPath: '/trash/old.bin', content: 'keep-trashed-file', trashed: true });
     const remaining = seedAccountMoveFile({ account: sibling, virtualPath: '/shared/remaining.bin', content: 'sibling-stays-before-repeat' });
+    const siblingParent = fakeDrive.getFile(remaining.driveFileId)?.parents[0];
+    assert.ok(siblingParent);
+    const siblingEmpty = fakeDrive.seedFolder(sibling.email, { name: 'nested', parents: [siblingParent] });
+    const { setDriveFolderPath, getDriveFolderPath } = await import('../../src/server/db/driveFolderPaths.js');
+    setDriveFolderPath(sibling.accountId, sibling.tsubasaRootFolderId, siblingParent, '/shared');
+    setDriveFolderPath(sibling.accountId, sibling.tsubasaRootFolderId, siblingEmpty.id, '/shared/nested');
+    const assertListings = async (poolId: number, dir: string, expected: string[]) => {
+      const params = new URLSearchParams({ mode: 'dir', poolId: String(poolId), path: dir });
+      const response = await fetch(`${server.url}/api/files?${params}`);
+      assert.equal(response.status, 200);
+      type Entry = { virtualPath: string };
+      const api = await response.json() as { files: Entry[]; folders: Entry[] };
+      const paths = [
+        ...api.files.map((file) => `file:${file.virtualPath}`),
+        ...api.folders.map((folder) => `folder:${folder.virtualPath}`),
+      ].sort();
+      assert.deepEqual(paths, expected);
+      const cli = assertJsonCliContract<{ items: Array<Entry & { kind: string }> }>(
+        await runCliHttp(['ls', dir, '--pool', String(poolId), '--json']), { expectExitCode: 0 }
+      );
+      assert.deepEqual(cli.stdoutJson?.items.map((item) => `${item.kind}:${item.virtualPath}`).sort(), paths);
+    };
     const targetFile = seedAccountMoveFile({ account: target, poolId: 2, virtualPath: '/shared/target.bin', content: 'existing-target-file' });
     const unmanagedEmpty = fakeDrive.seedFolder(src.email, { name: 'unmanaged-empty', parents: [src.tsubasaRootFolderId] });
     const managedParent = fakeDrive.seedFolder(src.email, { name: 'managed-parent', parents: [src.tsubasaRootFolderId] });
@@ -1619,6 +1693,22 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
     assert.equal(fakeDrive.getRequests().filter((request) => request.method === 'DELETE' || request.path.includes('/copy') || request.path.includes('/upload/')).length, 0);
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
 
+    const { drainOutbox } = await import('../../src/server/drive/outbox/worker.js');
+    const drained = await drainOutbox({ timeoutMs: 5_000 });
+    assert.equal(drained.drained, true);
+    assert.equal(drained.dead, 0);
+    assert.equal(fakeDrive.getFile(siblingEmpty.id)?.trashed, true);
+    assert.equal(getDriveFolderPath(sibling.accountId, sibling.tsubasaRootFolderId, siblingEmpty.id), undefined);
+    assert.equal(getDriveFolderPath(sibling.accountId, sibling.tsubasaRootFolderId, siblingParent), '/shared');
+    assert.equal(fakeDrive.getFile(siblingParent)?.trashed, false);
+    assertEmptyFolderParity();
+    await assertListings(1, '/', ['folder:/shared']);
+    await assertListings(1, '/shared', ['file:/shared/remaining.bin']);
+    await assertListings(2, '/', ['folder:/managed-parent', 'folder:/shared', 'folder:/trash']);
+    await assertListings(2, '/shared', ['file:/shared/target.bin', 'folder:/shared/nested']);
+    await assertListings(2, '/shared/nested', ['file:/shared/nested/recording.bin']);
+    await assertListings(2, '/trash', []);
+
     assertJsonCliContract(await runCliHttp(['account', 'move-pool', sibling.accountId, '--to', 'archive', '--with-files', '--json']), { expectExitCode: 0 });
     const { runColdReconciliation } = await import('../../src/server/drive/sync/cold.js');
     const { runIncrementalSync } = await import('../../src/server/drive/sync/delta.js');
@@ -1634,6 +1724,8 @@ describe('S4-4: Resumable transfer protocol, jobWaiter, and Fake Drive CLI tests
       assert.equal(row.drive_file_id, file.driveFileId);
     }
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM files WHERE pool_id = 1').get() as { count: number }).count, 0);
+    await assertListings(1, '/', []);
+    await assertListings(2, '/shared', ['file:/shared/remaining.bin', 'file:/shared/target.bin', 'folder:/shared/nested']);
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM folders WHERE pool_id = 1').get() as { count: number }).count, 0);
     assert.equal((env.sqlite.prepare('SELECT COUNT(*) AS count FROM transfer_logs').get() as { count: number }).count, 0);
   });

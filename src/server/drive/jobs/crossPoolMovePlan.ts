@@ -16,6 +16,8 @@ import {
 import { isSharePoolId } from '../core/poolRegistry.js';
 import { allocateUniqueVirtualPath } from '../operations/db.js';
 
+export type CrossPoolOperation = 'move' | 'copy';
+
 export interface CrossPoolMoveTarget {
   kind?: 'file' | 'folder';
   id?: string;
@@ -56,7 +58,7 @@ export interface CrossPoolMovePlanResolvedItem {
   sourcePath: string;
   destPath: string;
   sizeBytes: number;
-  action: 'move' | 'skip' | 'conflict' | 'keep_both' | 'overwrite';
+  action: CrossPoolOperation | 'skip' | 'conflict' | 'keep_both' | 'overwrite';
   targetAccountId: string | null;
 }
 
@@ -125,7 +127,8 @@ export function resolveCrossPoolDestination(
   finalDestPath: string,
   reservedPaths: Set<string>,
   existingFile: boolean,
-  conflictMode: MoveConflictMode
+  conflictMode: MoveConflictMode,
+  operation: CrossPoolOperation
 ): { finalDestPath: string; action: CrossPoolMovePlanResolvedItem['action'] } {
   const batchCollision = reservedPaths.has(finalDestPath);
   if (existingFile || batchCollision) {
@@ -139,21 +142,39 @@ export function resolveCrossPoolDestination(
     }
   }
   reservedPaths.add(finalDestPath);
-  return { finalDestPath, action: existingFile ? 'overwrite' : 'move' };
+  return { finalDestPath, action: existingFile ? 'overwrite' : operation };
 }
 
-export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
+export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions, operation: CrossPoolOperation): {
   filesToMove: ResolvedSourceFile[];
   sourceFolderPaths: string[];
   destFolderPaths: string[];
   selfNestingWarnings: SelfNestingWarning[];
 } {
-  const { sourcePoolId, items } = options;
+  const { sourcePoolId, destPoolId, items } = options;
+  if (isSharePoolId(sourcePoolId) || isSharePoolId(destPoolId)) {
+    throw new SharePoolReadOnlyError(`Cross-pool ${operation} cannot target or leave Share Pool`);
+  }
+  if (sourcePoolId === destPoolId) {
+    throw new UploadValidationError(`Source and destination pools must be different for cross-pool ${operation}`);
+  }
+  if (!Array.isArray(options.items) || options.items.length === 0) {
+    throw new UploadValidationError(`At least one item is required for cross-pool ${operation}`);
+  }
+
+  const sourcePoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(sourcePoolId);
+  if (!sourcePoolExists) {
+    throw new ItemNotFoundError(`Source pool ${sourcePoolId} not found`);
+  }
+  const destPoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(destPoolId);
+  if (!destPoolExists) {
+    throw new ItemNotFoundError(`Destination pool ${destPoolId} not found`);
+  }
   const destDir = normalizeVirtualPath(options.destDir || '/');
   const explicitDestPath = options.destPath ? normalizeVirtualPath(options.destPath) : null;
 
   if (explicitDestPath && items.length > 1) {
-    throw new UploadValidationError('destPath can only be specified when moving a single item');
+    throw new UploadValidationError('destPath can only be specified for a single item');
   }
 
   const filesById = new Map<string, ResolvedSourceFile>();
@@ -203,7 +224,7 @@ export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
     } else if (target.path) {
       const normPath = normalizeVirtualPath(target.path);
       if (normPath === '/') {
-        throw new UploadValidationError('Cannot move root directory "/" across pools');
+        throw new UploadValidationError(`Cannot ${operation} root directory "/" across pools`);
       }
       if (target.kind !== 'folder') {
         fileRow = getFileByPath.get(sourcePoolId, normPath) as typeof fileRow;
@@ -212,7 +233,7 @@ export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
         folderRow = getFolderByPath.get(sourcePoolId, normPath) as typeof folderRow;
       }
     } else {
-      throw new UploadValidationError('Each cross-pool move item requires id or path');
+      throw new UploadValidationError(`Each cross-pool ${operation} item requires id or path`);
     }
 
     if (fileRow) {
@@ -239,7 +260,7 @@ export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
         selfNestingWarnings.push({
           sourcePath: srcPrefix,
           destPath: destFolderRoot,
-          message: `Destination "${destDir}" already ends with "${folderRow.name}". Moving here nests it at "${destFolderRoot}". Use --merge or target "${path.posix.dirname(destDir)}" to merge contents instead.`,
+          message: `Destination "${destDir}" already ends with "${folderRow.name}". ${operation === 'move' ? 'Moving' : 'Copying'} here nests it at "${destFolderRoot}". Use --merge or target "${path.posix.dirname(destDir)}" to merge contents instead.`,
         });
       }
 
@@ -302,29 +323,21 @@ export function resolveCrossPoolSourceItems(options: CrossPoolMoveOptions): {
 
 const MAX_PLAN_RESOLVED_ITEMS = 200;
 
-export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<CrossPoolMovePlanResult> {
+export function planCrossPoolMove(options: CrossPoolMoveOptions) {
+  return planCrossPoolTransfer(options, 'move');
+}
+
+export function planCrossPoolCopy(options: CrossPoolMoveOptions) {
+  return planCrossPoolTransfer(options, 'copy');
+}
+
+async function planCrossPoolTransfer(
+  options: CrossPoolMoveOptions,
+  operation: CrossPoolOperation
+): Promise<CrossPoolMovePlanResult> {
   const { sourcePoolId, destPoolId, conflictMode = 'reject' } = options;
 
-  if (isSharePoolId(sourcePoolId) || isSharePoolId(destPoolId)) {
-    throw new SharePoolReadOnlyError('Cross-pool move cannot target or leave Share Pool');
-  }
-  if (sourcePoolId === destPoolId) {
-    throw new UploadValidationError('Source and destination pools must be different for cross-pool move');
-  }
-  if (!Array.isArray(options.items) || options.items.length === 0) {
-    throw new UploadValidationError('At least one item is required for cross-pool move');
-  }
-
-  const sourcePoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(sourcePoolId);
-  if (!sourcePoolExists) {
-    throw new ItemNotFoundError(`Source pool ${sourcePoolId} not found`);
-  }
-  const destPoolExists = sqlite.prepare('SELECT 1 FROM pools WHERE id = ? LIMIT 1').get(destPoolId);
-  if (!destPoolExists) {
-    throw new ItemNotFoundError(`Destination pool ${destPoolId} not found`);
-  }
-
-  const { filesToMove, sourceFolderPaths, selfNestingWarnings } = resolveCrossPoolSourceItems(options);
+  const { filesToMove, sourceFolderPaths, selfNestingWarnings } = resolveCrossPoolSourceItems(options, operation);
 
   const checkDestFileStmt = sqlite.prepare(
     'SELECT 1 FROM files WHERE pool_id = ? AND virtual_path = ? AND is_trashed = 0 LIMIT 1'
@@ -356,7 +369,7 @@ export async function planCrossPoolMove(options: CrossPoolMoveOptions): Promise<
     }
 
     const destination = resolveCrossPoolDestination(
-      destPoolId, file.destVirtualPath, reservedDestPaths, existingFile, conflictMode
+      destPoolId, file.destVirtualPath, reservedDestPaths, existingFile, conflictMode, operation
     );
     if (destination.action === 'conflict') {
       conflicts.push({ sourcePath: file.virtualPath, destPath: file.destVirtualPath, existingKind: 'file' });

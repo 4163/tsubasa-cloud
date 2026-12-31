@@ -1380,6 +1380,158 @@ describe('S2-7: Multi-step persisted jobs, crash recovery, and file ops', () => 
   });
 
 
+  it('cross-pool copy preserves source files, empty folders and quota through conflicts and overwrite', async () => {
+    createPool(2, 'Archive', 'archive');
+    const src = registerAccount('copy-src', 'copy-src@example.com');
+    const dst = registerAccount('copy-dst', 'copy-dst@example.com', { poolId: 2 });
+    const source = seedManagedFile({ id: 'original', account: src, virtualPath: '/tree/a.txt', content: 'original' });
+    seedLocalFolder(1, '/tree/empty');
+    const sourceFiles = () => env.sqlite.prepare('SELECT * FROM files WHERE pool_id = 1').all();
+    const sourceFolders = () => env.sqlite.prepare('SELECT * FROM folders WHERE pool_id = 1 ORDER BY id').all();
+    const beforeFiles = sourceFiles();
+    const beforeFolders = sourceFolders();
+    const quota = env.sqlite.prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?').pluck();
+    const app = env.createApp({ enableHttpLogger: false });
+    const request = (suffix: string, conflictMode = 'reject') => app.request(`/api/transfers/cross-pool-copy${suffix}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourcePoolId: 1, destPoolId: 2, items: [{ path: '/tree' }], destPath: '/archive', conflictMode, wait: true,
+      }),
+    });
+    const plan = await request('/plan');
+    assert.equal(plan.status, 200);
+    const preview = await plan.json() as { resolvedItems: Array<{ action: string; destPath: string }> };
+    assert.equal(preview.resolvedItems[0].action, 'copy');
+    assert.equal(preview.resolvedItems[0].destPath, '/archive/a.txt');
+    assert.deepEqual(env.sqlite.prepare('SELECT id FROM transfer_jobs').all(), []);
+    assert.equal((await request('', 'invalid')).status, 400);
+    const response = await request('');
+    assert.equal(response.status, 200);
+    const result = await response.json() as { status: string; jobId: string };
+    assert.equal(result.status, 'completed');
+    const item = env.sqlite.prepare(
+      `SELECT i.id, i.dest_drive_file_id AS remoteId FROM transfer_job_items i JOIN transfer_jobs j ON j.id = i.job_id
+       WHERE j.id = ? AND j.kind = 'cross_pool_copy' AND i.source_file_id = 'original'`
+    ).get(result.jobId) as { id: string; remoteId: string };
+    assert.ok(item);
+    assert.notEqual(item.id, 'original');
+    assert.notEqual(item.remoteId, source.driveFileId);
+    assert.equal(fakeDrive.getFile(item.remoteId)?.appProperties.tsubasa_virtual_id, item.id);
+    assert.equal(fakeDrive.getFile(item.remoteId)?.content.toString(), 'original');
+    assert.deepEqual(env.sqlite.prepare('SELECT id, hash, virtual_path FROM files WHERE pool_id = 2').get(),
+      { id: item.id, hash: source.hash, virtual_path: '/archive/a.txt' });
+    assert.ok(env.sqlite.prepare("SELECT id FROM folders WHERE pool_id = 2 AND virtual_path = '/archive/empty'").get());
+    assert.equal(quota.get(dst.accountId), source.sizeBytes);
+    assert.equal((await request('')).status, 409);
+    const skipped = await request('', 'skip');
+    assert.equal((await skipped.json() as { skippedItems: number }).skippedItems, 1);
+    const overwritten = await request('', 'overwrite');
+    assert.equal((await overwritten.json() as { status: string }).status, 'completed');
+    assert.equal(env.sqlite.prepare('SELECT id FROM files WHERE id = ?').get(item.id), undefined);
+    assert.equal(quota.get(dst.accountId), source.sizeBytes);
+    const kept = await request('', 'keep_both');
+    assert.equal((await kept.json() as { status: string }).status, 'completed');
+    assert.deepEqual(env.sqlite.prepare('SELECT virtual_path FROM files WHERE pool_id = 2 ORDER BY virtual_path').pluck().all(),
+      ['/archive/a (1).txt', '/archive/a.txt']);
+    assert.equal(quota.get(dst.accountId), 2 * source.sizeBytes);
+    assert.equal(quota.get(src.accountId), source.sizeBytes);
+    assert.deepEqual(sourceFiles(), beforeFiles);
+    assert.deepEqual(sourceFolders(), beforeFolders);
+    assert.equal(fakeDrive.getFile(source.driveFileId)?.trashed, false);
+    assert.deepEqual(env.sqlite.prepare('SELECT op_type FROM drive_outbox WHERE pool_id = 1').all(), []);
+    assert.equal(env.sqlite.prepare("SELECT SUM(byte_count) FROM transfer_logs WHERE account_id = ? AND transfer_type = 'upload'")
+      .pluck().get(dst.accountId), 3 * source.sizeBytes);
+  });
+
+  it('cross-pool copy recovers by destination UUID and resumes without a second copy or quota charge', async () => {
+    createPool(2, 'Archive', 'archive');
+    const src = registerAccount('adopt-src', 'adopt-src@example.com');
+    const dst = registerAccount('adopt-dst', 'adopt-dst@example.com', { poolId: 2 });
+    const source = seedManagedFile({ id: 'original', account: src, virtualPath: '/source.txt', content: 'recover' });
+    const itemId = crypto.randomUUID();
+    const remote = fakeDrive.seedFile(dst.email, {
+      name: 'copied.txt', parents: [dst.tsubasaRootFolderId], content: 'recover',
+      appProperties: { tsubasa_managed: 'true', tsubasa_virtual_id: itemId },
+    });
+    env.sqlite.prepare(`INSERT INTO transfer_jobs (id, kind, status, pool_id, source_pool_id, mode, total_items, total_bytes)
+      VALUES ('adopt', 'cross_pool_copy', 'running', 2, 1, 'copy', 1, ?)`).run(source.sizeBytes);
+    env.sqlite.prepare(`INSERT INTO transfer_job_items (id, job_id, status, source_account_id, target_account_id,
+      source_file_id, source_drive_file_id, virtual_path, file_name, size_bytes, expected_hash, attempts)
+      VALUES (?, 'adopt', 'running', ?, ?, 'original', ?, '/copied.txt', 'copied.txt', ?, ?, 1)`)
+      .run(itemId, src.accountId, dst.accountId, source.driveFileId, source.sizeBytes, source.hash);
+    await recoverOrphanedTransferJobsOnStartup();
+    assert.deepEqual(env.sqlite.prepare("SELECT status, pause_reason FROM transfer_jobs WHERE id = 'adopt'").get(),
+      { status: 'paused', pause_reason: 'SERVER_RESTART_RECOVERY' });
+    const app = env.createApp({ enableHttpLogger: false });
+    fakeDrive.clearRequests();
+    for (const attempt of [1, 2]) {
+      const response = await app.request('/api/jobs/adopt/resume', { method: 'POST', body: JSON.stringify({ wait: true }) });
+      assert.equal(response.status, 200);
+      const result = await response.json() as { status: string; completedItems: number };
+      assert.equal(result.status, 'completed', `resume attempt ${attempt}`);
+      assert.equal(result.completedItems, 1);
+    }
+    assert.deepEqual(fakeDrive.getRequests({ method: 'POST' }).filter((r) => r.path.endsWith('/copy')), []);
+    assert.deepEqual(env.sqlite.prepare('SELECT id, drive_file_id FROM files ORDER BY pool_id').all(), [
+      { id: 'original', drive_file_id: source.driveFileId }, { id: itemId, drive_file_id: remote.id },
+    ]);
+    assert.equal(env.sqlite.prepare('SELECT quota_used_bytes FROM accounts WHERE id = ?').pluck().get(dst.accountId), source.sizeBytes);
+    assert.equal(env.sqlite.prepare('SELECT SUM(byte_count) FROM transfer_logs WHERE account_id = ?').pluck().get(dst.accountId), source.sizeBytes);
+  });
+
+  it('cross-pool copy retries failed items and cancels active jobs without deleting the source', async () => {
+    createPool(2, 'Archive', 'archive');
+    const src = registerAccount('retry-src', 'retry-src@example.com');
+    const dst = registerAccount('retry-dst', 'retry-dst@example.com', { poolId: 2 });
+    const source = seedManagedFile({ id: 'original', account: src, virtualPath: '/one.txt', content: 'keep' });
+    const app = env.createApp({ enableHttpLogger: false });
+    const start = async (destPath: string) => {
+      const response = await app.request('/api/transfers/cross-pool-copy', {
+        method: 'POST',
+        body: JSON.stringify({ sourcePoolId: 1, destPoolId: 2, items: [{ id: 'original' }], destPath, wait: false }),
+      });
+      assert.equal(response.status, 202);
+      return await response.json() as { jobId: string };
+    };
+    const { outcome: failed } = await runAtCopyBarrier(source.driveFileId, {
+      start: () => start('/retry.txt'),
+      resume: resumeCrossPoolMoveJob,
+      cancel: cancelCrossPoolMoveJob,
+      whilePaused: () => {
+        env.sqlite.prepare("UPDATE files SET virtual_path = '/renamed.txt', name = 'renamed.txt' WHERE id = 'original'").run();
+      },
+    });
+    assert.equal(failed.status, 'failed');
+    assert.match(failed.lastError ?? '', /source file changed/i);
+    const itemId = env.sqlite.prepare('SELECT id FROM transfer_job_items WHERE job_id = ?').pluck().get(failed.jobId);
+    assert.equal(fakeDrive.getState().files.some((f) => f.ownerEmail === dst.email && f.name === 'retry.txt'), false);
+    env.sqlite.prepare(`INSERT INTO transfer_logs (id, account_id, transfer_type, byte_count, timestamp)
+      VALUES ('cap', ?, 'upload', ?, ?)`).run(dst.accountId, DAILY_CAP_750GB, Date.now());
+    assert.equal((await resumeCrossPoolMoveJob(failed.jobId, true)).status, 'failed');
+    env.sqlite.prepare("DELETE FROM transfer_logs WHERE id = 'cap'").run();
+    const retried = await resumeCrossPoolMoveJob(failed.jobId, true);
+    assert.equal(retried.status, 'completed');
+    assert.equal(retried.failedItems, 0);
+    assert.deepEqual(env.sqlite.prepare("SELECT id FROM files WHERE pool_id = 2 AND virtual_path = '/retry.txt'").get(), { id: itemId });
+    const { outcome: cancelled } = await runAtCopyBarrier(source.driveFileId, {
+      start: () => start('/cancel.txt'),
+      resume: resumeCrossPoolMoveJob,
+      cancel: cancelCrossPoolMoveJob,
+      whilePaused: async (jobId) => {
+        const response = await app.request(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+        assert.equal(response.status, 200);
+        assert.ok(fakeDrive.getFile(src.tsubasaRootFolderId)?.permissions.some((p) => p.emailAddress === dst.email));
+      },
+    });
+    assert.equal(cancelled.status, 'cancelled');
+    assert.equal(fakeDrive.getFile(src.tsubasaRootFolderId)?.permissions.some((p) => p.emailAddress === dst.email), false);
+    assert.equal(fakeDrive.getFile(source.driveFileId)?.trashed, false);
+    assert.deepEqual(env.sqlite.prepare('SELECT id, virtual_path FROM files WHERE pool_id = 1').all(),
+      [{ id: 'original', virtual_path: '/renamed.txt' }]);
+    assert.deepEqual(env.sqlite.prepare('SELECT op_type FROM drive_outbox WHERE pool_id = 1').all(), []);
+  });
+
   it('crossPoolMove: conflict modes reject/skip/keep_both/overwrite, same-batch duplicate finalDestPath, and empty folder pruning', async () => {
     createPool(2, 'Archive', 'archive');
     const src = registerAccount('cpm-src', 'cpm-src@example.com', { poolId: 1 });

@@ -58,7 +58,7 @@ export async function recoverOrphanedTransferJobsOnStartup(): Promise<OrphanedJo
       `SELECT id, kind, account_id as accountId, metadata_json as metadataJson
        FROM transfer_jobs
        WHERE status = 'running'
-         AND kind IN ('upload', 'account_evacuate', 'cross_pool_move', 'import_drive')`
+         AND kind IN ('upload', 'account_evacuate', 'cross_pool_move', 'cross_pool_copy', 'import_drive')`
     )
     .all() as Array<{ id: string; kind: string; accountId: string | null; metadataJson: string | null }>;
 

@@ -3,11 +3,11 @@ import {
   emitSuccess,
   readStdinLines,
   requireConfirmation,
-  resolveBatchTargets,
   resolveRemoteTarget,
   type CliContext,
 } from '../../context.js';
 import { CliError, EXIT_CODES } from '../../lib/errors.js';
+import { resolveFileTransfer, runCrossPoolTransfer } from '../../lib/fileTransfer.js';
 import {
   listFolderDescendants,
   statOptional,
@@ -73,56 +73,9 @@ export async function handleMkdir(ctx: CliContext, args: string[]): Promise<void
 }
 
 export async function handleCp(ctx: CliContext, args: string[]): Promise<void> {
-  let useStdin = false;
-  const positionals: string[] = [];
-
-  for (const token of args) {
-    if (token === '--stdin') {
-      useStdin = true;
-      continue;
-    }
-    if (token.startsWith('-')) {
-      throw new CliError('USAGE_ERROR', `Unknown flag '${token}' for cp.`, {
-        exitCode: EXIT_CODES.USAGE,
-      });
-    }
-    positionals.push(token);
-  }
-
-  const stdinLines = useStdin ? await readStdinLines() : [];
-  if (useStdin && positionals.length < 1) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa cp --stdin <dest>', {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-  if (!useStdin && positionals.length < 2) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa cp <src...> <dest>', {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-
-  const destRaw = positionals[positionals.length - 1];
-  const srcRaws = [...positionals.slice(0, -1), ...stdinLines];
-  if (srcRaws.length === 0) {
-    throw new CliError('USAGE_ERROR', 'At least one source path is required for cp.', {
-      exitCode: EXIT_CODES.USAGE,
-    });
-  }
-
-  const { pool, paths: allPaths } = await resolveBatchTargets(ctx, [...srcRaws, destRaw]);
-  const srcPaths = allPaths.slice(0, -1);
-  const destPath = allPaths[allPaths.length - 1];
-
-  for (const srcPath of srcPaths) {
-    if (srcPath === '/') {
-      throw new CliError('USAGE_ERROR', "Cannot copy root directory '/'.", {
-        exitCode: EXIT_CODES.USAGE,
-      });
-    }
-  }
-
-  const srcStats = await Promise.all(srcPaths.map((p) => statRequired(ctx, pool.id, p)));
-  const destStat = await statOptional(ctx, pool.id, destPath);
+  const transfer = await resolveFileTransfer(ctx, args, 'cp');
+  const { pool, destPool, srcPaths, srcStats, destPath, destStat } = transfer;
+  if (destPool.id !== pool.id) return runCrossPoolTransfer(ctx, transfer);
 
   let targetFolderPath = destPath;
   if (destPath !== '/' && destStat?.kind !== 'folder') {
