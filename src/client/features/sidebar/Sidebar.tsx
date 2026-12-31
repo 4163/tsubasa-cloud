@@ -3,7 +3,7 @@ import * as stylex from '@stylexjs/stylex';
 import { colors, spacing, radius, layout, typography, motion } from '../../tokens.stylex.js';
 import { IconFolder, IconTrash, IconPlus, IconAlertTriangle, IconClose } from '../../primitives/Icons.js';
 import { EmailToggle } from '../../primitives/RedactedEmail.js';
-import { SidebarAccountCard } from './SidebarAccountCard.js';
+import { accountHasFiles, SidebarAccountCard } from './SidebarAccountCard.js';
 import { SidebarPoolSection } from './SidebarPoolSection.js';
 import { SidebarAccountSearch } from './SidebarAccountSearch.js';
 import { BulkAccountBar } from './BulkAccountBar.js';
@@ -34,6 +34,8 @@ export type {
   BulkAccountActionOutcome,
   SidebarBulkActionCallbacks,
 };
+
+const nextAccountFilter = { All: 'With files', 'With files': 'Empty', Empty: 'All' } as const;
 
 export interface SidebarProps {
   accounts: AccountItem[];
@@ -439,15 +441,21 @@ const styles = stylex.create({
     },
   },
   sectionHeading: {
+    flexGrow: 1,
     fontSize: typography.fontSizeBadge,
     fontWeight: typography.fontWeightSection,
     color: colors.dimText,
     textTransform: 'uppercase',
-    letterSpacing: '0.06em',
+    letterSpacing: '0.02em',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
     minWidth: 0,
+  },
+  accountFilterBtn: {
+    minWidth: '56px',
+    paddingLeft: spacing.space1,
+    paddingRight: spacing.space1,
   },
   selectToggleBtn: {
     backgroundColor: 'transparent',
@@ -484,8 +492,6 @@ const styles = stylex.create({
     },
     '@media (pointer: coarse)': {
       minHeight: '36px',
-      paddingLeft: spacing.space3,
-      paddingRight: spacing.space3,
     },
   },
   selectToggleBtnActive: {
@@ -876,6 +882,7 @@ export function Sidebar({
   const [dragOverNav, setDragOverNav] = useState<'files' | 'trash' | null>(null);
   const [isDragOverOAuth, setIsDragOverOAuth] = useState(false);
   const [accountSearchQuery, setAccountSearchQuery] = useState('');
+  const [accountFilter, setAccountFilter] = useState<keyof typeof nextAccountFilter>('All');
   const operationAnnouncement = bulkActions?.operationAnnouncement ?? null;
   const acknowledgeOperationAnnouncement = bulkActions?.acknowledgeOperationAnnouncement;
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
@@ -886,11 +893,13 @@ export function Sidebar({
 
   useEffect(() => {
     setAccountSearchQuery('');
+    setAccountFilter('All');
   }, [activePoolId]);
 
   useEffect(() => {
     if (accounts.length === 0) {
       setAccountSearchQuery('');
+      setAccountFilter('All');
     }
   }, [accounts.length]);
 
@@ -902,7 +911,7 @@ export function Sidebar({
       return;
     }
     scroller.scrollTop = 0;
-  }, [accountSearchQuery, isMobileViewport]);
+  }, [accountSearchQuery, accountFilter, isMobileViewport]);
 
   const indexedAccounts = useMemo(
     () => accounts.map((account, originalIndex) => ({ account, originalIndex })),
@@ -911,8 +920,10 @@ export function Sidebar({
 
   const normalizedSearchQuery = accountSearchQuery.trim().toLowerCase();
   const filteredIndexedAccounts = useMemo(() => {
-    if (!normalizedSearchQuery) return indexedAccounts;
+    if (!normalizedSearchQuery && accountFilter === 'All') return indexedAccounts;
     return indexedAccounts.filter(({ account }) => {
+      if (accountFilter !== 'All' && accountHasFiles(account) !== (accountFilter === 'With files')) return false;
+      if (!normalizedSearchQuery) return true;
       const displayName = account.displayName?.toLowerCase() ?? '';
       const email = account.email?.toLowerCase() ?? '';
       if (displayName.includes(normalizedSearchQuery) || email.includes(normalizedSearchQuery)) {
@@ -925,7 +936,7 @@ export function Sidebar({
         account.email === account.id;
       return isFallbackId && account.id.toLowerCase().includes(normalizedSearchQuery);
     });
-  }, [indexedAccounts, normalizedSearchQuery]);
+  }, [indexedAccounts, normalizedSearchQuery, accountFilter]);
 
   const visibleAccountIds = useMemo(
     () => filteredIndexedAccounts.map(({ account }) => account.id),
@@ -1263,6 +1274,20 @@ export function Sidebar({
       <div {...stylex.props(styles.sectionHeading)}>
         Connected accounts ({authorizedCount})
       </div>
+      {accounts.length > 0 && (
+        <button
+          type="button"
+          aria-label={`Filter accounts by Tsubasa files: ${accountFilter}`}
+          {...bindTap(() => setAccountFilter(current => nextAccountFilter[current]), { pressInOnly: true })}
+          {...stylex.props(
+            styles.selectToggleBtn,
+            styles.accountFilterBtn,
+            accountFilter !== 'All' && styles.selectToggleBtnActive
+          )}
+        >
+          {accountFilter}
+        </button>
+      )}
       {bulkActions && accounts.length > 0 && (
         <button
           ref={selectToggleRef}

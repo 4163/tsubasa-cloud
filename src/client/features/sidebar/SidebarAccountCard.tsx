@@ -715,6 +715,10 @@ const styles = stylex.create({
   },
 });
 
+export function accountHasFiles(account: AccountItem): boolean {
+  return (account.fileCount ?? 0) > 0 || (account.tsubasaUsedBytes ?? 0) > 0;
+}
+
 export function SidebarAccountCard({
   account: acc,
   index,
@@ -768,7 +772,7 @@ export function SidebarAccountCard({
     : accountCapacityBytes > 0
       ? Math.min(100, Math.max(0, Math.round((tsubasaUsedBytes / accountCapacityBytes) * 100)))
       : 0;
-  const hasFiles = (acc.fileCount ?? 0) > 0 || (acc.tsubasaUsedBytes ?? 0) > 0;
+  const hasFiles = accountHasFiles(acc);
   const hasStatusPill = acc.isDisabled || isBreached || acc.authorized;
   const evacuationLabel = evacuationBadge
     ? evacuationBadge.status === 'paused'

@@ -320,11 +320,18 @@ const styles = stylex.create({
     flexShrink: 0,
   },
   sectionHeading: {
+    flexGrow: 1,
     fontSize: typography.fontSizeBadge,
     fontWeight: typography.fontWeightSection,
     color: colors.dimText,
     textTransform: 'uppercase',
-    letterSpacing: '0.06em',
+    letterSpacing: '0.02em',
+  },
+  accountFilterMock: {
+    minWidth: '56px',
+    paddingLeft: spacing.space1,
+    paddingRight: spacing.space1,
+    justifyContent: 'center',
   },
   selectChipMock: {
     display: 'inline-flex',
@@ -347,8 +354,6 @@ const styles = stylex.create({
     flexShrink: 0,
     '@media (pointer: coarse)': {
       minHeight: '36px',
-      paddingLeft: spacing.space3,
-      paddingRight: spacing.space3,
     },
   },
   accountSearchMock: {
@@ -1067,6 +1072,7 @@ export function GhostWorkspaceBackdrop({
 
         <div {...stylex.props(styles.sectionHeadingRow)}>
           <div {...stylex.props(styles.sectionHeading)}>Connected accounts (3)</div>
+          <span {...stylex.props(styles.selectChipMock, styles.accountFilterMock)}>All</span>
           <span {...stylex.props(styles.selectChipMock)}>Select</span>
         </div>
 

@@ -20,7 +20,8 @@ Two orthogonal media queries control layout and input physics:
 Fixed `100vw` by `100dvh` flex shell (`overflow: hidden`) with isolated internal scroll containers:
 
 - **Tracks.** `280px` sidebar beside a `1fr` workspace column (`56px` header, `48px` fine-pointer action portal, `1fr` virtualized `FileTable`, conditional bottom transfer bar while transfers are active or failed, or while completed or cancelled downloads remain undismissed).
-- **Sidebar.** Brand wordmark and version badge, pools section (including Share Pool), `All files` / `Trash` navigation, scrollable connected-account cards with `Select`/`Done` bulk toggle, conditional `BulkAccountBar`, bottom-pinned account search, and bottom-anchored pool quota and 24-hour transfer gauges.
+- **Sidebar.** Brand wordmark and version badge, pools section (including Share Pool), `All files` / `Trash` navigation, scrollable connected-account cards, conditional `BulkAccountBar`, bottom-pinned account search, and bottom-anchored pool quota and 24-hour transfer gauges.
+- **Connected accounts.** The button left of `Select`/`Done` cycles through `All`, `With files`, and `Empty` based on active files in the pool. It combines with account search and resets on pool switch. The heading keeps the total connected count.
 - **Header.** Search input on the left; 3-way theme selector (Auto, Light, Dark) and GitHub link (or external demo link and `Reset demo` in demo builds) on the right.
 - **Action portal.** Fine pointers keep a single `48px` row with breadcrumbs on the left and workspace/selection actions on the right, collapsing labels to icons before horizontal scrolling. Coarse pointers use the split portal below while keeping the desktop sidebar.
 

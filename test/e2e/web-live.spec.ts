@@ -1868,11 +1868,11 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
     }
   });
 
-  test('sidebar Find leaves files unchanged while bulk enable-disable preserves selection and only empty accounts move pools', async ({ browser }) => {
+  test('sidebar account filters preserve files and bulk selection while only empty accounts move pools', async ({ browser }) => {
     const rt = requireRuntime();
     const alpha = seedBrowserPoolAccount('acc-bulk-alpha', 'alpha@example.com', 'Bulk Alpha');
     seedBrowserPoolAccount('acc-bulk-beta', 'beta@example.com', 'Bulk Beta');
-    const content = Buffer.from('carry this file without copying');
+    const content = Buffer.alloc(0);
     seedSyncedFile({ id: 'bulk-carry', driveFileId: 'drv-bulk-carry', account: alpha, virtualPath: '/bulk-carry.txt', content });
     const created = await fetch(`${rt.server.url}/api/pools`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Bulk destination' }),
@@ -1902,7 +1902,20 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       await expect(bar.getByRole('button', { name: 'Done', exact: true })).toHaveCount(0);
       await bar.getByRole('button', { name: 'Select all', exact: true }).click();
       await expect(find).toHaveAttribute('placeholder', 'Find accounts...');
+      const accountFilter = page.getByRole('button', { name: /^Filter accounts by Tsubasa files/ });
+      await expect(accountFilter).toHaveText('All');
+      await accountFilter.click();
+      await expect(accountFilter).toHaveText('With files');
+      await expect(page.getByRole('checkbox', { name: /^Select Bulk / })).toHaveAccessibleName('Select Bulk Alpha');
+      await expect(bar).toContainText('2 selected (1 hidden)');
+      await accountFilter.click();
+      await expect(accountFilter).toHaveText('Empty');
+      await expect(page.getByRole('checkbox', { name: /^Select Bulk / })).toHaveAccessibleName('Select Bulk Beta');
+      await expect(fileRow).toBeVisible();
       await find.fill('alpha');
+      await expect(page.getByText('No matching accounts', { exact: true })).toBeVisible();
+      await accountFilter.click();
+      await expect(accountFilter).toHaveText('All');
       await expect(page.getByRole('checkbox', { name: 'Select Bulk Alpha', exact: true })).toHaveAttribute('aria-checked', 'true');
       await expect(page.getByRole('checkbox', { name: 'Select Bulk Beta', exact: true })).toHaveCount(0);
       await expect(bar).toContainText('2 selected (1 hidden)');
@@ -1943,8 +1956,11 @@ test.describe('Mode B: Live server + Fake Drive browser E2E (S3-4)', () => {
       expect(rt.env.sqlite.prepare('SELECT pool_id AS poolId, account_id AS accountId, drive_file_id AS driveFileId FROM files WHERE id = ?').get('bulk-carry'))
         .toEqual({ poolId: 1, accountId: alpha.id, driveFileId: 'drv-bulk-carry' });
       expect(rt.fakeDrive.getFile('drv-bulk-carry')?.content.equals(content)).toBe(true);
+      await accountFilter.click();
+      await expect(accountFilter).toHaveText('With files');
       await page.getByRole('combobox', { name: 'Select active storage pool' }).selectOption(String(destination.id));
       await expect(fileRow).toBeHidden();
+      await expect(accountFilter).toHaveText('All');
       await page.getByRole('combobox', { name: 'Select active storage pool' }).selectOption('1');
       await expect(fileRow).toBeVisible();
       guard.assertNoErrors();

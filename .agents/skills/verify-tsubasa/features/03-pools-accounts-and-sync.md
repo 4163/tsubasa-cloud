@@ -6,7 +6,7 @@
 | --- | --- |
 | `Storage Pool Switcher` | `Create new storage pool`, `Select active storage pool`, `Rename storage pool`, `Delete storage pool` |
 | Credentials | On desktop, use `Add account` to open the file chooser and `Copy authorize link` for live OAuth. The demo uses `Authorize account`. |
-| Selection | `Find accounts`, `Select`, `Select <name>` checkboxes, `Bulk account actions`, `Done` |
+| Selection | `Filter accounts by Tsubasa files` cycles through `All`, `With files`, `Empty`. Use `Find accounts`, `Select`, `Select <name>` checkboxes, `Bulk account actions`, `Done`. |
 | Sync | `Fetch Drive changes` starts sync. The account's `Changes` button opens `External modifications` with `Select connected account` and `Rescan`. |
 | Rebalance | Select two files on one account. Click the account button titled `Move selected files to another account`, select `Target storage account` and choose `Move files`. |
 
