@@ -28,13 +28,13 @@ type ProbeOnlyTransportOptions = Pick<TransportOptions, 'homeDir' | 'server' | '
   skipServerProbe?: boolean;
 };
 
-interface ResolvedTransportTarget {
+type ResolvedTransportTarget = {
   paths: TsubasaPaths;
   dbFingerprint: string;
-  mode: 'http' | 'local';
-  serverUrl: string | null;
-  isExplicitServer: boolean;
-}
+} & (
+  | { mode: 'http'; serverUrl: string; isExplicitServer: boolean }
+  | { mode: 'local'; serverUrl: null; isExplicitServer: false; allowHttpFallback: boolean }
+);
 
 interface HealthResponse {
   service?: unknown;
@@ -310,11 +310,15 @@ async function resolveTransportTarget(
   const paths = resolveTsubasaPaths(options.homeDir);
   const dbFingerprint = computeDbFingerprint(paths.dbPath);
 
-  const rawExplicitServer = options.server?.trim() || process.env.TSUBASA_API_URL?.trim() || '';
-  if (rawExplicitServer && options.local) {
+  const serverFlag = options.server?.trim();
+  const rawExplicitServer = serverFlag || process.env.TSUBASA_API_URL?.trim() || '';
+  const local = options.local || (!serverFlag && process.env.TSUBASA_TRANSPORT?.trim() === 'local');
+  if (rawExplicitServer && local) {
     throw new CliError(
       'USAGE_ERROR',
-      'Cannot combine --server / TSUBASA_API_URL with --local.',
+      options.local
+        ? 'Cannot combine --server / TSUBASA_API_URL with --local.'
+        : 'Cannot combine TSUBASA_API_URL with TSUBASA_TRANSPORT=local.',
       { exitCode: EXIT_CODES.USAGE }
     );
   }
@@ -350,7 +354,7 @@ async function resolveTransportTarget(
     };
   }
 
-  if (!options.local && !options.skipServerProbe) {
+  if (!local && !options.skipServerProbe) {
     const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
     if (discoveredUrl) {
       return {
@@ -369,6 +373,7 @@ async function resolveTransportTarget(
     mode: 'local',
     serverUrl: null,
     isExplicitServer: false,
+    allowHttpFallback: !local,
   };
 }
 
@@ -404,7 +409,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
   const target = await resolveTransportTarget(options);
   const { paths, dbFingerprint } = target;
 
-  if (target.mode === 'http' && target.serverUrl) {
+  if (target.mode === 'http') {
     return createHttpTransport(target.serverUrl, paths, dbFingerprint, target.isExplicitServer);
   }
 
@@ -437,7 +442,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       writerLock = bindWriterLockCleanup(handle, () => openedSqlite, options.signal);
     } catch (err) {
       if (err instanceof WriterLockError) {
-        if (!options.local) {
+        if (target.allowHttpFallback) {
           const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
           if (discoveredUrl) {
             return createHttpTransport(discoveredUrl, paths, dbFingerprint, false);
@@ -452,7 +457,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
       throw err;
     }
 
-    if (!options.local) {
+    if (target.allowHttpFallback) {
       const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
       if (discoveredUrl) {
         releaseWriterLock();
@@ -486,7 +491,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
           migrationLock = bindWriterLockCleanup(handle, () => openedSqlite, options.signal);
         } catch (err) {
           if (err instanceof WriterLockError) {
-            if (!options.local) {
+            if (target.allowHttpFallback) {
               const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
               if (discoveredUrl) {
                 return switchToHttpFallback(discoveredUrl);
@@ -501,7 +506,7 @@ export async function createCliTransport(options: TransportOptions = {}): Promis
           throw err;
         }
         try {
-          if (!options.local) {
+          if (target.allowHttpFallback) {
             const discoveredUrl = await probeAutoServer(paths.writerLockPath, dbFingerprint);
             if (discoveredUrl) {
               migrationLock.release();

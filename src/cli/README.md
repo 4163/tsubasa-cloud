@@ -78,7 +78,7 @@ tsubasa job status <job-id> --follow
 | Selector | Resolution order and rules |
 |---|---|
 | **Remote paths** | `--pool <id\|slug\|name>` or `<slug>:/path`. Names with spaces need `--pool` or `TSUBASA_POOL`. Prefix matching requires 2+ characters so Windows drive letters (`C:\...`) never match; missing `/` after `:` exits `2`. |
-| **Pools** | `<slug>:/path` or `--pool` -> `TSUBASA_POOL` -> first standard pool (`sort_order ASC, id ASC`). Matches numeric ID, case-insensitive slug, then unique exact case-insensitive name. |
+| **Pools** | `<slug>:/path` or `--pool` -> `TSUBASA_POOL` -> first standard pool (`sort_order ASC, id ASC`). Matches numeric ID, case-insensitive slug, then unique exact case-insensitive name. `export --pool` follows the same matching and `TSUBASA_POOL` fallback (all pools when neither is set). |
 | **Accounts** | `accountRef` (`acc_<8-hex>`) -> exact `id` or `email` -> unique case-insensitive email prefix. Ambiguous matches exit `2` with candidates. |
 
 ## Automation and scripting
@@ -94,12 +94,12 @@ tsubasa job status <job-id> --follow
 |---|---|---|
 | **Auto-discovery** | Default | Probes `GET /api/health` (`250 ms` timeout) on the port in `data/tsubasa.writer.lock` and `http://127.0.0.1:${PORT:-28300}` (`PORT` checked first when set). Uses HTTP when `service === "tsubasa-backend"` and `dbFingerprint` matches the local DB, including Electron ephemeral ports. |
 | **Explicit server** | `--server <url>` or `TSUBASA_API_URL` | Probes with a `2 s` timeout, skips `dbFingerprint`, and exits `5` if unreachable without local fallback. Cannot combine with `--local` (exits `2`). |
-| **Standalone** | `--local` | Skips HTTP probing and runs in-process against SQLite and Drive. |
+| **Standalone** | `--local` or `TSUBASA_TRANSPORT=local` | Skips HTTP probing and runs in-process against SQLite and Drive. `--local` conflicts with `--server` or `TSUBASA_API_URL` (exits `2`); `TSUBASA_TRANSPORT=local` conflicts with `TSUBASA_API_URL` (exits `2`), is overridden by explicit `--server`, and is compatible with `--local`. |
 | **Home override** | `--home <dir>` or `TSUBASA_HOME` | Sets the root for `data/`, `.oauths/`, and `extensions/`. Defaults to the package root from `import.meta.url`, never `process.cwd()`. |
 
 ### Writer lock, backups, and outbox drain
 
-- **Writer lock (`data/tsubasa.writer.lock`).** Standalone writes acquire the lock atomically and release it on exit (including `SIGINT`/`SIGTERM`), re-checking `/api/health` first unless `--local` is set. Live lock contention with no matching server exits `4` (`WRITER_LOCK_HELD`); the CLI removes stale locks from dead processes.
+- **Writer lock (`data/tsubasa.writer.lock`).** Standalone writes acquire the lock atomically and release it on exit (including `SIGINT`/`SIGTERM`), re-checking `/api/health` first unless `--local` or inherited `TSUBASA_TRANSPORT=local` is set. Live lock contention with no matching server exits `4` (`WRITER_LOCK_HELD`); the CLI removes stale locks from dead processes.
 - **Reads vs downloads.** Standalone reads lock only when SQLite `user_version` needs a migration, then release before reading. Standalone downloads record transfer bytes so they take the lock; `--verify-only` and `--dry-run` stay read-only.
 - **Database backup (`db backup <dest>`).** Runs locally as a read-only SQLite snapshot with no HTTP probe and no writer lock. Exits `2` with `--server`/`TSUBASA_API_URL` or if `<dest>` resolves to the active DB.
 - **Outbox drain.** Before exiting, standalone writes drain newly queued `drive_outbox` rows for up to `30 s` unless `--no-wait-outbox` is passed or interrupted, warning on stderr if rows remain or go dead.

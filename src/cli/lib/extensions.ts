@@ -1,6 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { EXPORT_SCHEMA_VERSION } from '../../shared/exportContract.js';
 import { CliError, EXIT_CODES } from './errors.js';
 
 export const EXTENSION_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
@@ -266,7 +269,7 @@ export function validateManifest(
   raw: unknown,
   expectedDirName: string,
   extensionDir: string,
-  currentSchemaVersion = 1,
+  currentSchemaVersion: number = EXPORT_SCHEMA_VERSION,
 ): { ok: true; extension: ResolvedExtension } | { ok: false; error: string } {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return { ok: false, error: 'Manifest must be a JSON object.' };
@@ -350,7 +353,7 @@ export function validateManifest(
 
 export function discoverExtensions(
   homeDir: string,
-  currentSchemaVersion = 1,
+  currentSchemaVersion: number = EXPORT_SCHEMA_VERSION,
 ): ExtensionDiscoveryResult {
   const extensionsRoot = path.join(homeDir, 'extensions');
   if (!fs.existsSync(extensionsRoot)) {
@@ -446,7 +449,7 @@ export function discoverExtensions(
 export function loadExtension(
   homeDir: string,
   name: string,
-  currentSchemaVersion = 1,
+  currentSchemaVersion: number = EXPORT_SCHEMA_VERSION,
 ): ResolvedExtension {
   const nameCheck = validateExtensionName(name);
   if (!nameCheck.ok) {
@@ -584,8 +587,18 @@ export function buildExtensionChildEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...(options.baseEnv ?? process.env) };
 
+  const command = [process.execPath];
+  if (options.cliBin.endsWith('.ts')) {
+    const loader = createRequire(import.meta.url).resolve('tsx');
+    command.push('--import', pathToFileURL(loader).href);
+  }
+  command.push(options.cliBin);
+  if (process.versions.electron) {
+    env.ELECTRON_RUN_AS_NODE = '1';
+  }
   env.TSUBASA_CLI_BIN = options.cliBin;
-  env.TSUBASA_SCHEMA_VERSION = String(options.schemaVersion ?? 1);
+  env.TSUBASA_CLI_COMMAND_JSON = JSON.stringify(command);
+  env.TSUBASA_SCHEMA_VERSION = String(options.schemaVersion ?? EXPORT_SCHEMA_VERSION);
   env.TSUBASA_TRANSPORT = options.transport;
   env.TSUBASA_HOME = options.homeDir;
 

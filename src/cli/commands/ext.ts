@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { EXPORT_SCHEMA_VERSION } from '../../shared/exportContract.js';
 import { emitSuccess, type CliContext } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import {
@@ -8,8 +9,6 @@ import {
   runExtension,
 } from '../lib/extensions.js';
 import { renderTable } from '../lib/format.js';
-
-const CURRENT_CLI_SCHEMA_VERSION = 1;
 
 function resolveCliBin(): string {
   const entry = process.argv[1]?.trim();
@@ -26,7 +25,7 @@ async function handleExtList(ctx: CliContext, args: string[]): Promise<void> {
     });
   }
 
-  const discovery = discoverExtensions(ctx.transport.homeDir, CURRENT_CLI_SCHEMA_VERSION);
+  const discovery = discoverExtensions(ctx.transport.homeDir, EXPORT_SCHEMA_VERSION);
   const extensions = discovery.extensions.map((ext) => ({
     name: ext.manifest.name,
     description: ext.manifest.description,
@@ -91,12 +90,12 @@ export async function handleExt(ctx: CliContext, args: string[]): Promise<void> 
   const extension = loadExtension(
     ctx.transport.homeDir,
     subcommand,
-    CURRENT_CLI_SCHEMA_VERSION
+    EXPORT_SCHEMA_VERSION
   );
 
   const envOptions = {
     cliBin: resolveCliBin(),
-    schemaVersion: CURRENT_CLI_SCHEMA_VERSION,
+    schemaVersion: EXPORT_SCHEMA_VERSION,
     transport: ctx.transport.mode,
     homeDir: ctx.transport.homeDir,
     pool: ctx.flags.pool ?? process.env.TSUBASA_POOL,
@@ -116,6 +115,7 @@ export async function handleExt(ctx: CliContext, args: string[]): Promise<void> 
         args: rest,
         env: {
           TSUBASA_CLI_BIN: childEnv.TSUBASA_CLI_BIN,
+          TSUBASA_CLI_COMMAND_JSON: childEnv.TSUBASA_CLI_COMMAND_JSON,
           TSUBASA_SCHEMA_VERSION: childEnv.TSUBASA_SCHEMA_VERSION,
           TSUBASA_TRANSPORT: childEnv.TSUBASA_TRANSPORT,
           TSUBASA_HOME: childEnv.TSUBASA_HOME,

@@ -44,9 +44,11 @@ Each extension requires a JSON object in `extensions/<name>/manifest.json`:
 
 | Variable | Value |
 |---|---|
-| `TSUBASA_CLI_BIN` | Resolved CLI entrypoint script (not `node`). Run `node "$TSUBASA_CLI_BIN"` for compiled builds (`dist/cli/index.js`) when `tsubasa` is not on `PATH`; under `npm run tsubasa` it resolves to `src/cli/index.ts`. |
+| `TSUBASA_CLI_COMMAND_JSON` | JSON array containing the executable, any required loader flags (such as `--import` for `tsx` in dev), and the resolved CLI entrypoint. Run these argv tokens directly with `shell: false` instead of assuming `node "$TSUBASA_CLI_BIN"` works in dev. |
+| `TSUBASA_CLI_BIN` | Resolved CLI entrypoint script (kept for compatibility; resolves to `src/cli/index.ts` under `npm run tsubasa` and `dist/cli/index.js` in compiled builds). |
+| `ELECTRON_RUN_AS_NODE` | Set to `1` when spawned from Electron so `TSUBASA_CLI_COMMAND_JSON` runs the CLI in Node mode instead of launching the desktop app. |
 | `TSUBASA_SCHEMA_VERSION` | Current export schema version (`1`). |
-| `TSUBASA_TRANSPORT` | `http` when connected to a running server, or `local` in standalone mode. |
+| `TSUBASA_TRANSPORT` | `http` when connected to a running server, or `local` in standalone mode. Child CLI callbacks inherit `local` and stay standalone unless passed explicit `--server` (combining `TSUBASA_TRANSPORT=local` with `TSUBASA_API_URL` exits `2`). |
 | `TSUBASA_HOME` | Resolved Tsubasa home directory. |
 | `TSUBASA_POOL` | Set when `--pool` or `TSUBASA_POOL` is active. |
 | `TSUBASA_API_URL` | Set only in `http` mode; unset in `local` mode. |
@@ -65,3 +67,7 @@ Each extension requires a JSON object in `extensions/<name>/manifest.json`:
 | Invalid name, manifest, `minSchemaVersion`, `entry` (`VALIDATION_ERROR`), or `--server`/`TSUBASA_API_URL` with `--local` | `2` |
 | Explicit `--server` or `TSUBASA_API_URL` unreachable (`SERVER_UNREACHABLE`) | `5` |
 | Missing `manifest.json` (`NOT_FOUND`) | `6` |
+
+## Bundled extensions
+
+- `extensions/snap-export/`: exports a pool or directory as a ZIP of browsable file lists using the [snap](https://github.com/4163/snap) viewers (`multi-page_json`, `multi-page_dom`, `single-file_dom`). See [snap-export/README.md](./snap-export/README.md).

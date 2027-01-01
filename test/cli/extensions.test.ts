@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { after, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import {
   loadExtension,
   probePythonInterpreter,
@@ -12,8 +14,10 @@ import {
 import { CliError, EXIT_CODES } from '../../src/cli/lib/errors.js';
 import { acquireWriterLock } from '../../src/server/lock.js';
 import { isProcessAlive } from '../../src/server/processProbe.js';
+import { toAccountRef } from '../../src/shared/redact.js';
 import {
   COMPILED_CLI_PATH,
+  SOURCE_CLI_PATH,
   assertJsonCliContract,
   runCli,
   spawnCli,
@@ -116,6 +120,13 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     const dir = createTempHomeDir(prefix);
     tempDirs.push(dir);
     return dir;
+  }
+
+  async function startCallbackServer() {
+    serverEnv ??= await createServerTestEnv();
+    serverEnv.reset();
+    const server = await serverEnv.startServer();
+    return { server, homeDir: serverEnv.homeDir, sqlite: serverEnv.sqlite };
   }
 
   after(async () => {
@@ -570,24 +581,122 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.ok(String(details.errorCode).length > 0, 'errorCode should be non-empty');
   });
 
-  it('sets HTTP env contract against live server and runs compiled callback `node "$TSUBASA_CLI_BIN" export --format jsonl`', async () => {
-    serverEnv = await createServerTestEnv();
-    const server = await serverEnv.startServer();
+  for (const mode of ['compiled', 'tsx'] as const) {
+    it(`runs the ${mode} callback argv from an unrelated cwd and keeps the selected transport`, async () => {
+      const cwd = allocTempDir('tsubasa unrelated cwd ');
+      const { server, homeDir } = await startCallbackServer();
+      try {
+        writeExtensionFixture(
+          homeDir,
+          'transport-callback',
+          { name: 'transport-callback', description: 'Run CLI status', entry: 'main.mjs', runtime: 'node' },
+          {
+            relativePath: 'main.mjs',
+            content: [
+              'import { execFileSync } from "node:child_process";',
+              'const command = process.env.TSUBASA_CLI_COMMAND_JSON;',
+              'const [bin, ...args] = JSON.parse(command);',
+              'const status = execFileSync(bin, [...args, "status", "--json"], { encoding: "utf8" });',
+              'process.stdout.write(JSON.stringify({ command, transport: JSON.parse(status).transport }));',
+            ].join('\n'),
+          }
+        );
+        const options = { mode, homeDir, cwd, env: { TSUBASA_CLI_COMMAND_JSON: 'stale' } };
+        const ext = ['ext', 'transport-callback'];
+        const dry = await runCli(['--dry-run', '--json', ...ext], options);
+        const { stdoutJson } = assertJsonCliContract(dry, { expectExitCode: 0 });
+        const dryEnv = asRecord(stdoutJson?.env, 'dry-run env');
+        const expected = mode === 'compiled'
+          ? [process.execPath, COMPILED_CLI_PATH]
+          : [process.execPath, '--import', pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href, SOURCE_CLI_PATH];
+        assert.equal(dryEnv.TSUBASA_CLI_BIN, expected.at(-1));
+        assert.equal(dryEnv.TSUBASA_CLI_COMMAND_JSON, JSON.stringify(expected));
 
-    const poolsRow = serverEnv.sqlite
+        for (const transport of ['http', 'local']) {
+          const result = await runCli(transport === 'local' ? ['--local', ...ext] : ext, options);
+          const callback = assertJsonCliContract<{
+            command: string;
+            transport: { mode: string; homeDir: string; serverUrl: string | null };
+          }>(result, { expectExitCode: 0 }).stdoutJson;
+          assert.equal(callback?.command, dryEnv.TSUBASA_CLI_COMMAND_JSON);
+          assert.equal(callback?.transport.mode, transport);
+          assert.equal(callback?.transport.homeDir, homeDir);
+          assert.equal(callback?.transport.serverUrl, transport === 'http' ? server.url : null);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+  }
+
+  it('honors inherited local mode on lock contention, rejects conflicting URLs and allows --server', async () => {
+    const { server, homeDir } = await startCallbackServer();
+    try {
+      const options = { homeDir, env: { TSUBASA_TRANSPORT: 'local' } };
+      const write = await runCli(['mkdir', '/blocked', '--json'], options);
+      const blocked = assertJsonCliContract(write, { expectExitCode: 4 });
+      assert.equal(blocked.errorEnvelope?.error.code, 'WRITER_LOCK_HELD');
+      const conflict = await runCli(['status', '--json'], { ...options, apiUrl: server.url });
+      assert.equal(assertJsonCliContract(conflict, { expectExitCode: 2 }).errorEnvelope?.error.code, 'USAGE_ERROR');
+      const explicit = await runCli(['--server', server.url, 'status', '--json'], options);
+      const status = assertJsonCliContract(explicit, { expectExitCode: 0 }).stdoutJson;
+      assert.equal(asRecord(status?.transport, 'explicit transport').mode, 'http');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('exports all pools by default and projects only the selected account fields with flag or env pools', async () => {
+    const { server, homeDir, sqlite } = await startCallbackServer();
+    try {
+      const insertPool = sqlite.prepare(
+        'INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (?, ?, ?, ?)'
+      );
+      insertPool.run(2, 'Summer Archive', 'summer', 'summer');
+      sqlite.prepare(
+        "INSERT INTO accounts (id, email, display_name, pool_id) VALUES ('archive', 'archive@example.org', 'Archive', 2)"
+      ).run();
+      const args = ['export', '--entity', 'accounts', '--fields', 'accountRef,poolId', '--format', 'json'];
+      const options = { homeDir, env: { TSUBASA_POOL: ' SUMMER archive ' } };
+      const filtered = await runCli([...args, '--account', 'arch'], options);
+      const account = assertJsonCliContract(filtered, { expectExitCode: 0 }).stdoutJson;
+      assert.equal(account?.redacted, true);
+      assert.deepEqual(account?.accounts, [{ accountRef: toAccountRef('archive'), poolId: 2 }]);
+      assert.doesNotMatch(filtered.stdout, /archive@example.org/);
+      const override = await runCli([...args, '--pool', '1', '--account', 'arch'], options);
+      assert.deepEqual(assertJsonCliContract(override, { expectExitCode: 0 }).stdoutJson?.accounts, []);
+      const all = await runCli(['export', '--entity', 'pools', '--fields', 'id'], { homeDir });
+      const pools = assertJsonCliContract<{ pools: { id: number }[] }>(all, { expectExitCode: 0 }).stdoutJson;
+      assert.deepEqual(pools?.pools.map((pool) => pool.id).sort(), [1, 2]);
+
+      insertPool.run(3, 'summer archive', 'other', 'other');
+      const ambiguous = await runCli([...args, '--json'], options);
+      assert.equal(assertJsonCliContract(ambiguous, { expectExitCode: 2 }).errorEnvelope?.error.code, 'AMBIGUOUS_POOL_SELECTOR');
+      const missing = await runCli([...args, '--json', '--pool', 'missing'], options);
+      assert.equal(assertJsonCliContract(missing, { expectExitCode: 6 }).errorEnvelope?.error.code, 'POOL_NOT_FOUND');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('sets HTTP env contract against live server and runs compiled callback `node "$TSUBASA_CLI_BIN" export --format jsonl`', async (t) => {
+    const { server, homeDir, sqlite } = await startCallbackServer();
+    t.after(() => server.close());
+
+    const poolsRow = sqlite
       .prepare('SELECT id FROM pools WHERE is_share_pool = 0 ORDER BY sort_order ASC, id ASC LIMIT 1')
       .get() as { id: number } | undefined;
     assert.ok(poolsRow, 'default standard pool should exist');
 
     const nowSec = Math.floor(Date.now() / 1000);
-    serverEnv.sqlite
+    sqlite
       .prepare(
         'INSERT INTO folders (id, pool_id, virtual_path, name, parent_folder_id, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)',
       )
       .run('folder-ext-callback', poolsRow.id, '/ext-callback-dir', 'ext-callback-dir', nowSec, nowSec);
 
     writeExtensionFixture(
-      serverEnv.homeDir,
+      homeDir,
       'catalog-callback',
       {
         name: 'catalog-callback',
@@ -626,7 +735,7 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     );
 
     const httpRes = await runCli(['ext', 'catalog-callback'], {
-      homeDir: serverEnv.homeDir,
+      homeDir,
     });
     assert.equal(httpRes.exitCode, 0, `stderr: ${httpRes.stderr}`);
     const httpOut = asRecord(JSON.parse(httpRes.stdout), 'http callback stdout');
@@ -634,7 +743,7 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.equal(httpEnv.TSUBASA_CLI_BIN, COMPILED_CLI_PATH);
     assert.equal(httpEnv.TSUBASA_SCHEMA_VERSION, '1');
     assert.equal(httpEnv.TSUBASA_TRANSPORT, 'http');
-    assert.equal(httpEnv.TSUBASA_HOME, path.resolve(serverEnv.homeDir));
+    assert.equal(httpEnv.TSUBASA_HOME, path.resolve(homeDir));
     assert.equal(httpEnv.TSUBASA_API_URL, server.url);
     assert.equal(httpEnv.hasApiUrl, true);
     assert.equal(httpOut.callbackExitCode, 0, `callback stderr: ${String(httpOut.callbackStderr)}`);
@@ -645,7 +754,7 @@ describe('CLI extensions isolation, validation, and subprocess runner (S4-3)', (
     assert.ok((httpOut.folderPaths as string[]).includes('/ext-callback-dir'));
 
     const localRes = await runCli(['--local', 'ext', 'catalog-callback'], {
-      homeDir: serverEnv.homeDir,
+      homeDir,
     });
     assert.equal(localRes.exitCode, 0, `stderr: ${localRes.stderr}`);
     const localOut = asRecord(JSON.parse(localRes.stdout), 'local callback stdout');
