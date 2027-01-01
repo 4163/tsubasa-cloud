@@ -2259,6 +2259,12 @@ test.describe('Mode A (Demo) Playwright E2E', () => {
       try {
         const page = await context.newPage();
         await withGuardedDemoPage(page, async () => {
+          const sidebar = page.locator('aside');
+          const avatar = sidebar.locator('[aria-label="Mayoi Hachikuji"]');
+          const name = sidebar.getByText('Mayoi Hachikuji', { exact: true });
+          const alignmentTarget = hasTouch ? name : avatar.locator('..');
+          expect((await dragPoint(avatar)).y).toBeCloseTo((await dragPoint(alignmentTarget)).y, 0);
+
           await selectDemoFolders(page, ['Media', 'Photos']);
           await page.getByRole('button', { name: 'Copy selected items', exact: true }).click();
           const viewports = hasTouch

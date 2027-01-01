@@ -235,13 +235,15 @@ const styles = stylex.create({
   accountTextGroup: {
     display: 'grid',
     gridTemplateColumns: 'auto minmax(0, 1fr)',
-    gridTemplateRows: '18px auto',
     alignItems: 'center',
     columnGap: spacing.space2,
     rowGap: '2px',
     minWidth: 0,
+  },
+  accountAvatar: {
+    gridRow: 'span 2',
     '@media (pointer: coarse)': {
-      gridTemplateRows: 'auto auto',
+      gridRow: 'auto',
     },
   },
   accountNameRow: {
@@ -804,6 +806,7 @@ export function SidebarAccountCard({
           )}
           <div {...stylex.props(styles.accountTextGroup)}>
             <AccountAvatar
+              style={styles.accountAvatar}
               avatarUrl={acc.avatarUrl}
               displayName={acc.displayName}
               email={acc.email}

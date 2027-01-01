@@ -7,6 +7,7 @@ export interface AccountAvatarProps {
   displayName?: string | null;
   email?: string | null;
   index?: number;
+  style?: stylex.StyleXStyles;
 }
 
 export function getRelativeLuminance(r: number, g: number, b: number): number {
@@ -96,6 +97,7 @@ export function AccountAvatar({
   displayName,
   email,
   index = 0,
+  style,
 }: AccountAvatarProps) {
   const [imgError, setImgError] = useState(false);
 
@@ -112,7 +114,7 @@ export function AccountAvatar({
 
   if (avatarUrl && !imgError) {
     return (
-      <div {...stylex.props(styles.avatarPill)}>
+      <div {...stylex.props(styles.avatarPill, style)}>
         <img
           src={avatarUrl}
           alt={displayName || email || 'Account avatar'}
@@ -128,7 +130,7 @@ export function AccountAvatar({
 
   return (
     <div
-      {...stylex.props(styles.avatarPill, styles.avatarColor(color.bg, color.text))}
+      {...stylex.props(styles.avatarPill, styles.avatarColor(color.bg, color.text), style)}
       aria-label={displayName || email || 'Account avatar'}
     >
       {initial}
