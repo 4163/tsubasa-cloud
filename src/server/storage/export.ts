@@ -1,5 +1,7 @@
 import { sqlite, buildDirectoryPrefixBounds, chunkArray, openReadOnlySnapshot } from '../db/index.js';
 import { normalizeVirtualPath } from '../virtualPath.js';
+import { EXPORT_SCHEMA_VERSION } from '../../shared/exportContract.js';
+import { matchPoolsBySlugOrName } from '../../shared/poolSelector.js';
 import {
   calculateHeadroom,
   calculateUsableLimit,
@@ -17,7 +19,7 @@ import {
 } from '../../shared/redact.js';
 import { extractJobKnownLocalPaths, redactLocalPathsInError } from './transferJobs.js';
 
-export const EXPORT_SCHEMA_VERSION = 1;
+export { EXPORT_SCHEMA_VERSION };
 
 export type ExportPreset = 'minimal' | 'standard' | 'full';
 export type ExportTrashedMode = 'exclude' | 'include' | 'only';
@@ -140,10 +142,23 @@ function resolvePoolFilter(conn: SqliteConnection, rawPool?: string | number): n
       | undefined;
     if (row) return row.id;
   }
-  const bySlug = conn
-    .prepare('SELECT id FROM pools WHERE LOWER(slug) = LOWER(?) LIMIT 1')
-    .get(selector) as { id: number } | undefined;
+  const bySlug = conn.prepare('SELECT id FROM pools WHERE slug = ? LIMIT 1')
+    .get(selector.toLowerCase()) as { id: number } | undefined;
   if (bySlug) return bySlug.id;
+
+  const pools = conn.prepare('SELECT id, slug, name FROM pools').all() as Array<{
+    id: number;
+    slug: string;
+    name: string;
+  }>;
+  const matches = matchPoolsBySlugOrName(pools, selector);
+  if (matches.length === 1) return matches[0].id;
+  if (matches.length > 1) {
+    throw new ExportValidationError(
+      'AMBIGUOUS_POOL_SELECTOR',
+      `Pool name '${selector}' matches multiple pools. Pass a pool ID or slug.`
+    );
+  }
 
   throw new ExportValidationError('POOL_NOT_FOUND', `Pool '${selector}' not found`, 404);
 }

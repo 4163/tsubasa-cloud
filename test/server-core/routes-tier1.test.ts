@@ -1749,6 +1749,50 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
   });
 
   describe('/api/export JSON vs JSONL parity and redaction', () => {
+    it('resolves pool IDs, slugs and unique names in order for both formats', async () => {
+      const insert = env.sqlite.prepare(
+        'INSERT INTO pools (id, name, slug, drive_folder_name) VALUES (?, ?, ?, ?)'
+      );
+      insert.run(2, 'Été Archive', 'summer', 'summer');
+      insert.run(3, 'Summer', 'other', 'other');
+      insert.run(4, '999', 'number', 'number');
+      insert.run(5, '2', 'duplicate-a', 'duplicate-a');
+      insert.run(6, 'Repeat', 'duplicate-b', 'duplicate-b');
+      insert.run(7, 'REPEAT', 'duplicate-c', 'duplicate-c');
+      const app = env.createApp({ enableHttpLogger: false });
+
+      for (const format of ['json', 'jsonl']) {
+        const request = (selector: string) => app.request(
+          `/api/export?include=pools&format=${format}&pool=${encodeURIComponent(selector)}`
+        );
+        for (const [selector, expectedId] of [
+          [' 2 ', 2],
+          ['SuMmEr', 2],
+          [' été ARCHIVE ', 2],
+          ['999', 4],
+        ] as const) {
+          const response = await request(selector);
+          assert.equal(response.status, 200, selector);
+          const text = await response.text();
+          const [meta, ...rows] = format === 'json'
+            ? [JSON.parse(text)]
+            : text.trim().split('\n').map((line) => JSON.parse(line));
+          assert.equal(meta.filters.poolId, expectedId);
+          const pools = format === 'json' ? meta.pools : rows;
+          assert.deepEqual(pools.map((pool: { id: number }) => pool.id), [expectedId]);
+        }
+        for (const [selector, status, code] of [
+          ['repeat', 400, 'AMBIGUOUS_POOL_SELECTOR'],
+          ['été', 404, 'POOL_NOT_FOUND'],
+        ] as const) {
+          const response = await request(selector);
+          assert.equal(response.status, status);
+          const body = await response.json() as { code: string };
+          assert.equal(body.code, code);
+        }
+      }
+    });
+
     it('maintains JSON/JSONL parity across all 8 entities, 3 presets, filters, and email redaction', async () => {
       seedAccount('acc-export', 'secret.user@example.com', 1, QUOTA_15GB, 5000);
       const folderId = seedFolder(1, '/work', null);

@@ -236,8 +236,9 @@ export async function handleExport(ctx: CliContext, args: string[]): Promise<voi
   if (effectiveInclude.length > 0) {
     query.set('include', effectiveInclude.join(','));
   }
-  if (ctx.flags.pool) {
-    query.set('pool', ctx.flags.pool);
+  const pool = ctx.flags.pool?.trim() || process.env.TSUBASA_POOL?.trim();
+  if (pool) {
+    query.set('pool', pool);
   }
   if (account) {
     query.set('account', account);

@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { matchPoolsBySlugOrName } from '../shared/poolSelector.js';
 import {
   CliError,
   EXIT_CODES,
@@ -421,20 +422,14 @@ export function selectPoolFromList(pools: readonly PoolInfo[], selector?: string
     }
   }
 
-  const lower = trimmed.toLowerCase();
-  const bySlug = pools.find((p) => p.slug.toLowerCase() === lower);
-  if (bySlug) {
-    return bySlug;
+  const matches = matchPoolsBySlugOrName(pools, trimmed);
+  if (matches.length === 1) {
+    return matches[0];
   }
-
-  const byName = pools.filter((pool) => pool.name.toLowerCase() === lower);
-  if (byName.length === 1) {
-    return byName[0];
-  }
-  if (byName.length > 1) {
+  if (matches.length > 1) {
     throw new CliError('AMBIGUOUS_POOL_SELECTOR', `Pool name '${trimmed}' matches multiple pools.`, {
       exitCode: EXIT_CODES.USAGE,
-      details: { candidates: byName.map(({ id, name, slug }) => ({ id, name, slug })) },
+      details: { candidates: matches.map(({ id, name, slug }) => ({ id, name, slug })) },
       hint: 'Pass a pool ID or slug to select one of these pools.',
     });
   }
