@@ -1,0 +1,7 @@
+{
+  "name": "nicotine-export",
+  "description": "Share Drive folders with a service account and export Nicotine+ Cloud shares.",
+  "entry": "main.py",
+  "runtime": "python",
+  "minSchemaVersion": 1
+}

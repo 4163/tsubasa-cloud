@@ -70,4 +70,7 @@ Each extension requires a JSON object in `extensions/<name>/manifest.json`:
 
 ## Bundled extensions
 
-- `extensions/snap-export/`: exports a pool or directory as a ZIP of browsable file lists using the [snap](https://github.com/4163/snap) viewers (`multi-page_json`, `multi-page_dom`, `single-file_dom`). See [snap-export/README.md](./snap-export/README.md).
+| Extension | What it does |
+|---|---|
+| [`nicotine-export`](./nicotine-export/README.md) | Grants a service account Viewer access to Drive folders and writes a share manifest for [Nicotine+ Cloud](https://github.com/4163/nicotine-plus-cloud). |
+| [`snap-export`](./snap-export/README.md) | Exports a pool or directory as a ZIP of searchable file lists for the three [snap](https://github.com/4163/snap) viewers. |
