@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import type { ViewerStreamEvent } from '../../src/shared/folderViewerShare.js';
 import {
   createServerTestEnv,
   type ServerTestEnv,
@@ -2868,6 +2870,19 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       assert.equal(badBody.status, 400);
       assert.equal((await badBody.json()).code, 'VALIDATION_ERROR');
 
+      const badNdjsonBody = await app.request('/api/share/folder-viewers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+        body: JSON.stringify({
+          serviceAccountEmail: 'not-a-service-account@gmail.com',
+          dryRun: true,
+          targets: [{ poolId: 1, path: '/Missing' }],
+        }),
+      });
+      assert.equal(badNdjsonBody.status, 400);
+      assert.match(badNdjsonBody.headers.get('content-type') ?? '', /application\/json/);
+      assert.equal((await badNdjsonBody.json()).code, 'VALIDATION_ERROR');
+
       const missingPath = await app.request('/api/share/folder-viewers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2879,6 +2894,497 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(missingPath.status, 404);
       assert.equal((await missingPath.json()).code, 'PATH_NOT_FOUND');
+    });
+
+    it('streams NDJSON progress, heartbeats, terminal frames, compression bypass, and loopback guard on POST /api/share/folder-viewers', async () => {
+      const { createShareRouter } = await import('../../src/server/routes/share.js');
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      fs.rmSync(oauthDir, { recursive: true, force: true });
+      fs.mkdirSync(oauthDir, { recursive: true });
+
+      const recipient = 'stream-bot@example-proj.iam.gserviceaccount.com';
+      const otherRecipient = 'stream-other@example-proj.iam.gserviceaccount.com';
+
+      function createStreamReader(body: ReadableStream<Uint8Array>) {
+        const reader = body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const queue: ViewerStreamEvent[] = [];
+        let ended = false;
+        const nextEvent = async (): Promise<ViewerStreamEvent | null> => {
+          while (queue.length === 0) {
+            if (ended) return null;
+            const { value, done } = await reader.read();
+            if (done) {
+              ended = true;
+              buffer += decoder.decode();
+              assert.equal(buffer, '', `Incomplete trailing NDJSON chunk: ${buffer}`);
+              break;
+            }
+            buffer += decoder.decode(value, { stream: true });
+            let newlineIdx: number;
+            while ((newlineIdx = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, newlineIdx);
+              buffer = buffer.slice(newlineIdx + 1);
+              queue.push(JSON.parse(line) as ViewerStreamEvent);
+            }
+          }
+          return queue.shift() ?? null;
+        };
+        const drainAll = async (): Promise<ViewerStreamEvent[]> => {
+          const items: ViewerStreamEvent[] = [];
+          for (;;) {
+            const next = await nextEvent();
+            if (!next) break;
+            items.push(next);
+          }
+          return items;
+        };
+        return { nextEvent, drainAll, cancel: () => reader.cancel() };
+      }
+
+      try {
+        const acc = registerManagedDriveAccount('stream-acc@example.com', 1);
+        const dirA = fakeDrive.seedFolder(acc.handle.email, {
+          name: 'StreamA',
+          parents: [acc.rootFolderId],
+          capabilities: { canShare: true },
+        }).id;
+        const dirB = fakeDrive.seedFolder(acc.handle.email, {
+          name: 'StreamB',
+          parents: [acc.rootFolderId],
+          capabilities: { canShare: true },
+        }).id;
+        seedFolder(1, '/StreamA');
+        seedFolder(1, '/StreamB');
+        env.sqlite
+          .prepare(
+            `INSERT INTO drive_folder_paths (account_id, root_folder_id, drive_folder_id, virtual_path)
+             VALUES (?, ?, ?, ?), (?, ?, ?, ?)`
+          )
+          .run(acc.handle.email, acc.rootFolderId, dirA, '/StreamA', acc.handle.email, acc.rootFolderId, dirB, '/StreamB');
+
+        const lan = new LanAccess(async () => ({ port: 8000, close: () => {} }));
+        await lan.configure(true, async () => {});
+        const app = env.createApp({ enableHttpLogger: false, enableCompress: true, lan });
+
+        const remoteRes = await app.request('http://192.0.2.1:8000/api/share/folder-viewers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+          body: JSON.stringify({
+            serviceAccountEmail: recipient,
+            dryRun: true,
+            targets: [{ poolId: 1, path: '/StreamA' }],
+          }),
+        }, {
+          incoming: { socket: { remoteAddress: '192.0.2.5', localAddress: '192.0.2.1', localPort: 8000 } },
+        });
+        assert.equal(remoteRes.status, 403);
+        assert.equal((await remoteRes.json()).code, 'LOOPBACK_ONLY');
+        lan.stop();
+
+        const jsonRes = await app.request('/api/share/folder-viewers', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            serviceAccountEmail: recipient,
+            dryRun: true,
+            targets: [{ poolId: 1, path: '/StreamA' }, { poolId: 1, path: '/StreamB' }],
+          }),
+        });
+        assert.equal(jsonRes.status, 200);
+        assert.equal(jsonRes.headers.get('cache-control'), 'no-store');
+        assert.match(jsonRes.headers.get('content-type') ?? '', /application\/json/);
+        const jsonBody = await jsonRes.json() as { dryRun: boolean; planKey: string; permissions: unknown[] };
+        assert.equal(jsonBody.dryRun, true);
+        assert.equal(jsonBody.permissions.length, 2);
+
+        const qZeroRes = await app.request('/api/share/folder-viewers', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, application/x-ndjson;q=0',
+          },
+          body: JSON.stringify({
+            serviceAccountEmail: recipient,
+            dryRun: true,
+            targets: [{ poolId: 1, path: '/StreamA' }],
+          }),
+        });
+        assert.equal(qZeroRes.status, 200);
+        assert.equal(qZeroRes.headers.get('cache-control'), 'no-store');
+        assert.match(qZeroRes.headers.get('content-type') ?? '', /application\/json/);
+        const qZeroBody = await qZeroRes.json() as { dryRun: boolean; permissions: unknown[] };
+        assert.equal(qZeroBody.dryRun, true);
+        assert.equal(qZeroBody.permissions.length, 1);
+
+        const qZeroErrRes = await app.request('/api/share/folder-viewers', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, application/x-ndjson;q=0',
+          },
+          body: JSON.stringify({
+            serviceAccountEmail: recipient,
+            dryRun: true,
+            targets: [{ poolId: 1, path: '/MissingQZero' }],
+          }),
+        });
+        assert.equal(qZeroErrRes.status, 404);
+        assert.match(qZeroErrRes.headers.get('content-type') ?? '', /application\/json/);
+        assert.equal((await qZeroErrRes.json()).code, 'PATH_NOT_FOUND');
+
+        const server = await env.startServer({ enableCompress: true });
+        try {
+          const verifyBarrier = fakeDrive.addBarrier({
+            method: 'GET',
+            pathPrefix: `/drive/v3/files/${dirB}`,
+            once: true,
+          });
+          const grantBarrier = fakeDrive.addBarrier({
+            method: 'POST',
+            pathPrefix: `/drive/v3/files/${dirB}/permissions`,
+            once: true,
+          });
+          try {
+            const payload = JSON.stringify({
+              serviceAccountEmail: recipient,
+              dryRun: false,
+              expectedPlanKey: jsonBody.planKey,
+              targets: [{ poolId: 1, path: '/StreamA' }, { poolId: 1, path: '/StreamB' }],
+            });
+            const req = http.request(`${server.url}/api/share/folder-viewers`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Accept: 'application/x-ndjson',
+                'Accept-Encoding': 'gzip',
+              },
+            });
+            const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+              req.once('response', resolve);
+              req.on('error', reject);
+              req.end(payload);
+            });
+            try {
+              assert.equal(response.statusCode, 200);
+              assert.equal(response.headers['content-type'], 'application/x-ndjson; charset=utf-8');
+              assert.equal(response.headers['cache-control'], 'no-store, no-transform');
+              assert.equal(response.headers['x-accel-buffering'], 'no');
+              assert.equal(response.headers['content-encoding'], undefined);
+
+              let pending = '';
+              const bufferedEvents: ViewerStreamEvent[] = [];
+              const waiters: Array<() => void> = [];
+              let streamDone = false;
+              let streamError: Error | null = null;
+              response.setEncoding('utf8');
+              response.on('data', (chunk: string) => {
+                pending += chunk;
+                let idx: number;
+                while ((idx = pending.indexOf('\n')) >= 0) {
+                  bufferedEvents.push(JSON.parse(pending.slice(0, idx)) as ViewerStreamEvent);
+                  pending = pending.slice(idx + 1);
+                }
+                while (waiters.length > 0 && bufferedEvents.length > 0) {
+                  waiters.shift()!();
+                }
+              });
+              response.on('error', (err: Error) => {
+                streamError = err;
+                streamDone = true;
+                while (waiters.length > 0) waiters.shift()!();
+              });
+              response.on('end', () => {
+                streamDone = true;
+                while (waiters.length > 0) waiters.shift()!();
+              });
+              const readNext = async (timeoutMs = 5000): Promise<ViewerStreamEvent | null> => {
+                while (bufferedEvents.length === 0 && !streamDone) {
+                  await new Promise<void>((resolve, reject) => {
+                    let settled = false;
+                    const wake = () => {
+                      if (settled) return;
+                      settled = true;
+                      clearTimeout(timer);
+                      resolve();
+                    };
+                    const timer = setTimeout(() => {
+                      if (settled) return;
+                      settled = true;
+                      const idx = waiters.indexOf(wake);
+                      if (idx >= 0) waiters.splice(idx, 1);
+                      reject(new Error(`Timed out waiting for NDJSON event after ${timeoutMs}ms`));
+                    }, timeoutMs);
+                    waiters.push(wake);
+                  });
+                }
+                if (streamError) throw streamError;
+                return bufferedEvents.shift() ?? null;
+              };
+
+              await fakeDrive.waitForBarrierHit(verifyBarrier, 5000);
+              const firstEvent = await readNext();
+              assert.ok(firstEvent);
+              assert.equal(firstEvent.type, 'progress');
+              assert.equal(firstEvent.phase, 'verifying');
+              assert.equal(firstEvent.completed, 0);
+              assert.equal(firstEvent.total, 2);
+
+              fakeDrive.releaseBarrier(verifyBarrier);
+              await fakeDrive.waitForBarrierHit(grantBarrier, 5000);
+
+              const midEvents: ViewerStreamEvent[] = [firstEvent];
+              while (true) {
+                const ev = await readNext();
+                assert.ok(ev);
+                midEvents.push(ev);
+                if (ev.type === 'progress' && ev.phase === 'granting' && ev.completed >= 1) {
+                  break;
+                }
+              }
+              assert.ok(midEvents.some((e) => e.type === 'progress' && e.phase === 'verifying' && e.completed === 2));
+              assert.ok(midEvents.some((e) => e.type === 'progress' && e.phase === 'granting' && e.completed === 0));
+
+              fakeDrive.releaseBarrier(grantBarrier);
+              const allEvents = [...midEvents];
+              for (;;) {
+                const ev = await readNext();
+                if (!ev) break;
+                allEvents.push(ev);
+              }
+              assert.equal(pending, '');
+              const terminal = allEvents.at(-1);
+              assert.ok(terminal);
+              assert.equal(terminal.type, 'result');
+              assert.equal(terminal.result.dryRun, false);
+              assert.equal(terminal.result.permissions.length, 2);
+              assert.ok(terminal.result.permissions.every((p) => p.status === 'granted'));
+              assert.equal(allEvents.filter((e) => e.type === 'result' || e.type === 'error').length, 1);
+            } finally {
+              response.destroy();
+              req.destroy();
+            }
+          } finally {
+            fakeDrive.releaseBarrier(verifyBarrier);
+            fakeDrive.releaseBarrier(grantBarrier);
+          }
+        } finally {
+          await server.close();
+        }
+
+        const planChangeBarrier = fakeDrive.addBarrier({
+          method: 'GET',
+          pathPrefix: `/drive/v3/files/${dirA}`,
+          once: true,
+        });
+        const extraDir = fakeDrive.seedFolder(acc.handle.email, {
+          name: 'StreamA',
+          parents: [acc.rootFolderId],
+          capabilities: { canShare: true },
+        }).id;
+        try {
+          const planChangeRes = await app.request('/api/share/folder-viewers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              serviceAccountEmail: otherRecipient,
+              dryRun: false,
+              targets: [{ poolId: 1, path: '/StreamA' }],
+            }),
+          });
+          assert.equal(planChangeRes.status, 200);
+          assert.ok(planChangeRes.body);
+          const stream = createStreamReader(planChangeRes.body);
+          await fakeDrive.waitForBarrierHit(planChangeBarrier, 5000);
+          const first = await stream.nextEvent();
+          assert.ok(first && first.type === 'progress' && first.phase === 'verifying' && first.completed === 0);
+          env.sqlite
+            .prepare(
+              `INSERT INTO drive_folder_paths (account_id, root_folder_id, drive_folder_id, virtual_path)
+               VALUES (?, ?, ?, '/StreamA')`
+            )
+            .run(acc.handle.email, acc.rootFolderId, extraDir);
+          fakeDrive.releaseBarrier(planChangeBarrier);
+          const rest = await stream.drainAll();
+          const errFrame = rest.at(-1);
+          assert.ok(errFrame && errFrame.type === 'error');
+          assert.equal(errFrame.status, 409);
+          assert.equal(errFrame.code, 'PLAN_CHANGED');
+          assert.equal(rest.filter((e) => e.type === 'error' || e.type === 'result').length, 1);
+        } finally {
+          fakeDrive.releaseBarrier(planChangeBarrier);
+          env.sqlite.prepare('DELETE FROM drive_folder_paths WHERE drive_folder_id = ?').run(extraDir);
+        }
+
+        const partialFault = fakeDrive.addFault({
+          method: 'POST',
+          pathPrefix: `/drive/v3/files/${dirB}/permissions`,
+          status: 403,
+          reason: 'forbidden',
+          message: 'denied on StreamB',
+        });
+        try {
+          const partialRes = await app.request('/api/share/folder-viewers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              serviceAccountEmail: otherRecipient,
+              dryRun: false,
+              targets: [{ poolId: 1, path: '/StreamA' }, { poolId: 1, path: '/StreamB' }],
+            }),
+          });
+          assert.equal(partialRes.status, 200);
+          assert.ok(partialRes.body);
+          const events = await createStreamReader(partialRes.body).drainAll();
+          assert.ok(events.some((e) => e.type === 'progress' && e.phase === 'granting' && e.failed === 1));
+          const errFrame = events.at(-1);
+          assert.ok(errFrame && errFrame.type === 'error');
+          assert.equal(errFrame.status, 502);
+          assert.equal(errFrame.code, 'PARTIAL_GRANT');
+          const details = errFrame.details as { permissions: Array<{ folderId: string; status: string }> };
+          const statusMap = new Map(details.permissions.map((p) => [p.folderId, p.status]));
+          assert.equal(statusMap.get(dirA), 'granted');
+          assert.equal(statusMap.get(dirB), 'failed');
+          assert.equal(events.filter((e) => e.type === 'error' || e.type === 'result').length, 1);
+        } finally {
+          fakeDrive.removeFault(partialFault);
+        }
+
+        const heartbeatRouter = createShareRouter({ folderViewerHeartbeatIntervalMs: 30 });
+        const heartbeatBarrier = fakeDrive.addBarrier({
+          method: 'GET',
+          pathPrefix: `/drive/v3/files/${dirA}`,
+          once: true,
+        });
+        try {
+          const hbRes = await heartbeatRouter.request('/api/share/folder-viewers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              serviceAccountEmail: recipient,
+              dryRun: true,
+              targets: [{ poolId: 1, path: '/StreamA' }],
+            }),
+          });
+          assert.equal(hbRes.status, 200);
+          assert.ok(hbRes.body);
+          const stream = createStreamReader(hbRes.body);
+          const initial = await stream.nextEvent();
+          assert.ok(initial && initial.type === 'progress' && initial.phase === 'verifying' && initial.completed === 0);
+          assert.equal(initial.heartbeat, undefined);
+
+          await fakeDrive.waitForBarrierHit(heartbeatBarrier, 5000);
+          const heartbeat = await stream.nextEvent();
+          assert.ok(heartbeat && heartbeat.type === 'progress');
+          assert.equal(heartbeat.heartbeat, true);
+          assert.equal(heartbeat.phase, 'verifying');
+          assert.equal(heartbeat.completed, 0);
+          assert.equal(heartbeat.total, 1);
+          assert.ok(heartbeat.idleMs >= 30);
+          assert.ok(heartbeat.elapsedMs >= heartbeat.idleMs);
+
+          fakeDrive.releaseBarrier(heartbeatBarrier);
+          const tail = await stream.drainAll();
+          const terminal = tail.at(-1);
+          assert.ok(terminal && terminal.type === 'result');
+          assert.equal(tail.filter((e) => e.type === 'result' || e.type === 'error').length, 1);
+        } finally {
+          fakeDrive.releaseBarrier(heartbeatBarrier);
+        }
+
+        const disconnectBarrier = fakeDrive.addBarrier({
+          method: 'POST',
+          pathPrefix: `/drive/v3/files/${dirB}/permissions`,
+          once: true,
+        });
+        try {
+          const disconnectRes = await app.request('/api/share/folder-viewers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              serviceAccountEmail: otherRecipient,
+              dryRun: false,
+              targets: [{ poolId: 1, path: '/StreamB' }],
+            }),
+          });
+          assert.equal(disconnectRes.status, 200);
+          assert.ok(disconnectRes.body);
+          const stream = createStreamReader(disconnectRes.body);
+          await fakeDrive.waitForBarrierHit(disconnectBarrier, 5000);
+          await stream.cancel();
+          fakeDrive.releaseBarrier(disconnectBarrier);
+
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const perms = fakeDrive.getFile(dirB)?.permissions ?? [];
+            if (perms.some((p) => p.emailAddress === otherRecipient && p.role === 'reader')) break;
+            await new Promise<void>((resolve) => setTimeout(resolve, 15));
+          }
+          assert.ok(
+            (fakeDrive.getFile(dirB)?.permissions ?? []).some(
+              (p) => p.emailAddress === otherRecipient && p.role === 'reader'
+            ),
+            'In-flight permissions.create should complete after client disconnect'
+          );
+        } finally {
+          fakeDrive.releaseBarrier(disconnectBarrier);
+        }
+
+        const abortRecipient = 'abort-bot@example-proj.iam.gserviceaccount.com';
+        const abortBarrier = fakeDrive.addBarrier({
+          method: 'POST',
+          pathPrefix: `/drive/v3/files/${dirA}/permissions`,
+          once: true,
+        });
+        try {
+          const abortController = new AbortController();
+          const abortRes = await app.request('/api/share/folder-viewers', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
+            body: JSON.stringify({
+              serviceAccountEmail: abortRecipient,
+              dryRun: false,
+              targets: [{ poolId: 1, path: '/StreamA' }],
+            }),
+            signal: abortController.signal,
+          });
+          assert.equal(abortRes.status, 200);
+          assert.ok(abortRes.body);
+          const stream = createStreamReader(abortRes.body);
+          await fakeDrive.waitForBarrierHit(abortBarrier, 5000);
+          abortController.abort();
+
+          let abortTimeout: ReturnType<typeof setTimeout> | undefined;
+          const drained = await Promise.race([
+            stream.drainAll(),
+            new Promise<never>((_, reject) => {
+              abortTimeout = setTimeout(() => reject(new Error('Stream reader hung after request signal abort')), 2000);
+            }),
+          ]).finally(() => clearTimeout(abortTimeout));
+          assert.ok(drained.every((e) => e.type === 'progress'));
+
+          fakeDrive.releaseBarrier(abortBarrier);
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            const perms = fakeDrive.getFile(dirA)?.permissions ?? [];
+            if (perms.some((p) => p.emailAddress === abortRecipient && p.role === 'reader')) break;
+            await new Promise<void>((resolve) => setTimeout(resolve, 15));
+          }
+          assert.ok(
+            (fakeDrive.getFile(dirA)?.permissions ?? []).some(
+              (p) => p.emailAddress === abortRecipient && p.role === 'reader'
+            ),
+            'In-flight permissions.create should complete after request signal abort'
+          );
+        } finally {
+          fakeDrive.releaseBarrier(abortBarrier);
+        }
+      } finally {
+        fakeDrive.releaseAllBarriers();
+        fs.rmSync(oauthDir, { recursive: true, force: true });
+        authPool.scan();
+      }
     });
   });
 });

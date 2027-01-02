@@ -205,6 +205,7 @@ function attachStaticFrontend(router: { on: Hono['on'] }, options: CreateAppOpti
 
 function shouldBypassCompression(reqPath: string, formatQuery: string | undefined): boolean {
   if (reqPath === DESKTOP_EVENTS_PATH) return true;
+  if (reqPath === FOLDER_VIEWERS_PATH) return true;
   if (reqPath === '/api/sync/rebalance/batch/stream') {
     return true;
   }

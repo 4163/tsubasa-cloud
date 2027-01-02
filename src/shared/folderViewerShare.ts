@@ -26,6 +26,30 @@ export interface ViewerResult {
   warnings: ('WHOLE_DRIVE_FOLDER' | 'POOL_ROOT')[];
 }
 
+export type ViewerProgressPhase = 'verifying' | 'granting';
+
+export interface ViewerProgressEvent {
+  phase: ViewerProgressPhase;
+  dryRun: boolean;
+  completed: number;
+  total: number;
+  failed: number;
+  elapsedMs: number;
+  idleMs: number;
+  heartbeat?: true;
+}
+
+export type ViewerStreamEvent =
+  | ({ type: 'progress' } & ViewerProgressEvent)
+  | { type: 'result'; result: ViewerResult }
+  | {
+      type: 'error';
+      status: number;
+      code: string;
+      error: string;
+      details?: unknown;
+    };
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

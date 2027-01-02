@@ -9,7 +9,9 @@ import { resolveWriterLockPath } from '../../src/server/paths.js';
 import {
   REPO_ROOT_DIR,
   assertJsonCliContract,
+  parseNdjsonLines,
   runCli,
+  spawnCli,
 } from '../helpers/cliTestRunner.js';
 import {
   startFakeDriveServer,
@@ -57,6 +59,60 @@ function copyExtension(homeDir: string): void {
   fs.cpSync(EXTENSION_SRC, path.join(homeDir, 'extensions', 'nicotine-export'), {
     recursive: true,
   });
+}
+
+interface ProgressRecord {
+  ts: number;
+  event: string;
+  step: string;
+  phase: string;
+  dryRun: boolean;
+  completed: number;
+  total: number;
+  failed: number;
+  elapsedMs: number;
+  idleMs: number;
+  heartbeat?: true;
+}
+
+const PROGRESS_BASE_KEYS = [
+  'completed',
+  'dryRun',
+  'elapsedMs',
+  'event',
+  'failed',
+  'idleMs',
+  'phase',
+  'step',
+  'total',
+  'ts',
+];
+
+function assertValidProgressRecords(records: unknown[]): ProgressRecord[] {
+  assert.ok(records.length > 0, 'Expected at least one progress record on stderr');
+  const typed: ProgressRecord[] = [];
+  for (const raw of records) {
+    assert.ok(raw && typeof raw === 'object' && !Array.isArray(raw));
+    const rec = raw as Record<string, unknown>;
+    const keys = Object.keys(rec).filter((k) => k !== 'heartbeat').sort();
+    assert.deepEqual(keys, PROGRESS_BASE_KEYS);
+    if ('heartbeat' in rec) {
+      assert.equal(rec.heartbeat, true);
+    }
+    assert.equal(rec.event, 'folder_viewer_progress');
+    assert.ok(rec.step === 'preview' || rec.step === 'grant');
+    assert.ok(rec.phase === 'verifying' || rec.phase === 'granting');
+    assert.equal(typeof rec.dryRun, 'boolean');
+    for (const field of ['ts', 'completed', 'total', 'failed', 'elapsedMs', 'idleMs'] as const) {
+      const value = rec[field];
+      assert.equal(typeof value, 'number');
+      assert.equal(Number.isSafeInteger(value) && (value as number) >= 0, true);
+    }
+    assert.ok((rec.completed as number) <= (rec.total as number));
+    assert.ok((rec.failed as number) <= (rec.completed as number));
+    typed.push(raw as ProgressRecord);
+  }
+  return typed;
 }
 
 function assertNoPooledEmails(text: string, label: string): void {
@@ -512,5 +568,184 @@ describe('nicotine-export extension, CLI parity, writer lock, privacy, and cross
       { virtualName: 'Linked Music', visibility: 'buddy', folderIds: [musicA, musicB].sort() },
     ]);
     assert.equal(parsed.mismatchError, 'service_account_mismatch');
+  });
+
+  it('streams whitelisted NDJSON progress on dry-run and live runs across HTTP and --local while preserving human and failure contracts', async (t) => {
+    if (!hasPython) {
+      t.skip('Python 3 interpreter not available');
+      return;
+    }
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    seedFolder('acc-a', accA, 1, ['Music']);
+    const musicB = seedFolder('acc-b', accB, 1, ['Music']);
+    const outDir = allocTempDir('tsubasa-nicotine-progress-');
+
+    const dryOut = path.join(outDir, 'dry.json');
+    const dryJson = await runCli(
+      [
+        '--local',
+        'ext', 'nicotine-export',
+        '--pool-dir', 'pool-1', '/Music',
+        '--service-account-email', BOT_EMAIL,
+        '-o', dryOut,
+        '--dry-run',
+        '--json',
+      ],
+      { homeDir: env.homeDir, mode: 'tsx', driveEndpoint: fakeDrive.url, driveRetryScale: '0.001' }
+    );
+    const dryCheck = assertJsonCliContract<ExtensionResult>(dryJson, { expectExitCode: 0 });
+    assert.equal(dryCheck.stdoutJson?.dryRun, true);
+    const dryProgress = assertValidProgressRecords(dryCheck.stderrRecords);
+    assert.ok(dryProgress.every((r) => r.step === 'preview' && r.phase === 'verifying' && r.dryRun === true));
+    assert.equal(dryProgress[0].completed, 0);
+    assert.equal(dryProgress[dryProgress.length - 1].completed, 2);
+    assert.equal(dryProgress[dryProgress.length - 1].total, 2);
+    assertNoPooledEmails(dryJson.stdout + dryJson.stderr, 'dry-run json progress');
+
+    const dryHuman = await runCli(
+      [
+        '--local',
+        'ext', 'nicotine-export',
+        '--pool-dir', 'pool-1', '/Music',
+        '--service-account-email', BOT_EMAIL,
+        '-o', dryOut,
+        '--dry-run',
+      ],
+      { homeDir: env.homeDir, mode: 'tsx', driveEndpoint: fakeDrive.url, driveRetryScale: '0.001' }
+    );
+    assert.equal(dryHuman.exitCode, 0, dryHuman.stderr);
+    assert.equal(/\r(?!\n)/.test(dryHuman.stderr), false);
+    assert.match(dryHuman.stderr, /Preview: checking Drive folders 0\/2/);
+    assert.match(dryHuman.stderr, /Preview: checking Drive folders 2\/2/);
+    assert.equal(dryHuman.stderr.includes('Step 1 of 2'), false);
+    assertNoPooledEmails(dryHuman.stdout + dryHuman.stderr, 'dry-run human progress');
+
+    const runLiveBarrierTest = async (mode: 'local' | 'http', email: string, serverUrl?: string) => {
+      const targetOut = path.join(outDir, `live-${mode}.json`);
+      const barrierId = fakeDrive.addBarrier({
+        method: 'POST',
+        pathPrefix: `/drive/v3/files/${musicB}/permissions`,
+        once: true,
+      });
+      const cliArgs = [
+        ...(mode === 'http' ? ['--server', serverUrl!] : ['--local']),
+        'ext', 'nicotine-export',
+        '--pool-dir', 'pool-1', '/Music',
+        '--service-account-email', email,
+        '-o', targetOut,
+        '--force',
+        '--json',
+      ];
+      const proc = spawnCli(cliArgs, {
+        homeDir: env.homeDir,
+        mode: 'tsx',
+        driveEndpoint: fakeDrive.url,
+        driveRetryScale: '0.001',
+      });
+      let result;
+      try {
+        try {
+          await fakeDrive.waitForBarrierHit(barrierId, 30_000);
+          await proc.waitForOutput('stderr', '"step":"preview"', 10_000);
+          await proc.waitForOutput('stderr', '"phase":"granting"', 10_000);
+          assert.equal(proc.getStdout().trim(), '', `${mode} stdout must stay empty while running`);
+          const midRecords = assertValidProgressRecords(parseNdjsonLines(proc.getStderr()));
+          assert.ok(midRecords.some((r) => r.step === 'preview' && r.phase === 'verifying' && r.dryRun === true));
+          assert.ok(midRecords.some((r) => r.step === 'grant' && r.phase === 'verifying' && r.dryRun === false));
+          assert.ok(midRecords.some((r) => r.step === 'grant' && r.phase === 'granting' && r.dryRun === false));
+        } finally {
+          fakeDrive.releaseBarrier(barrierId);
+        }
+        result = await proc.waitForExit(30_000);
+      } finally {
+        fakeDrive.releaseAllBarriers();
+        await proc.terminate();
+      }
+      const check = assertJsonCliContract<ExtensionResult>(result, { expectExitCode: 0 });
+      assert.equal(check.stdoutJson?.ok, true);
+      assert.equal(check.stdoutJson?.physicalFolderCount, 2);
+      const progress = assertValidProgressRecords(check.stderrRecords);
+      const previewVerifying = progress.filter((r) => r.step === 'preview' && r.phase === 'verifying');
+      const grantVerifying = progress.filter((r) => r.step === 'grant' && r.phase === 'verifying');
+      const grantGranting = progress.filter((r) => r.step === 'grant' && r.phase === 'granting');
+      assert.equal(previewVerifying.at(-1)?.completed, 2);
+      assert.equal(grantVerifying.at(-1)?.completed, 2);
+      assert.equal(grantGranting.at(-1)?.completed, 2);
+      assert.ok(fs.existsSync(targetOut));
+      assertNoPooledEmails(result.stdout + result.stderr, `live ${mode} json progress`);
+    };
+
+    await runLiveBarrierTest('local', BOT_EMAIL);
+
+    const server = await env.startServer();
+    try {
+      await runLiveBarrierTest('http', 'nicotine-http@example-proj.iam.gserviceaccount.com', server.url);
+    } finally {
+      await server.close();
+    }
+
+    const humanOut = path.join(outDir, 'live-human.json');
+    const liveHuman = await runCli(
+      [
+        '--local',
+        'ext', 'nicotine-export',
+        '--pool-dir', 'pool-1', '/Music',
+        '--service-account-email', BOT_EMAIL,
+        '-o', humanOut,
+        '--force',
+      ],
+      { homeDir: env.homeDir, mode: 'tsx', driveEndpoint: fakeDrive.url, driveRetryScale: '0.001' }
+    );
+    assert.equal(liveHuman.exitCode, 0, liveHuman.stderr);
+    assert.equal(/\r(?!\n)/.test(liveHuman.stderr), false);
+    assert.match(liveHuman.stderr, /Step 1 of 2 \(preview\): checking Drive folders 0\/2/);
+    assert.match(liveHuman.stderr, /Step 1 of 2 \(preview\): checking Drive folders 2\/2/);
+    assert.match(liveHuman.stderr, /Step 2 of 2 \(grant\): rechecking Drive folders 0\/2/);
+    assert.match(liveHuman.stderr, /Step 2 of 2 \(grant\): rechecking Drive folders 2\/2/);
+    assert.match(liveHuman.stderr, /Step 2 of 2 \(grant\): granting Viewer access 0\/2/);
+    assert.match(liveHuman.stderr, /Step 2 of 2 \(grant\): granting Viewer access 2\/2/);
+    assert.match(liveHuman.stdout, /Exported 1 shares backed by 2 Drive folders/);
+    assertNoPooledEmails(liveHuman.stdout + liveHuman.stderr, 'live human progress');
+
+    const failOut = path.join(outDir, 'fail.json');
+    const sentinel = JSON.stringify({ sentinel: 'keep' });
+    fs.writeFileSync(failOut, sentinel, 'utf8');
+    const faultId = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${musicB}/permissions`,
+      delayMs: 50,
+      status: 403,
+      reason: 'forbidden',
+      message: 'denied',
+    });
+    try {
+      const failed = await runCli(
+        [
+          '--local',
+          'ext', 'nicotine-export',
+          '--pool-dir', 'pool-1', '/Music',
+          '--service-account-email', OTHER_BOT_EMAIL,
+          '-o', failOut,
+          '--force',
+          '--json',
+        ],
+        { homeDir: env.homeDir, mode: 'tsx', driveEndpoint: fakeDrive.url, driveRetryScale: '0.001' }
+      );
+      const failCheck = assertJsonCliContract(failed, { expectExitCode: 5 });
+      assert.equal(failed.stdout.trim(), '');
+      assert.equal(failCheck.errorEnvelope?.error.code, 'PARTIAL_GRANT');
+      const errorRecords = failCheck.stderrRecords.filter(
+        (r) => r && typeof r === 'object' && (r as { ok?: unknown }).ok === false
+      );
+      assert.equal(errorRecords.length, 1);
+      const priorProgress = assertValidProgressRecords(failCheck.stderrRecords.slice(0, -1));
+      assert.ok(priorProgress.some((r) => r.step === 'preview' && r.phase === 'verifying'));
+      assert.ok(priorProgress.some((r) => r.step === 'grant' && r.phase === 'granting'));
+      assert.equal(fs.readFileSync(failOut, 'utf8'), sentinel);
+      assertNoPooledEmails(failed.stdout + failed.stderr, 'partial grant failure progress');
+    } finally {
+      fakeDrive.removeFault(faultId);
+    }
   });
 });

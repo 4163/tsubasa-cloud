@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
-import { parseViewerSelection, type ViewerRequest } from '../../src/shared/folderViewerShare.js';
+import {
+  parseViewerSelection,
+  type ViewerProgressEvent,
+  type ViewerRequest,
+} from '../../src/shared/folderViewerShare.js';
 import {
   startFakeDriveServer,
   type FakeDriveAccountHandle,
@@ -750,5 +754,188 @@ describe('Folder Viewer sharing: resolution, scope, planKey, pagination, reconci
     assert.equal(retryMap.get(folderB), 'existing');
     assert.equal(retryMap.get(folderC), 'granted');
     assert.equal(permDeleteRequests().length, 0);
+  });
+
+  it('emits privacy-safe progress across dry-run, live grants, partial failures, and throwing listeners', async () => {
+    const accA = seedAccount('acc-prog-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-prog-b', ACC_B_EMAIL, 1);
+    const folderA = seedRemoteTree(accA, 1, ['Progress', 'One']);
+    const folderB = seedRemoteTree(accB, 1, ['Progress', 'Two']);
+
+    const assertProgressPrivacy = (events: ViewerProgressEvent[]) => {
+      const allowedKeys = new Set(['phase', 'dryRun', 'completed', 'total', 'failed', 'elapsedMs', 'idleMs', 'heartbeat']);
+      const forbiddenTokens = [
+        ACC_A_EMAIL,
+        ACC_B_EMAIL,
+        RECIPIENT,
+        OTHER_RECIPIENT,
+        accA.id,
+        accB.id,
+        accA.poolRootId!,
+        accB.poolRootId!,
+        folderA,
+        folderB,
+        '/Progress',
+      ];
+      for (const event of events) {
+        for (const key of Object.keys(event)) {
+          assert.ok(allowedKeys.has(key), `Unexpected progress key "${key}"`);
+        }
+        const serialized = JSON.stringify(event);
+        for (const token of forbiddenTokens) {
+          assert.equal(serialized.includes(token), false, `Progress event leaked "${token}"`);
+        }
+        assert.equal(event.idleMs, 0);
+        assert.ok(event.elapsedMs >= 0);
+      }
+    };
+
+    const dryRunEvents: ViewerProgressEvent[] = [];
+    const preview = await grantFolderViewers(
+      {
+        serviceAccountEmail: RECIPIENT,
+        dryRun: true,
+        targets: [
+          { poolId: 1, path: '/Progress/One' },
+          { poolId: 1, path: '/Progress/Two' },
+        ],
+      },
+      { onProgress: (event) => dryRunEvents.push(event) }
+    );
+    assert.equal(preview.dryRun, true);
+    assert.deepEqual(
+      dryRunEvents.map((e) => ({ phase: e.phase, dryRun: e.dryRun, completed: e.completed, total: e.total, failed: e.failed })),
+      [
+        { phase: 'verifying', dryRun: true, completed: 0, total: 2, failed: 0 },
+        { phase: 'verifying', dryRun: true, completed: 1, total: 2, failed: 0 },
+        { phase: 'verifying', dryRun: true, completed: 2, total: 2, failed: 0 },
+      ]
+    );
+    assertProgressPrivacy(dryRunEvents);
+
+    const liveEvents: ViewerProgressEvent[] = [];
+    const live = await grantFolderViewers(
+      {
+        serviceAccountEmail: RECIPIENT,
+        dryRun: false,
+        expectedPlanKey: preview.planKey,
+        targets: [
+          { poolId: 1, path: '/Progress/One' },
+          { poolId: 1, path: '/Progress/Two' },
+        ],
+      },
+      { onProgress: (event) => liveEvents.push(event) }
+    );
+    assert.equal(live.dryRun, false);
+    assert.deepEqual(
+      liveEvents.map((e) => ({ phase: e.phase, dryRun: e.dryRun, completed: e.completed, total: e.total, failed: e.failed })),
+      [
+        { phase: 'verifying', dryRun: false, completed: 0, total: 2, failed: 0 },
+        { phase: 'verifying', dryRun: false, completed: 1, total: 2, failed: 0 },
+        { phase: 'verifying', dryRun: false, completed: 2, total: 2, failed: 0 },
+        { phase: 'granting', dryRun: false, completed: 0, total: 2, failed: 0 },
+        { phase: 'granting', dryRun: false, completed: 1, total: 2, failed: 0 },
+        { phase: 'granting', dryRun: false, completed: 2, total: 2, failed: 0 },
+      ]
+    );
+    assertProgressPrivacy(liveEvents);
+
+    const partialEvents: ViewerProgressEvent[] = [];
+    const partialFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folderB}/permissions`,
+      status: 403,
+      reason: 'forbidden',
+      message: 'denied on second',
+    });
+    let partialErr: unknown;
+    try {
+      await grantFolderViewers(
+        {
+          serviceAccountEmail: OTHER_RECIPIENT,
+          dryRun: false,
+          targets: [
+            { poolId: 1, path: '/Progress/One' },
+            { poolId: 1, path: '/Progress/Two' },
+          ],
+        },
+        { onProgress: (event) => partialEvents.push(event) }
+      );
+    } catch (err) {
+      partialErr = err;
+    } finally {
+      fakeDrive.removeFault(partialFault);
+    }
+    assert.ok(partialErr instanceof FolderViewerError);
+    assert.equal(partialErr.status, 502);
+    assert.equal(partialErr.code, 'PARTIAL_GRANT');
+    const details = partialErr.details as { permissions: Array<{ folderId: string; status: string }> };
+    const statusById = new Map(details.permissions.map((p) => [p.folderId, p.status]));
+    assert.equal(statusById.get(folderA), 'granted');
+    assert.equal(statusById.get(folderB), 'failed');
+    const grantEvents = partialEvents.filter((e) => e.phase === 'granting');
+    assert.equal(grantEvents[0]?.completed, 0);
+    assert.equal(grantEvents[0]?.failed, 0);
+    const finalGrantEvent = grantEvents.at(-1);
+    assert.ok(finalGrantEvent);
+    assert.equal(finalGrantEvent.completed, 2);
+    assert.equal(finalGrantEvent.total, 2);
+    assert.equal(finalGrantEvent.failed, 1);
+    assertProgressPrivacy(partialEvents);
+
+    let listenerCalls = 0;
+    const throwingListenerResult = await grantFolderViewers(
+      {
+        serviceAccountEmail: OTHER_RECIPIENT,
+        dryRun: false,
+        targets: [
+          { poolId: 1, path: '/Progress/One' },
+          { poolId: 1, path: '/Progress/Two' },
+        ],
+      },
+      {
+        onProgress: () => {
+          listenerCalls += 1;
+          throw new Error('listener boom');
+        },
+      }
+    );
+    assert.equal(listenerCalls, 6);
+    const afterThrowMap = new Map(throwingListenerResult.permissions.map((p) => [p.folderId, p.status]));
+    assert.equal(afterThrowMap.get(folderA), 'existing');
+    assert.equal(afterThrowMap.get(folderB), 'granted');
+
+    const unhandledRejections: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandledRejections.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandledRejection);
+    let asyncListenerCalls = 0;
+    try {
+      const asyncThrowResult = await grantFolderViewers(
+        {
+          serviceAccountEmail: OTHER_RECIPIENT,
+          dryRun: false,
+          targets: [
+            { poolId: 1, path: '/Progress/One' },
+            { poolId: 1, path: '/Progress/Two' },
+          ],
+        },
+        {
+          onProgress: async () => {
+            asyncListenerCalls += 1;
+            throw new Error('async listener boom');
+          },
+        }
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(asyncListenerCalls, 6);
+      assert.deepEqual(unhandledRejections, []);
+      const afterAsyncThrowMap = new Map(asyncThrowResult.permissions.map((p) => [p.folderId, p.status]));
+      assert.equal(afterAsyncThrowMap.get(folderA), 'existing');
+      assert.equal(afterAsyncThrowMap.get(folderB), 'existing');
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
   });
 });

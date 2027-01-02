@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import { createAdaptorServer } from '@hono/node-server';
 import ts from 'typescript';
 import { handleDownload, parseDownloadArgs } from '../../src/cli/commands/download.js';
 import {
@@ -21,7 +22,9 @@ import {
   mapErrorCodeToExitCode,
 } from '../../src/cli/lib/errors.js';
 import { formatBytes } from '../../src/cli/lib/format.js';
+import { readFolderViewerResponse } from '../../src/cli/lib/folderViewerProgress.js';
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
+import { FOLDER_VIEWERS_PATH, type ViewerResult } from '../../src/shared/folderViewerShare.js';
 import { MAX_SINGLE_FILE_BYTES } from '../../src/shared/storageLimits.js';
 import type { FolderSummary, DriveFolderMapping } from '../../src/server/storage/catalogQuery.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
@@ -1267,6 +1270,7 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.match(grantViewerHelp.description, /Viewer/i);
     assert.match(grantNotes, /whole Drive subtree/i);
     assert.match(grantNotes, /expectedPlanKey/);
+    assert.match(grantNotes, /--json.*folder_viewer_progress.*--quiet/);
   });
 
   it('enforces share grant-viewer CLI confirmation, --pool prohibition, and loopback-only server check', async () => {
@@ -1293,6 +1297,294 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     );
     const confirmCheck = assertJsonCliContract(missingYes, { expectExitCode: 2 });
     assert.equal(confirmCheck.errorEnvelope?.error.code, 'CONFIRMATION_REQUIRED');
+  });
+
+  const viewerEmail = 'reader@example-proj.iam.gserviceaccount.com';
+  const viewerInput = JSON.stringify({ serviceAccountEmail: viewerEmail, targets: [{ pool: 'pool-1', path: '/' }] });
+  const viewerArgs = ['share', 'grant-viewer', '--stdin', '--show-emails'];
+
+  function seedViewerRoot(id = 'viewer-owner') {
+    const account = seedAccount(id, `${id}@example.com`);
+    const folder = fakeDrive.seedFolder(id, { name: '_pool-1', parents: [account.rootFolderId] });
+    env.sqlite.prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?').run(folder.id, id);
+    return folder.id;
+  }
+
+  for (const mode of ['http', 'local']) {
+    for (const dryRun of [true, false]) {
+      const flag = dryRun ? '--dry-run' : '--yes';
+      it(`streams share grant-viewer ${flag} progress before Drive responds in ${mode} mode`, async () => {
+        const folderId = seedViewerRoot();
+        const server = mode === 'http' ? await env.startServer({ enableCompress: true }) : null;
+        const transport = server ? ['--server', server.url] : ['--local'];
+        const barrier = fakeDrive.addBarrier({
+          method: dryRun ? 'GET' : 'POST',
+          pathPrefix: `/drive/v3/files/${folderId}${dryRun ? '' : '/permissions'}`,
+        });
+        const proc = spawnCli([...transport, ...viewerArgs, '--json', flag], {
+          homeDir: env.homeDir, stdin: 'pipe', driveEndpoint: fakeDrive.url, driveRetryScale: 0.001,
+        });
+        try {
+          assert.ok(proc.stdin);
+          proc.stdin.end(viewerInput);
+          await fakeDrive.waitForBarrierHit(barrier, 15_000);
+          const phase = dryRun ? 'verifying' : 'granting';
+          const early = await proc.waitForOutput('stderr', `"phase":"${phase}"`, 5_000);
+          assert.ok(parseNdjsonLines(early).some(e =>
+            e.event === 'folder_viewer_progress' && e.phase === phase && e.completed === 0));
+          assert.equal(proc.getStdout(), '');
+          fakeDrive.releaseBarrier(barrier);
+
+          const result = await proc.waitForExit();
+          const { stdoutJson } = assertJsonCliContract<ViewerResult>(result, { expectExitCode: 0 });
+          assert.equal(stdoutJson?.dryRun, dryRun);
+          assert.deepEqual(stdoutJson?.permissions, [{ folderId, status: dryRun ? 'would_grant' : 'granted' }]);
+          assert.doesNotMatch(result.stdout + result.stderr, /@|viewer-owner/);
+          assert.equal(result.stderr.includes(folderId), false);
+          const phases = dryRun ? ['verifying'] : ['verifying', 'granting'];
+          const expected = phases.flatMap(phase => [0, 1].map(completed => ({
+            event: 'folder_viewer_progress', phase, dryRun, completed, total: 1, failed: 0, idleMs: 0,
+          })));
+          assert.deepEqual(parseNdjsonLines(result.stderr).map(({ ts, elapsedMs, ...event }) => {
+            assert.ok(Number.isSafeInteger(ts));
+            assert.ok(typeof elapsedMs === 'number' && elapsedMs >= 0);
+            return event;
+          }), expected);
+          const readers = fakeDrive.getFile(folderId)?.permissions.filter(p => p.role === 'reader');
+          assert.deepEqual(readers?.map(p => p.emailAddress), dryRun ? [] : [viewerEmail]);
+        } finally {
+          fakeDrive.releaseBarrier(barrier);
+          await proc.terminate();
+          await server?.close();
+        }
+      });
+    }
+  }
+
+  it('keeps share grant-viewer results and errors with --quiet and prints readable progress to pipes', async () => {
+    const folderId = seedViewerRoot();
+    const server = await env.startServer();
+    const run = (...flags: string[]) => runCli(['--server', server.url, ...viewerArgs, ...flags], {
+      homeDir: env.homeDir, stdin: viewerInput,
+    });
+    try {
+      const quiet = await run('--json', '--dry-run', '--quiet');
+      const { stdoutJson } = assertJsonCliContract<ViewerResult>(quiet, { expectExitCode: 0 });
+      assert.deepEqual(stdoutJson?.permissions, [{ folderId, status: 'would_grant' }]);
+      assert.equal(quiet.stderr, '');
+
+      const fault = fakeDrive.addFault({
+        method: 'POST', pathPrefix: `/drive/v3/files/${folderId}/permissions`, status: 403, reason: 'forbidden',
+      });
+      const denied = await run('--json', '--yes', '--quiet');
+      const failure = assertJsonCliContract(denied, { expectExitCode: 5 });
+      assert.equal(failure.errorEnvelope?.error.code, 'DRIVE_PERMISSION_DENIED');
+      assert.equal(failure.stderrRecords.length, 1);
+      assert.equal(denied.stdout, '');
+      fakeDrive.removeFault(fault);
+
+      const preview = await run('--dry-run');
+      assert.equal(preview.exitCode, 0, preview.stderr);
+      assert.equal(preview.stderr, 'Checking Drive folders: 0/1\nChecking Drive folders: 1/1\n');
+      const live = await run('--yes');
+      assert.equal(live.exitCode, 0, live.stderr);
+      assert.equal(live.stderr, [
+        'Checking Drive folders before granting: 0/1', 'Checking Drive folders before granting: 1/1',
+        'Granting Viewer access: 0/1', 'Granting Viewer access: 1/1', '',
+      ].join('\n'));
+      assert.doesNotMatch(live.stdout + preview.stdout, /@/);
+    } finally {
+      fakeDrive.clearFaults();
+      await server.close();
+    }
+  });
+
+  it('ends share grant-viewer progress with PARTIAL_GRANT and the confirmed and failed permissions', async () => {
+    const granted = seedViewerRoot('viewer-a');
+    const denied = seedViewerRoot('viewer-b');
+    const pathPrefix = `/drive/v3/files/${denied}/permissions`;
+    const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix });
+    const fault = fakeDrive.addFault({ method: 'POST', pathPrefix, status: 403, reason: 'forbidden' });
+    const proc = spawnCli(['--local', ...viewerArgs, '--yes', '--json'], {
+      homeDir: env.homeDir, stdin: 'pipe', driveEndpoint: fakeDrive.url, driveRetryScale: 0.001,
+    });
+    try {
+      assert.ok(proc.stdin);
+      proc.stdin.end(viewerInput);
+      await fakeDrive.waitForBarrierHit(barrier, 15_000);
+      await proc.waitForOutput('stderr', /"phase":"granting".*"completed":1.*"heartbeat":true/, 15_000);
+      fakeDrive.releaseBarrier(barrier);
+      const result = await proc.waitForExit();
+      const { errorEnvelope } = assertJsonCliContract(result, { expectExitCode: 5 });
+      assert.equal(result.stdout, '');
+      assert.doesNotMatch(result.stderr, /@|viewer-[ab]/);
+      assert.equal(errorEnvelope?.error.code, 'PARTIAL_GRANT');
+      assert.deepEqual(errorEnvelope?.error.details, { permissions: [
+        { folderId: granted, status: 'granted' },
+        { folderId: denied, status: 'failed', code: 'DRIVE_PERMISSION_DENIED' },
+      ] });
+      const progress = parseNdjsonLines(result.stderr).slice(0, -1);
+      assert.ok(progress.every(e => e.event === 'folder_viewer_progress'));
+      assert.equal(progress.at(-1)?.failed, 1);
+      assert.equal(progress.at(-1)?.completed, 2);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      fakeDrive.removeFault(fault);
+      await proc.terminate();
+    }
+  });
+
+  it('reports PLAN_CHANGED after verification without starting a grant', async () => {
+    const folderId = seedViewerRoot();
+    const server = await env.startServer();
+    const barrier = fakeDrive.addBarrier({ method: 'GET', pathPrefix: `/drive/v3/files/${folderId}` });
+    const proc = spawnCli(['--server', server.url, ...viewerArgs, '--yes', '--json'], {
+      homeDir: env.homeDir, stdin: 'pipe',
+    });
+    try {
+      assert.ok(proc.stdin);
+      proc.stdin.end(viewerInput);
+      await fakeDrive.waitForBarrierHit(barrier, 15_000);
+      await proc.waitForOutput('stderr', '"phase":"verifying"');
+      seedViewerRoot('viewer-new');
+      fakeDrive.releaseBarrier(barrier);
+      const result = await proc.waitForExit();
+      const { errorEnvelope } = assertJsonCliContract(result, { expectExitCode: 4 });
+      assert.equal(result.stdout, '');
+      assert.equal(errorEnvelope?.error.code, 'PLAN_CHANGED');
+      const progress = parseNdjsonLines(result.stderr).slice(0, -1);
+      assert.ok(progress.every(e => e.event === 'folder_viewer_progress' && e.phase === 'verifying'));
+      assert.equal(progress.at(-1)?.completed, 1);
+      assert.equal(fakeDrive.getRequests({ method: 'POST' }).length, 0);
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+      await proc.terminate();
+      await server.close();
+    }
+  });
+
+  it('validates share grant-viewer results in legacy JSON and NDJSON without repeating the POST', async () => {
+    const folderId = seedViewerRoot();
+    const app = env.createApp({ enableHttpLogger: false });
+    const requests: (string | null)[] = [];
+    const ndjson = 'application/x-ndjson; charset=utf-8';
+    let reply: { body: string; contentType: string } | undefined;
+    const server = createAdaptorServer({
+      fetch(request) {
+        if (request.method !== 'POST' || new URL(request.url).pathname !== FOLDER_VIEWERS_PATH) {
+          return app.fetch(request);
+        }
+        requests.push(request.headers.get('accept'));
+        if (reply) {
+          return new Response(reply.body, { headers: { 'Content-Type': reply.contentType } });
+        }
+        request.headers.delete('accept');
+        return app.fetch(request);
+      },
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const address = server.address();
+      assert.ok(address && typeof address !== 'string');
+      const run = async (dryRun = false) => {
+        const flag = dryRun ? '--dry-run' : '--yes';
+        const result = await runCli(['--server', `http://127.0.0.1:${address.port}`, ...viewerArgs, flag, '--json'], {
+          homeDir: env.homeDir, stdin: viewerInput,
+        });
+        assert.deepEqual(requests.splice(0), ['application/x-ndjson']);
+        return result;
+      };
+      const legacy = await run();
+      const { stdoutJson } = assertJsonCliContract<ViewerResult>(legacy, { expectExitCode: 0 });
+      assert.ok(stdoutJson);
+      assert.deepEqual(stdoutJson.permissions, [{ folderId, status: 'granted' }]);
+      assert.equal(legacy.stderr, '');
+      const expectInvalid = async (body: string, contentType = ndjson, dryRun = false) => {
+        reply = { body, contentType };
+        const result = await run(dryRun);
+        const { errorEnvelope } = assertJsonCliContract(result, { expectExitCode: 5 });
+        assert.equal(result.stdout, '');
+        assert.doesNotMatch(result.stderr, /@/);
+        assert.equal(errorEnvelope?.error.code, 'UPSTREAM_ERROR');
+      };
+      for (const [dryRun, result] of [
+        [false, { ...stdoutJson, dryRun: true, permissions: [{ folderId, status: 'would_grant' }] }],
+        [false, { ...stdoutJson, permissions: [{ folderId, status: 'would_grant' }] }],
+        [true, { ...stdoutJson, dryRun: true }],
+        [false, { ...stdoutJson, targets: [{ index: 0, folderIds: [folderId, 'missing'] }] }],
+        [false, { ...stdoutJson, permissions: [{ folderId: 'unrelated', status: 'granted' }] }],
+        [false, { ...stdoutJson, permissions: [...stdoutJson.permissions, ...stdoutJson.permissions] }],
+        [false, { ...stdoutJson, planKey: 'abc' }],
+        [false, { ...stdoutJson, planKey: 'A'.repeat(64) }],
+      ] as const) {
+        await expectInvalid(JSON.stringify(result), 'application/json', dryRun);
+        await expectInvalid(JSON.stringify({ type: 'result', result }), ndjson, dryRun);
+      }
+      const success = JSON.stringify({ type: 'result', result: stdoutJson });
+      const failure = JSON.stringify({ type: 'error', status: 409, code: 'PLAN_CHANGED', error: 'Selection changed.' });
+      const start = {
+        type: 'progress', phase: 'verifying', dryRun: false, completed: 0, total: 1, failed: 0, elapsedMs: 0, idleMs: 0,
+      };
+      const progress = JSON.stringify(start);
+      for (const body of [
+        '', progress, `${progress}\n{"type":`, `null\n${success}`, `{"type":"other"}\n${success}`,
+        `{"type":"progress","phase":"${viewerEmail}"}\n${success}`,
+        `${JSON.stringify({ ...start, completed: 2 })}\n${success}`,
+        '{"type":"result","result":{"dryRun":false,"permissions":[{}]}}',
+        '{"type":"error","code":"PLAN_CHANGED","error":"Missing status"}',
+        `${success}\n${success}\n`, `${failure}\n${success}`, `${success}\n${progress}`, `${failure}\n${failure}`,
+      ]) {
+        await expectInvalid(body);
+      }
+      const withIdentifiers = { ...start, accountId: 'viewer-owner', folderId, serviceAccountEmail: viewerEmail };
+      reply = { body: `\n${JSON.stringify(withIdentifiers)}\r\n${success}`, contentType: ndjson };
+      const result = await run();
+      const streamed = assertJsonCliContract(result, { expectExitCode: 0 });
+      assert.deepEqual(streamed.stdoutJson, stdoutJson);
+      assert.equal(streamed.stderrRecords.length, 1);
+      assert.doesNotMatch(result.stderr, /@|viewer-owner/);
+      assert.equal(result.stderr.includes(folderId), false);
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it('finishes partial Viewer TTY lines on errors and decodes a split UTF-8 terminal frame at EOF', async () => {
+    const stderr = Object.assign(new PassThrough(), { isTTY: true, columns: 60 });
+    const ctx = { flags: createDefaultGlobalFlags(), stderr: stderr as unknown as NodeJS.WriteStream };
+    const start = {
+      type: 'progress', dryRun: false, phase: 'verifying', completed: 0, total: 3, failed: 0, elapsedMs: 0, idleMs: 0,
+    };
+    const grant = { ...start, phase: 'granting' };
+    const frames = [
+      start, { ...start, completed: 1 }, { ...start, completed: 3 }, grant,
+      { ...grant, completed: 1, failed: 1 },
+      { ...grant, completed: 1, failed: 1, heartbeat: true, idleMs: 5500, elapsedMs: 5600 },
+      { type: 'error', status: 502, code: 'PARTIAL_GRANT', error: 'Drive 拒绝' },
+    ];
+    const bytes = Buffer.from(frames.map(frame => JSON.stringify(frame)).join('\n'));
+    const split = bytes.indexOf('拒') + 1;
+    const headers = { 'Content-Type': 'application/x-ndjson' };
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(bytes.subarray(0, 15));
+        controller.enqueue(bytes.subarray(15, split));
+        controller.enqueue(bytes.subarray(split));
+        controller.close();
+      },
+    });
+    await assert.rejects(readFolderViewerResponse(ctx, new Response(body, { headers }), false),
+      (err: unknown) => err instanceof CliError && err.code === 'PARTIAL_GRANT' && err.message === 'Drive 拒绝');
+    const waiting = 'Granting Viewer access: 1/3, 1 failed (waiting on Drive, 5s)';
+    assert.equal(stderr.read().toString(), [
+      '\rChecking Drive folders before granting: 0/3\x1b[K',
+      '\rChecking Drive folders before granting: 3/3\x1b[K\n',
+      '\rGranting Viewer access: 0/3\x1b[K',
+      '\rGranting Viewer access: 1/3, 1 failed\x1b[K',
+      `\r${waiting.slice(0, 59)}\x1b[K\n`,
+    ].join(''));
+    await assert.rejects(readFolderViewerResponse(ctx, new Response(null, { headers }), false),
+      (err: unknown) => err instanceof CliError && err.code === 'UPSTREAM_ERROR' && err.exitCode === 5);
   });
 
   it('CLI_HELP_SCHEMA.commands has exact 1:1 parity with COMMAND_HANDLERS and valid --help --json output', async () => {

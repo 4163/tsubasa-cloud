@@ -1,6 +1,12 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
-import { FOLDER_VIEWERS_PATH, parseViewerSelection } from '../../shared/folderViewerShare.js';
+import {
+  FOLDER_VIEWERS_PATH,
+  parseViewerSelection,
+  type ViewerProgressEvent,
+  type ViewerRequest,
+  type ViewerStreamEvent,
+} from '../../shared/folderViewerShare.js';
 import {
   FolderViewerError,
   grantFolderViewers,
@@ -23,23 +29,194 @@ import {
   sharePoolReadOnlyError,
 } from './shared.js';
 
-const router = new Hono()
-  .post(FOLDER_VIEWERS_PATH, async (c) => {
-    const body = c.req.header('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
-      ? await c.req.json<unknown>().catch(() => null) : null;
-    const request = parseViewerSelection(body, 'http');
-    if (!request) {
-      return c.json({ error: 'Expected a service account email, dryRun, and absolute directory targets.', code: 'VALIDATION_ERROR' }, 400);
+export const FOLDER_VIEWER_HEARTBEAT_INTERVAL_MS = 5000;
+
+export interface CreateShareRouterOptions {
+  folderViewerHeartbeatIntervalMs?: number;
+}
+
+function acceptsNdjson(acceptHeader: string | undefined): boolean {
+  if (!acceptHeader) return false;
+  return acceptHeader.split(',').some((part) => {
+    const [mediaType, ...params] = part.split(';');
+    if (mediaType.trim().toLowerCase() !== 'application/x-ndjson') return false;
+    for (const param of params) {
+      const [rawKey, rawValue] = param.split('=');
+      if (rawKey.trim().toLowerCase() !== 'q' || rawValue === undefined) continue;
+      const q = Number(rawValue.trim());
+      if (!Number.isNaN(q) && q <= 0) return false;
     }
-    try {
-      return c.json(await grantFolderViewers(request));
-    } catch (err) {
-      if (err instanceof FolderViewerError) {
-        return c.json({ error: err.message, code: err.code, details: err.details }, err.status);
+    return true;
+  });
+}
+
+function mapFolderViewerError(err: unknown): {
+  status: 400 | 401 | 403 | 404 | 409 | 429 | 502;
+  code: string;
+  error: string;
+  details?: unknown;
+} {
+  if (err instanceof FolderViewerError) {
+    return err.details !== undefined
+      ? { status: err.status, code: err.code, error: err.message, details: err.details }
+      : { status: err.status, code: err.code, error: err.message };
+  }
+  return { status: 502, code: 'UPSTREAM_ERROR', error: 'Could not verify folder access.' };
+}
+
+function createFolderViewerStreamResponse(
+  request: ViewerRequest,
+  requestSignal: AbortSignal,
+  heartbeatIntervalMs: number
+): Response {
+  const intervalMs = Math.max(1, heartbeatIntervalMs);
+  const encoder = new TextEncoder();
+  const startedAt = Date.now();
+  let streamClosed = false;
+  let terminalWritten = false;
+  let lastProgressEvent: ViewerProgressEvent | null = null;
+  let lastProgressAt = startedAt;
+  let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  let closeStream = () => {
+    streamClosed = true;
+    cleanup();
+  };
+
+  const onRequestAbort = () => {
+    closeStream();
+  };
+
+  const cleanup = () => {
+    if (heartbeatTimer) {
+      clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    requestSignal.removeEventListener('abort', onRequestAbort);
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      closeStream = () => {
+        cleanup();
+        if (streamClosed) return;
+        streamClosed = true;
+        try {
+          controller.close();
+        } catch {
+        }
+      };
+
+      if (requestSignal.aborted) {
+        closeStream();
+      } else {
+        requestSignal.addEventListener('abort', onRequestAbort, { once: true });
       }
-      return c.json({ error: 'Could not verify folder access.', code: 'UPSTREAM_ERROR' }, 502);
-    }
-  })
+
+      const enqueueLine = (event: ViewerStreamEvent) => {
+        if (streamClosed) return;
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
+        } catch {
+          closeStream();
+        }
+      };
+
+      const startHeartbeatTimer = (delayMs: number) => {
+        if (streamClosed || terminalWritten || !lastProgressEvent) return;
+        if (heartbeatTimer) clearTimeout(heartbeatTimer);
+        heartbeatTimer = setTimeout(onHeartbeat, delayMs);
+        heartbeatTimer.unref?.();
+      };
+
+      const onHeartbeat = () => {
+        heartbeatTimer = null;
+        if (streamClosed || terminalWritten || !lastProgressEvent) return;
+        const now = Date.now();
+        const idleMs = now - lastProgressAt;
+        if (idleMs < intervalMs) {
+          startHeartbeatTimer(intervalMs - idleMs);
+          return;
+        }
+        enqueueLine({
+          type: 'progress',
+          ...lastProgressEvent,
+          elapsedMs: now - startedAt,
+          idleMs,
+          heartbeat: true,
+        });
+        startHeartbeatTimer(intervalMs);
+      };
+
+      const writeTerminal = (event: Extract<ViewerStreamEvent, { type: 'result' | 'error' }>) => {
+        cleanup();
+        if (terminalWritten || streamClosed) return;
+        terminalWritten = true;
+        enqueueLine(event);
+      };
+
+      void grantFolderViewers(request, {
+        onProgress(event) {
+          if (streamClosed || terminalWritten) return;
+          lastProgressEvent = event;
+          lastProgressAt = Date.now();
+          enqueueLine({ type: 'progress', ...event });
+          startHeartbeatTimer(intervalMs);
+        },
+      })
+        .then((result) => {
+          writeTerminal({ type: 'result', result });
+        })
+        .catch((err) => {
+          writeTerminal({ type: 'error', ...mapFolderViewerError(err) });
+        })
+        .finally(() => {
+          closeStream();
+        });
+    },
+    cancel() {
+      streamClosed = true;
+      cleanup();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store, no-transform',
+      'X-Accel-Buffering': 'no',
+    },
+  });
+}
+
+export function createShareRouter(options: CreateShareRouterOptions = {}) {
+  const heartbeatIntervalMs = options.folderViewerHeartbeatIntervalMs ?? FOLDER_VIEWER_HEARTBEAT_INTERVAL_MS;
+
+  return new Hono()
+    .post(FOLDER_VIEWERS_PATH, async (c) => {
+      const body = c.req.header('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
+        ? await c.req.json<unknown>().catch(() => null) : null;
+      const request = parseViewerSelection(body, 'http');
+      if (!request) {
+        return c.json({ error: 'Expected a service account email, dryRun, and absolute directory targets.', code: 'VALIDATION_ERROR' }, 400);
+      }
+      if (!acceptsNdjson(c.req.header('accept'))) {
+        try {
+          return c.json(await grantFolderViewers(request));
+        } catch (err) {
+          const mapped = mapFolderViewerError(err);
+          return c.json(
+            mapped.details !== undefined
+              ? { error: mapped.error, code: mapped.code, details: mapped.details }
+              : { error: mapped.error, code: mapped.code },
+            mapped.status
+          );
+        }
+      }
+
+      c.header('Cache-Control', 'no-store, no-transform');
+      return createFolderViewerStreamResponse(request, c.req.raw.signal, heartbeatIntervalMs);
+    })
   .post(
     '/api/share/inspect',
     validator(
@@ -172,5 +349,8 @@ const router = new Hono()
       return mapDomainErrorToResponse(c, err);
     }
   });
+}
+
+const router = createShareRouter();
 
 export default router;

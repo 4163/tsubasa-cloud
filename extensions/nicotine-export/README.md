@@ -56,11 +56,15 @@ tsubasa --json ext nicotine-export --pool-dir archive "/Music/Albums" --service-
 
 | Result | Stream | Fields |
 |---|---|---|
+| Progress (`--json`) | stderr | `ts`, `event` (`folder_viewer_progress`), `step` (`preview` or `grant`), `phase` (`verifying` or `granting`), `dryRun`, `completed`, `total`, `failed`, `elapsedMs`, `idleMs`, optional `heartbeat: true` |
 | Success | stdout | `ok: true`, `dryRun`, `output`, `shareCount`, `physicalFolderCount`, `warnings` |
 | Preview only | stdout | Adds `shares` with `virtualName`, `visibility`, and `physicalFolderCount` |
-| Failure | stderr | `ok: false` and `error`; stdout stays empty |
+| Failure | stderr | Final line is `ok: false` and `error`; stdout stays empty |
 | `error` | stderr | `code`, `message`, `exitCode`, `details`, `hint` |
 
+- Progress writes to stderr while scans and grants run. Human mode overwrites one line on a TTY or prints newline lines otherwise (`Preview:` for `--dry-run`, `Step 1 of 2 (preview):` and `Step 2 of 2 (grant):` for live exports).
+- In `--json` mode, `folder_viewer_progress` NDJSON lines precede the final stdout JSON. On failure, any progress lines precede the single final `ok: false` envelope on stderr.
+- A `heartbeat: true` event means folder counts have not changed and the command is still waiting on Drive (`idleMs` reports how long; `elapsedMs` resets for the `grant` step). In server mode, stopping the command may not stop a grant already in progress.
 - `output` is the absolute manifest path.
 - `warnings` holds `WHOLE_DRIVE_FOLDER`, plus `POOL_ROOT` when selecting `/`.
 - Error messages, hints, and details redact email addresses.

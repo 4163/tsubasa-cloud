@@ -1,11 +1,14 @@
+import errno
 import json
 import os
 import re
 import subprocess
+import tempfile
 
 
 EMAIL_RE = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w.*-]+")
 DRIVE_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,256}")
+STDERR_EXCERPT_LIMIT = 512
 
 
 def scrub(value):
@@ -37,25 +40,106 @@ def cli_command():
     return command
 
 
-def grant_viewer(command, request, dry_run):
-    result = subprocess.run(command + ["share", "grant-viewer", "--stdin", "--json",
-        "--dry-run" if dry_run else "--yes"], input=json.dumps(request),
-        shell=False, capture_output=True, encoding="utf-8")
-    if result.returncode:
-        try:
-            error = json.loads(result.stderr)["error"]
-            if not isinstance(error, dict) or not isinstance(error.get("message"), str) or not isinstance(error.get("code"), str):
-                raise ValueError()
-        except (ValueError, KeyError, TypeError):
-            raise ExportError("CLI_FAILED", "Tsubasa CLI callback failed without a valid error response.",
-                result.returncode if result.returncode in range(1, 7) else 1) from None
-        raise ExportError(error["code"], error["message"],
-            result.returncode if result.returncode in range(1, 7) else 1,
-            hint=error.get("hint"), details=error.get("details"))
+def _close_quietly(stream):
+    if stream is None:
+        return
     try:
-        return json.loads(result.stdout)
-    except ValueError as error:
-        raise ExportError("INVALID_RESPONSE", "Tsubasa returned invalid JSON.") from error
+        stream.close()
+    except OSError:
+        pass
+
+
+def _append_excerpt(excerpt, line):
+    cleaned = scrub(line)
+    if not cleaned:
+        return excerpt
+    combined = f"{excerpt}\n{cleaned}" if excerpt else cleaned
+    if len(combined) > STDERR_EXCERPT_LIMIT:
+        return combined[-STDERR_EXCERPT_LIMIT:]
+    return combined
+
+
+def grant_viewer(command, request, dry_run, on_progress=None):
+    args = command + ["share", "grant-viewer", "--stdin", "--json", "--dry-run" if dry_run else "--yes"]
+    payload = json.dumps(request)
+    last_error = None
+    excerpt = ""
+
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stdout_file:
+        process = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=stdout_file,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            shell=False,
+        )
+        try:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(payload)
+                    process.stdin.close()
+            except BrokenPipeError:
+                _close_quietly(process.stdin)
+            except OSError as error:
+                if error.errno not in {errno.EINVAL, errno.EPIPE}:
+                    raise
+                _close_quietly(process.stdin)
+
+            if process.stderr is not None:
+                for line in process.stderr:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        record = json.loads(stripped)
+                    except ValueError:
+                        excerpt = _append_excerpt(excerpt, stripped)
+                        continue
+                    if not isinstance(record, dict):
+                        excerpt = _append_excerpt(excerpt, stripped)
+                        continue
+                    if record.get("event") == "folder_viewer_progress":
+                        if on_progress is not None:
+                            on_progress(record)
+                        continue
+                    if record.get("ok") is False and isinstance(record.get("error"), dict):
+                        error = record["error"]
+                        if isinstance(error.get("code"), str) and isinstance(error.get("message"), str):
+                            last_error = error
+                        else:
+                            last_error = None
+                            excerpt = _append_excerpt(excerpt, stripped)
+                        continue
+                    excerpt = _append_excerpt(excerpt, stripped)
+
+            returncode = process.wait()
+        finally:
+            _close_quietly(process.stdin)
+            _close_quietly(process.stderr)
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+        if returncode:
+            exit_code = returncode if returncode in range(1, 7) else 1
+            if last_error is None:
+                details = {"stderr": excerpt} if excerpt else None
+                raise ExportError("CLI_FAILED", "Tsubasa CLI callback failed without a valid error response.",
+                    exit_code, details=details)
+            raise ExportError(last_error["code"], last_error["message"], exit_code,
+                hint=last_error.get("hint"), details=last_error.get("details"))
+
+        stdout_file.seek(0)
+        try:
+            return json.load(stdout_file)
+        except ValueError as error:
+            raise ExportError("INVALID_RESPONSE", "Tsubasa returned invalid JSON.") from error
 
 
 def validate_response(payload, target_count, dry_run, preview=None):

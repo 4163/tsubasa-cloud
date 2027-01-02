@@ -65,9 +65,11 @@ Get-Content -Raw selection.json | tsubasa share grant-viewer --stdin --json --ye
 
 Preview checks existing folders and permissions. Review the physical `folderIds` for each zero-based target `index`. Add the returned `planKey` as `expectedPlanKey` in the input before granting to reject changed selections with `PLAN_CHANGED`.
 
+Stderr shows progress while the CLI checks folders and grants access. With `--json`, stderr emits `folder_viewer_progress` NDJSON events and stdout carries the final result. A `heartbeat: true` event means folder counts are unchanged and `idleMs` shows how long the CLI has been waiting on Drive. Use `--quiet` to hide progress.
+
 Google Drive shares the whole folder, including files outside the catalog and future contents. The path `/` selects existing Tsubasa pool roots. Overlapping selections, pending Drive changes and stronger recipient permissions block sharing.
 
-The grant runs locally or through a loopback server and sends no notification emails. A retry reuses existing Viewer access. On `PARTIAL_GRANT`, check `error.details.permissions` for each folder's outcome. Confirmed grants remain in place.
+The grant runs locally or through a loopback server and sends no notification emails. In HTTP mode, stopping the CLI may leave a grant running on the server. A retry reuses existing Viewer access. On `PARTIAL_GRANT`, check `error.details.permissions` for each folder's outcome. Confirmed grants remain in place.
 
 ### External Drive imports
 

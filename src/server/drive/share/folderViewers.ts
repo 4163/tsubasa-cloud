@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { drive_v3 } from 'googleapis';
-import type { ViewerRequest, ViewerResult, ViewerStatus } from '../../../shared/folderViewerShare.js';
+import type {
+  ViewerProgressEvent,
+  ViewerProgressPhase,
+  ViewerRequest,
+  ViewerResult,
+  ViewerStatus,
+} from '../../../shared/folderViewerShare.js';
 import { buildDirectoryPrefixBounds, sqlite } from '../../db/index.js';
 import { hasDriveFolderPathInSubtrees } from '../../db/driveFolderPaths.js';
 import { accountExists, statCatalogPath, type DriveFolderMapping } from '../../storage/catalogQuery.js';
@@ -272,14 +278,43 @@ async function grantReader(
 
 type SerializeAcl = <T>(folderId: string, work: () => Promise<T>) => Promise<T>;
 
-export async function shareFolderViewers(request: ViewerRequest, serialize: SerializeAcl): Promise<ViewerResult> {
+export interface FolderViewerOptions {
+  onProgress?: (event: ViewerProgressEvent) => void;
+}
+
+export async function shareFolderViewers(
+  request: ViewerRequest,
+  serialize: SerializeAcl,
+  options?: FolderViewerOptions
+): Promise<ViewerResult> {
+  const startedAt = Date.now();
   authPool.ensureScanned();
   const snapshot = sqlite.transaction(() => resolvePlan(request));
   const { planKey, targets, folders } = snapshot();
+  const total = folders.length;
+  const emitProgress = (phase: ViewerProgressPhase, completed: number, failed: number) => {
+    if (!options?.onProgress) return;
+    try {
+      void Promise.resolve(
+        options.onProgress({
+          phase,
+          dryRun: request.dryRun,
+          completed,
+          total,
+          failed,
+          elapsedMs: Date.now() - startedAt,
+          idleMs: 0,
+        })
+      ).catch(() => {});
+    } catch {
+    }
+  };
   const metadata: MetadataCache = new Map();
   const permissions: PermissionResult[] = folders.map(({ folderId }) => ({ folderId, status: 'not_started' }));
   const work = folders.map((folder, i) => ({ folder, i }));
   const recipient = request.serviceAccountEmail;
+  let verified = 0;
+  emitProgress('verifying', 0, 0);
   await runBoundedConcurrency(work, 4, async ({ folder, i }) => {
     try {
       const drive = getDriveClient(folder.accountId);
@@ -291,6 +326,8 @@ export async function shareFolderViewers(request: ViewerRequest, serialize: Seri
       if (request.dryRun || existing) {
         permissions[i] = { folderId: folder.folderId, status: existing ? 'existing' : 'would_grant' };
       }
+      verified += 1;
+      emitProgress('verifying', verified, 0);
     } catch (error) {
       const failure = safeFailure(error);
       throw new FolderViewerError(failure.status, failure.code, failure.message, { index: folder.index });
@@ -304,20 +341,34 @@ export async function shareFolderViewers(request: ViewerRequest, serialize: Seri
 
   if (!request.dryRun) {
     let stopped = false;
+    let grantCompleted = 0;
+    let grantFailed = 0;
+    emitProgress('granting', 0, 0);
     try {
       await runBoundedConcurrency(work, 4, async ({ folder, i }) => {
         const { folderId } = folder;
+        let settled = false;
         try {
           await serialize(folderId, async () => {
             if (stopped) return;
             const drive = getDriveClient(folder.accountId);
             const status = await grantReader(drive, folderId, recipient, () => stopped);
-            if (status) permissions[i] = { folderId, status };
+            if (status) {
+              permissions[i] = { folderId, status };
+              settled = true;
+            }
           });
+          if (settled) {
+            grantCompleted += 1;
+            emitProgress('granting', grantCompleted, grantFailed);
+          }
         } catch (error) {
           stopped = true;
           const failure = safeFailure(error);
           permissions[i] = { folderId, status: 'failed', code: failure.code };
+          grantCompleted += 1;
+          grantFailed += 1;
+          emitProgress('granting', grantCompleted, grantFailed);
           throw failure;
         }
       });

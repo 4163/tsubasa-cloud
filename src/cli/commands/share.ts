@@ -1,5 +1,5 @@
 import {
-  FOLDER_VIEWERS_PATH, parseViewerSelection, type ViewerInput, type ViewerRequest, type ViewerResult,
+  FOLDER_VIEWERS_PATH, parseViewerSelection, type ViewerInput, type ViewerRequest,
 } from '../../shared/folderViewerShare.js';
 import { isLoopbackHostname } from '../../shared/lanAccess.js';
 import {
@@ -9,10 +9,12 @@ import {
   requireConfirmation,
   resolveAccountArg,
   resolvePoolArg,
+  throwHttpError,
   type CliContext,
   type PoolInfo,
 } from '../context.js';
 import { CliError, EXIT_CODES } from '../lib/errors.js';
+import { readFolderViewerResponse } from '../lib/folderViewerProgress.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
 import { AmbiguousAccountSelectorError } from '../lib/selectors.js';
@@ -80,15 +82,14 @@ async function grantViewer(ctx: CliContext): Promise<void> {
   if (!dryRun) await requireConfirmation(ctx, 'grant Viewer access to the entire selected Drive folders');
   const targets = await resolveViewerTargets(ctx, input);
   const request: ViewerRequest = { ...input, targets, dryRun };
-  const result = await ctx.transport.requestJson<ViewerResult>(FOLDER_VIEWERS_PATH, {
+  const response = await ctx.transport.request(FOLDER_VIEWERS_PATH, {
     method: 'POST',
     redirect: 'error',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
     body: JSON.stringify(request),
   });
-  if (result?.dryRun !== dryRun || !Array.isArray(result.permissions) || !result.permissions.length) {
-    throw new CliError('UPSTREAM_ERROR', 'The server did not confirm the folder selection.');
-  }
+  if (!response.ok) await throwHttpError(response);
+  const result = await readFolderViewerResponse(ctx, response, request.dryRun);
   const linesOut = result.permissions.map(p => `${p.folderId}  ${p.status}`);
   linesOut.push('Viewer access covers the entire Drive folder, including unindexed and future files.');
   if (result.warnings.includes('POOL_ROOT')) linesOut.push('The selection includes a pool root.');

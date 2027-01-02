@@ -513,6 +513,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             'Each target needs an absolute path and a pool or account selector. An account limits the selection to that account.',
             'The whole Drive subtree is shared, including unindexed and future files. / selects existing pool roots.',
             'Preview with --dry-run. Pass its planKey as expectedPlanKey with --yes to reject changed selections.',
+            'Stderr shows folder progress as text or, with --json, as folder_viewer_progress NDJSON events. Use --quiet to hide progress.',
             'Confirmed grants remain in place after a partial failure. Retry the same selection to reuse them.',
           ],
         },
