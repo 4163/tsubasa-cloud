@@ -81,7 +81,7 @@ def _callback_error(stderr, returncode):
 def load_target_files(command, kind, selector, path):
     args = ["--json"]
     if kind == "pool":
-        args += ["--pool", selector, "export", "--path", path, "--include", "pools,files"]
+        args += ["--pool", selector, "export", "--path", path, "--include", "pools,folders,files"]
     else:
         args += ["export", "--account", selector, "--path", path, "--include", "accounts,files"]
     args += ["--trashed", "exclude", "--format", "jsonl"]
@@ -89,6 +89,7 @@ def load_target_files(command, kind, selector, path):
     meta = None
     pools = []
     accounts = []
+    folders = []
     files = []
     with tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(
@@ -116,6 +117,8 @@ def load_target_files(command, kind, selector, path):
                     pools.append(record)
                 elif record_type == "accounts":
                     accounts.append(record)
+                elif record_type == "folders":
+                    folders.append(record)
                 elif record_type == "files":
                     files.append(record)
                 else:
@@ -148,7 +151,8 @@ def load_target_files(command, kind, selector, path):
         if len(accounts) != 1 or type(accounts[0].get("poolId")) is not int or accounts[0]["poolId"] <= 0:
             raise ExportError("INVALID_CATALOG", "Tsubasa returned an invalid account record.")
         pool_id = accounts[0]["poolId"]
-    return exported_at, pool_id, files
+        folders = []
+    return exported_at, pool_id, folders, files
 
 
 def grant_editor(command, request, dry_run, on_progress=None):

@@ -50,12 +50,12 @@ Tsubasa reuses Editor grants without an expiry. Viewer, Commenter, expiring, inh
 
 ## Archive manifest
 
-The UTF-8 JSON file contains the service account email, source paths, Drive IDs and file metadata. It omits credentials, file contents, pool identifiers and pooled account emails. Names and paths appear as supplied, so check them for personal information.
+The UTF-8 JSON manifest omits credentials, file contents, pool IDs and pooled account emails. Check names and paths for personal information before sharing.
 
 ```json
 {
   "format": "miss-monochrome-archive",
-  "version": 1,
+  "version": 2,
   "exportedAt": "2026-01-02T03:04:05.000Z",
   "serviceAccountEmail": "robot@example.iam.gserviceaccount.com",
   "sources": [
@@ -64,10 +64,12 @@ The UTF-8 JSON file contains the service account email, source paths, Drive IDs 
       "rootPath": "/Pictures",
       "role": "writer",
       "folderIds": ["folderA", "folderB"],
+      "directoryIds": {"Scans": "a1"},
       "directories": {
         "Scans": [
           {
             "id": "driveFile1",
+            "itemId": 1,
             "name": "cover.jpg",
             "sizeBytes": 1234,
             "mimeType": "image/jpeg",
@@ -80,7 +82,20 @@ The UTF-8 JSON file contains the service account email, source paths, Drive IDs 
 }
 ```
 
-`exportedAt` is the latest catalog export time across sources, in UTC. Directory keys are relative to `rootPath`, with `""` for files directly under it. Only directories containing active files appear. File `id` is the Drive file ID. Both `mimeType` and the catalog timestamp `updatedAtMs` in Unix milliseconds can be `null`.
+`exportedAt` is the latest catalog export time across sources, in UTC. Both `mimeType` and the catalog timestamp `updatedAtMs` in Unix milliseconds can be `null`.
+
+`directoryIds` maps each path in `directories` to its Snap directory ID. Both maps use paths relative to `rootPath` and omit directories with no active files of their own. If the root contains files, `directoryIds` includes `"": ""`.
+
+Each file has a Drive `id` and a Snap `itemId`, its 1-based position among files in that directory.
+
+To match [`snap-export`](../snap-export/README.md) IDs, use the same pool, root and catalog snapshot after `tsubasa sync`.
+
+| Source | Snap account filter | Directories counted for IDs |
+|---|---|---|
+| `--pool-dir` | None | All, including empty directories |
+| `--account-dir` | One `--include-account` for that account | Only paths to that account's files |
+
+Exporting a subtree separately, using `--exclude-account` or repeating `--include-account` can change IDs.
 
 ## JSON output and recovery
 
@@ -96,7 +111,7 @@ Put `--dry-run`, `--yes` and `--json` after `monochrome-export`. A global `--dry
 `step` is `preview` or `grant`. Both start with `phase: "verifying"`. Only the grant step proceeds to `"granting"`. Progress counts refer to physical folders. On a heartbeat, `idleMs` measures the wait since the last progress update.
 
 - With `--json`, stderr contains only NDJSON. The stdout `warnings` array includes `WHOLE_DRIVE_FOLDER`, plus `POOL_ROOT` for a root selection and `EMPTY_SOURCE` if some sources have no active files.
-- Check the preview's `shares[].fileCount` to identify empty sources. Text mode names each one on stderr. They still receive Editor access on live runs and appear in the manifest with `directories: {}`. If all sources are empty, `EMPTY_SELECTION` stops the export before any grant or publication.
+- Check `shares[].fileCount` for empty sources. Text mode names them on stderr. Empty sources still receive Editor access. If all are empty, `EMPTY_SELECTION` stops the export before any grant or publication.
 - For `PLAN_CHANGED`, preview again. For `PARTIAL_GRANT`, check `error.details.permissions`. Confirmed grants remain and the destination stays unchanged. Retry to reuse confirmed grants.
 - For `OUTPUT_PUBLISH_FAILED`, Editor access succeeded. Move the prepared file to the intended destination. Text mode prints the error code and a `Recovery file:` line on stderr. JSON mode reports the path in `error.details.recoveryPath` and sets `error.details.editorAccessGranted` to `true`.
 

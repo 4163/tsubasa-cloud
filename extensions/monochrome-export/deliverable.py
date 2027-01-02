@@ -27,41 +27,51 @@ def format_iso_utc(epoch_ms):
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _relative_dir_and_name(virtual_path, root_path):
-    if not isinstance(virtual_path, str) or not virtual_path.startswith("/") or "\\" in virtual_path:
-        raise ExportError("INVALID_CATALOG", "Invalid file path in catalog record.")
+def _relative_parts(row, root_path, pool_id):
+    virtual_path = row.get("virtualPath")
+    if row.get("poolId") != pool_id or not isinstance(virtual_path, str):
+        raise ExportError("INVALID_CATALOG", "Invalid pool or path in catalog record.")
+    if virtual_path == root_path:
+        return ()
     prefix = root_path.rstrip("/") + "/"
     if not virtual_path.startswith(prefix):
-        raise ExportError("INVALID_CATALOG", "Catalog file falls outside the selected directory.")
-    rel = virtual_path[len(prefix):]
-    if not rel:
-        raise ExportError("INVALID_CATALOG", "Invalid file path in catalog record.")
-    parts = rel.split("/")
-    if any(not part or part in (".", "..") for part in parts):
+        raise ExportError("INVALID_CATALOG", "Catalog record falls outside the selected directory.")
+    parts = tuple(virtual_path[len(prefix):].split("/"))
+    if any(not part or part in (".", "..") or "\\" in part for part in parts):
         raise ExportError("INVALID_CATALOG", "Invalid catalog path components.")
-    return "/".join(parts[:-1]), parts[-1]
+    return parts
 
 
-def build_source_directories(root_path, pool_id, file_rows):
-    grouped = {}
-    seen_paths = set()
+def build_source_tree(root_path, pool_id, folder_rows, file_rows, include_empty_folders):
+    nodes = {(): {"files": [], "children": []}}
+
+    def ensure(parts):
+        for depth in range(1, len(parts) + 1):
+            current = parts[:depth]
+            if current not in nodes:
+                nodes[current] = {"files": [], "children": []}
+                nodes[current[:-1]]["children"].append(current)
+
+    if include_empty_folders:
+        for row in folder_rows:
+            parts = _relative_parts(row, root_path, pool_id)
+            ensure(parts)
+
+    seen_files = set()
     file_count = 0
     total_bytes = 0
 
     for row in file_rows:
-        if row.get("poolId") != pool_id or row.get("isTrashed") is not False:
-            raise ExportError("INVALID_CATALOG", "Invalid or trashed file in active catalog.")
-        virtual_path = row.get("virtualPath")
-        rel_dir, file_name = _relative_dir_and_name(virtual_path, root_path)
-        if virtual_path in seen_paths:
-            raise ExportError("INVALID_CATALOG", "Duplicate file path in active catalog.")
-        seen_paths.add(virtual_path)
+        parts = _relative_parts(row, root_path, pool_id)
+        if not parts or parts in seen_files or row.get("isTrashed") is not False:
+            raise ExportError("INVALID_CATALOG", "Invalid or duplicate file in active catalog.")
+        seen_files.add(parts)
 
         drive_file_id = row.get("driveFileId")
         if not isinstance(drive_file_id, str) or not DRIVE_ID_RE.fullmatch(drive_file_id):
             raise ExportError("INVALID_CATALOG", "Invalid Google Drive file ID in catalog record.")
         name = row.get("name")
-        if name != file_name:
+        if name != parts[-1]:
             raise ExportError("INVALID_CATALOG", "Catalog file name does not match its path.")
         size_bytes = row.get("sizeBytes")
         if type(size_bytes) is not int or size_bytes < 0:
@@ -70,10 +80,11 @@ def build_source_directories(root_path, pool_id, file_rows):
         if mime_type is not None and not isinstance(mime_type, str):
             raise ExportError("INVALID_CATALOG", "Invalid MIME type in catalog record.")
         updated_at = row.get("updatedAt")
-        if updated_at is not None and (type(updated_at) is not int):
+        if updated_at is not None and type(updated_at) is not int:
             raise ExportError("INVALID_CATALOG", "Invalid updatedAt timestamp in catalog record.")
 
-        grouped.setdefault(rel_dir, []).append({
+        ensure(parts[:-1])
+        nodes[parts[:-1]]["files"].append({
             "id": drive_file_id,
             "name": name,
             "sizeBytes": size_bytes,
@@ -83,21 +94,52 @@ def build_source_directories(root_path, pool_id, file_rows):
         file_count += 1
         total_bytes += size_bytes
 
+    for node in nodes.values():
+        node["children"].sort()
+        node["files"].sort(key=lambda item: item["name"])
+
+    raw_directories = {}
+    raw_directory_ids = {}
+    pending = [((), "", 0)]
+    while pending:
+        parts, parent_id, depth = pending.pop()
+        node = nodes[parts]
+        children = []
+        for index, child in enumerate(node["children"], 1):
+            child_id = f"{parent_id}{chr(ord('a') + depth)}{index}"
+            children.append((child, child_id, depth + 1))
+        if node["files"]:
+            rel_dir = "/".join(parts)
+            raw_directory_ids[rel_dir] = parent_id
+            raw_directories[rel_dir] = [
+                {
+                    "id": item["id"],
+                    "name": item["name"],
+                    "sizeBytes": item["sizeBytes"],
+                    "mimeType": item["mimeType"],
+                    "updatedAtMs": item["updatedAtMs"],
+                    "itemId": item_id,
+                }
+                for item_id, item in enumerate(node["files"], 1)
+            ]
+        pending.extend(reversed(children))
+
     directories = {}
-    for rel_dir in sorted(grouped):
-        entries = grouped[rel_dir]
-        entries.sort(key=lambda item: (item["name"], item["id"]))
-        directories[rel_dir] = entries
-    return directories, file_count, total_bytes
+    directory_ids = {}
+    for rel_dir in sorted(raw_directories):
+        directories[rel_dir] = raw_directories[rel_dir]
+        directory_ids[rel_dir] = raw_directory_ids[rel_dir]
+    return directories, directory_ids, file_count, total_bytes
 
 
-def manifest_bytes(email, exported_at_ms, targets, mappings, directories_by_index):
+def manifest_bytes(email, exported_at_ms, targets, mappings, directories_by_index, directory_ids_by_index):
     sources = [
         {
             "id": target["name"],
             "rootPath": target["path"],
             "role": "writer",
             "folderIds": mappings[index],
+            "directoryIds": directory_ids_by_index[index],
             "directories": directories_by_index[index],
         }
         for index, target in enumerate(targets)
@@ -105,7 +147,7 @@ def manifest_bytes(email, exported_at_ms, targets, mappings, directories_by_inde
     sources.sort(key=lambda source: (source["id"].casefold(), source["id"]))
     manifest = {
         "format": "miss-monochrome-archive",
-        "version": 1,
+        "version": 2,
         "exportedAt": format_iso_utc(exported_at_ms),
         "serviceAccountEmail": email,
         "sources": sources,

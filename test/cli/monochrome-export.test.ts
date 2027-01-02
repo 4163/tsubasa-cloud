@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
+import yauzl from 'yauzl';
 import { probePythonInterpreter } from '../../src/cli/lib/extensions.js';
 import { acquireWriterLock } from '../../src/server/lock.js';
 import { resolveWriterLockPath } from '../../src/server/paths.js';
@@ -24,6 +25,7 @@ import {
 } from '../helpers/serverTestEnv.js';
 
 const EXTENSION_SRC = path.join(REPO_ROOT_DIR, 'extensions', 'monochrome-export');
+const SNAP_EXTENSION_SRC = path.join(REPO_ROOT_DIR, 'extensions', 'snap-export');
 const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
 const BOT_EMAIL = 'monochrome-bot@example-proj.iam.gserviceaccount.com';
 const OTHER_BOT_EMAIL = 'other-bot@example-proj.iam.gserviceaccount.com';
@@ -37,6 +39,7 @@ interface ArchiveFileEntry {
   sizeBytes: number;
   mimeType: string | null;
   updatedAtMs: number | null;
+  itemId: number;
 }
 
 interface ArchiveSource {
@@ -44,7 +47,21 @@ interface ArchiveSource {
   rootPath: string;
   role: string;
   folderIds: string[];
+  directoryIds: Record<string, string>;
   directories: Record<string, ArchiveFileEntry[]>;
+}
+
+interface SnapDirectoryEntry {
+  type: 'directory' | 'file';
+  name: string;
+  path?: string;
+  directory_id?: string;
+  item_id?: number;
+}
+
+interface SnapDirectoriesPayload {
+  version: string;
+  directories: Record<string, SnapDirectoryEntry[]>;
 }
 
 interface ArchiveManifest {
@@ -103,6 +120,75 @@ function copyExtension(homeDir: string): void {
   fs.cpSync(EXTENSION_SRC, path.join(homeDir, 'extensions', 'monochrome-export'), {
     recursive: true,
   });
+}
+
+function copySnapExtension(homeDir: string): void {
+  fs.cpSync(SNAP_EXTENSION_SRC, path.join(homeDir, 'extensions', 'snap-export'), {
+    recursive: true,
+  });
+}
+
+async function readSnapDirectoriesJson(zipPath: string): Promise<SnapDirectoriesPayload> {
+  const buf = fs.readFileSync(zipPath);
+  const zipfile = await yauzl.fromBufferPromise(buf, {
+    validateEntrySizes: true,
+    strictFileNames: true,
+  });
+  try {
+    for await (const entry of zipfile.eachEntry()) {
+      if (entry.fileName.endsWith('directories.json')) {
+        const stream = await zipfile.openReadStreamPromise(entry);
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        return JSON.parse(Buffer.concat(chunks).toString('utf8')) as SnapDirectoriesPayload;
+      }
+    }
+  } finally {
+    zipfile.close();
+  }
+  throw new Error(`directories.json not found in ${zipPath}`);
+}
+
+function extractSnapFileIds(payload: SnapDirectoriesPayload): Map<string, { directoryId: string; itemId: number }> {
+  const dirIds = new Map<string, string>([['', '']]);
+  for (const items of Object.values(payload.directories)) {
+    for (const item of items) {
+      if (item.type === 'directory' && item.path && item.path !== '..' && item.directory_id) {
+        dirIds.set(item.path.replace(/\\/g, '/'), item.directory_id);
+      }
+    }
+  }
+  const files = new Map<string, { directoryId: string; itemId: number }>();
+  for (const [rawDir, items] of Object.entries(payload.directories)) {
+    const relDir = rawDir === '.' ? '' : rawDir.replace(/\\/g, '/');
+    const directoryId = dirIds.get(relDir);
+    assert.notEqual(directoryId, undefined, `Missing snap directory_id for "${relDir}"`);
+    for (const item of items) {
+      if (item.type === 'file') {
+        assert.equal(typeof item.item_id, 'number');
+        const key = relDir ? `${relDir}/${item.name}` : item.name;
+        files.set(key, { directoryId: directoryId!, itemId: item.item_id! });
+      }
+    }
+  }
+  return files;
+}
+
+function extractManifestFileIds(source: ArchiveSource): Map<string, { directoryId: string; itemId: number }> {
+  assert.deepEqual(Object.keys(source.directoryIds).sort(), Object.keys(source.directories).sort());
+  const files = new Map<string, { directoryId: string; itemId: number }>();
+  for (const [relDir, items] of Object.entries(source.directories)) {
+    const directoryId = source.directoryIds[relDir];
+    assert.equal(typeof directoryId, 'string');
+    for (const item of items) {
+      assert.equal(Number.isSafeInteger(item.itemId) && item.itemId >= 1, true);
+      const key = relDir ? `${relDir}/${item.name}` : item.name;
+      files.set(key, { directoryId, itemId: item.itemId });
+    }
+  }
+  return files;
 }
 
 function assertNoPooledEmails(text: string, label: string): void {
@@ -587,7 +673,7 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
 
     const manifest = JSON.parse(raw) as ArchiveManifest;
     assert.equal(manifest.format, 'miss-monochrome-archive');
-    assert.equal(manifest.version, 1);
+    assert.equal(manifest.version, 2);
     assert.match(manifest.exportedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
     assert.equal(manifest.serviceAccountEmail, BOT_EMAIL);
     assert.deepEqual(manifest.sources, [
@@ -596,6 +682,9 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
         rootPath: '/Extras',
         role: 'writer',
         folderIds: [extrasB],
+        directoryIds: {
+          '': '',
+        },
         directories: {
           '': [
             {
@@ -604,6 +693,7 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
               sizeBytes: 4096,
               mimeType: 'video/mp4',
               updatedAtMs: FIXED_TS_SEC * 1000,
+              itemId: 1,
             },
           ],
         },
@@ -613,6 +703,10 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
         rootPath: '/',
         role: 'writer',
         folderIds: [accA.poolRootId],
+        directoryIds: {
+          '': '',
+          'Pictures/Scans': 'a2b1',
+        },
         directories: {
           '': [
             {
@@ -621,6 +715,7 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
               sizeBytes: 1234,
               mimeType: 'image/jpeg',
               updatedAtMs: FIXED_TS_SEC * 1000,
+              itemId: 1,
             },
           ],
           'Pictures/Scans': [
@@ -630,6 +725,7 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
               sizeBytes: 512,
               mimeType: 'image/jpeg',
               updatedAtMs: FIXED_TS_SEC * 1000,
+              itemId: 1,
             },
             {
               id: 'driveScanB',
@@ -637,6 +733,7 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
               sizeBytes: 2048,
               mimeType: 'image/png',
               updatedAtMs: FIXED_TS_SEC * 1000,
+              itemId: 2,
             },
           ],
         },
@@ -866,5 +963,175 @@ describe('monochrome-export extension, Editor grants, and Seam B deliverable con
     } finally {
       holder.release();
     }
+  });
+
+  it('matches snap-export directory_id and item_id exactly for pool-dir and account-dir exports', async (t) => {
+    if (!hasPython) {
+      t.skip('Python 3 interpreter not available');
+      return;
+    }
+    copySnapExtension(env.homeDir);
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+
+    seedFolder('acc-a', accA, 1, ['00_Empty']);
+    seedFolder('acc-a', accA, 1, ['Alpha', 'Sub', 'Deep']);
+    seedFolder('acc-b', accB, 1, ['alpha']);
+    seedFolder('acc-a', accA, 1, ['日本語']);
+    seedFolder('acc-b', accB, 1, ['Zebra']);
+
+    seedCatalogFile({
+      id: 'p-root-z',
+      poolId: 1,
+      accountId: 'acc-b',
+      virtualPath: '/root-z.jpg',
+      name: 'root-z.jpg',
+      sizeBytes: 20,
+      mimeType: 'image/jpeg',
+      driveFileId: 'driveRootZ',
+      folderId: null,
+    });
+    seedCatalogFile({
+      id: 'p-root-a',
+      poolId: 1,
+      accountId: 'acc-a',
+      virtualPath: '/root-a.jpg',
+      name: 'root-a.jpg',
+      sizeBytes: 10,
+      mimeType: 'image/jpeg',
+      driveFileId: 'driveRootA',
+      folderId: null,
+    });
+    seedCatalogFile({
+      id: 'p-deep-1',
+      poolId: 1,
+      accountId: 'acc-a',
+      virtualPath: '/Alpha/Sub/Deep/nested.png',
+      name: 'nested.png',
+      sizeBytes: 30,
+      mimeType: 'image/png',
+      driveFileId: 'driveDeep1',
+      folderId: '1:/Alpha/Sub/Deep',
+    });
+    seedCatalogFile({
+      id: 'p-deep-trashed',
+      poolId: 1,
+      accountId: 'acc-a',
+      virtualPath: '/Alpha/Sub/Deep/gone.png',
+      name: 'gone.png',
+      sizeBytes: 40,
+      mimeType: 'image/png',
+      driveFileId: 'driveDeepTrashed',
+      folderId: '1:/Alpha/Sub/Deep',
+      isTrashed: 1,
+    });
+    seedCatalogFile({
+      id: 'p-lower-alpha',
+      poolId: 1,
+      accountId: 'acc-b',
+      virtualPath: '/alpha/lower.jpg',
+      name: 'lower.jpg',
+      sizeBytes: 50,
+      mimeType: 'image/jpeg',
+      driveFileId: 'driveLowerAlpha',
+      folderId: '1:/alpha',
+    });
+    seedCatalogFile({
+      id: 'p-cjk-emoji',
+      poolId: 1,
+      accountId: 'acc-a',
+      virtualPath: '/日本語/🎵 曲.flac',
+      name: '🎵 曲.flac',
+      sizeBytes: 60,
+      mimeType: 'audio/flac',
+      driveFileId: 'driveCjkEmoji',
+      folderId: '1:/日本語',
+    });
+    seedCatalogFile({
+      id: 'p-cjk-flower',
+      poolId: 1,
+      accountId: 'acc-a',
+      virtualPath: '/日本語/🌸.png',
+      name: '🌸.png',
+      sizeBytes: 70,
+      mimeType: 'image/png',
+      driveFileId: 'driveCjkFlower',
+      folderId: '1:/日本語',
+    });
+    seedCatalogFile({
+      id: 'p-zebra',
+      poolId: 1,
+      accountId: 'acc-b',
+      virtualPath: '/Zebra/track.mp3',
+      name: 'track.mp3',
+      sizeBytes: 80,
+      mimeType: 'audio/mpeg',
+      driveFileId: 'driveZebra',
+      folderId: '1:/Zebra',
+    });
+
+    const outDir = allocTempDir('tsubasa-monochrome-parity-');
+    const snapPoolZip = path.join(outDir, 'snap-pool.zip');
+    const snapAccZip = path.join(outDir, 'snap-acc-a.zip');
+    const monoPoolJson = path.join(outDir, 'mono-pool.json');
+    const monoAccJson = path.join(outDir, 'mono-acc-a.json');
+
+    const snapPoolRes = await runCli(
+      ['ext', 'snap-export', '--pool', 'pool-1', '--variant', 'multi-page_json', '-o', snapPoolZip, '--json'],
+      extEnv()
+    );
+    assert.equal(snapPoolRes.exitCode, 0, snapPoolRes.stderr);
+
+    const monoPoolRes = await runCli(
+      [
+        'ext', 'monochrome-export',
+        '--pool-dir', 'pool-1', '/', 'g',
+        '--service-account-email', BOT_EMAIL,
+        '-o', monoPoolJson,
+        '--yes',
+        '--json',
+      ],
+      extEnv()
+    );
+    assert.equal(monoPoolRes.exitCode, 0, monoPoolRes.stderr);
+
+    const poolManifest = JSON.parse(fs.readFileSync(monoPoolJson, 'utf8')) as ArchiveManifest;
+    assert.equal(poolManifest.version, 2);
+    const poolSource = poolManifest.sources[0];
+    assert.equal('00_Empty' in poolSource.directories, false);
+    assert.equal('00_Empty' in poolSource.directoryIds, false);
+    assert.equal(poolSource.directoryIds[''], '');
+    assert.equal(poolSource.directoryIds['Alpha/Sub/Deep'], 'a2b1c1');
+
+    const snapPoolIds = extractSnapFileIds(await readSnapDirectoriesJson(snapPoolZip));
+    const monoPoolIds = extractManifestFileIds(poolSource);
+    assert.deepEqual(monoPoolIds, snapPoolIds);
+
+    const snapAccRes = await runCli(
+      ['ext', 'snap-export', '--pool', 'pool-1', '--include-account', 'acc-a', '--variant', 'multi-page_json', '-o', snapAccZip, '--json'],
+      extEnv()
+    );
+    assert.equal(snapAccRes.exitCode, 0, snapAccRes.stderr);
+
+    const monoAccRes = await runCli(
+      [
+        'ext', 'monochrome-export',
+        '--account-dir', 'acc-a', '/', 'g',
+        '--service-account-email', BOT_EMAIL,
+        '-o', monoAccJson,
+        '--yes',
+        '--json',
+      ],
+      extEnv()
+    );
+    assert.equal(monoAccRes.exitCode, 0, monoAccRes.stderr);
+
+    const accManifest = JSON.parse(fs.readFileSync(monoAccJson, 'utf8')) as ArchiveManifest;
+    const accSource = accManifest.sources[0];
+    assert.equal(accSource.directoryIds['Alpha/Sub/Deep'], 'a1b1c1');
+
+    const snapAccIds = extractSnapFileIds(await readSnapDirectoriesJson(snapAccZip));
+    const monoAccIds = extractManifestFileIds(accSource);
+    assert.deepEqual(monoAccIds, snapAccIds);
   });
 });

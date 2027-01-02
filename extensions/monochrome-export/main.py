@@ -7,7 +7,7 @@ import sys
 import time
 
 from deliverable import (
-    build_source_directories,
+    build_source_tree,
     manifest_bytes,
     publish_manifest,
     stage_manifest,
@@ -308,6 +308,7 @@ def show_warnings(warnings, stream):
 
 def collect_catalog(command, targets):
     directories_by_index = {}
+    directory_ids_by_index = {}
     share_counts = {}
     empty_warnings = []
     exported_at_ms = None
@@ -315,14 +316,21 @@ def collect_catalog(command, targets):
     total_bytes = 0
 
     for index, target in enumerate(targets):
-        target_exported_at, pool_id, file_rows = load_target_files(
+        target_exported_at, pool_id, folder_rows, file_rows = load_target_files(
             command, target["kind"], target["selector"], target["path"]
         )
         if exported_at_ms is None or target_exported_at > exported_at_ms:
             exported_at_ms = target_exported_at
 
-        directories, file_count, byte_count = build_source_directories(target["path"], pool_id, file_rows)
+        directories, directory_ids, file_count, byte_count = build_source_tree(
+            target["path"],
+            pool_id,
+            folder_rows,
+            file_rows,
+            include_empty_folders=target["kind"] == "pool",
+        )
         directories_by_index[index] = directories
+        directory_ids_by_index[index] = directory_ids
         share_counts[index] = (file_count, byte_count)
         total_files += file_count
         total_bytes += byte_count
@@ -335,7 +343,7 @@ def collect_catalog(command, targets):
             "Selected directories contain 0 active files. No Editor access was granted and no file was written.",
             4,
         )
-    return exported_at_ms, directories_by_index, share_counts, total_files, total_bytes, empty_warnings
+    return exported_at_ms, directories_by_index, directory_ids_by_index, share_counts, total_files, total_bytes, empty_warnings
 
 
 def export_archive(args):
@@ -359,6 +367,7 @@ def export_archive(args):
         (
             exported_at_ms,
             directories_by_index,
+            directory_ids_by_index,
             share_counts,
             total_files,
             total_bytes,
@@ -403,6 +412,7 @@ def export_archive(args):
             args.targets,
             preview["mappings"],
             directories_by_index,
+            directory_ids_by_index,
         )
         temporary = stage_manifest(destination, content, args.force)
         try:
