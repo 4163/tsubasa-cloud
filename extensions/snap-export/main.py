@@ -1,8 +1,8 @@
 import argparse
+from datetime import datetime
 import json
 import re
 import sys
-import uuid
 
 from archive import validate_destination, write_archive
 from catalog import ExportError, cli_command, load_catalog, redact_message, resolve_accounts, resolve_target
@@ -16,7 +16,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
 
 def parse_args(argv):
-    parser = ArgumentParser(prog="tsubasa ext snap-export", description="Export a pool or directory as snap file-list pages in a ZIP.",
+    parser = ArgumentParser(prog="tsubasa ext snap-export", description="Export a pool or directory as snap data and HTML outputs in a ZIP.",
         epilog='''Examples:
   tsubasa ext snap-export --pool "Media Archive"
   tsubasa ext snap-export archive:/Pictures/Photobooks --variant single-file_dom
@@ -68,7 +68,8 @@ def export_snapshot(args):
     generated_at = catalog["meta"].get("exportedAt")
     if type(generated_at) not in (int, float):
         raise ExportError("INVALID_CATALOG", "Catalog generation timestamp is missing.")
-    data, file_count, folder_count, total_bytes, warnings = build_tree(catalog, pool_id, path, includes, excludes, uuid.uuid4().hex)
+    version = datetime.fromtimestamp(generated_at / 1000).strftime("%y%m%d.%H%M")
+    data, file_count, folder_count, total_bytes, warnings = build_tree(catalog, pool_id, path, includes, excludes, version)
     variants = list(VARIANTS) if args.variant == "all" else [args.variant]
     entries = render_entries(data, title, file_count, folder_count, total_bytes, generated_at, variants)
     destination = write_archive(output, entries, args.force)

@@ -30,7 +30,6 @@ const ACC_EMPTY = 'gamma.empty@example.com';
 const ACC_OTHER_POOL = 'other.pool@example.com';
 const ACC_AMBIG_1 = 'shared.one@example.com';
 const ACC_AMBIG_2 = 'shared.two@example.com';
-const JS_SCHEME_FOLDER = ' javascript:window.__xss=3';
 
 interface SnapJsonSuccess {
   ok: true;
@@ -118,9 +117,6 @@ function assertNoRawEmails(value: string, label: string): void {
 function assertZipCleanOfEmails(entries: Map<string, Buffer>): void {
   for (const [name, data] of entries) {
     assertNoRawEmails(name, `zip entry name ${name}`);
-    if (name.endsWith('.png')) {
-      continue;
-    }
     assertNoRawEmails(data.toString('utf8'), `zip entry ${name}`);
   }
 }
@@ -132,22 +128,6 @@ function extractDomCacheJson(html: string, label: string): SnapPayload {
   assert.equal(raw.includes('</script>'), false, `${label} #dom-cache must escape </script>`);
   assert.equal(raw.includes('<'), false, `${label} #dom-cache must escape '<'`);
   return JSON.parse(raw) as SnapPayload;
-}
-
-function assertBase64Css(css: string, label: string): void {
-  assert.equal(css.includes('icon-mp3.png'), false, `${label} must not reference icon-mp3.png`);
-  assert.equal(css.includes('icon-flac.png'), false, `${label} must not reference icon-flac.png`);
-  assert.equal(css.includes('icon-wav.png'), false, `${label} must not reference icon-wav.png`);
-  assert.match(css, /#files\s+\.icon-lossy\s+\.name\s*\{[^}]*data:image\/png;base64,/);
-  assert.match(css, /#files\s+\.icon-lossless\s+\.name\s*\{[^}]*data:image\/png;base64,/);
-  assert.match(css, /#files\s+\.icon-lossless-alt\s+\.name\s*\{[^}]*data:image\/png;base64,/);
-}
-
-function assertSafeJsSchemeHref(html: string, label: string): void {
-  const match = /<a href="([^"]+)" class="icon icon-directory" title=" javascript:window\.__xss=3">/.exec(html);
-  assert.ok(match, `${label} must render the javascript-prefixed folder row`);
-  assert.match(match[1], /^#a\d+$/, `${label} must emit a hash-only href for javascript-prefixed folder`);
-  assert.equal(/href="[^"]*javascript:/i.test(html), false, `${label} must not emit a javascript: href`);
 }
 
 function parseJsonSuccess(stdout: string, stderr: string, exitCode: number | null): SnapJsonSuccess {
@@ -205,7 +185,6 @@ function seedCatalog(env: ServerTestEnv): void {
   insertFolder.run('fld-pictures-scans', 2, '/Pictures/Scans', 'Scans', 'fld-pictures', nowSec, nowSec);
   insertFolder.run('fld-empty', 2, '/EmptyDir', 'EmptyDir', null, nowSec, nowSec);
   insertFolder.run('fld-danger', 2, '/<img src=x onerror=1>', '<img src=x onerror=1>', null, nowSec, nowSec);
-  insertFolder.run('fld-js-scheme', 2, `/${JS_SCHEME_FOLDER}`, JS_SCHEME_FOLDER, null, nowSec, nowSec);
   insertFolder.run('fld-cold', 3, '/Vault', 'Vault', null, nowSec, nowSec);
 
   const insertFile = env.sqlite.prepare(
@@ -294,7 +273,7 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
     assert.equal(fs.existsSync(dbPath), false, 'snap-export --help must not create tsubasa.db');
   });
 
-  it('exports all variants in HTTP, --local (without hitting HTTP probe port), and dev tsx modes', async (t) => {
+  it('exports exact snap deliverables in HTTP, --local (without hitting HTTP probe port), and dev tsx modes', async (t) => {
     if (!hasPython) {
       t.skip('No Python 3 interpreter installed on this host');
       return;
@@ -326,7 +305,7 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
       assertNoRawEmails(httpRes.stderr, 'http stderr');
       assert.deepEqual(httpSummary.variants, ['multi-page_json', 'multi-page_dom', 'single-file_dom']);
       assert.equal(httpSummary.fileCount, 4);
-      assert.equal(httpSummary.folderCount, 6);
+      assert.equal(httpSummary.folderCount, 5);
       assert.equal(httpSummary.totalBytes, 100 + 2048 + 512 + 64);
       assert.deepEqual(httpSummary.warnings, []);
       assert.equal(path.resolve(httpSummary.output), path.resolve(httpZip));
@@ -334,58 +313,40 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
       const entries = await readZipEntries(httpZip);
       assertZipCleanOfEmails(entries);
       const expectedFiles = [
-        'README.txt',
-        'LICENSE-snap.txt',
-        'multi-page_json/index.html',
-        'multi-page_json/snippet.html',
         'multi-page_json/directories.json',
-        'multi-page_json/snap-script.js',
-        'multi-page_json/snap-style.css',
-        'multi-page_json/icon-favicon.png',
-        'multi-page_dom/index.html',
-        'multi-page_dom/snippet.html',
-        'multi-page_dom/snap-script.js',
-        'multi-page_dom/snap-style.css',
-        'multi-page_dom/icon-favicon.png',
+        'multi-page_json/snap.html',
+        'multi-page_dom/snap.html',
         'single-file_dom/snap.html',
       ];
       assert.deepEqual(Array.from(entries.keys()).sort(), expectedFiles.sort());
-      assert.match(entries.get('LICENSE-snap.txt')!.toString('utf8'), /MIT License/);
-      assert.match(entries.get('LICENSE-snap.txt')!.toString('utf8'), /2026 x4163/);
-      assertBase64Css(entries.get('multi-page_json/snap-style.css')!.toString('utf8'), 'multi-page_json css');
-      assertBase64Css(entries.get('multi-page_dom/snap-style.css')!.toString('utf8'), 'multi-page_dom css');
 
       const jsonPayload = JSON.parse(entries.get('multi-page_json/directories.json')!.toString('utf8')) as SnapPayload;
-      const domIndexHtml = entries.get('multi-page_dom/index.html')!.toString('utf8');
-      const domSnippetHtml = entries.get('multi-page_dom/snippet.html')!.toString('utf8');
+      const jsonSnippetHtml = entries.get('multi-page_json/snap.html')!.toString('utf8');
+      const domSnippetHtml = entries.get('multi-page_dom/snap.html')!.toString('utf8');
       const singleHtml = entries.get('single-file_dom/snap.html')!.toString('utf8');
-      const jsonIndexHtml = entries.get('multi-page_json/index.html')!.toString('utf8');
-      const jsonSnippetHtml = entries.get('multi-page_json/snippet.html')!.toString('utf8');
 
-      assertSafeJsSchemeHref(jsonIndexHtml, 'multi-page_json/index.html');
-      assertSafeJsSchemeHref(jsonSnippetHtml, 'multi-page_json/snippet.html');
-      assertSafeJsSchemeHref(domIndexHtml, 'multi-page_dom/index.html');
-      assertSafeJsSchemeHref(domSnippetHtml, 'multi-page_dom/snippet.html');
-      assertSafeJsSchemeHref(singleHtml, 'single-file_dom/snap.html');
+      assert.match(jsonPayload.version, /^\d{6}\.\d{4}$/);
+      assert.equal(jsonSnippetHtml.includes('<!DOCTYPE html>'), false, 'multi-page_json/snap.html must be a snippet');
+      assert.equal(domSnippetHtml.includes('<!DOCTYPE html>'), false, 'multi-page_dom/snap.html must be a snippet');
+      assert.ok(singleHtml.startsWith('<!DOCTYPE html>'), 'single-file_dom/snap.html must be a full HTML document');
+      assert.ok(singleHtml.includes('var script = atob("'), 'single-file_dom/snap.html must use upstream snap JS payload');
+      assert.ok(singleHtml.includes('Show date modified'));
 
-      const domPayload = extractDomCacheJson(domIndexHtml, 'multi-page_dom/index.html');
-      const domSnippetPayload = extractDomCacheJson(domSnippetHtml, 'multi-page_dom/snippet.html');
+      const domPayload = extractDomCacheJson(domSnippetHtml, 'multi-page_dom/snap.html');
       const singlePayload = extractDomCacheJson(singleHtml, 'single-file_dom/snap.html');
 
       assert.equal(jsonPayload.version, domPayload.version);
-      assert.equal(domPayload.version, domSnippetPayload.version);
       assert.equal(domPayload.version, singlePayload.version);
-      assert.ok(jsonIndexHtml.includes(`<meta name="jsonVersion" content="${jsonPayload.version}">`));
       assert.ok(jsonSnippetHtml.includes(`<meta name="jsonVersion" content="${jsonPayload.version}">`));
-      assert.ok(domIndexHtml.includes('Show catalog update time'));
-      assert.ok(singleHtml.includes('Show catalog update time'));
-      assert.ok(jsonIndexHtml.includes('Show catalog update time'));
+      assert.ok(jsonSnippetHtml.includes('href="Pictures" class="icon icon-directory" title="Pictures"'));
+      assert.ok(jsonSnippetHtml.includes('href="/" class="icon icon-txt icon-text" title="readme.txt"'));
+      assert.ok(domSnippetHtml.includes('href="Pictures" class="icon icon-directory" title="Pictures"'));
+      assert.ok(singleHtml.includes('href="Pictures" class="icon icon-directory" title="Pictures"'));
 
       assert.ok(Array.isArray(jsonPayload.directories['.']));
       assert.ok(Array.isArray(jsonPayload.directories['Pictures\\Photobooks']));
       assert.ok(Array.isArray(jsonPayload.directories['Pictures\\Scans']));
       assert.ok(Array.isArray(jsonPayload.directories['EmptyDir']));
-      assert.ok(Array.isArray(jsonPayload.directories[JS_SCHEME_FOLDER]));
 
       const rootFile = jsonPayload.directories['.'].find((e) => e.name === 'readme.txt');
       assert.ok(rootFile);
@@ -405,7 +366,7 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
       const localSummary = parseJsonSuccess(localRes.stdout, localRes.stderr, localRes.exitCode);
       assert.equal(decoyHits, 0, '--local snap-export must not probe HTTP server');
       assert.equal(localSummary.fileCount, 4);
-      assert.equal(localSummary.folderCount, 6);
+      assert.equal(localSummary.folderCount, 5);
       assert.equal(localSummary.totalBytes, 100 + 2048 + 512 + 64);
 
       const tsxRes = await runCli(
@@ -422,16 +383,9 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
       assert.deepEqual(tsxSummary.variants, ['single-file_dom']);
       assert.equal(path.resolve(tsxSummary.output), path.resolve(tsxZip));
       const tsxEntries = await readZipEntries(tsxZip);
-      assert.deepEqual(
-        Array.from(tsxEntries.keys()).sort(),
-        ['LICENSE-snap.txt', 'README.txt', 'single-file_dom/snap.html'],
-      );
+      assert.deepEqual(Array.from(tsxEntries.keys()), ['single-file_dom/snap.html']);
       const photobooksHtml = tsxEntries.get('single-file_dom/snap.html')!.toString('utf8');
-      assert.ok(photobooksHtml.includes('<h1>Media Archive/Pictures/Photobooks</h1>'));
-      const singleReadme = tsxEntries.get('README.txt')!.toString('utf8');
-      assert.ok(singleReadme.includes('single-file_dom/snap.html'));
-      assert.equal(singleReadme.includes('multi-page_json'), false);
-      assert.equal(singleReadme.includes('multi-page_dom'), false);
+      assert.match(photobooksHtml, /<h1>\s*Media Archive\/Pictures\/Photobooks\s*<\/h1>/);
     } finally {
       await new Promise<void>((resolve) => decoyServer.close(() => resolve()));
     }
@@ -460,21 +414,8 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
     const jsonEntries = await readZipEntries(jsonZip);
     assert.deepEqual(
       Array.from(jsonEntries.keys()).sort(),
-      [
-        'LICENSE-snap.txt',
-        'README.txt',
-        'multi-page_json/directories.json',
-        'multi-page_json/icon-favicon.png',
-        'multi-page_json/index.html',
-        'multi-page_json/snap-script.js',
-        'multi-page_json/snap-style.css',
-        'multi-page_json/snippet.html',
-      ],
+      ['multi-page_json/directories.json', 'multi-page_json/snap.html'],
     );
-    const jsonReadme = jsonEntries.get('README.txt')!.toString('utf8');
-    assert.ok(jsonReadme.includes('multi-page_json/index.html'));
-    assert.equal(jsonReadme.includes('multi-page_dom'), false);
-    assert.equal(jsonReadme.includes('single-file_dom'), false);
     const payload = JSON.parse(jsonEntries.get('multi-page_json/directories.json')!.toString('utf8')) as SnapPayload;
     assert.ok(Array.isArray(payload.directories['Photobooks']), 'subdirectory export must re-root /Pictures/Photobooks to Photobooks');
     assert.equal(payload.directories['Pictures\\Photobooks'], undefined);
@@ -491,22 +432,7 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
     assert.deepEqual(domSummary.variants, ['multi-page_dom']);
     assert.equal(domSummary.fileCount, 2);
     const domEntries = await readZipEntries(domZip);
-    assert.deepEqual(
-      Array.from(domEntries.keys()).sort(),
-      [
-        'LICENSE-snap.txt',
-        'README.txt',
-        'multi-page_dom/icon-favicon.png',
-        'multi-page_dom/index.html',
-        'multi-page_dom/snap-script.js',
-        'multi-page_dom/snap-style.css',
-        'multi-page_dom/snippet.html',
-      ],
-    );
-    const domReadme = domEntries.get('README.txt')!.toString('utf8');
-    assert.ok(domReadme.includes('multi-page_dom/index.html'));
-    assert.equal(domReadme.includes('multi-page_json'), false);
-    assert.equal(domReadme.includes('single-file_dom'), false);
+    assert.deepEqual(Array.from(domEntries.keys()), ['multi-page_dom/snap.html']);
   });
 
   it('filters union pool accounts by ref/email/prefix, warns on empty include, and escapes dangerous HTML', async (t) => {
@@ -580,15 +506,13 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
 
     const betaEntries = await readZipEntries(betaPrefixZip);
     assertZipCleanOfEmails(betaEntries);
-    const jsonIndex = betaEntries.get('multi-page_json/index.html')!.toString('utf8');
-    const jsonSnippet = betaEntries.get('multi-page_json/snippet.html')!.toString('utf8');
-    const domIndex = betaEntries.get('multi-page_dom/index.html')!.toString('utf8');
+    const jsonSnippet = betaEntries.get('multi-page_json/snap.html')!.toString('utf8');
+    const domSnippet = betaEntries.get('multi-page_dom/snap.html')!.toString('utf8');
     const singleSnap = betaEntries.get('single-file_dom/snap.html')!.toString('utf8');
 
     for (const [label, html] of [
-      ['multi-page_json/index.html', jsonIndex],
-      ['multi-page_json/snippet.html', jsonSnippet],
-      ['multi-page_dom/index.html', domIndex],
+      ['multi-page_json/snap.html', jsonSnippet],
+      ['multi-page_dom/snap.html', domSnippet],
       ['single-file_dom/snap.html', singleSnap],
     ] as const) {
       assert.equal(html.includes('<b>"Title"</b>'), false, `unescaped title in ${label}`);
@@ -596,7 +520,7 @@ describe('extensions/snap-export end-to-end CLI contract', () => {
       assert.equal(html.includes('<img src=x onerror=1>'), false, `unescaped folder name in ${label}`);
       assert.ok(html.includes('&lt;img src=x onerror=1&gt;'), `missing escaped root folder name in ${label}`);
     }
-    const betaPayload = extractDomCacheJson(domIndex, 'beta multi-page_dom/index.html');
+    const betaPayload = extractDomCacheJson(domSnippet, 'beta multi-page_dom/snap.html');
     const dangerFolder = betaPayload.directories['.'].find((e) => e.name === '<img src=x onerror=1>');
     assert.ok(dangerFolder);
     const dangerFile = betaPayload.directories['<img src=x onerror=1>'].find((e) => e.type === 'file');

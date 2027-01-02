@@ -74,4 +74,4 @@ Each extension requires a JSON object in `extensions/<name>/manifest.json`:
 |---|---|
 | [`monochrome-export`](./monochrome-export/README.md) | Grants a service account Editor access to Drive folders and writes an archive manifest for Miss Monochrome. |
 | [`nicotine-export`](./nicotine-export/README.md) | Grants a service account Viewer access to Drive folders and writes a share manifest for [Nicotine+ Cloud](https://github.com/4163/nicotine-plus-cloud). |
-| [`snap-export`](./snap-export/README.md) | Exports a pool or directory as a ZIP of searchable file lists for the three [snap](https://github.com/4163/snap) viewers. |
+| [`snap-export`](./snap-export/README.md) | Exports a pool or directory as a ZIP of data and HTML outputs for the three [snap](https://github.com/4163/snap) variants. |

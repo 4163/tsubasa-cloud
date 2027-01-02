@@ -1,6 +1,6 @@
 {
   "name": "snap-export",
-  "description": "Export a pool or directory as a ZIP of snap file-list pages.",
+  "description": "Export a pool or directory as a ZIP of snap file-list data and HTML.",
   "entry": "main.py",
   "runtime": "python",
   "minSchemaVersion": 1

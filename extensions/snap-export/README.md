@@ -1,6 +1,6 @@
 # Snap export
 
-Export a pool or directory as a ZIP of searchable [snap](https://github.com/4163/snap) file lists. The ZIP omits file contents and Drive links.
+Export a pool or directory as a ZIP of [snap](https://github.com/4163/snap) data and HTML outputs. The ZIP omits file contents and Drive links.
 
 ```bash
 tsubasa ext snap-export --pool "Media Archive"
@@ -58,23 +58,18 @@ Tsubasa checks `acc_<8-hex>`, then exact ID or email, then a unique email prefix
 
 > Listings omit account attribution. Check file and folder names and the title before sharing. Any email addresses there remain visible.
 
-## Open the listing
+## ZIP contents
 
-Extract the ZIP and open the folder for your variant. Use `--variant` to select one or keep the default `all`.
+Extract the ZIP and use the folder for your [snap](https://github.com/4163/snap) variant. Use `--variant` to select one or keep the default `all`.
 
-| Variant | Open | Directory data |
+| Variant | Files in ZIP | How to use |
 |---|---|---|
-| `single-file_dom` | `snap.html` offline | Embedded with all assets |
-| `multi-page_dom` | `index.html` directly | Embedded in the page |
-| `multi-page_json` | `index.html` over HTTP | Fetches `directories.json` |
+| `multi-page_json` | `directories.json`, `snap.html` | Deploy `directories.json` and paste `<meta name="jsonVersion">`, `.header`, and `#files` from `snap.html` into your snap page |
+| `multi-page_dom` | `snap.html` | Paste `.header`, `#files`, and `#dom-cache` from `snap.html` into your snap page |
+| `single-file_dom` | `snap.html` | Open `snap.html` directly as a standalone offline file |
 
-- Every ZIP includes `README.txt` and the MIT license in `LICENSE-snap.txt`.
-- Keep `snap-script.js`, `snap-style.css` and `icon-favicon.png` beside each `index.html`.
-- Both multi-page variants include `snippet.html`, a fragment for updating an existing snap page.
-
-The viewer can show sizes and dates next to names. Folder sizes include all listed files below them.
-
-The header uses `exportedAt`. Entries use catalog `updatedAt`, which can differ from Drive modification time. Both use the export machine's local time.
+- Folder sizes sum all listed files below them.
+- The header uses `exportedAt`. Entries use catalog `updatedAt`, which can differ from Drive modification time. Both format in the export machine's local time.
 
 ## JSON and exit codes
 
