@@ -1,0 +1,7 @@
+{
+  "name": "monochrome-export",
+  "description": "Share Drive folders with Editor access and export an archive manifest for Miss Monochrome.",
+  "entry": "main.py",
+  "runtime": "python",
+  "minSchemaVersion": 1
+}
