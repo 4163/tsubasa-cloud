@@ -1,6 +1,6 @@
 import type { ViewerRequest } from '../../shared/folderViewerShare.js';
 import { serializeFolderAclMutation } from './jobs/helpers.js';
-import { shareFolderViewers, type FolderViewerOptions } from './share/folderViewers.js';
+import { grantFolderAccess, type FolderViewerOptions } from './share/folderViewers.js';
 
 export * from './core/endpoint.js';
 export * from './core/errors.js';
@@ -112,7 +112,11 @@ export * from './share/execute.js';
 export { FolderViewerError, type FolderViewerOptions } from './share/folderViewers.js';
 
 export function grantFolderViewers(request: ViewerRequest, options?: FolderViewerOptions) {
-  return shareFolderViewers(request, serializeFolderAclMutation, options);
+  return grantFolderAccess('reader', request, serializeFolderAclMutation, options);
+}
+
+export function grantFolderEditors(request: ViewerRequest, options?: FolderViewerOptions) {
+  return grantFolderAccess('writer', request, serializeFolderAclMutation, options);
 }
 
 export * from './jobs/helpers.js';

@@ -12,11 +12,11 @@ export type FakeOAuthClientType = 'desktop' | 'web' | 'invalid';
 export interface FakeDrivePermission {
   id: string;
   type: 'user' | 'anyone' | 'group' | 'domain';
-  role: 'owner' | 'writer' | 'reader' | 'commenter';
+  role: 'owner' | 'organizer' | 'fileOrganizer' | 'writer' | 'reader' | 'commenter';
   emailAddress?: string;
   deleted?: boolean;
   expirationTime?: string;
-  permissionDetails?: Array<{ role?: string }>;
+  permissionDetails?: Array<{ role?: string; inherited?: boolean; inheritedFrom?: string; permissionType?: string }>;
 }
 
 export interface FakeDriveFileCapabilities {
@@ -1662,9 +1662,8 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       }
     }
     const created: FakeDrivePermission = {
+      ...perm,
       id: resolveGranteePermissionId(perm.type, emailAddress, perm.id),
-      type: perm.type,
-      role: perm.role,
       emailAddress,
     };
     file.permissions.push(created);

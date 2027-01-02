@@ -44,9 +44,9 @@ tsubasa download archive:/Photos --zip -o ./photos.zip
 - Only local-file uploads support `job resume`. For stdin (`-`), pass the exact `--size` and restart the stream on failure (the CLI attempts cancellation on stream failure).
 - Downloads resume `.part` files with HTTP `Range` and hash checks, and support `--verify-only`, `--zip`, and stdout (`-o -`). Run `tsubasa download --help` or `tsubasa upload --help` for destination rules, collision checks, and NDJSON progress events.
 
-### Grant Google Drive Viewer access
+### Grant Google Drive Viewer or Editor access
 
-Pipe a JSON document to `share grant-viewer`. Use a pool selector to share every physical folder backing a directory. An account selector limits the grant to that account. If both are present, the account must belong to the specified pool.
+Pipe one JSON document to `share grant-viewer` or `share grant-editor`. A pool selector shares every physical folder backing a directory. An account selector limits the grant to that account. If both are present, the account must belong to the specified pool.
 
 ```json
 {
@@ -58,18 +58,36 @@ Pipe a JSON document to `share grant-viewer`. Use a pool selector to share every
 }
 ```
 
+Choose one role for the service account. Both roles cover the whole Drive subtree, including unindexed and future files. The path `/` selects existing pool roots. Review the physical `folderIds` for each zero-based target `index` before granting access.
+
+Viewer grants accept an optional `expectedPlanKey` from a Viewer preview.
+
 ```powershell
 Get-Content -Raw selection.json | tsubasa share grant-viewer --stdin --json --dry-run
 Get-Content -Raw selection.json | tsubasa share grant-viewer --stdin --json --yes
 ```
 
-Preview checks existing folders and permissions. Review the physical `folderIds` for each zero-based target `index`. Add the returned `planKey` as `expectedPlanKey` in the input before granting to reject changed selections with `PLAN_CHANGED`.
+**Editors can modify the entire subtree.** Editor grants require a matching Editor preview key and `--yes`.
 
-Stderr shows progress while the CLI checks folders and grants access. With `--json`, stderr emits `folder_viewer_progress` NDJSON events and stdout carries the final result. A `heartbeat: true` event means folder counts are unchanged and `idleMs` shows how long the CLI has been waiting on Drive. Use `--quiet` to hide progress.
+```powershell
+$selection = Get-Content -Raw selection.json | ConvertFrom-Json
+$preview = $selection | ConvertTo-Json -Depth 5 | tsubasa share grant-editor --stdin --json --dry-run | ConvertFrom-Json
+$preview.targets
+$preview.permissions
+```
 
-Google Drive shares the whole folder, including files outside the catalog and future contents. The path `/` selects existing Tsubasa pool roots. Overlapping selections, pending Drive changes and stronger recipient permissions block sharing.
+After checking the preview, add its key to the same selection and grant access.
 
-The grant runs locally or through a loopback server and sends no notification emails. In HTTP mode, stopping the CLI may leave a grant running on the server. A retry reuses existing Viewer access. On `PARTIAL_GRANT`, check `error.details.permissions` for each folder's outcome. Confirmed grants remain in place.
+```powershell
+$selection | Add-Member -Force -NotePropertyName expectedPlanKey -NotePropertyValue $preview.planKey
+$selection | ConvertTo-Json -Depth 5 | tsubasa share grant-editor --stdin --json --yes
+```
+
+Overlapping selections, pending Drive changes and stronger permissions block sharing. Editor grants reuse only direct Editor permissions without an expiry. For `ROLE_CONFLICT`, review the existing role in Drive or use another service account. The CLI never upgrades a Viewer. For `PLAN_CHANGED`, preview again and check the new folder IDs.
+
+With `--json`, stdout carries the final result. Stderr emits `folder_viewer_progress` or `folder_editor_progress` NDJSON events. A `heartbeat: true` event reports unchanged counts and `idleMs` shows how long the CLI has waited on Drive. Use `--quiet` to hide progress.
+
+Grants run locally or through a loopback server without notification emails. In HTTP mode, stopping the CLI may leave a grant running on the server. On `PARTIAL_GRANT`, check `error.details.permissions` for each folder's outcome. Confirmed grants remain in place and a retry reuses them.
 
 ### External Drive imports
 
@@ -113,7 +131,7 @@ tsubasa job status <job-id> --follow
 - **JSON output (`--json`).** After global flags parse, `--json` formats CLI-managed output and errors. Stdout emits one JSON payload unless an explicit `--format jsonl` (`export`, `ls`, `find`) or `--format csv` (`export --entity`) takes precedence; progress writes NDJSON to stderr. Extension children own their stdio and exit codes.
 - **Errors.** With valid global flags and `--json`, command failures and unsuccessful waited jobs write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr and exit nonzero (plain text otherwise). Completed jobs with unrevoked temporary shares use `SHARES_NOT_REVOKED`, exit `4`. Run `tsubasa --help` for exit codes `0` through `6`.
 - **Email redaction.** Emails mask deterministically by default (`a***e@g***.com`) alongside a non-PII `accountRef`. Only `--show-emails` unmasks them; no environment variable enables unmasking.
-- **Non-TTY confirmations.** Without `--yes`, non-interactive runs of `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear` and live `share grant-viewer` exit `2`.
+- **Non-TTY confirmations.** Without `--yes`, non-interactive runs of `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear`, live `share grant-viewer` and live `share grant-editor` exit `2`.
 
 ## Transport and locking
 

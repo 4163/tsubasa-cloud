@@ -502,7 +502,7 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     {
       name: 'share',
       usage: 'tsubasa share <action>',
-      description: 'Manage Share Pool links or grant a service account Viewer access to Drive folders.',
+      description: 'Manage Share Pool links or grant a service account Viewer or Editor access to Drive folders.',
       subcommands: [
         {
           name: 'grant-viewer',
@@ -515,6 +515,20 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
             'Preview with --dry-run. Pass its planKey as expectedPlanKey with --yes to reject changed selections.',
             'Stderr shows folder progress as text or, with --json, as folder_viewer_progress NDJSON events. Use --quiet to hide progress.',
             'Confirmed grants remain in place after a partial failure. Retry the same selection to reuse them.',
+          ],
+        },
+        {
+          name: 'grant-editor',
+          usage: 'tsubasa share grant-editor --stdin [--json] (--dry-run | --yes)',
+          description: 'Grant a service account Editor access to existing Drive folders without email notifications.',
+          flags: [{ name: '--stdin', description: 'Read one JSON object with serviceAccountEmail, targets and, for live grants, expectedPlanKey.' }],
+          notes: [
+            'Each target needs an absolute path and a pool or account selector. An account limits the selection to that account.',
+            'Editors can modify the whole Drive subtree, including unindexed and future files. / selects existing pool roots.',
+            'Preview with --dry-run. Review the folder IDs, set expectedPlanKey to the Editor preview planKey and run with --yes.',
+            'Only direct Editor grants without an expiry are reused. Resolve conflicting permissions in Drive or use another service account.',
+            'With --json, stderr emits folder_editor_progress NDJSON events. Use --quiet to hide progress.',
+            'Confirmed grants remain after partial failure. Preview again before retrying.',
           ],
         },
         { name: 'list', usage: 'tsubasa share list', description: 'List active Share Pool links.' },

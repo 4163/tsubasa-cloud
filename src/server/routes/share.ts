@@ -1,14 +1,18 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { validator } from 'hono/validator';
 import {
+  EDITOR_PLAN_REQUIRED,
+  FOLDER_EDITORS_PATH,
   FOLDER_VIEWERS_PATH,
   parseViewerSelection,
+  type FolderGrantRole,
   type ViewerProgressEvent,
   type ViewerRequest,
   type ViewerStreamEvent,
 } from '../../shared/folderViewerShare.js';
 import {
   FolderViewerError,
+  grantFolderEditors,
   grantFolderViewers,
   isSharePoolId,
   inspectSharePlan,
@@ -50,21 +54,28 @@ function acceptsNdjson(acceptHeader: string | undefined): boolean {
   });
 }
 
-function mapFolderViewerError(err: unknown): {
+const folderGrants = { reader: grantFolderViewers, writer: grantFolderEditors };
+
+function mapFolderGrantError(err: unknown, role: FolderGrantRole): {
   status: 400 | 401 | 403 | 404 | 409 | 429 | 502;
   code: string;
   error: string;
+  hint?: string;
   details?: unknown;
 } {
   if (err instanceof FolderViewerError) {
-    return err.details !== undefined
-      ? { status: err.status, code: err.code, error: err.message, details: err.details }
-      : { status: err.status, code: err.code, error: err.message };
+    const failure = { status: err.status, code: err.code, error: err.message, details: err.details };
+    if (role === 'writer' && err.code === 'PLAN_CHANGED') return { ...failure, hint: EDITOR_PLAN_REQUIRED };
+    if (err.code === 'ROLE_CONFLICT') {
+      return { ...failure, hint: 'Remove or change the existing role in Drive, or use a separate service account.' };
+    }
+    return failure;
   }
   return { status: 502, code: 'UPSTREAM_ERROR', error: 'Could not verify folder access.' };
 }
 
-function createFolderViewerStreamResponse(
+function createFolderGrantStreamResponse(
+  role: FolderGrantRole,
   request: ViewerRequest,
   requestSignal: AbortSignal,
   heartbeatIntervalMs: number
@@ -154,7 +165,7 @@ function createFolderViewerStreamResponse(
         enqueueLine(event);
       };
 
-      void grantFolderViewers(request, {
+      void folderGrants[role](request, {
         onProgress(event) {
           if (streamClosed || terminalWritten) return;
           lastProgressEvent = event;
@@ -167,7 +178,7 @@ function createFolderViewerStreamResponse(
           writeTerminal({ type: 'result', result });
         })
         .catch((err) => {
-          writeTerminal({ type: 'error', ...mapFolderViewerError(err) });
+          writeTerminal({ type: 'error', ...mapFolderGrantError(err, role) });
         })
         .finally(() => {
           closeStream();
@@ -192,31 +203,31 @@ function createFolderViewerStreamResponse(
 export function createShareRouter(options: CreateShareRouterOptions = {}) {
   const heartbeatIntervalMs = options.folderViewerHeartbeatIntervalMs ?? FOLDER_VIEWER_HEARTBEAT_INTERVAL_MS;
 
-  return new Hono()
-    .post(FOLDER_VIEWERS_PATH, async (c) => {
-      const body = c.req.header('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
-        ? await c.req.json<unknown>().catch(() => null) : null;
-      const request = parseViewerSelection(body, 'http');
-      if (!request) {
-        return c.json({ error: 'Expected a service account email, dryRun, and absolute directory targets.', code: 'VALIDATION_ERROR' }, 400);
-      }
-      if (!acceptsNdjson(c.req.header('accept'))) {
-        try {
-          return c.json(await grantFolderViewers(request));
-        } catch (err) {
-          const mapped = mapFolderViewerError(err);
-          return c.json(
-            mapped.details !== undefined
-              ? { error: mapped.error, code: mapped.code, details: mapped.details }
-              : { error: mapped.error, code: mapped.code },
-            mapped.status
-          );
-        }
-      }
-
+  async function grant(c: Context, role: FolderGrantRole) {
+    const body = c.req.header('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
+      ? await c.req.json<unknown>().catch(() => null) : null;
+    const request = parseViewerSelection(body, 'http');
+    if (!request) {
+      return c.json({ error: 'Expected a service account email, dryRun, and absolute directory targets.', code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (role === 'writer' && !request.dryRun && !request.expectedPlanKey) {
+      return c.json({ error: EDITOR_PLAN_REQUIRED, code: 'VALIDATION_ERROR' }, 400);
+    }
+    if (acceptsNdjson(c.req.header('accept'))) {
       c.header('Cache-Control', 'no-store, no-transform');
-      return createFolderViewerStreamResponse(request, c.req.raw.signal, heartbeatIntervalMs);
-    })
+      return createFolderGrantStreamResponse(role, request, c.req.raw.signal, heartbeatIntervalMs);
+    }
+    try {
+      return c.json(await folderGrants[role](request));
+    } catch (err) {
+      const { status, ...failure } = mapFolderGrantError(err, role);
+      return c.json(failure, status);
+    }
+  }
+
+  return new Hono()
+    .post(FOLDER_VIEWERS_PATH, c => grant(c, 'reader'))
+    .post(FOLDER_EDITORS_PATH, c => grant(c, 'writer'))
   .post(
     '/api/share/inspect',
     validator(

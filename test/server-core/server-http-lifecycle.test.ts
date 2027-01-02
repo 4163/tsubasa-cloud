@@ -1748,20 +1748,22 @@ describe('S1-6: Tier 2 live HTTP streaming, compress bypass, static serving, and
       }
     });
 
-    it('rejects paired LAN POST /api/share/folder-viewers with LOOPBACK_ONLY', async () => {
+    it('rejects paired LAN Viewer and Editor grants with LOOPBACK_ONLY', async () => {
       const remote = await createPairedRemoteSession('mobile-folder-viewers-test');
       try {
-        const res = await remote.remoteFetch('/api/share/folder-viewers', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
-            dryRun: true,
-            targets: [{ poolId: 1, path: '/Music' }],
-          }),
-        });
-        assert.equal(res.status, 403);
-        assert.equal((await res.json() as { code: string }).code, 'LOOPBACK_ONLY');
+        for (const url of ['/api/share/folder-viewers', '/api/share/folder-editors']) {
+          const res = await remote.remoteFetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
+              dryRun: true,
+              targets: [{ poolId: 1, path: '/Music' }],
+            }),
+          });
+          assert.equal(res.status, 403);
+          assert.equal((await res.json() as { code: string }).code, 'LOOPBACK_ONLY');
+        }
       } finally {
         remote.lan.stop();
       }

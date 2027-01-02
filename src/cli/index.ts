@@ -22,7 +22,7 @@ import { handleAccount } from './commands/accounts/index.js';
 import { handleTrash } from './commands/trash.js';
 import { handleSync } from './commands/sync.js';
 import { handleOutbox } from './commands/outbox.js';
-import { checkViewerServer, handleShare } from './commands/share.js';
+import { checkGrantServer, folderGrantRole, handleShare } from './commands/share.js';
 import { handleAudit, handleDupes } from './commands/audit.js';
 import { handleDb } from './commands/db.js';
 import { runAuthCommand } from './commands/auth.js';
@@ -140,7 +140,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return sub === 'retry' || sub === 'drop';
 
     case 'share':
-      return sub === 'clear' || sub === 'grant-viewer';
+      return sub === 'clear' || folderGrantRole(sub) !== undefined;
 
     case 'sync':
       return sub === 'delta' || sub === 'cold';
@@ -305,7 +305,7 @@ async function main(): Promise<void> {
     showEmails: false,
   };
   let interruptedExitCode: 130 | 143 | null = null;
-  let viewerGrant = false;
+  let folderGrant = false;
   let detachSignals: (() => void) | undefined;
 
   try {
@@ -326,10 +326,11 @@ async function main(): Promise<void> {
     }
 
     const [command, ...subArgs] = args;
-    viewerGrant = command === 'share' && subArgs[0] === 'grant-viewer';
-    if (viewerGrant) {
+    const role = command === 'share' ? folderGrantRole(subArgs[0]) : undefined;
+    if (role) {
+      folderGrant = true;
       flagsForErrors.showEmails = false;
-      checkViewerServer(flags.server?.trim() || process.env.TSUBASA_API_URL?.trim());
+      checkGrantServer(flags.server?.trim() || process.env.TSUBASA_API_URL?.trim(), role);
       if (process.argv.slice(2).some(arg => arg.includes('@'))) {
         throw new CliError('USAGE_ERROR', 'Pass the recipient and account selectors through --stdin.');
       }
@@ -385,7 +386,7 @@ async function main(): Promise<void> {
             recoverOrphanedJobs: isMutatingJobCommand(command, subArgs, flags),
             noWaitOutbox: flags.noWaitOutbox,
             json: flags.json,
-            quiet: viewerGrant || flags.quiet,
+            quiet: folderGrant || flags.quiet,
             signal,
           });
 
@@ -416,7 +417,7 @@ async function main(): Promise<void> {
       process.exitCode = interruptedExitCode;
       return;
     }
-    const safeError = viewerGrant && err instanceof CliError && err.code === 'WRITER_LOCK_HELD'
+    const safeError = folderGrant && err instanceof CliError && err.code === 'WRITER_LOCK_HELD'
       ? new CliError('WRITER_LOCK_HELD', 'Another process holds the writer lock. Retry after it finishes.')
       : err;
     const formatted = formatCliError(safeError, flagsForErrors);

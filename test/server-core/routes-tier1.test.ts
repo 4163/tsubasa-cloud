@@ -895,6 +895,7 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['/api/transfers/source-auth/start', post()],
         ['/api/transfers/source-auth/session', undefined],
         ['/api/transfers/source-auth/session/complete', post({ codeOrUrl: 'code' })],
+        ['/api/share/folder-editors', post({})],
         ['/api/share/folder-viewers', post({
           serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
           dryRun: true,
@@ -2894,6 +2895,61 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
       });
       assert.equal(missingPath.status, 404);
       assert.equal((await missingPath.json()).code, 'PATH_NOT_FOUND');
+    });
+
+    it('fixes roles by route, validates Editor keys before streaming and bypasses caching and compression', async () => {
+      const app = env.createApp({ enableHttpLogger: false, enableCompress: true });
+      const oauthDir = path.join(env.homeDir, '.oauths');
+      const recipient = 'editor@example-proj.iam.gserviceaccount.com';
+      const editorPath = '/api/share/folder-editors';
+      const viewerPath = '/api/share/folder-viewers';
+      const input = { serviceAccountEmail: recipient, dryRun: true, targets: [{ poolId: 1, path: '/' }] };
+      const postGrant = (url: string, overrides: Record<string, unknown>, accept = 'application/json') =>
+        app.request(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: accept, 'Accept-Encoding': 'gzip' },
+          body: JSON.stringify({ ...input, ...overrides }),
+        });
+      try {
+        const { rootFolderId } = registerManagedDriveAccount('editor-owner@example.com', 1);
+        for (const url of [viewerPath, editorPath]) {
+          const invalid = await postGrant(url, { role: 'writer' });
+          assert.equal(invalid.status, 400);
+          assert.equal((await invalid.json()).code, 'VALIDATION_ERROR');
+        }
+        const missing = await postGrant(editorPath, { dryRun: false }, 'application/x-ndjson');
+        assert.equal(missing.status, 400);
+        assert.equal((await missing.json()).code, 'VALIDATION_ERROR');
+        const preview = await postGrant(editorPath, {});
+        assert.equal(preview.status, 200);
+        assert.equal(preview.headers.get('cache-control'), 'no-store');
+        const { planKey, permissions } = await preview.json();
+        assert.deepEqual(permissions, [{ folderId: rootFolderId, status: 'would_grant' }]);
+        const reader = await postGrant(viewerPath, {});
+        assert.equal(reader.status, 200);
+        const stale = await postGrant(editorPath, { dryRun: false, expectedPlanKey: (await reader.json()).planKey });
+        assert.equal(stale.status, 409);
+        const changed = await stale.json();
+        assert.equal(changed.code, 'PLAN_CHANGED');
+        assert.match(changed.hint, /--dry-run/);
+        assert.equal(fakeDrive.getRequests({ method: 'POST' }).length, 0);
+        const live = await postGrant(editorPath, { dryRun: false, expectedPlanKey: planKey }, 'application/x-ndjson');
+        assert.equal(live.status, 200);
+        assert.match(live.headers.get('content-type') ?? '', /application\/x-ndjson/);
+        assert.equal(live.headers.get('cache-control'), 'no-store, no-transform');
+        assert.equal(live.headers.get('content-encoding'), null);
+        const events: ViewerStreamEvent[] = (await live.text()).trim().split('\n').map(line => JSON.parse(line));
+        assert.deepEqual(events.map(e => e.type === 'progress' ? e.phase : e.type),
+          ['verifying', 'verifying', 'granting', 'granting', 'result']);
+        const terminal = events.at(-1);
+        assert.ok(terminal?.type === 'result');
+        assert.equal(terminal.result.planKey, planKey);
+        assert.deepEqual(terminal.result.permissions, [{ folderId: rootFolderId, status: 'granted' }]);
+        assert.equal(fakeDrive.getFile(rootFolderId)?.permissions[0].role, 'writer');
+      } finally {
+        fs.rmSync(oauthDir, { recursive: true, force: true });
+        authPool.scan();
+      }
     });
 
     it('streams NDJSON progress, heartbeats, terminal frames, compression bypass, and loopback guard on POST /api/share/folder-viewers', async () => {

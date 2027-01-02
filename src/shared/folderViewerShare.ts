@@ -1,4 +1,11 @@
 export const FOLDER_VIEWERS_PATH = '/api/share/folder-viewers';
+export const FOLDER_EDITORS_PATH = '/api/share/folder-editors';
+export const EDITOR_PLAN_REQUIRED = 'Preview Editor access with --dry-run and supply its planKey as expectedPlanKey.';
+export type FolderGrantRole = 'reader' | 'writer';
+
+export function isFolderGrantPath(path: string): boolean {
+  return path === FOLDER_VIEWERS_PATH || path === FOLDER_EDITORS_PATH;
+}
 
 interface ViewerSelection<T> {
   serviceAccountEmail: string;
@@ -47,6 +54,7 @@ export type ViewerStreamEvent =
       status: number;
       code: string;
       error: string;
+      hint?: string;
       details?: unknown;
     };
 

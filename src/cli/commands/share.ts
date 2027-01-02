@@ -1,5 +1,6 @@
 import {
-  FOLDER_VIEWERS_PATH, parseViewerSelection, type ViewerInput, type ViewerRequest,
+  EDITOR_PLAN_REQUIRED, FOLDER_EDITORS_PATH, FOLDER_VIEWERS_PATH, parseViewerSelection,
+  type FolderGrantRole, type ViewerInput, type ViewerRequest,
 } from '../../shared/folderViewerShare.js';
 import { isLoopbackHostname } from '../../shared/lanAccess.js';
 import {
@@ -30,16 +31,22 @@ interface StoredShareLink {
   bytesAllocated: number;
 }
 
-export function checkViewerServer(serverUrl: string | null | undefined): void {
+export function folderGrantRole(command: string | undefined): FolderGrantRole | undefined {
+  if (command === 'grant-viewer') return 'reader';
+  if (command === 'grant-editor') return 'writer';
+}
+
+export function checkGrantServer(serverUrl: string | null | undefined, role: FolderGrantRole): void {
   if (!serverUrl) return;
   const url = URL.canParse(serverUrl) ? new URL(serverUrl) : null;
   if (!url || !['http:', 'https:'].includes(url.protocol) || !isLoopbackHostname(url.hostname) ||
       url.username || url.password || url.search || url.hash || url.pathname !== '/') {
-    throw new CliError('LOOPBACK_ONLY', 'Use a local Tsubasa server for Viewer grants.', { exitCode: EXIT_CODES.AUTH_UPSTREAM });
+    const label = role === 'writer' ? 'Editor' : 'Viewer';
+    throw new CliError('LOOPBACK_ONLY', `Use a local Tsubasa server for ${label} grants.`, { exitCode: EXIT_CODES.AUTH_UPSTREAM });
   }
 }
 
-async function resolveViewerTargets(ctx: CliContext, input: ViewerInput): Promise<ViewerRequest['targets']> {
+async function resolveGrantTargets(ctx: CliContext, input: ViewerInput): Promise<ViewerRequest['targets']> {
   const accounts = input.targets.some(t => t.account) ? await fetchAccountCandidates(ctx) : [];
   const targets: ViewerRequest['targets'] = [];
   for (const [index, target] of input.targets.entries()) {
@@ -65,8 +72,9 @@ async function resolveViewerTargets(ctx: CliContext, input: ViewerInput): Promis
   return targets;
 }
 
-async function grantViewer(ctx: CliContext): Promise<void> {
-  checkViewerServer(ctx.transport.serverUrl);
+async function grantFolderAccess(ctx: CliContext, role: FolderGrantRole): Promise<void> {
+  checkGrantServer(ctx.transport.serverUrl, role);
+  const label = role === 'writer' ? 'Editor' : 'Viewer';
   const lines = await readStdinLines();
   let value: unknown;
   try {
@@ -79,19 +87,23 @@ async function grantViewer(ctx: CliContext): Promise<void> {
     throw new CliError('VALIDATION_ERROR', 'Supply a service account email and absolute paths with a pool or account selector.');
   }
   const dryRun = ctx.flags.dryRun;
-  if (!dryRun) await requireConfirmation(ctx, 'grant Viewer access to the entire selected Drive folders');
-  const targets = await resolveViewerTargets(ctx, input);
+  if (!dryRun) {
+    await requireConfirmation(ctx, `grant ${label} access to the entire selected Drive folders`);
+    if (role === 'writer' && !input.expectedPlanKey) throw new CliError('VALIDATION_ERROR', EDITOR_PLAN_REQUIRED);
+  }
+  const targets = await resolveGrantTargets(ctx, input);
   const request: ViewerRequest = { ...input, targets, dryRun };
-  const response = await ctx.transport.request(FOLDER_VIEWERS_PATH, {
+  const response = await ctx.transport.request(role === 'writer' ? FOLDER_EDITORS_PATH : FOLDER_VIEWERS_PATH, {
     method: 'POST',
     redirect: 'error',
     headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
     body: JSON.stringify(request),
   });
   if (!response.ok) await throwHttpError(response);
-  const result = await readFolderViewerResponse(ctx, response, request.dryRun);
+  const result = await readFolderViewerResponse(ctx, response, request.dryRun, role);
   const linesOut = result.permissions.map(p => `${p.folderId}  ${p.status}`);
-  linesOut.push('Viewer access covers the entire Drive folder, including unindexed and future files.');
+  if (role === 'writer' && dryRun) linesOut.push(`expectedPlanKey: ${result.planKey}`);
+  linesOut.push(`${label} access covers the entire Drive folder, including unindexed and future files.`);
   if (result.warnings.includes('POOL_ROOT')) linesOut.push('The selection includes a pool root.');
   emitSuccess(ctx, result, linesOut.join('\n'));
 }
@@ -99,16 +111,17 @@ async function grantViewer(ctx: CliContext): Promise<void> {
 export async function handleShare(ctx: CliContext, args: string[]): Promise<void> {
   const [subcommand, ...rest] = args;
   if (!subcommand) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa share <list|clear|grant-viewer>', {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa share <list|clear|grant-viewer|grant-editor>', {
       exitCode: EXIT_CODES.USAGE,
     });
   }
 
-  if (subcommand === 'grant-viewer') {
+  const role = folderGrantRole(subcommand);
+  if (role) {
     if (rest.length !== 1 || rest[0] !== '--stdin' || ctx.flags.pool !== undefined) {
-      throw new CliError('USAGE_ERROR', 'Usage: tsubasa share grant-viewer --stdin [--json] (--dry-run | --yes)');
+      throw new CliError('USAGE_ERROR', `Usage: tsubasa share ${subcommand} --stdin [--json] (--dry-run | --yes)`);
     }
-    return grantViewer(ctx);
+    return grantFolderAccess(ctx, role);
   }
 
   if (subcommand === 'list') {
@@ -213,7 +226,7 @@ export async function handleShare(ctx: CliContext, args: string[]): Promise<void
 
   throw new CliError(
     'USAGE_ERROR',
-    `Unknown share subcommand '${subcommand}'. Expected list, clear or grant-viewer.`,
+    `Unknown share subcommand '${subcommand}'. Expected list, clear, grant-viewer or grant-editor.`,
     { exitCode: EXIT_CODES.USAGE }
   );
 }

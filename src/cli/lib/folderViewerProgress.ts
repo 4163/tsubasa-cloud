@@ -1,4 +1,4 @@
-import type { ViewerProgressEvent, ViewerResult, ViewerStreamEvent } from '../../shared/folderViewerShare.js';
+import type { FolderGrantRole, ViewerProgressEvent, ViewerResult, ViewerStreamEvent } from '../../shared/folderViewerShare.js';
 import type { CliContext } from '../context.js';
 import { CliError, mapErrorCodeToExitCode } from './errors.js';
 import { DEFAULT_JSON_PROGRESS_INTERVAL_MS, DEFAULT_TTY_PROGRESS_INTERVAL_MS, formatStderrEvent } from './format.js';
@@ -53,7 +53,7 @@ function isViewerEvent(value: unknown, dryRun: boolean): value is ViewerStreamEv
       return isViewerResult(value.result, dryRun);
     case 'error':
       return isCount(value.status) && value.status >= 400 && value.status < 600 &&
-        isText(value.code) && isText(value.error);
+        isText(value.code) && isText(value.error) && (value.hint === undefined || isText(value.hint));
     case 'progress':
       return value.dryRun === dryRun && (value.phase === 'verifying' || (!dryRun && value.phase === 'granting')) &&
         isCount(value.completed) && isCount(value.total) && value.completed <= value.total &&
@@ -65,16 +65,16 @@ function isViewerEvent(value: unknown, dryRun: boolean): value is ViewerStreamEv
   }
 }
 
-function progressLine(event: ViewerProgressEvent): string {
+function progressLine(event: ViewerProgressEvent, role: FolderGrantRole): string {
   const { phase, dryRun, completed, total, failed, heartbeat, idleMs } = event;
-  const action = phase === 'granting' ? 'Granting Viewer access'
+  const action = phase === 'granting' ? `Granting ${role === 'writer' ? 'Editor' : 'Viewer'} access`
     : dryRun ? 'Checking Drive folders' : 'Checking Drive folders before granting';
   const failures = phase === 'granting' && failed ? `, ${failed} failed` : '';
   const waiting = heartbeat ? ` (waiting on Drive, ${Math.floor(idleMs / 1000)}s)` : '';
   return `${action}: ${completed}/${total}${failures}${waiting}`;
 }
 
-function viewerProgress({ flags, stderr }: ViewerOutput) {
+function folderProgress({ flags, stderr }: ViewerOutput, role: FolderGrantRole) {
   const tty = !flags.json && stderr.isTTY;
   const interval = tty ? DEFAULT_TTY_PROGRESS_INTERVAL_MS : DEFAULT_JSON_PROGRESS_INTERVAL_MS;
   let last: ViewerProgressEvent | undefined;
@@ -92,12 +92,13 @@ function viewerProgress({ flags, stderr }: ViewerOutput) {
     lastAt = now;
     if (flags.json) {
       stderr.write(formatStderrEvent({
-        event: 'folder_viewer_progress', phase, dryRun, completed, total, failed, elapsedMs, idleMs,
+        event: role === 'writer' ? 'folder_editor_progress' : 'folder_viewer_progress',
+        phase, dryRun, completed, total, failed, elapsedMs, idleMs,
         ...(heartbeat ? { heartbeat: true } : {}),
       }));
       return;
     }
-    const line = progressLine(event);
+    const line = progressLine(event, role);
     if (!tty) {
       stderr.write(`${line}\n`);
       return;
@@ -115,7 +116,7 @@ function viewerProgress({ flags, stderr }: ViewerOutput) {
 }
 
 export async function readFolderViewerResponse(
-  ctx: ViewerOutput, response: Response, expectedDryRun: boolean,
+  ctx: ViewerOutput, response: Response, expectedDryRun: boolean, role: FolderGrantRole = 'reader',
 ): Promise<ViewerResult> {
   if (!response.headers.get('content-type')?.toLowerCase().includes('application/x-ndjson')) {
     const result: unknown = await response.json().catch(() => null);
@@ -126,7 +127,7 @@ export async function readFolderViewerResponse(
   if (!response.body) throw invalidResponse();
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const progress = viewerProgress(ctx);
+  const progress = folderProgress(ctx, role);
   let terminal: Exclude<ViewerStreamEvent, { type: 'progress' }> | undefined;
   let buffer = '';
   try {
@@ -155,7 +156,7 @@ export async function readFolderViewerResponse(
   if (!terminal) throw invalidResponse();
   if (terminal.type === 'error') {
     throw new CliError(terminal.code, terminal.error, {
-      exitCode: mapErrorCodeToExitCode(terminal.code, terminal.status), details: terminal.details,
+      exitCode: mapErrorCodeToExitCode(terminal.code, terminal.status), details: terminal.details, hint: terminal.hint,
     });
   }
   return terminal.result;

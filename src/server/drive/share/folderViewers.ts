@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { drive_v3 } from 'googleapis';
-import type {
-  ViewerProgressEvent,
-  ViewerProgressPhase,
-  ViewerRequest,
-  ViewerResult,
-  ViewerStatus,
+import {
+  EDITOR_PLAN_REQUIRED,
+  type FolderGrantRole,
+  type ViewerProgressEvent,
+  type ViewerProgressPhase,
+  type ViewerRequest,
+  type ViewerResult,
+  type ViewerStatus,
 } from '../../../shared/folderViewerShare.js';
 import { buildDirectoryPrefixBounds, sqlite } from '../../db/index.js';
 import { hasDriveFolderPathInSubtrees } from '../../db/driveFolderPaths.js';
@@ -66,7 +68,7 @@ function pendingChanges(accountId: string) {
   return rows.filter(row => row.op_type !== 'pool_meta_sync').map(extractOutboxTargets);
 }
 
-function resolvePlan(request: ViewerRequest) {
+function resolvePlan(request: ViewerRequest, role: FolderGrantRole) {
   const folders: Folder[] = [];
   const selected = new Set<string>();
   const pathsByRoot = new Map<string, string[]>();
@@ -145,7 +147,10 @@ function resolvePlan(request: ViewerRequest) {
     }).sort();
     return { poolId, accountId: accountId ?? null, path, folderIds };
   });
-  const planKey = createHash('sha256').update(JSON.stringify([1, request.serviceAccountEmail, targets])).digest('hex');
+  const plan = role === 'writer'
+    ? [2, role, request.serviceAccountEmail, targets]
+    : [1, request.serviceAccountEmail, targets];
+  const planKey = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
   if (request.expectedPlanKey && request.expectedPlanKey !== planKey) throw planChanged();
   return {
     planKey, folders,
@@ -209,7 +214,23 @@ async function verifyFolder(drive: drive_v3.Drive, folder: Folder, cache: Metada
   return canShare;
 }
 
-async function hasReader(drive: drive_v3.Drive, fileId: string, recipient: string): Promise<boolean> {
+function isStrongerRole(role: string | null | undefined): boolean {
+  return role === 'owner' || role === 'organizer' || role === 'fileOrganizer';
+}
+
+function isDirectWriter(permission: drive_v3.Schema$Permission): boolean {
+  if (!permission.id?.trim() || permission.role !== 'writer' || permission.expirationTime != null) return false;
+  const details = permission.permissionDetails;
+  if (details === undefined) return true;
+  if (!Array.isArray(details) || details.length !== 1) return false;
+  const detail = details[0];
+  return detail?.role === 'writer' && detail.inherited === false && detail.inheritedFrom == null &&
+    (detail.permissionType == null || detail.permissionType === 'file');
+}
+
+async function hasFolderAccess(
+  drive: drive_v3.Drive, fileId: string, recipient: string, role: FolderGrantRole
+): Promise<boolean> {
   let pageToken: string | undefined;
   const seen = new Set<string>();
   let existing = false;
@@ -222,7 +243,15 @@ async function hasReader(drive: drive_v3.Drive, fileId: string, recipient: strin
     for (const permission of page.permissions) {
       if (permission.deleted || permission.type !== 'user' ||
           permission.emailAddress?.trim().toLowerCase() !== recipient) continue;
-      if (!permission.id || permission.role !== 'reader' || permission.expirationTime ||
+      if (role === 'writer') {
+        const details = permission.permissionDetails;
+        if (isStrongerRole(permission.role) || (Array.isArray(details) && details.some(detail => isStrongerRole(detail?.role)))) {
+          throw new FolderViewerError(409, 'STRONGER_PERMISSION', 'The recipient already has access above Editor.');
+        }
+        if (existing || !isDirectWriter(permission)) {
+          throw new FolderViewerError(409, 'ROLE_CONFLICT', 'Drive could not verify a single direct, permanent Editor permission for the recipient.');
+        }
+      } else if (!permission.id || permission.role !== 'reader' || permission.expirationTime ||
           permission.permissionDetails?.some(detail => detail.role && detail.role !== 'reader')) {
         throw new FolderViewerError(409, 'STRONGER_PERMISSION',
           'The recipient has a different or expiring permission. Review it in Drive before sharing.');
@@ -236,35 +265,39 @@ async function hasReader(drive: drive_v3.Drive, fileId: string, recipient: strin
   return existing;
 }
 
-async function reconcileReader(drive: drive_v3.Drive, fileId: string, emailAddress: string): Promise<ViewerStatus> {
+async function reconcileGrant(
+  drive: drive_v3.Drive, fileId: string, emailAddress: string, role: FolderGrantRole
+): Promise<ViewerStatus> {
   try {
     await withDriveRetry(async () => {
-      if (!await hasReader(drive, fileId, emailAddress)) {
-        throw new FolderViewerError(502, 'GRANT_UNCONFIRMED', 'Drive has not confirmed Viewer access.');
+      if (!await hasFolderAccess(drive, fileId, emailAddress, role)) {
+        throw new FolderViewerError(502, 'GRANT_UNCONFIRMED', 'Drive has not confirmed folder access.');
       }
     }, { maxRetries: 2, label: 'share.folderViewers.reconcile' });
     return 'reconciled';
   } catch (error) {
-    if (error instanceof FolderViewerError && error.code === 'STRONGER_PERMISSION') throw error;
+    if (error instanceof FolderViewerError && (error.code === 'STRONGER_PERMISSION' || error.code === 'ROLE_CONFLICT')) throw error;
     throw new FolderViewerError(502, 'GRANT_UNCONFIRMED', 'Drive may have granted access. Retry to verify.');
   }
 }
 
-async function grantReader(
-  drive: drive_v3.Drive, fileId: string, emailAddress: string, stopped: () => boolean
+async function grantPermission(
+  drive: drive_v3.Drive, fileId: string, emailAddress: string, role: FolderGrantRole, stopped: () => boolean
 ): Promise<ViewerStatus | null> {
   const result = await withDriveRetry<ViewerStatus | null | 'uncertain'>(async () => {
     if (stopped()) return null;
-    if (await hasReader(drive, fileId, emailAddress)) return 'existing';
+    if (await hasFolderAccess(drive, fileId, emailAddress, role)) return 'existing';
     if (stopped()) return null;
     try {
       const { data } = await drive.permissions.create({
         fileId, supportsAllDrives: false, sendNotificationEmail: false,
-        requestBody: { type: 'user', role: 'reader', emailAddress },
-        fields: 'id,type,role,emailAddress,deleted,expirationTime',
+        requestBody: { type: 'user', role, emailAddress },
+        fields: role === 'writer' ? 'id,type,role,emailAddress,deleted,expirationTime,permissionDetails'
+          : 'id,type,role,emailAddress,deleted,expirationTime',
       }, { retry: false });
-      if (data.id && data.type === 'user' && data.role === 'reader' && !data.deleted &&
-          !data.expirationTime && data.emailAddress?.trim().toLowerCase() === emailAddress) return 'granted';
+      if (data.id && data.type === 'user' && data.role === role && !data.deleted &&
+          !data.expirationTime && data.emailAddress?.trim().toLowerCase() === emailAddress &&
+          (role === 'reader' || isDirectWriter(data))) return 'granted';
     } catch (error) {
       const status = getDriveErrorStatus(error);
       if (isAuthInvalidError(error) || (status !== null && status < 500 && status !== 408 && status !== 409)) {
@@ -273,7 +306,7 @@ async function grantReader(
     }
     return 'uncertain';
   }, { maxRetries: 2, label: 'share.folderViewers.grant' });
-  return result === 'uncertain' ? reconcileReader(drive, fileId, emailAddress) : result;
+  return result === 'uncertain' ? reconcileGrant(drive, fileId, emailAddress, role) : result;
 }
 
 type SerializeAcl = <T>(folderId: string, work: () => Promise<T>) => Promise<T>;
@@ -282,14 +315,18 @@ export interface FolderViewerOptions {
   onProgress?: (event: ViewerProgressEvent) => void;
 }
 
-export async function shareFolderViewers(
+export async function grantFolderAccess(
+  role: FolderGrantRole,
   request: ViewerRequest,
   serialize: SerializeAcl,
   options?: FolderViewerOptions
 ): Promise<ViewerResult> {
+  if (role === 'writer' && !request.dryRun && !request.expectedPlanKey) {
+    throw new FolderViewerError(400, 'VALIDATION_ERROR', EDITOR_PLAN_REQUIRED);
+  }
   const startedAt = Date.now();
   authPool.ensureScanned();
-  const snapshot = sqlite.transaction(() => resolvePlan(request));
+  const snapshot = sqlite.transaction(() => resolvePlan(request, role));
   const { planKey, targets, folders } = snapshot();
   const total = folders.length;
   const emitProgress = (phase: ViewerProgressPhase, completed: number, failed: number) => {
@@ -319,7 +356,7 @@ export async function shareFolderViewers(
     try {
       const drive = getDriveClient(folder.accountId);
       const canShare = await verifyFolder(drive, folder, metadata);
-      const existing = await hasReader(drive, folder.folderId, recipient);
+      const existing = await hasFolderAccess(drive, folder.folderId, recipient, role);
       if (!existing && !canShare) {
         throw new FolderViewerError(403, 'DRIVE_PERMISSION_DENIED', 'Drive does not allow sharing this folder.');
       }
@@ -352,7 +389,7 @@ export async function shareFolderViewers(
           await serialize(folderId, async () => {
             if (stopped) return;
             const drive = getDriveClient(folder.accountId);
-            const status = await grantReader(drive, folderId, recipient, () => stopped);
+            const status = await grantPermission(drive, folderId, recipient, role, () => stopped);
             if (status) {
               permissions[i] = { folderId, status };
               settled = true;

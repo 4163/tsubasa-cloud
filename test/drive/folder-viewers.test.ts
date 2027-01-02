@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
@@ -10,6 +11,7 @@ import {
 import {
   startFakeDriveServer,
   type FakeDriveAccountHandle,
+  type FakeDrivePermission,
   type FakeDriveServer,
 } from '../helpers/fakeDriveServer.js';
 import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
@@ -30,11 +32,12 @@ interface SeededAccount {
   poolRootId: string | null;
 }
 
-describe('Folder Viewer sharing: resolution, scope, planKey, pagination, reconciliation, and privacy', () => {
+describe('Folder sharing: resolution, scope, planKey, pagination, reconciliation, and privacy', () => {
   let env: ServerTestEnv;
   let fakeDrive: FakeDriveServer;
   let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
   let grantFolderViewers: typeof import('../../src/server/drive/index.js').grantFolderViewers;
+  let grantFolderEditors: typeof import('../../src/server/drive/index.js').grantFolderEditors;
   let FolderViewerError: typeof import('../../src/server/drive/index.js').FolderViewerError;
   let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
   let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
@@ -54,6 +57,7 @@ describe('Folder Viewer sharing: resolution, scope, planKey, pagination, reconci
     ]);
     authPool = driveMod.authPool;
     grantFolderViewers = driveMod.grantFolderViewers;
+    grantFolderEditors = driveMod.grantFolderEditors;
     FolderViewerError = driveMod.FolderViewerError;
     resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
     stopOutboxWorker = outboxMod.stopOutboxWorker;
@@ -662,6 +666,133 @@ describe('Folder Viewer sharing: resolution, scope, planKey, pagination, reconci
       emailAddress: RECIPIENT,
     });
     assertNoPooledEmails(result, 'live-result');
+  });
+
+  it('binds Editor previews to writer, rechecks paginated ACLs and reuses direct grants', async () => {
+    const account = seedAccount('acc-a', ACC_A_EMAIL);
+    const folderId = seedRemoteTree(account, 1, ['Music']);
+    const request = { serviceAccountEmail: RECIPIENT, dryRun: true, targets: [{ poolId: 1, path: '/Music' }] };
+    const targets = [{ poolId: 1, accountId: null, path: '/Music', folderIds: [folderId] }];
+    const viewer = await grantFolderViewers(request);
+    const editor = await grantFolderEditors(request);
+    assert.equal(viewer.planKey, createHash('sha256').update(JSON.stringify([1, RECIPIENT, targets])).digest('hex'));
+    assert.equal(editor.planKey, createHash('sha256').update(JSON.stringify([2, 'writer', RECIPIENT, targets])).digest('hex'));
+    assert.deepEqual(editor.permissions, [{ folderId, status: 'would_grant' }]);
+    const live = { ...request, dryRun: false, expectedPlanKey: editor.planKey };
+    await assert.rejects(grantFolderEditors({ ...request, dryRun: false }), { status: 400, code: 'VALIDATION_ERROR' });
+    await assert.rejects(grantFolderEditors({ ...live, expectedPlanKey: viewer.planKey }), { status: 409, code: 'PLAN_CHANGED' });
+    await expectViewerError(live, 409, 'PLAN_CHANGED');
+    assert.equal(permCreateRequests().length, 0);
+    for (let i = 0; i < 101; i++) {
+      fakeDrive.grantPermission(account.id, folderId, { type: 'user', role: 'reader', emailAddress: `reader-${i}@example.com` });
+    }
+    const [first, second] = await Promise.all([grantFolderEditors(live), grantFolderEditors(live)]);
+    assert.deepEqual([first.permissions[0].status, second.permissions[0].status].sort(), ['existing', 'granted']);
+    assert.deepEqual((await grantFolderEditors(request)).permissions, [{ folderId, status: 'existing' }]);
+    assert.ok(fakeDrive.getRequests({ method: 'GET', pathPrefix: `/drive/v3/files/${folderId}/permissions` })
+      .some(req => req.query.pageToken));
+    const creates = permCreateRequests(folderId);
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].query.sendNotificationEmail, 'false');
+    assert.deepEqual(JSON.parse(creates[0].body ?? '{}'), { type: 'user', role: 'writer', emailAddress: RECIPIENT });
+    await expectViewerError(request, 409, 'STRONGER_PERMISSION');
+  });
+
+  it('grants and reuses My Drive writers without permissionDetails alongside explicitly direct writers', async () => {
+    const account = seedAccount('acc-a', ACC_A_EMAIL);
+    const folderId = seedRemoteTree(account, 1, ['Music']);
+    const directId = seedRemoteTree(account, 1, ['Pictures']);
+    fakeDrive.grantPermission(account.id, directId, {
+      type: 'user', emailAddress: RECIPIENT, role: 'writer',
+      permissionDetails: [{ role: 'writer', inherited: false, permissionType: 'file' }],
+    });
+    const request = {
+      serviceAccountEmail: RECIPIENT, dryRun: true, targets: [{ poolId: 1, path: '/Music' }, { poolId: 1, path: '/Pictures' }],
+    };
+    const preview = await grantFolderEditors(request);
+    const live = { ...request, dryRun: false, expectedPlanKey: preview.planKey };
+    const direct = { folderId: directId, status: 'existing' };
+    assert.deepEqual(preview.permissions, [{ folderId, status: 'would_grant' }, direct]);
+    assert.deepEqual((await grantFolderEditors(live)).permissions, [{ folderId, status: 'granted' }, direct]);
+    const writer = fakeDrive.getFile(folderId)?.permissions.find(p => p.emailAddress === RECIPIENT);
+    assert.ok(writer && writer.role === 'writer');
+    assert.equal('permissionDetails' in writer, false);
+    const existing = [{ folderId, status: 'existing' }, direct];
+    assert.deepEqual((await grantFolderEditors(request)).permissions, existing);
+    assert.deepEqual((await grantFolderEditors(live)).permissions, existing);
+    const creates = permCreateRequests();
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].query.supportsAllDrives, 'false');
+  });
+
+  it('blocks conflicting Editor ACLs across the batch before any mutation, including changes after preview', async () => {
+    const account = seedAccount('acc-a', ACC_A_EMAIL);
+    seedRemoteTree(account, 1, ['Clean']);
+    const direct = { role: 'writer', inherited: false };
+    const inherited = { role: 'writer', inherited: true };
+    const conflicts: Array<Pick<FakeDrivePermission, 'role' | 'permissionDetails' | 'expirationTime'> & { id?: string }> = [
+      { role: 'reader' }, { role: 'commenter' }, { role: 'writer', id: ' ' },
+      { role: 'writer', expirationTime: '2099-01-01T00:00:00Z' },
+      { role: 'writer', permissionDetails: [] },
+      { role: 'writer', permissionDetails: [{ role: 'writer' }] },
+      { role: 'writer', permissionDetails: [inherited] },
+      { role: 'writer', permissionDetails: [direct, inherited] },
+      { role: 'writer', permissionDetails: [{ ...direct, inheritedFrom: 'parent' }] },
+      { role: 'writer', permissionDetails: [{ ...direct, permissionType: 'member' }] },
+      { role: 'writer', permissionDetails: [{ ...direct, role: 'reader' }] },
+      { role: 'writer', permissionDetails: [direct], expirationTime: '2099-01-01T00:00:00Z' },
+      { role: 'owner' }, { role: 'organizer' }, { role: 'fileOrganizer' },
+    ];
+    for (const [index, permission] of conflicts.entries()) {
+      const name = `Blocked-${index}`;
+      const folderId = seedRemoteTree(account, 1, [name]);
+      const request = {
+        serviceAccountEmail: RECIPIENT, dryRun: true, targets: [{ poolId: 1, path: '/Clean' }, { poolId: 1, path: `/${name}` }],
+      };
+      const { planKey } = await grantFolderEditors(request);
+      fakeDrive.grantPermission(account.id, folderId, { type: 'user', emailAddress: RECIPIENT, ...permission });
+      const code = ['owner', 'organizer', 'fileOrganizer'].includes(permission.role) ? 'STRONGER_PERMISSION' : 'ROLE_CONFLICT';
+      const expected = { status: 409, code, details: { index: 1 } };
+      await assert.rejects(grantFolderEditors(request), expected);
+      await assert.rejects(grantFolderEditors({ ...request, dryRun: false, expectedPlanKey: planKey }), expected);
+    }
+    assert.deepEqual(fakeDrive.getRequests().filter(r => r.path.includes('/permissions') && r.method !== 'GET'), []);
+  });
+
+  it('reconciles uncertain Editor writes and keeps confirmed grants after partial failure', async () => {
+    const account = seedAccount('acc-a', ACC_A_EMAIL);
+    const first = seedRemoteTree(account, 1, ['First']);
+    const second = seedRemoteTree(account, 1, ['Second']);
+    const preview = {
+      serviceAccountEmail: RECIPIENT, dryRun: true, targets: [{ poolId: 1, path: '/First' }, { poolId: 1, path: '/Second' }],
+    };
+    const { planKey } = await grantFolderEditors(preview);
+    const live = { ...preview, dryRun: false, expectedPlanKey: planKey };
+    fakeDrive.addFault({
+      method: 'POST', pathPrefix: `/drive/v3/files/${first}/permissions`, once: true,
+      failAfterSideEffect: { status: 500, reason: 'backendError' },
+    });
+    const pathPrefix = `/drive/v3/files/${second}/permissions`;
+    const barrier = fakeDrive.addBarrier({ method: 'POST', pathPrefix });
+    fakeDrive.addFault({ method: 'POST', pathPrefix, once: true, status: 403, reason: 'forbidden' });
+    try {
+      await assert.rejects(grantFolderEditors(live, {
+        onProgress(event) {
+          if (event.phase === 'granting' && event.completed === 1) fakeDrive.releaseBarrier(barrier);
+        },
+      }), {
+        status: 502, code: 'PARTIAL_GRANT', details: { permissions: [
+          { folderId: first, status: 'reconciled' }, { folderId: second, status: 'failed', code: 'DRIVE_PERMISSION_DENIED' },
+        ] },
+      });
+    } finally {
+      fakeDrive.releaseBarrier(barrier);
+    }
+    assert.deepEqual((await grantFolderEditors(live)).permissions, [
+      { folderId: first, status: 'existing' }, { folderId: second, status: 'granted' },
+    ]);
+    assert.equal(permCreateRequests(first).length, 1);
+    assert.equal(permDeleteRequests().length, 0);
   });
 
   it('handles rate limits, post-create reconciliation, GRANT_UNCONFIRMED, and partial batch failure with safe retry and zero revocations', async () => {

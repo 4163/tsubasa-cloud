@@ -26,6 +26,7 @@ import { readFolderViewerResponse } from '../../src/cli/lib/folderViewerProgress
 import { CLI_HELP_SCHEMA } from '../../src/cli/lib/helpSchema.js';
 import { FOLDER_VIEWERS_PATH, type ViewerResult } from '../../src/shared/folderViewerShare.js';
 import { MAX_SINGLE_FILE_BYTES } from '../../src/shared/storageLimits.js';
+import { acquireWriterLock } from '../../src/server/lock.js';
 import type { FolderSummary, DriveFolderMapping } from '../../src/server/storage/catalogQuery.js';
 import { toAccountRef } from '../../src/cli/lib/redact.js';
 import { InvalidRemoteSelectorError, parseRemoteSelector } from '../../src/cli/lib/selectors.js';
@@ -1271,6 +1272,13 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.match(grantNotes, /whole Drive subtree/i);
     assert.match(grantNotes, /expectedPlanKey/);
     assert.match(grantNotes, /--json.*folder_viewer_progress.*--quiet/);
+    const editor = shareHelp.subcommands?.find(entry => entry.name === 'grant-editor');
+    assert.ok(editor);
+    assert.ok(editor.flags?.some(flag => flag.name === '--stdin'));
+    const notes = editor.notes?.join('\n') ?? '';
+    assert.match(notes, /whole Drive subtree/);
+    assert.match(notes, /--dry-run.*expectedPlanKey.*--yes/);
+    assert.match(notes, /--json.*folder_editor_progress.*--quiet/);
   });
 
   it('enforces share grant-viewer CLI confirmation, --pool prohibition, and loopback-only server check', async () => {
@@ -1309,6 +1317,98 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     env.sqlite.prepare('UPDATE accounts SET root_folder_id = ? WHERE id = ?').run(folder.id, id);
     return folder.id;
   }
+
+  const editorArgs = ['share', 'grant-editor', '--stdin', '--json', '--show-emails'];
+  const editorInput = { serviceAccountEmail: 'editor@example-proj.iam.gserviceaccount.com', targets: [{ pool: 'pool-1', path: '/' }] };
+
+  it('guards Editor grants before probing remote servers, rejects role overrides and requires consent and a preview', async () => {
+    const homeDir = env.homeDir;
+    const stdin = JSON.stringify(editorInput);
+    const remote = await runCli([...editorArgs, '--dry-run'], { homeDir, stdin, apiUrl: 'http://192.0.2.10:3001' });
+    assert.equal(assertJsonCliContract(remote, { expectExitCode: 5 }).errorEnvelope?.error.code, 'LOOPBACK_ONLY');
+    const invalid: Array<[string[], string, string]> = [
+      [[], stdin, 'CONFIRMATION_REQUIRED'],
+      [['--yes'], stdin, 'VALIDATION_ERROR'],
+      [['--dry-run'], JSON.stringify({ ...editorInput, role: 'reader' }), 'VALIDATION_ERROR'],
+      [['--dry-run', '--pool', 'pool-1'], stdin, 'USAGE_ERROR'],
+      [['--dry-run', editorInput.serviceAccountEmail], stdin, 'USAGE_ERROR'],
+    ];
+    for (const [flags, payload, code] of invalid) {
+      const result = await runCli(['--local', ...editorArgs, ...flags], { homeDir, stdin: payload, driveEndpoint: fakeDrive.url });
+      assert.equal(assertJsonCliContract(result, { expectExitCode: 2 }).errorEnvelope?.error.code, code);
+      assert.doesNotMatch(result.stdout + result.stderr, /@/);
+    }
+    assert.equal(fakeDrive.getRequests().length, 0);
+  });
+
+  it('shares Editor preview keys across transports, protects live writes and emits only private progress counts', async () => {
+    const folderId = seedViewerRoot('editor-owner');
+    const options = { homeDir: env.homeDir, driveEndpoint: fakeDrive.url, driveRetryScale: 0.001 };
+    const stdin = JSON.stringify(editorInput);
+    const lock = acquireWriterLock({ homeDir: env.homeDir, command: 'private-holder@example.com' });
+    let planKey: string;
+    try {
+      const preview = await runCli(['--local', ...editorArgs, '--dry-run'], { ...options, stdin });
+      const { stdoutJson } = assertJsonCliContract<ViewerResult>(preview, { expectExitCode: 0 });
+      assert.ok(stdoutJson);
+      planKey = stdoutJson.planKey;
+      assert.deepEqual(stdoutJson.permissions, [{ folderId, status: 'would_grant' }]);
+      assert.deepEqual(parseNdjsonLines(preview.stderr).map(e => [e.event, e.phase, e.completed]),
+        [['folder_editor_progress', 'verifying', 0], ['folder_editor_progress', 'verifying', 1]]);
+      const blocked = await runCli(['--local', ...editorArgs, '--yes'], {
+        ...options, stdin: JSON.stringify({ ...editorInput, expectedPlanKey: planKey }),
+      });
+      assert.equal(assertJsonCliContract(blocked, { expectExitCode: 4 }).errorEnvelope?.error.code, 'WRITER_LOCK_HELD');
+      assert.doesNotMatch(blocked.stderr, /private-holder|@/);
+    } finally {
+      lock.release();
+    }
+    const server = await env.startServer({ enableCompress: true });
+    const liveInput = JSON.stringify({ ...editorInput, expectedPlanKey: planKey });
+    try {
+      const args = ['--server', server.url, ...editorArgs];
+      const stale = await runCli([...args, '--yes'], {
+        ...options, stdin: JSON.stringify({ ...editorInput, expectedPlanKey: '0'.repeat(64) }),
+      });
+      const { errorEnvelope } = assertJsonCliContract(stale, { expectExitCode: 4 });
+      assert.equal(errorEnvelope?.error.code, 'PLAN_CHANGED');
+      assert.match(errorEnvelope.error.hint ?? '', /--dry-run/);
+      assert.equal(fakeDrive.getRequests({ method: 'POST' }).length, 0);
+      const live = await runCli([...args, '--yes'], { ...options, stdin: liveInput });
+      const { stdoutJson } = assertJsonCliContract<ViewerResult>(live, { expectExitCode: 0 });
+      assert.equal(stdoutJson?.planKey, planKey);
+      assert.deepEqual(stdoutJson.permissions, [{ folderId, status: 'granted' }]);
+      assert.doesNotMatch(live.stdout + live.stderr, /@|editor-owner/);
+      assert.equal(live.stderr.includes(folderId), false);
+      assert.deepEqual(parseNdjsonLines(live.stderr).map(({ ts, elapsedMs, ...event }) => {
+        assert.ok(Number.isSafeInteger(ts) && Number.isSafeInteger(elapsedMs));
+        return event;
+      }), ['verifying', 'granting'].flatMap(phase => [0, 1].map(completed => ({
+        event: 'folder_editor_progress', phase, dryRun: false, completed, total: 1, failed: 0, idleMs: 0,
+      }))));
+      assert.equal(fakeDrive.getFile(folderId)?.permissions[0].role, 'writer');
+    } finally {
+      await server.close();
+    }
+    const retry = await runCli(['--local', ...editorArgs, '--yes', '--quiet'], { ...options, stdin: liveInput });
+    const retried = assertJsonCliContract<ViewerResult>(retry, { expectExitCode: 0 });
+    assert.deepEqual(retried.stdoutJson?.permissions, [{ folderId, status: 'existing' }]);
+    assert.equal(retry.stderr, '');
+    assert.equal(fakeDrive.getRequests({ method: 'POST', pathPrefix: `/drive/v3/files/${folderId}/permissions` }).length, 1);
+  });
+
+  it('returns an actionable Editor conflict without replacing the existing Viewer', async () => {
+    const folderId = seedViewerRoot('editor-owner');
+    fakeDrive.grantPermission('editor-owner', folderId, { type: 'user', role: 'reader', emailAddress: editorInput.serviceAccountEmail });
+    const result = await runCli(['--local', ...editorArgs, '--dry-run', '--quiet'], {
+      homeDir: env.homeDir, driveEndpoint: fakeDrive.url, stdin: JSON.stringify(editorInput),
+    });
+    const { errorEnvelope } = assertJsonCliContract(result, { expectExitCode: 4 });
+    assert.equal(errorEnvelope?.error.code, 'ROLE_CONFLICT');
+    assert.match(errorEnvelope.error.hint ?? '', /separate service account/);
+    assert.equal(fakeDrive.getFile(folderId)?.permissions[0].role, 'reader');
+    assert.doesNotMatch(result.stderr, /@|editor-owner|folder_editor_progress/);
+  });
 
   for (const mode of ['http', 'local']) {
     for (const dryRun of [true, false]) {
