@@ -22,7 +22,7 @@ import { handleAccount } from './commands/accounts/index.js';
 import { handleTrash } from './commands/trash.js';
 import { handleSync } from './commands/sync.js';
 import { handleOutbox } from './commands/outbox.js';
-import { handleShare } from './commands/share.js';
+import { checkViewerServer, handleShare } from './commands/share.js';
 import { handleAudit, handleDupes } from './commands/audit.js';
 import { handleDb } from './commands/db.js';
 import { runAuthCommand } from './commands/auth.js';
@@ -140,7 +140,7 @@ function isWriteCommand(command: string, subArgs: readonly string[], flags: Glob
       return sub === 'retry' || sub === 'drop';
 
     case 'share':
-      return sub === 'clear';
+      return sub === 'clear' || sub === 'grant-viewer';
 
     case 'sync':
       return sub === 'delta' || sub === 'cold';
@@ -305,6 +305,7 @@ async function main(): Promise<void> {
     showEmails: false,
   };
   let interruptedExitCode: 130 | 143 | null = null;
+  let viewerGrant = false;
   let detachSignals: (() => void) | undefined;
 
   try {
@@ -325,6 +326,14 @@ async function main(): Promise<void> {
     }
 
     const [command, ...subArgs] = args;
+    viewerGrant = command === 'share' && subArgs[0] === 'grant-viewer';
+    if (viewerGrant) {
+      flagsForErrors.showEmails = false;
+      checkViewerServer(flags.server?.trim() || process.env.TSUBASA_API_URL?.trim());
+      if (process.argv.slice(2).some(arg => arg.includes('@'))) {
+        throw new CliError('USAGE_ERROR', 'Pass the recipient and account selectors through --stdin.');
+      }
+    }
     const handler = COMMAND_HANDLERS[command];
     if (!handler) {
       throw new CliError(
@@ -376,7 +385,7 @@ async function main(): Promise<void> {
             recoverOrphanedJobs: isMutatingJobCommand(command, subArgs, flags),
             noWaitOutbox: flags.noWaitOutbox,
             json: flags.json,
-            quiet: flags.quiet,
+            quiet: viewerGrant || flags.quiet,
             signal,
           });
 
@@ -407,7 +416,10 @@ async function main(): Promise<void> {
       process.exitCode = interruptedExitCode;
       return;
     }
-    const formatted = formatCliError(err, flagsForErrors);
+    const safeError = viewerGrant && err instanceof CliError && err.code === 'WRITER_LOCK_HELD'
+      ? new CliError('WRITER_LOCK_HELD', 'Another process holds the writer lock. Retry after it finishes.')
+      : err;
+    const formatted = formatCliError(safeError, flagsForErrors);
     process.stderr.write(formatted.text);
     process.exitCode = formatted.exitCode;
   } finally {

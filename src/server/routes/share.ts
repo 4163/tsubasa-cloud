@@ -1,6 +1,9 @@
 import { Hono } from 'hono';
 import { validator } from 'hono/validator';
+import { FOLDER_VIEWERS_PATH, parseViewerSelection } from '../../shared/folderViewerShare.js';
 import {
+  FolderViewerError,
+  grantFolderViewers,
   isSharePoolId,
   inspectSharePlan,
   validateShareSelection,
@@ -21,6 +24,22 @@ import {
 } from './shared.js';
 
 const router = new Hono()
+  .post(FOLDER_VIEWERS_PATH, async (c) => {
+    const body = c.req.header('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json'
+      ? await c.req.json<unknown>().catch(() => null) : null;
+    const request = parseViewerSelection(body, 'http');
+    if (!request) {
+      return c.json({ error: 'Expected a service account email, dryRun, and absolute directory targets.', code: 'VALIDATION_ERROR' }, 400);
+    }
+    try {
+      return c.json(await grantFolderViewers(request));
+    } catch (err) {
+      if (err instanceof FolderViewerError) {
+        return c.json({ error: err.message, code: err.code, details: err.details }, err.status);
+      }
+      return c.json({ error: 'Could not verify folder access.', code: 'UPSTREAM_ERROR' }, 502);
+    }
+  })
   .post(
     '/api/share/inspect',
     validator(

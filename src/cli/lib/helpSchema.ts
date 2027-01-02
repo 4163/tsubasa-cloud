@@ -502,8 +502,20 @@ export const CLI_HELP_SCHEMA: CliHelpSchema = {
     {
       name: 'share',
       usage: 'tsubasa share <action>',
-      description: 'List Share Pool links or clear the Share Pool.',
+      description: 'Manage Share Pool links or grant a service account Viewer access to Drive folders.',
       subcommands: [
+        {
+          name: 'grant-viewer',
+          usage: 'tsubasa share grant-viewer --stdin [--json] (--dry-run | --yes)',
+          description: 'Share existing Drive folders with one service account as Viewer, without email notifications.',
+          flags: [{ name: '--stdin', description: 'Read a JSON object with serviceAccountEmail, targets and optional expectedPlanKey.' }],
+          notes: [
+            'Each target needs an absolute path and a pool or account selector. An account limits the selection to that account.',
+            'The whole Drive subtree is shared, including unindexed and future files. / selects existing pool roots.',
+            'Preview with --dry-run. Pass its planKey as expectedPlanKey with --yes to reject changed selections.',
+            'Confirmed grants remain in place after a partial failure. Retry the same selection to reuse them.',
+          ],
+        },
         { name: 'list', usage: 'tsubasa share list', description: 'List active Share Pool links.' },
         { name: 'clear', usage: 'tsubasa share clear', description: 'Clear all items and links from the Share Pool.', destructive: true },
       ],

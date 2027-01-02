@@ -488,9 +488,12 @@ export async function fetchAccountCandidates(
 export async function resolveAccountArg(
   ctx: CliContext,
   selector: string,
-  poolId?: number
+  poolId?: number,
+  accountList?: readonly ResolvedAccount[]
 ): Promise<ResolvedAccount> {
-  const candidates = await fetchAccountCandidates(ctx, poolId);
+  const candidates = accountList
+    ? poolId === undefined ? accountList : accountList.filter(account => account.poolId === poolId)
+    : await fetchAccountCandidates(ctx, poolId);
   const matched = resolveAccountSelector(selector, candidates);
   if (!matched) {
     throw new CliError('ACCOUNT_NOT_FOUND', `Account '${selector}' not found.`, {

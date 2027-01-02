@@ -893,6 +893,11 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         ['/api/transfers/source-auth/start', post()],
         ['/api/transfers/source-auth/session', undefined],
         ['/api/transfers/source-auth/session/complete', post({ codeOrUrl: 'code' })],
+        ['/api/share/folder-viewers', post({
+          serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
+          dryRun: true,
+          targets: [{ poolId: 1, path: '/Music' }],
+        })],
       ] as const) {
         const response = await remote(route, init);
         assert.equal(response.status, 403);
@@ -2839,6 +2844,41 @@ describe('S1-5: Tier 1 routes, virtual paths, ETag, instance lease, pools, expor
         fs.rmSync(oauthDir, { recursive: true, force: true });
         authPool.scan();
       }
+    });
+
+    it('validates POST /api/share/folder-viewers content type, schema, and returns typed domain errors on loopback', async () => {
+      const app = env.createApp();
+      const nonJson = await app.request('/api/share/folder-viewers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: '{}',
+      });
+      assert.equal(nonJson.status, 400);
+      assert.equal((await nonJson.json()).code, 'VALIDATION_ERROR');
+
+      const badBody = await app.request('/api/share/folder-viewers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serviceAccountEmail: 'not-a-service-account@gmail.com',
+          dryRun: true,
+          targets: [{ poolId: 1, path: '/Missing' }],
+        }),
+      });
+      assert.equal(badBody.status, 400);
+      assert.equal((await badBody.json()).code, 'VALIDATION_ERROR');
+
+      const missingPath = await app.request('/api/share/folder-viewers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
+          dryRun: true,
+          targets: [{ poolId: 1, path: '/Missing' }],
+        }),
+      });
+      assert.equal(missingPath.status, 404);
+      assert.equal((await missingPath.json()).code, 'PATH_NOT_FOUND');
     });
   });
 });

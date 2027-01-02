@@ -44,6 +44,31 @@ tsubasa download archive:/Photos --zip -o ./photos.zip
 - Only local-file uploads support `job resume`. For stdin (`-`), pass the exact `--size` and restart the stream on failure (the CLI attempts cancellation on stream failure).
 - Downloads resume `.part` files with HTTP `Range` and hash checks, and support `--verify-only`, `--zip`, and stdout (`-o -`). Run `tsubasa download --help` or `tsubasa upload --help` for destination rules, collision checks, and NDJSON progress events.
 
+### Grant Google Drive Viewer access
+
+Pipe a JSON document to `share grant-viewer`. Use a pool selector to share every physical folder backing a directory. An account selector limits the grant to that account. If both are present, the account must belong to the specified pool.
+
+```json
+{
+  "serviceAccountEmail": "reader@example.iam.gserviceaccount.com",
+  "targets": [
+    { "pool": "archive", "path": "/Music" },
+    { "account": "acc_1234abcd", "path": "/Recordings/Live" }
+  ]
+}
+```
+
+```powershell
+Get-Content -Raw selection.json | tsubasa share grant-viewer --stdin --json --dry-run
+Get-Content -Raw selection.json | tsubasa share grant-viewer --stdin --json --yes
+```
+
+Preview checks existing folders and permissions. Review the physical `folderIds` for each zero-based target `index`. Add the returned `planKey` as `expectedPlanKey` in the input before granting to reject changed selections with `PLAN_CHANGED`.
+
+Google Drive shares the whole folder, including files outside the catalog and future contents. The path `/` selects existing Tsubasa pool roots. Overlapping selections, pending Drive changes and stronger recipient permissions block sharing.
+
+The grant runs locally or through a loopback server and sends no notification emails. A retry reuses existing Viewer access. On `PARTIAL_GRANT`, check `error.details.permissions` for each folder's outcome. Confirmed grants remain in place.
+
 ### External Drive imports
 
 ```bash
@@ -86,7 +111,7 @@ tsubasa job status <job-id> --follow
 - **JSON output (`--json`).** After global flags parse, `--json` formats CLI-managed output and errors. Stdout emits one JSON payload unless an explicit `--format jsonl` (`export`, `ls`, `find`) or `--format csv` (`export --entity`) takes precedence; progress writes NDJSON to stderr. Extension children own their stdio and exit codes.
 - **Errors.** With valid global flags and `--json`, command failures and unsuccessful waited jobs write one `{ ok: false, error: { code, message, exitCode, details, hint } }` object to stderr and exit nonzero (plain text otherwise). Completed jobs with unrevoked temporary shares use `SHARES_NOT_REVOKED`, exit `4`. Run `tsubasa --help` for exit codes `0` through `6`.
 - **Email redaction.** Emails mask deterministically by default (`a***e@g***.com`) alongside a non-PII `accountRef`. Only `--show-emails` unmasks them; no environment variable enables unmasking.
-- **Non-TTY confirmations.** Destructive verbs exit `2` without `--yes` in non-TTY mode: `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear`.
+- **Non-TTY confirmations.** Without `--yes`, non-interactive runs of `rm --permanent`, `trash purge`, `pool delete`, `account remove`, `outbox drop`, `share clear` and live `share grant-viewer` exit `2`.
 
 ## Transport and locking
 

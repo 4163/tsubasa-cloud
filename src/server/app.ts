@@ -6,6 +6,7 @@ import { cors } from 'hono/cors';
 import { logger } from 'hono/logger';
 import { isLanControlPath, TSUBASA_INSTANCE_HEADER, type LanFrontend } from '../shared/lanAccess.js';
 import { acceptsOrigin, isBrowserRequest, isRemoteRequest, LanAccess } from './lan.js';
+import { FOLDER_VIEWERS_PATH } from '../shared/folderViewerShare.js';
 import { getPackageRootDir } from './paths.js';
 import lanRouter, { DESKTOP_EVENTS_PATH } from './routes/lan.js';
 import type { AuthCompletedEvent } from '../shared/desktop.js';
@@ -268,7 +269,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use('*', async (c, next) => {
     const path = c.req.path;
     const remote = isRemoteRequest(c);
-    if (path.startsWith('/api/lan/') || path.startsWith('/api/accounts/auth-url/')) {
+    if (path === FOLDER_VIEWERS_PATH || path.startsWith('/api/lan/') || path.startsWith('/api/accounts/auth-url/')) {
       c.header('Cache-Control', 'no-store');
     }
     if (remote) {
@@ -283,7 +284,7 @@ export function createApp(options: CreateAppOptions = {}) {
         return c.json({ error: 'Sign in on the desktop', code: 'OAUTH_DESKTOP_ONLY' }, 403);
       }
       if ((path.startsWith('/api/lan/') && path !== '/api/lan/logout') ||
-        path === '/api/health' || path.startsWith('/api/debug/') ||
+        path === FOLDER_VIEWERS_PATH || path === '/api/health' || path.startsWith('/api/debug/') ||
         path.startsWith('/api/transfers/import-drive') || path.startsWith('/api/transfers/source-tokens') ||
         path === '/api/transfers/source-auth' || path.startsWith('/api/transfers/source-auth/')) {
         return c.json({ error: 'Desktop access required', code: 'LOOPBACK_ONLY' }, 403);

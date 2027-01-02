@@ -14,6 +14,9 @@ export interface FakeDrivePermission {
   type: 'user' | 'anyone' | 'group' | 'domain';
   role: 'owner' | 'writer' | 'reader' | 'commenter';
   emailAddress?: string;
+  deleted?: boolean;
+  expirationTime?: string;
+  permissionDetails?: Array<{ role?: string }>;
 }
 
 export interface FakeDriveFileCapabilities {
@@ -185,6 +188,7 @@ export interface RecordedDriveRequest {
   path: string;
   query: Record<string, string>;
   headers: Record<string, string>;
+  body?: string;
   accountEmail: string | null;
   status: number;
   timestamp: number;
@@ -1207,6 +1211,9 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
       type: p.type,
       role: p.role,
       emailAddress: p.emailAddress?.toLowerCase(),
+      ...(p.deleted !== undefined ? { deleted: p.deleted } : {}),
+      ...(p.expirationTime !== undefined ? { expirationTime: p.expirationTime } : {}),
+      ...(p.permissionDetails !== undefined ? { permissionDetails: p.permissionDetails } : {}),
     }));
   }
 
@@ -2530,7 +2537,8 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
     res: http.ServerResponse,
     reqUrl: URL,
     account: InternalAccount,
-    responseFault: InternalFault | null
+    responseFault: InternalFault | null,
+    recordEntry?: RecordedDriveRequest
   ): Promise<void> {
     const method = (req.method || 'GET').toUpperCase();
     const pathname = reqUrl.pathname;
@@ -2774,17 +2782,19 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
           role: 'owner',
           emailAddress: file.ownerEmail,
         };
-        sendJson(
-          res,
-          200,
-          projectFields(
-            {
-              kind: 'drive#permissionList',
-              permissions: [ownerPerm, ...file.permissions],
-            },
-            fieldsParam
-          )
-        );
+        const allPermissions = [ownerPerm, ...file.permissions];
+        const rawPageSize = Number(reqUrl.searchParams.get('pageSize') ?? '100');
+        const pageSize = Number.isInteger(rawPageSize) && rawPageSize > 0 ? Math.min(rawPageSize, 100) : 100;
+        const rawPageToken = reqUrl.searchParams.get('pageToken');
+        const start = rawPageToken && /^\d+$/.test(rawPageToken) ? Number(rawPageToken) : 0;
+        const slice = allPermissions.slice(start, start + pageSize);
+        const nextPageToken = start + pageSize < allPermissions.length ? String(start + pageSize) : undefined;
+        const payload: Record<string, unknown> = {
+          kind: 'drive#permissionList',
+          permissions: slice,
+          ...(nextPageToken ? { nextPageToken } : {}),
+        };
+        sendJson(res, 200, projectFields(payload, fieldsParam));
         return;
       }
 
@@ -2803,6 +2813,9 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
         }
 
         const rawBody = (await readRequestBody(req)).toString('utf8');
+        if (recordEntry) {
+          recordEntry.body = rawBody;
+        }
         const body = rawBody.trim() ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
         const permType = (body.type as FakeDrivePermission['type']) ?? 'user';
         const permRole = (body.role as FakeDrivePermission['role']) ?? 'reader';
@@ -3162,7 +3175,7 @@ export async function startFakeDriveServer(): Promise<FakeDriveServer> {
           sendDriveError(res, 401, 'Invalid Credentials', 'authError');
           return;
         }
-        await handleDriveApiRequest(req, res, reqUrl, auth.account, matchedFault);
+        await handleDriveApiRequest(req, res, reqUrl, auth.account, matchedFault, recordEntry);
         return;
       }
 

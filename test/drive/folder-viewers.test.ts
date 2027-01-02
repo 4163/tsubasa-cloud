@@ -1,0 +1,754 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import { parseViewerSelection, type ViewerRequest } from '../../src/shared/folderViewerShare.js';
+import {
+  startFakeDriveServer,
+  type FakeDriveAccountHandle,
+  type FakeDriveServer,
+} from '../helpers/fakeDriveServer.js';
+import { createServerTestEnv, type ServerTestEnv } from '../helpers/serverTestEnv.js';
+
+const QUOTA_15GB = 15 * 1024 * 1024 * 1024;
+const SHARE_POOL_ID = 1_000_000;
+const RECIPIENT = 'nicotine-bot@example-proj.iam.gserviceaccount.com';
+const OTHER_RECIPIENT = 'other-bot@example-proj.iam.gserviceaccount.com';
+const ACC_A_EMAIL = 'pool-alpha-secret@example.com';
+const ACC_B_EMAIL = 'pool-beta-secret@example.com';
+const ACC_C_EMAIL = 'archive-gamma-secret@example.com';
+const ACC_EMPTY_EMAIL = 'pool-empty-secret@example.com';
+const ACC_UNAUTH_EMAIL = 'pool-unauth-secret@example.com';
+
+interface SeededAccount {
+  id: string;
+  handle: FakeDriveAccountHandle;
+  poolRootId: string | null;
+}
+
+describe('Folder Viewer sharing: resolution, scope, planKey, pagination, reconciliation, and privacy', () => {
+  let env: ServerTestEnv;
+  let fakeDrive: FakeDriveServer;
+  let authPool: typeof import('../../src/server/drive/core/auth.js').authPool;
+  let grantFolderViewers: typeof import('../../src/server/drive/index.js').grantFolderViewers;
+  let FolderViewerError: typeof import('../../src/server/drive/index.js').FolderViewerError;
+  let resetDriveRuntimeStateForTests: typeof import('../../src/server/drive/debugState.js').resetDriveRuntimeStateForTests;
+  let stopOutboxWorker: typeof import('../../src/server/drive/outbox/worker.js').stopOutboxWorker;
+
+  before(async () => {
+    fakeDrive = await startFakeDriveServer();
+    env = await createServerTestEnv({
+      env: {
+        TSUBASA_DRIVE_ENDPOINT: fakeDrive.url,
+        TSUBASA_DRIVE_RETRY_SCALE: '0.001',
+      },
+    });
+    const [driveMod, debugMod, outboxMod] = await Promise.all([
+      import('../../src/server/drive/index.js'),
+      import('../../src/server/drive/debugState.js'),
+      import('../../src/server/drive/outbox/worker.js'),
+    ]);
+    authPool = driveMod.authPool;
+    grantFolderViewers = driveMod.grantFolderViewers;
+    FolderViewerError = driveMod.FolderViewerError;
+    resetDriveRuntimeStateForTests = debugMod.resetDriveRuntimeStateForTests;
+    stopOutboxWorker = outboxMod.stopOutboxWorker;
+  });
+
+  beforeEach(() => {
+    fakeDrive.reset();
+    env.reset(resetDriveRuntimeStateForTests);
+    stopOutboxWorker();
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    fs.rmSync(oauthDir, { recursive: true, force: true });
+    fs.mkdirSync(oauthDir, { recursive: true });
+  });
+
+  after(async () => {
+    resetDriveRuntimeStateForTests?.();
+    await env?.cleanup();
+    await fakeDrive?.close();
+  });
+
+  function writeOAuth(accountId: string, handle: FakeDriveAccountHandle): void {
+    const oauthDir = path.join(env.homeDir, '.oauths');
+    fs.mkdirSync(oauthDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(oauthDir, `${accountId}.json`),
+      JSON.stringify({
+        installed: {
+          client_id: handle.clientId,
+          client_secret: handle.clientSecret,
+          redirect_uris: ['http://localhost:3001/api/auth/callback'],
+        },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(oauthDir, `${accountId}.tokens.json`),
+      JSON.stringify({
+        access_token: handle.accessToken,
+        refresh_token: handle.refreshToken,
+        expiry_date: Date.now() + 3_600_000,
+      }),
+      'utf8'
+    );
+    authPool.scan();
+  }
+
+  function seedAccount(
+    accountId: string,
+    email: string,
+    poolId = 1,
+    opts?: { disabled?: boolean; rootFolderId?: string | null; authorized?: boolean }
+  ): SeededAccount {
+    const handle = fakeDrive.addAccount({ accountId, email, quotaLimitBytes: QUOTA_15GB });
+    if (opts?.authorized !== false) {
+      writeOAuth(accountId, handle);
+    }
+    let rootId: string | null;
+    if (opts && 'rootFolderId' in opts) {
+      rootId = opts.rootFolderId ?? null;
+    } else {
+      rootId = fakeDrive.seedFolder(handle.email, {
+        name: `_pool-${poolId}`,
+        parents: [handle.rootFolderId],
+        capabilities: { canShare: true },
+      }).id;
+    }
+    env.sqlite
+      .prepare(
+        `INSERT INTO accounts (id, email, display_name, pool_id, quota_limit_bytes, quota_used_bytes, root_folder_id, is_disabled, sync_state)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, 'idle')`
+      )
+      .run(accountId, handle.email, handle.displayName, poolId, QUOTA_15GB, rootId, opts?.disabled ? 1 : 0);
+    return { id: accountId, handle, poolRootId: rootId };
+  }
+
+  function seedPool(id: number, name: string, slug: string, isSharePool = false): void {
+    env.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO pools (id, name, slug, sort_order, drive_folder_name, is_share_pool)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, name, slug, isSharePool ? SHARE_POOL_ID : id, `_${slug}`, isSharePool ? 1 : 0);
+  }
+
+  function seedFolderRow(poolId: number, virtualPath: string, parentFolderId: string | null = null): string {
+    const id = `${poolId}:${virtualPath}`;
+    const name = virtualPath.split('/').filter(Boolean).at(-1) ?? '';
+    env.sqlite
+      .prepare(
+        `INSERT OR IGNORE INTO folders (id, pool_id, virtual_path, name, parent_folder_id)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, poolId, virtualPath, name, parentFolderId);
+    return id;
+  }
+
+  function seedDriveMapping(
+    account: SeededAccount,
+    virtualPath: string,
+    driveFolderId: string
+  ): void {
+    assert.ok(account.poolRootId);
+    env.sqlite
+      .prepare(
+        `INSERT INTO drive_folder_paths (account_id, root_folder_id, drive_folder_id, virtual_path)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(account.id, account.poolRootId, driveFolderId, virtualPath);
+  }
+
+  function seedRemoteTree(
+    account: SeededAccount,
+    poolId: number,
+    segments: string[],
+    opts?: { id?: string; canShare?: boolean; trashed?: boolean; parentId?: string }
+  ): string {
+    assert.ok(account.poolRootId);
+    let parentId = opts?.parentId ?? account.poolRootId;
+    let currentPath = '';
+    let parentFolderRowId: string | null = null;
+    for (let i = 0; i < segments.length; i += 1) {
+      const seg = segments[i];
+      currentPath = `${currentPath}/${seg}`;
+      const isLast = i === segments.length - 1;
+      parentFolderRowId = seedFolderRow(poolId, currentPath, parentFolderRowId);
+      const existing = env.sqlite
+        .prepare(
+          `SELECT drive_folder_id FROM drive_folder_paths
+           WHERE account_id = ? AND root_folder_id = ? AND virtual_path = ? LIMIT 1`
+        )
+        .pluck()
+        .get(account.id, account.poolRootId, currentPath) as string | undefined;
+      if (existing && !isLast) {
+        parentId = existing;
+        continue;
+      }
+      const folder = fakeDrive.seedFolder(account.handle.email, {
+        id: isLast ? opts?.id : undefined,
+        name: seg,
+        parents: [parentId],
+        trashed: isLast ? Boolean(opts?.trashed) : false,
+        capabilities: isLast && opts?.canShare !== undefined ? { canShare: opts.canShare } : { canShare: true },
+      });
+      seedDriveMapping(account, currentPath, folder.id);
+      parentId = folder.id;
+    }
+    return parentId;
+  }
+
+  function assertNoPooledEmails(value: unknown, label: string): void {
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    for (const email of [ACC_A_EMAIL, ACC_B_EMAIL, ACC_C_EMAIL, ACC_EMPTY_EMAIL, ACC_UNAUTH_EMAIL]) {
+      assert.equal(text.includes(email), false, `${label} leaked pooled account email ${email}`);
+    }
+  }
+
+  function permCreateRequests(folderId?: string) {
+    return fakeDrive.getRequests({ method: 'POST' }).filter((req) => {
+      if (!/^\/drive\/v3\/files\/[^/]+\/permissions$/.test(req.path)) return false;
+      return folderId ? req.path === `/drive/v3/files/${folderId}/permissions` : true;
+    });
+  }
+
+  function permDeleteRequests() {
+    return fakeDrive.getRequests({ method: 'DELETE' }).filter((req) =>
+      /^\/drive\/v3\/files\/[^/]+\/permissions\/[^/]+$/.test(req.path)
+    );
+  }
+
+  async function expectViewerError(
+    request: ViewerRequest,
+    expectedStatus: number,
+    expectedCode: string
+  ) {
+    let caught: unknown;
+    try {
+      await grantFolderViewers(request);
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof FolderViewerError, `Expected FolderViewerError(${expectedCode}), got ${String(caught)}`);
+    assert.equal(caught.status, expectedStatus);
+    assert.equal(caught.code, expectedCode);
+    assertNoPooledEmails({ message: caught.message, details: caught.details }, expectedCode);
+    return caught;
+  }
+
+  it('validates viewer selection strictly across cli and http modes', () => {
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: ' BOT@Project.iam.gserviceaccount.com ',
+      targets: [{ pool: 'pool-1', path: '/Music' }],
+    }, 'cli')?.serviceAccountEmail, 'bot@project.iam.gserviceaccount.com');
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: 'user@gmail.com',
+      targets: [{ poolId: 1, path: '/Music' }],
+      dryRun: true,
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: '/Music' }],
+      dryRun: true,
+      expectedPlanKey: 'not-a-sha256',
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: 'Music' }],
+      dryRun: true,
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: '/Music/../Other' }],
+      dryRun: true,
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: '/Music\\Sub' }],
+      dryRun: true,
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ path: '/Music' }],
+    }, 'cli'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: '/Music', extra: true }],
+      dryRun: true,
+    }, 'http'), null);
+    assert.equal(parseViewerSelection({
+      serviceAccountEmail: RECIPIENT,
+      targets: [{ poolId: 1, path: '/Music' }],
+      dryRun: true,
+      extra: 1,
+    }, 'http'), null);
+  });
+
+  it('resolves multi-pool, multi-account, duplicate physical IDs, nested subdirs, empty mapped folders, and root warnings without creating roots', async () => {
+    seedPool(2, 'Archive', 'archive');
+    seedPool(SHARE_POOL_ID, 'Share Pool', 'share', true);
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    const accC = seedAccount('acc-c', ACC_C_EMAIL, 2);
+    const accEmpty = seedAccount('acc-empty', ACC_EMPTY_EMAIL, 1, { rootFolderId: null });
+
+    const musicA1 = seedRemoteTree(accA, 1, ['Music', 'Albums']);
+    const musicA2 = fakeDrive.seedFolder(accA.handle.email, {
+      name: 'Albums',
+      parents: [
+        env.sqlite
+          .prepare(`SELECT drive_folder_id FROM drive_folder_paths WHERE account_id = ? AND virtual_path = '/Music'`)
+          .pluck()
+          .get(accA.id) as string,
+      ],
+    }).id;
+    seedDriveMapping(accA, '/Music/Albums', musicA2);
+
+    const musicB = seedRemoteTree(accB, 1, ['Music', 'Albums']);
+    const emptyB = seedRemoteTree(accB, 1, ['EmptyDir']);
+    const siblingA = seedRemoteTree(accA, 1, ['a']);
+    const siblingAb = seedRemoteTree(accA, 1, ['ab']);
+    const archiveBooks = seedRemoteTree(accC, 2, ['Books']);
+
+    const preview = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, path: '/Music/Albums' },
+        { poolId: 1, path: '/EmptyDir' },
+        { poolId: 1, path: '/a' },
+        { poolId: 1, path: '/ab' },
+        { poolId: 2, accountId: accC.id, path: '/Books' },
+      ],
+    });
+
+    assert.equal(preview.dryRun, true);
+    assert.deepEqual(preview.targets[0].folderIds, [musicA1, musicA2, musicB].sort());
+    assert.deepEqual(preview.targets[1].folderIds, [emptyB]);
+    assert.deepEqual(preview.targets[2].folderIds, [siblingA]);
+    assert.deepEqual(preview.targets[3].folderIds, [siblingAb]);
+    assert.deepEqual(preview.targets[4].folderIds, [archiveBooks]);
+    assert.deepEqual(preview.warnings, ['WHOLE_DRIVE_FOLDER']);
+    assert.ok(preview.permissions.every((p) => p.status === 'would_grant'));
+    assert.equal(permCreateRequests().length, 0);
+    assertNoPooledEmails(preview, 'preview');
+
+    const rootPreview = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 2, path: '/' }],
+    });
+    assert.deepEqual(rootPreview.warnings, ['WHOLE_DRIVE_FOLDER', 'POOL_ROOT']);
+    assert.deepEqual(rootPreview.targets[0].folderIds, [accC.poolRootId]);
+
+    const nullRootRow = env.sqlite
+      .prepare('SELECT root_folder_id FROM accounts WHERE id = ?')
+      .pluck()
+      .get(accEmpty.id);
+    assert.equal(nullRootRow, null);
+    assert.equal(
+      fakeDrive.getRequests({ method: 'POST' }).filter((req) => req.path === '/drive/v3/files').length,
+      0
+    );
+  });
+
+  it('allows disjoint accounts with identical virtual paths and rejects pool/account or ancestor/descendant overlaps', async () => {
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    const sharedA = seedRemoteTree(accA, 1, ['Shared', 'Sub']);
+    const sharedB = seedRemoteTree(accB, 1, ['Shared', 'Sub']);
+
+    const disjoint = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, accountId: accA.id, path: '/Shared' },
+        { poolId: 1, accountId: accB.id, path: '/Shared' },
+      ],
+    });
+    assert.equal(disjoint.targets.length, 2);
+    assert.notEqual(disjoint.targets[0].folderIds[0], disjoint.targets[1].folderIds[0]);
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, path: '/Shared' },
+        { poolId: 1, accountId: accA.id, path: '/Shared' },
+      ],
+    }, 409, 'OVERLAPPING_TARGETS');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, accountId: accA.id, path: '/Shared' },
+        { poolId: 1, accountId: accA.id, path: '/Shared/Sub' },
+      ],
+    }, 409, 'OVERLAPPING_TARGETS');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, accountId: accA.id, path: '/Shared/Sub' },
+        { poolId: 1, accountId: accA.id, path: '/Shared/Sub' },
+      ],
+    }, 409, 'OVERLAPPING_TARGETS');
+
+    assert.ok(sharedA && sharedB);
+    assert.equal(permCreateRequests().length, 0);
+  });
+
+  it('rejects virtual-only, unmapped account, pool mismatch, Share Pool, stale/trashed/non-folder, and unshareable folders', async () => {
+    seedPool(2, 'Archive', 'archive');
+    seedPool(SHARE_POOL_ID, 'Share Pool', 'share', true);
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    const accC = seedAccount('acc-c', ACC_C_EMAIL, 2);
+    seedAccount('acc-unauth', ACC_UNAUTH_EMAIL, 1, { authorized: false });
+    seedRemoteTree(accA, 1, ['OnlyA']);
+    seedRemoteTree(accA, 1, ['TrashedRemote'], { trashed: true });
+    seedRemoteTree(accA, 1, ['NoShare'], { canShare: false });
+    const fakeFile = fakeDrive.seedFile(accA.handle.email, {
+      name: 'NotAFolder',
+      parents: [accA.poolRootId!],
+      content: 'x',
+    });
+    seedFolderRow(1, '/NotAFolder');
+    seedDriveMapping(accA, '/NotAFolder', fakeFile.id);
+    seedFolderRow(1, '/VirtualOnly');
+    seedFolderRow(SHARE_POOL_ID, '/ShareFolder');
+
+    const movedFolderId = seedRemoteTree(accA, 1, ['RenamedRemote']);
+    fakeDrive.mutateFile(accA.handle.email, movedFolderId, { name: 'RenamedOnDrive' });
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, path: '/VirtualOnly' }],
+    }, 409, 'NO_DRIVE_FOLDER');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, accountId: accB.id, path: '/OnlyA' }],
+    }, 409, 'ACCOUNT_FOLDER_UNMAPPED');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, accountId: accC.id, path: '/OnlyA' }],
+    }, 400, 'ACCOUNT_POOL_MISMATCH');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: SHARE_POOL_ID, path: '/ShareFolder' }],
+    }, 403, 'SHARE_POOL_READ_ONLY');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, path: '/TrashedRemote' }],
+    }, 409, 'STALE_FOLDER_MAPPING');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, path: '/RenamedRemote' }],
+    }, 409, 'STALE_FOLDER_MAPPING');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, path: '/NotAFolder' }],
+    }, 409, 'STALE_FOLDER_MAPPING');
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [{ poolId: 1, path: '/NoShare' }],
+    }, 403, 'DRIVE_PERMISSION_DENIED');
+
+    assert.equal(permCreateRequests().length, 0);
+  });
+
+  it('blocks all active drive_outbox states while ignoring pool_meta_sync and binds planKey deterministically', async () => {
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    const folderA = seedRemoteTree(accA, 1, ['Media']);
+    const folderB = seedRemoteTree(accB, 1, ['Media']);
+    const otherA = seedRemoteTree(accA, 1, ['Other']);
+
+    for (const status of ['pending', 'processing', 'failed', 'dead'] as const) {
+      env.sqlite.prepare('DELETE FROM drive_outbox').run();
+      env.sqlite.prepare(
+        `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status, attempts, next_retry_at)
+         VALUES (?, ?, 1, 'folder_rename_account', ?, ?, 0, 0)`
+      ).run(`ob-${status}`, accA.id, JSON.stringify({ oldVirtualPath: '/Media', newVirtualPath: '/Media2' }), status);
+      await expectViewerError({
+        serviceAccountEmail: RECIPIENT,
+        dryRun: true,
+        targets: [{ poolId: 1, path: '/Media' }],
+      }, 409, 'PENDING_DRIVE_CHANGES');
+    }
+
+    env.sqlite.prepare('DELETE FROM drive_outbox').run();
+    env.sqlite.prepare(
+      `INSERT INTO drive_outbox (id, account_id, pool_id, op_type, payload_json, status, attempts, next_retry_at)
+       VALUES ('ob-meta', ?, 1, 'pool_meta_sync', '{}', 'pending', 0, 0)`
+    ).run(accA.id);
+
+    const preview1 = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, path: '/Media' },
+        { poolId: 1, path: '/Other' },
+      ],
+    });
+    const reordered = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, path: '/Other' },
+        { poolId: 1, path: '/Media' },
+      ],
+    });
+    const otherRecipient = await grantFolderViewers({
+      serviceAccountEmail: OTHER_RECIPIENT,
+      dryRun: true,
+      targets: [
+        { poolId: 1, path: '/Media' },
+        { poolId: 1, path: '/Other' },
+      ],
+    });
+    assert.notEqual(preview1.planKey, reordered.planKey);
+    assert.notEqual(preview1.planKey, otherRecipient.planKey);
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      expectedPlanKey: reordered.planKey,
+      targets: [
+        { poolId: 1, path: '/Media' },
+        { poolId: 1, path: '/Other' },
+      ],
+    }, 409, 'PLAN_CHANGED');
+
+    const extraFolder = fakeDrive.seedFolder(accA.handle.email, { name: 'Media', parents: [accA.poolRootId!] }).id;
+    seedDriveMapping(accA, '/Media', extraFolder);
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      expectedPlanKey: preview1.planKey,
+      targets: [
+        { poolId: 1, path: '/Media' },
+        { poolId: 1, path: '/Other' },
+      ],
+    }, 409, 'PLAN_CHANGED');
+    assert.equal(permCreateRequests().length, 0);
+
+    env.sqlite.prepare('DELETE FROM drive_folder_paths WHERE drive_folder_id = ?').run(extraFolder);
+    fakeDrive.grantPermission(accA.handle.email, folderA, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: RECIPIENT,
+    });
+    const live = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      expectedPlanKey: preview1.planKey,
+      targets: [
+        { poolId: 1, path: '/Media' },
+        { poolId: 1, path: '/Other' },
+      ],
+    });
+    const byId = new Map(live.permissions.map((p) => [p.folderId, p.status]));
+    assert.equal(byId.get(folderA), 'existing');
+    assert.equal(byId.get(folderB), 'granted');
+    assert.equal(byId.get(otherA), 'granted');
+    assert.equal(permCreateRequests(folderA).length, 0);
+  });
+
+  it('paginates ACLs, reuses active reader, rejects stronger roles before any grant, and enforces hardcoded reader with sendNotificationEmail=false', async () => {
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const pagedFolder = seedRemoteTree(accA, 1, ['Paged']);
+    const grantFolder = seedRemoteTree(accA, 1, ['GrantMe']);
+    const commenterFolder = seedRemoteTree(accA, 1, ['Commenter']);
+    const writerFolder = seedRemoteTree(accA, 1, ['Writer']);
+
+    for (let i = 0; i < 105; i += 1) {
+      fakeDrive.grantPermission(accA.handle.email, pagedFolder, {
+        type: 'user',
+        role: 'reader',
+        emailAddress: `unrelated-${i}@example.com`,
+      });
+    }
+    fakeDrive.grantPermission(accA.handle.email, pagedFolder, {
+      type: 'user',
+      role: 'reader',
+      emailAddress: RECIPIENT,
+    });
+    fakeDrive.grantPermission(accA.handle.email, grantFolder, {
+      type: 'user',
+      role: 'writer',
+      emailAddress: 'unrelated-writer@example.com',
+    });
+    fakeDrive.grantPermission(accA.handle.email, commenterFolder, {
+      type: 'user',
+      role: 'commenter',
+      emailAddress: RECIPIENT,
+    });
+    fakeDrive.grantPermission(accA.handle.email, writerFolder, {
+      type: 'user',
+      role: 'writer',
+      emailAddress: RECIPIENT,
+    });
+
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      targets: [
+        { poolId: 1, path: '/GrantMe' },
+        { poolId: 1, path: '/Commenter' },
+      ],
+    }, 409, 'STRONGER_PERMISSION');
+    await expectViewerError({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      targets: [
+        { poolId: 1, path: '/GrantMe' },
+        { poolId: 1, path: '/Writer' },
+      ],
+    }, 409, 'STRONGER_PERMISSION');
+    await expectViewerError({
+      serviceAccountEmail: accA.handle.email,
+      dryRun: false,
+      targets: [{ poolId: 1, path: '/GrantMe' }],
+    }, 409, 'STRONGER_PERMISSION');
+    assert.equal(permCreateRequests().length, 0);
+
+    const result = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      targets: [
+        { poolId: 1, path: '/Paged' },
+        { poolId: 1, path: '/GrantMe' },
+      ],
+    });
+    const listReqs = fakeDrive.getRequests({ method: 'GET' }).filter((req) =>
+      req.path === `/drive/v3/files/${pagedFolder}/permissions` && req.query.pageToken
+    );
+    assert.ok(listReqs.length >= 1, 'Expected paginated permissions.list call with pageToken');
+
+    const byId = new Map(result.permissions.map((p) => [p.folderId, p.status]));
+    assert.equal(byId.get(pagedFolder), 'existing');
+    assert.equal(byId.get(grantFolder), 'granted');
+
+    const creates = permCreateRequests();
+    assert.equal(creates.length, 1);
+    assert.equal(creates[0].path, `/drive/v3/files/${grantFolder}/permissions`);
+    assert.equal(creates[0].query.sendNotificationEmail, 'false');
+    assert.deepEqual(JSON.parse(creates[0].body ?? '{}'), {
+      type: 'user',
+      role: 'reader',
+      emailAddress: RECIPIENT,
+    });
+    assertNoPooledEmails(result, 'live-result');
+  });
+
+  it('handles rate limits, post-create reconciliation, GRANT_UNCONFIRMED, and partial batch failure with safe retry and zero revocations', async () => {
+    const accA = seedAccount('acc-a', ACC_A_EMAIL, 1);
+    const accB = seedAccount('acc-b', ACC_B_EMAIL, 1);
+    const folderA = seedRemoteTree(accA, 1, ['Rate']);
+    const folderB = seedRemoteTree(accB, 1, ['Batch', 'First']);
+    const folderC = seedRemoteTree(accB, 1, ['Batch', 'Second']);
+
+    const rateFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folderA}/permissions`,
+      status: 403,
+      reason: 'sharingRateLimitExceeded',
+      message: 'Rate limit exceeded',
+    });
+    try {
+      await expectViewerError({
+        serviceAccountEmail: RECIPIENT,
+        dryRun: false,
+        targets: [{ poolId: 1, path: '/Rate' }],
+      }, 429, 'SHARING_RATE_LIMIT_EXCEEDED');
+    } finally {
+      fakeDrive.removeFault(rateFault);
+    }
+
+    fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folderA}/permissions`,
+      once: true,
+      failAfterSideEffect: { status: 500, reason: 'backendError', message: 'boom after create' },
+    });
+    const reconciled = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      targets: [{ poolId: 1, path: '/Rate' }],
+    });
+    assert.equal(reconciled.permissions[0].status, 'reconciled');
+
+    const unconfirmPost = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folderB}/permissions`,
+      status: 200,
+      body: { id: 'p_missing', type: 'user', role: 'reader', emailAddress: 'mismatch@example.com' },
+    });
+    try {
+      await expectViewerError({
+        serviceAccountEmail: OTHER_RECIPIENT,
+        dryRun: false,
+        targets: [{ poolId: 1, path: '/Batch/First' }],
+      }, 502, 'GRANT_UNCONFIRMED');
+    } finally {
+      fakeDrive.removeFault(unconfirmPost);
+    }
+
+    const partialFault = fakeDrive.addFault({
+      method: 'POST',
+      pathPrefix: `/drive/v3/files/${folderC}/permissions`,
+      status: 403,
+      reason: 'forbidden',
+      message: 'denied on second',
+    });
+    try {
+      const partialErr = await expectViewerError({
+        serviceAccountEmail: RECIPIENT,
+        dryRun: false,
+        targets: [
+          { poolId: 1, path: '/Batch/First' },
+          { poolId: 1, path: '/Batch/Second' },
+        ],
+      }, 502, 'PARTIAL_GRANT');
+      assert.equal(permDeleteRequests().length, 0);
+      const details = partialErr.details as { permissions: Array<{ folderId: string; status: string }> };
+      const partialMap = new Map(details.permissions.map((p) => [p.folderId, p.status]));
+      assert.equal(partialMap.get(folderB), 'granted');
+      assert.equal(partialMap.get(folderC), 'failed');
+    } finally {
+      fakeDrive.removeFault(partialFault);
+    }
+
+    const retry = await grantFolderViewers({
+      serviceAccountEmail: RECIPIENT,
+      dryRun: false,
+      targets: [
+        { poolId: 1, path: '/Batch/First' },
+        { poolId: 1, path: '/Batch/Second' },
+      ],
+    });
+    const retryMap = new Map(retry.permissions.map((p) => [p.folderId, p.status]));
+    assert.equal(retryMap.get(folderB), 'existing');
+    assert.equal(retryMap.get(folderC), 'granted');
+    assert.equal(permDeleteRequests().length, 0);
+  });
+});

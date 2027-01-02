@@ -1,6 +1,13 @@
 import {
+  FOLDER_VIEWERS_PATH, parseViewerSelection, type ViewerInput, type ViewerRequest, type ViewerResult,
+} from '../../shared/folderViewerShare.js';
+import { isLoopbackHostname } from '../../shared/lanAccess.js';
+import {
   emitSuccess,
+  fetchAccountCandidates,
+  readStdinLines,
   requireConfirmation,
+  resolveAccountArg,
   resolvePoolArg,
   type CliContext,
   type PoolInfo,
@@ -8,6 +15,7 @@ import {
 import { CliError, EXIT_CODES } from '../lib/errors.js';
 import { formatBytes, renderTable } from '../lib/format.js';
 import { maskEmail, scrubEmailsInString, toAccountRef } from '../lib/redact.js';
+import { AmbiguousAccountSelectorError } from '../lib/selectors.js';
 
 interface StoredShareLink {
   batchFolderName: string;
@@ -20,12 +28,86 @@ interface StoredShareLink {
   bytesAllocated: number;
 }
 
+export function checkViewerServer(serverUrl: string | null | undefined): void {
+  if (!serverUrl) return;
+  const url = URL.canParse(serverUrl) ? new URL(serverUrl) : null;
+  if (!url || !['http:', 'https:'].includes(url.protocol) || !isLoopbackHostname(url.hostname) ||
+      url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    throw new CliError('LOOPBACK_ONLY', 'Use a local Tsubasa server for Viewer grants.', { exitCode: EXIT_CODES.AUTH_UPSTREAM });
+  }
+}
+
+async function resolveViewerTargets(ctx: CliContext, input: ViewerInput): Promise<ViewerRequest['targets']> {
+  const accounts = input.targets.some(t => t.account) ? await fetchAccountCandidates(ctx) : [];
+  const targets: ViewerRequest['targets'] = [];
+  for (const [index, target] of input.targets.entries()) {
+    try {
+      const account = target.account ? await resolveAccountArg(ctx, target.account, undefined, accounts) : null;
+      const poolId = target.pool ? (await resolvePoolArg(ctx, target.pool)).id : account?.poolId;
+      if (poolId === undefined || (account && poolId !== account.poolId)) {
+        throw new CliError('ACCOUNT_POOL_MISMATCH', 'The account belongs to another pool.', { exitCode: EXIT_CODES.USAGE });
+      }
+      targets.push({ poolId, accountId: account?.id, path: target.path });
+    } catch (error) {
+      if (error instanceof CliError || error instanceof AmbiguousAccountSelectorError) {
+        const message = error.code === 'ACCOUNT_POOL_MISMATCH'
+          ? 'The account belongs to another pool.' : 'Check the pool or account selector.';
+        throw new CliError(error.code, `Target ${index + 1}: ${message}`, {
+          exitCode: error instanceof CliError ? error.exitCode : EXIT_CODES.USAGE,
+          details: { index },
+        });
+      }
+      throw error;
+    }
+  }
+  return targets;
+}
+
+async function grantViewer(ctx: CliContext): Promise<void> {
+  checkViewerServer(ctx.transport.serverUrl);
+  const lines = await readStdinLines();
+  let value: unknown;
+  try {
+    value = JSON.parse(lines.join('\n'));
+  } catch {
+    throw new CliError('VALIDATION_ERROR', 'Pipe one JSON document to --stdin.');
+  }
+  const input = parseViewerSelection(value, 'cli');
+  if (!input) {
+    throw new CliError('VALIDATION_ERROR', 'Supply a service account email and absolute paths with a pool or account selector.');
+  }
+  const dryRun = ctx.flags.dryRun;
+  if (!dryRun) await requireConfirmation(ctx, 'grant Viewer access to the entire selected Drive folders');
+  const targets = await resolveViewerTargets(ctx, input);
+  const request: ViewerRequest = { ...input, targets, dryRun };
+  const result = await ctx.transport.requestJson<ViewerResult>(FOLDER_VIEWERS_PATH, {
+    method: 'POST',
+    redirect: 'error',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  if (result?.dryRun !== dryRun || !Array.isArray(result.permissions) || !result.permissions.length) {
+    throw new CliError('UPSTREAM_ERROR', 'The server did not confirm the folder selection.');
+  }
+  const linesOut = result.permissions.map(p => `${p.folderId}  ${p.status}`);
+  linesOut.push('Viewer access covers the entire Drive folder, including unindexed and future files.');
+  if (result.warnings.includes('POOL_ROOT')) linesOut.push('The selection includes a pool root.');
+  emitSuccess(ctx, result, linesOut.join('\n'));
+}
+
 export async function handleShare(ctx: CliContext, args: string[]): Promise<void> {
   const [subcommand, ...rest] = args;
   if (!subcommand) {
-    throw new CliError('USAGE_ERROR', 'Usage: tsubasa share <list|clear>', {
+    throw new CliError('USAGE_ERROR', 'Usage: tsubasa share <list|clear|grant-viewer>', {
       exitCode: EXIT_CODES.USAGE,
     });
+  }
+
+  if (subcommand === 'grant-viewer') {
+    if (rest.length !== 1 || rest[0] !== '--stdin' || ctx.flags.pool !== undefined) {
+      throw new CliError('USAGE_ERROR', 'Usage: tsubasa share grant-viewer --stdin [--json] (--dry-run | --yes)');
+    }
+    return grantViewer(ctx);
   }
 
   if (subcommand === 'list') {
@@ -130,7 +212,7 @@ export async function handleShare(ctx: CliContext, args: string[]): Promise<void
 
   throw new CliError(
     'USAGE_ERROR',
-    `Unknown share subcommand '${subcommand}'. Expected list or clear.`,
+    `Unknown share subcommand '${subcommand}'. Expected list, clear or grant-viewer.`,
     { exitCode: EXIT_CODES.USAGE }
   );
 }

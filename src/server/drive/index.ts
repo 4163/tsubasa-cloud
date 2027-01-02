@@ -1,3 +1,7 @@
+import type { ViewerRequest } from '../../shared/folderViewerShare.js';
+import { serializeFolderAclMutation } from './jobs/helpers.js';
+import { shareFolderViewers } from './share/folderViewers.js';
+
 export * from './core/endpoint.js';
 export * from './core/errors.js';
 export * from './core/poolRegistry.js';
@@ -105,6 +109,11 @@ export * from './transfers/downloadArchive.js';
 
 export * from './share/planner.js';
 export * from './share/execute.js';
+export { FolderViewerError } from './share/folderViewers.js';
+
+export function grantFolderViewers(request: ViewerRequest) {
+  return shareFolderViewers(request, serializeFolderAclMutation);
+}
 
 export * from './jobs/helpers.js';
 export * from './jobs/rebalance.js';

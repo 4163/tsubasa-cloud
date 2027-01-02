@@ -1258,6 +1258,41 @@ describe('S4-5: Automation contract, export parity, non-TTY guards, exit codes, 
     assert.match(statusNotes, /'not_observed' with verifiedHash: null/);
     assert.match(statusNotes, /null for legacy or unverified rows with unknown provenance/);
     assert.match((resumeHelp.notes ?? []).join('\n'), /completed cross-pool transfer, evacuation, or Drive import.*without copying completed files again/);
+    const shareHelp = CLI_HELP_SCHEMA.commands.find((entry) => entry.name === 'share');
+    assert.ok(shareHelp);
+    const grantViewerHelp = shareHelp.subcommands?.find((entry) => entry.name === 'grant-viewer');
+    assert.ok(grantViewerHelp);
+    assert.ok(grantViewerHelp.flags?.some((flag) => flag.name === '--stdin'));
+    const grantNotes = (grantViewerHelp.notes ?? []).join('\n');
+    assert.match(grantViewerHelp.description, /Viewer/i);
+    assert.match(grantNotes, /whole Drive subtree/i);
+    assert.match(grantNotes, /expectedPlanKey/);
+  });
+
+  it('enforces share grant-viewer CLI confirmation, --pool prohibition, and loopback-only server check', async () => {
+    const validStdin = JSON.stringify({
+      serviceAccountEmail: 'bot@example-proj.iam.gserviceaccount.com',
+      targets: [{ pool: 'pool-1', path: '/Music' }],
+    });
+    const remoteBlocked = await runCli(
+      ['--server', 'http://192.0.2.10:3001', '--json', '--yes', 'share', 'grant-viewer', '--stdin'],
+      { homeDir: env.homeDir, mode: 'tsx', stdin: validStdin }
+    );
+    const remoteCheck = assertJsonCliContract(remoteBlocked, { expectExitCode: 5 });
+    assert.equal(remoteCheck.errorEnvelope?.error.code, 'LOOPBACK_ONLY');
+
+    const poolFlag = await runCli(
+      ['--local', '--pool', 'pool-1', '--json', '--dry-run', 'share', 'grant-viewer', '--stdin'],
+      { homeDir: env.homeDir, mode: 'tsx', stdin: validStdin }
+    );
+    assertJsonCliContract(poolFlag, { expectExitCode: 2 });
+
+    const missingYes = await runCli(
+      ['--local', '--json', 'share', 'grant-viewer', '--stdin'],
+      { homeDir: env.homeDir, mode: 'tsx', stdin: validStdin }
+    );
+    const confirmCheck = assertJsonCliContract(missingYes, { expectExitCode: 2 });
+    assert.equal(confirmCheck.errorEnvelope?.error.code, 'CONFIRMATION_REQUIRED');
   });
 
   it('CLI_HELP_SCHEMA.commands has exact 1:1 parity with COMMAND_HANDLERS and valid --help --json output', async () => {
